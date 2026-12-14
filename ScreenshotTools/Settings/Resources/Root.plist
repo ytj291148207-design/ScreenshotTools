@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>截图工具</string>
+	<key>PreferenceSpecifiers</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>套壳</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>显示套壳按键</string>
+			<key>key</key>
+			<string>STDeviceFrameEnabled</string>
+			<key>defaults</key>
+			<string>com.netskao.screenshottools</string>
+			<key>default</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.netskao.screenshottools.settingschanged</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>左右拼图</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>显示左右拼图按键</string>
+			<key>key</key>
+			<string>STSideBySideEnabled</string>
+			<key>defaults</key>
+			<string>com.netskao.screenshottools</string>
+			<key>default</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.netskao.screenshottools.settingschanged</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>显示长截图按键</string>
+			<key>key</key>
+			<string>STLongScreenshotEnabled</string>
+			<key>defaults</key>
+			<string>com.netskao.screenshottools</string>
+			<key>default</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.netskao.screenshottools.settingschanged</string>
+		</dict>
+	</array>
+</dict>
+</plist>
