@@ -5,6 +5,9 @@
 #define ST_FRAME_KEY CFSTR("STDeviceFrameEnabled")
 #define ST_PAIR_KEY CFSTR("STSideBySideEnabled")
 #define ST_LONG_KEY CFSTR("STLongScreenshotEnabled")
+#define ST_REC_KEY CFSTR("STRecFrameEnabled")
+#define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
+#define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_PREFIX "com.netskao.screenshottools."
 #define ST_SHOW CFSTR(ST_PREFIX "overlay.show")
 #define ST_HIDE CFSTR(ST_PREFIX "overlay.hide")
@@ -36,4 +39,18 @@ static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, callback, name,
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
+
+static inline NSURL *STBGMFolder(void) {
+    return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];
+}
+static inline NSURL *STBGMFileURL(void) {
+    NSArray<NSURL *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:STBGMFolder()
+        includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    for (NSURL *url in items) {
+        if (![url.lastPathComponent hasPrefix:@"."]) return url;
+    }
+    return nil;
+}
+
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
+FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);

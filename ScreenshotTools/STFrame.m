@@ -66,6 +66,22 @@ static NSString *STActivePath(void) {
     if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL)) return nil;
     return STComposite(shot,shell,quad);
 }
+- (BOOL)readOverlayImage:(UIImage **)outImage quad:(STQuad *)outQuad {
+    if (self.kind!=STFrameCustom) return NO;
+    STActiveFrame *fresh=[STActiveFrame openWithError:NULL];
+    if (!fresh || fresh.kind!=STFrameCustom) return NO;
+    NSMutableData *png=[NSMutableData dataWithLength:fresh->_header.pngLength];
+    NSMutableData *cfg=[NSMutableData dataWithLength:fresh->_header.cfgLength];
+    int result=STReadFrameBytes(fresh->_fd,&fresh->_header,png.mutableBytes,cfg.mutableBytes);
+    close(fresh->_fd); fresh->_fd=-1;
+    if (result) return NO;
+    UIImage *shell=STReadPNG(png,0);
+    STQuad quad;
+    if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL)) return NO;
+    if (outImage) *outImage=shell;
+    if (outQuad) *outQuad=quad;
+    return YES;
+}
 @end
 
 NSString *STSelectedFrame(void) {

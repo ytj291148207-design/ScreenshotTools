@@ -1,6 +1,7 @@
 #import "STShared.h"
 #import "STFrame.h"
 #import "STLongStitch.h"
+#import "STRecord.h"
 #import <Photos/Photos.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -21,6 +22,7 @@
 @property (nonatomic) BOOL busy;
 @property (nonatomic) STFrameKind frameKind;
 @property (nonatomic) NSInteger action; // 0 frame, 1 side-by-side, 2 long screenshot
+@property (nonatomic) NSUInteger longShotCount;
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
 - (UIImage *)composeAll:(NSArray<UIImage *> *)images;
@@ -114,6 +116,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
                     UIImage *output = nil;
+                    NSUInteger usedShots = 0;
                     if (action == 1) output = [self composeAll:images];
                     else if (action == 2) {
                         NSUInteger count = images.count;
@@ -128,9 +131,10 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                                 end = i;
                             }
                             if (end < start + 1) continue;
-                            if (end == count - 1) { output = acc; break; }
+                            if (end == count - 1) { output = acc; usedShots = end - start + 1; break; }
                             if (!output || end - start > bestEnd - bestStart) {
                                 output = acc; bestStart = start; bestEnd = end;
+                                usedShots = end - start + 1;
                             }
                         }
                     }
@@ -140,7 +144,10 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                         if (!output) {
                             if (action == 2) [self finish:job result:ST_NO_OVERLAP];
                             else [self finish:job result:selection ? ST_BAD_FRAME : ST_FAILED];
-                        } else [self save:output job:job];
+                        } else {
+                            self.longShotCount = usedShots;
+                            [self save:output job:job];
+                        }
                     });
                 }
             });
@@ -265,6 +272,11 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     } completionHandler:^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
+            if (success && self.action == 2 && self.longShotCount >= 2) {
+                NSNumber *longCount = @(self.longShotCount);
+                CFPreferencesSetAppValue(ST_LONG_COUNT_KEY, (__bridge CFPropertyListRef)longCount, ST_DOMAIN);
+                CFPreferencesAppSynchronize(ST_DOMAIN);
+            }
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
@@ -356,6 +368,7 @@ static void STSetupHooks(void) {
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();
+            STStartRecordingFrameMonitor();
         } else if (![process isEqualToString:@"ScreenshotServicesService"]) return;
         STSetupHooks();
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification

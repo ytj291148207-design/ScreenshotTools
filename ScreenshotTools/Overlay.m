@@ -1,4 +1,5 @@
 #import "STShared.h"
+#import "STRecord.h"
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
@@ -32,14 +33,14 @@ static STOverlayController *controller;
 // iOS 18+ CALayer private bitmask: bit 1 hides from snapshots (screenshots),
 // bit 4 hides from cloned captures (screen recording/mirroring). Use only the
 // snapshot bit so buttons stay visible in screen recordings for demos.
-static void STExcludeFromScreenCapture(UIView *view) {
+void STExcludeFromSnapshotRecursive(UIView *view) {
     static NSString *const key = @"disableUpdateMask";
     SEL selector = NSSelectorFromString(key);
     if (view.layer && [view.layer respondsToSelector:selector]) {
         @try { [view.layer setValue:@(1 << 1) forKey:key]; }
         @catch (__unused NSException *exception) {}
     }
-    for (UIView *subview in view.subviews) STExcludeFromScreenCapture(subview);
+    for (UIView *subview in view.subviews) STExcludeFromSnapshotRecursive(subview);
 }
 
 @implementation STOverlayController
@@ -95,7 +96,7 @@ static void STExcludeFromScreenCapture(UIView *view) {
     [super viewDidLayoutSubviews];
     CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
     CGFloat width = MIN(104, CGRectGetWidth(area)-16);
-    CGFloat x = MIN(CGRectGetMinX(area)+(area.size.width > area.size.height ? 188 : 132), CGRectGetMaxX(area)-width-8);
+    CGFloat x = MIN(CGRectGetMinX(area)+(area.size.width > area.size.height ? 188 : 132) + 6, CGRectGetMaxX(area)-width-8);
     CGFloat y = CGRectGetMaxY(area)-48;
     CGFloat top = y;
     // Bottom to top: 左右拼图, 长截图, 套壳. Hidden buttons collapse the stack.
@@ -162,7 +163,7 @@ static void STShow(void) {
         controller = [STOverlayController new];
         window.rootViewController = controller;
         [controller loadViewIfNeeded];
-        STExcludeFromScreenCapture(window);
+        STExcludeFromSnapshotRecursive(window);
     }
     controller.active = YES;
     [controller update];
@@ -179,7 +180,15 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_HIDE)) { controller.active = NO; [controller update]; }
         else if (CFEqual(key, ST_CHANGED)) { CFPreferencesAppSynchronize(ST_DOMAIN); [controller update]; }
         else if (CFEqual(key, ST_SAVED)) [controller receive:@"已另存到照片"];
-        else if (CFEqual(key, ST_LONG_SAVED)) [controller receive:@"长截图已另存到照片"];
+        else if (CFEqual(key, ST_LONG_SAVED)) {
+            [controller receive:@"长截图已另存到照片"];
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            NSNumber *count = CFBridgingRelease(CFPreferencesCopyAppValue(ST_LONG_COUNT_KEY, ST_DOMAIN));
+            NSUInteger n = [count isKindOfClass:NSNumber.class] ? count.unsignedIntegerValue : 0;
+            if (n >= 2) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                STAskDeleteScreenshots(n);
+            });
+        }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];
