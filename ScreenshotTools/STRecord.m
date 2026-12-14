@@ -391,25 +391,39 @@ static UIWindow *gFrameWindow;
     }
     videoTrack.preferredTransform = sourceVideo.preferredTransform;
 
-    AVMutableCompositionTrack *audioTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
     NSURL *bgmURL = STBGMFileURL();
     AVURLAsset *bgmAsset = (useBGM && bgmURL) ? [AVURLAsset URLAssetWithURL:bgmURL options:nil] : nil;
     AVAssetTrack *bgmAudio = [[bgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-    if (useBGM && bgmAudio && CMTimeGetSeconds(bgmAsset.duration) > 0.05) {
+    BOOL bgmActive = (useBGM && bgmAudio && CMTimeGetSeconds(bgmAsset.duration) > 0.05);
+    BOOL keepOriginal = !bgmActive || !STFlag(ST_REC_BGM_MUTE_KEY, NO);
+    AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    if (sourceAudio && keepOriginal) {
+        AVMutableCompositionTrack *originalAudioTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+        [originalAudioTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error];
+    }
+    if (bgmActive) {
+        AVMutableCompositionTrack *bgmTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
         CMTime total = composition.duration;
         CMTime cursor = kCMTimeZero;
         while (CMTimeCompare(cursor, total) < 0) {
             CMTime remaining = CMTimeSubtract(total, cursor);
             CMTime segment = CMTimeMinimum(bgmAsset.duration, remaining);
             if (CMTimeGetSeconds(segment) <= 0.02) break;
-            [audioTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:bgmAudio atTime:cursor error:&error];
+            [bgmTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:bgmAudio atTime:cursor error:&error];
             cursor = CMTimeAdd(cursor, segment);
         }
-    } else {
-        AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-        if (sourceAudio) {
-            [audioTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error];
-        }
+    }
+    NSMutableArray<AVAudioMixInputParameters *> *mixParameters = [NSMutableArray array];
+    for (AVCompositionTrack *track in composition.tracks) {
+        if (![track.mediaType isEqualToString:AVMediaTypeAudio]) continue;
+        AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+        [params setVolume:1.0f atTime:kCMTimeZero];
+        [mixParameters addObject:params];
+    }
+    AVMutableAudioMix *audioMix = nil;
+    if (mixParameters.count) {
+        audioMix = [AVMutableAudioMix audioMix];
+        audioMix.inputParameters = mixParameters;
     }
 
     static CIContext *ciContext;
@@ -418,24 +432,36 @@ static UIWindow *gFrameWindow;
         ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
-    CGFloat shellW = shellImage.extent.size.width, shellH = shellImage.extent.size.height;
+    CGSize shellSize = shellImage.extent.size;
     STQuad quadCopy = quad;
     AVVideoComposition *videoComposition = [AVVideoComposition videoCompositionWithAsset:composition
         applyingCIFiltersWithHandler:^(AVAsynchronousCIImageFilteringRequest *request) {
         CIImage *source = request.sourceImage;
+        CGRect extent = source.extent;
+        CGFloat vw = extent.size.width, vh = extent.size.height;
+        if (vw <= 0 || vh <= 0 || shellSize.width <= 0 || shellSize.height <= 0) {
+            [request finishWithImage:source context:nil];
+            return;
+        }
+        // Work in the video's own coordinate space so AVVideoComposition's
+        // render size matches: scale the shell and CFG quad to the video frame.
+        CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
         CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
-        [warp setValue:source forKey:kCIInputImageKey];
+        [warp setValue:normalized forKey:kCIInputImageKey];
         NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
         for (int i = 0; i < 4; i++) {
-            [warp setValue:[CIVector vectorWithX:quadCopy.p[i].x Y:shellH - quadCopy.p[i].y] forKey:keys[i]];
+            CGFloat x = quadCopy.p[i].x / shellSize.width * vw;
+            CGFloat y = vh - quadCopy.p[i].y / shellSize.height * vh;
+            [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
         }
         CIImage *background = warp.outputImage;
         if (!background) {
             [request finishWithImage:source context:nil];
             return;
         }
-        CGRect canvas = CGRectMake(0, 0, shellW, shellH);
-        CIImage *render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+        CIImage *shellScaled = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(vw / shellSize.width, vh / shellSize.height)];
+        CGRect canvas = CGRectMake(0, 0, vw, vh);
+        CIImage *render = [shellScaled imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
         if (!render) {
             [request finishWithImage:source context:nil];
             return;
@@ -456,6 +482,7 @@ static UIWindow *gFrameWindow;
     exportSession.outputFileType = AVFileTypeQuickTimeMovie;
     exportSession.shouldOptimizeForNetworkUse = NO;
     exportSession.videoComposition = videoComposition;
+    if (audioMix) exportSession.audioMix = audioMix;
     self.exportSession = exportSession;
 
     STShowHUD();

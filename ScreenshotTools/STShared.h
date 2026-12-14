@@ -2,11 +2,13 @@
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
+#define ST_MASTER_KEY CFSTR("STPluginEnabled")
 #define ST_FRAME_KEY CFSTR("STDeviceFrameEnabled")
 #define ST_PAIR_KEY CFSTR("STSideBySideEnabled")
 #define ST_LONG_KEY CFSTR("STLongScreenshotEnabled")
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
+#define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_PREFIX "com.netskao.screenshottools."
 #define ST_SHOW CFSTR(ST_PREFIX "overlay.show")
@@ -28,9 +30,19 @@
 #define ST_NO_OVERLAP CFSTR(ST_PREFIX "result.nooverlap")
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
 
-static inline BOOL STEnabled(CFStringRef key) {
+static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
-    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : YES;
+    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : defaultValue;
+}
+static inline BOOL STRawEnabled(CFStringRef key) {
+    return STFlag(key, YES);
+}
+static inline BOOL STMasterEnabled(void) {
+    return STRawEnabled(ST_MASTER_KEY);
+}
+static inline BOOL STEnabled(CFStringRef key) {
+    if (CFEqual(key, ST_MASTER_KEY)) return STMasterEnabled();
+    return STMasterEnabled() && STRawEnabled(key);
 }
 static inline void STPost(CFStringRef name) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, YES);
