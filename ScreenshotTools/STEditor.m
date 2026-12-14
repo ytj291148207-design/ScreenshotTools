@@ -103,13 +103,6 @@ static UIImage *STNormalizeImage(UIImage *image) {
 @property(nonatomic,assign) BOOL hasCrop;
 @property(nonatomic,assign) BOOL pickingTextColor;
 @property(nonatomic,assign) CGFloat builtOptionWidth;
-- (void)rebuildOptionBar;
-- (void)refreshToolButtons;
-- (void)refreshFrameButton;
-- (void)toolTapped:(UIButton *)sender;
-- (void)cancelPressed;
-- (void)savePressed;
-- (void)framePressed;
 @end
 
 @implementation STEditorViewController
@@ -304,9 +297,7 @@ static UIImage *STNormalizeImage(UIImage *image) {
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-@end
 
-@implementation STEditorViewController (ToolsAndRendering)
 
 static CGRect STNormalizedRect(CGPoint a, CGPoint b) {
     return CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y), fabs(a.x - b.x), fabs(a.y - b.y));
@@ -784,9 +775,7 @@ static CGRect STNormalizedRect(CGPoint a, CGPoint b) {
     self.hasCrop = NO;
     [self.canvas setNeedsDisplay];
 }
-@end
 
-@implementation STEditorViewController (SaveAndFrame)
 - (void)cancelPressed { [self finishEditor]; }
 - (void)framePressed {
     STActiveFrame *sel = [STActiveFrame openWithError:NULL];
