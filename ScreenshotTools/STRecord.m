@@ -231,9 +231,8 @@ static UIWindow *gFrameWindow;
 - (void)captureChanged {
     BOOL captured = UIScreen.mainScreen.isCaptured;
     if (captured && !self.recording) {
+        // Post-processing only: never draw the frame over the live screen.
         self.recording = YES;
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-        if (STEnabled(ST_REC_KEY) && !self.processing) [self showFrameWindow];
     } else if (!captured && self.recording) {
         self.recording = NO;
         [self hideFrameWindow];

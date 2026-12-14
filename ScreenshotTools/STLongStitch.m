@@ -253,11 +253,28 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
     }
 
 fallback:
-    // No confident overlap: still deliver a long screenshot. Drop the top
-    // status/navigation strip of the next image and append the rest.
+    // No confident overlap: still deliver a long screenshot. Pick a seam row
+    // in the lower image whose background best matches the bottom row of the
+    // upper image (usually just below the blurred navigation header).
     if (a.gray && b.gray && a.width == b.width && a.height >= b.height && b.height > 32) {
-        size_t cut = (size_t)llround((double)b.height * 0.10);
+        size_t Hf = b.height, Wf = b.width;
+        size_t cut = (size_t)llround((double)Hf * 0.11);
         if (cut < 1) cut = 1;
+        if (upperView.gray) {
+            const uint8_t *ref = upperView.gray + (Hf - 1) * Wf;
+            size_t lo = (size_t)(Hf * 0.06), hi = (size_t)(Hf * 0.22);
+            if (hi > Hf - 2) hi = Hf - 2;
+            double bestScore = 1e9;
+            size_t bestRow = cut;
+            for (size_t y = lo; y < hi; y++) {
+                const uint8_t *row = b.gray + y * Wf;
+                long long sum = 0;
+                for (size_t x = 0; x < Wf; x++) sum += abs((int)row[x] - (int)ref[x]);
+                double score = (double)sum / (double)Wf;
+                if (score + 0.01 < bestScore) { bestScore = score; bestRow = y; }
+            }
+            if (bestScore <= 3.0 && bestRow > 0 && bestRow < Hf) cut = bestRow;
+        }
         result = STCompositeLongScreenshot(upper, lower, cut);
     }
 
