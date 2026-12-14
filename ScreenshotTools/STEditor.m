@@ -882,3 +882,31 @@ static CGRect STNormalizedRect(CGPoint a, CGPoint b) {
     }];
 }
 @end
+
+
+static UIWindow *gEditorWindow;
+static STEditorViewController *gEditorVC;
+
+void STShowEditorInWindow(UIImage *image) {
+    if (!image) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *s = (UIWindowScene *)candidate;
+        if (s.screen != UIScreen.mainScreen || s.activationState != UISceneActivationStateForegroundActive) continue;
+        scene = s;
+        if (s.keyWindow) break;
+    }
+    gEditorWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    gEditorWindow.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
+    gEditorWindow.windowLevel = UIWindowLevelAlert + 18000;
+    gEditorWindow.backgroundColor = UIColor.clearColor;
+    gEditorVC = [[STEditorViewController alloc] initWithImage:image completion:^{
+        gEditorWindow.hidden = YES;
+        gEditorWindow = nil;
+        gEditorVC = nil;
+        STPost(ST_SHOW);
+    }];
+    gEditorWindow.rootViewController = gEditorVC;
+    [gEditorWindow makeKeyAndVisible];
+}

@@ -1,5 +1,6 @@
 #import "STShared.h"
 #import "STRecord.h"
+#import "STEditor.h"
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
@@ -195,8 +196,19 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     dispatch_async(dispatch_get_main_queue(), ^{
         CFStringRef key = (__bridge CFStringRef)event;
         if (CFEqual(key, ST_SHOW)) STShow();
-        else if (CFEqual(key, ST_HIDE)) { controller.active = NO; [controller update]; }
+        else if (CFEqual(key, ST_HIDE)) { controller.active = NO; controller.busy = NO; controller.status.hidden = YES; [controller update]; }
         else if (CFEqual(key, ST_CHANGED)) { CFPreferencesAppSynchronize(ST_DOMAIN); [controller update]; }
+        else if (CFEqual(key, ST_EDIT_SHOW)) {
+            controller.active = NO; controller.busy = NO; controller.status.hidden = YES;
+            [controller update];
+            NSString *path = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/edit_input.png";
+            UIImage *image = [UIImage imageWithContentsOfFile:path];
+            if (image) {
+                STShowEditorInWindow(image);
+            } else {
+                STPost(ST_SHOW);
+            }
+        }
         else if (CFEqual(key, ST_SAVED)) [controller receive:@"已另存到照片"];
         else if (CFEqual(key, ST_LONG_SAVED)) {
             [controller receive:@"长截图已另存到照片"];
@@ -228,6 +240,6 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_SHOW, ST_HIDE, ST_CHANGED, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED};
+    CFStringRef names[] = {ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
 }

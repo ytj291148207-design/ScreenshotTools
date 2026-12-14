@@ -2,4 +2,5 @@
 
 @interface STEditorViewController : UIViewController
 - (instancetype)initWithImage:(UIImage *)image completion:(void (^)(void))completion;
+FOUNDATION_EXPORT void STShowEditorInWindow(UIImage *image);
 @end

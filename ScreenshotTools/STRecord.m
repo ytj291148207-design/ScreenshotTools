@@ -179,6 +179,7 @@ static UIWindow *gFrameWindow;
 @interface STRecordManager : NSObject
 @property (nonatomic) BOOL recording;
 @property (nonatomic) BOOL processing;
+@property (nonatomic) BOOL waitingVideo;
 @property (nonatomic, strong) AVAssetExportSession *exportSession;
 @property (nonatomic, strong) NSTimer *progressTimer;
 + (instancetype)shared;
@@ -257,7 +258,7 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)beginPostProcess {
-    if (self.processing) return;
+    if (self.processing || self.waitingVideo) return;
     STActiveFrame *active = [STActiveFrame openWithError:NULL];
     UIImage *checkShell = nil;
     STQuad checkQuad;
@@ -284,15 +285,32 @@ static UIWindow *gFrameWindow;
         [self failWithMessage:@"没有相册读取权限，无法读取刚录制的视频。"];
         return;
     }
+    self.waitingVideo = YES;
+    [self findRecentVideoWithAttempts:12];
+}
+
+- (void)findRecentVideoWithAttempts:(NSInteger)attempts {
     PHFetchOptions *options = [PHFetchOptions new];
     options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     options.fetchLimit = 1;
     PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeVideo options:options];
     PHAsset *asset = result.firstObject;
-    if (!asset || !asset.creationDate || -[asset.creationDate timeIntervalSinceNow] > 300) {
-        [self failWithMessage:@"未找到刚录制的屏幕视频。"];
+    if (asset && asset.creationDate && -[asset.creationDate timeIntervalSinceNow] <= 600) {
+        self.waitingVideo = NO;
+        [self promptAudioForAsset:asset];
         return;
     }
+    if (attempts > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self findRecentVideoWithAttempts:attempts - 1];
+        });
+    } else {
+        self.waitingVideo = NO;
+        [self failWithMessage:@"未找到刚录制的屏幕视频，请稍后再试。"];
+    }
+}
+
+- (void)promptAudioForAsset:(PHAsset *)asset {
     NSURL *bgmURL = STBGMFileURL();
     if (STEnabled(ST_REC_ASK_KEY) && bgmURL) {
         NSString *name = bgmURL.lastPathComponent;

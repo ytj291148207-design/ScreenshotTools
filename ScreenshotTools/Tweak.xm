@@ -189,10 +189,19 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 }
 - (void)presentEditorWithImage:(UIImage *)image {
     SSSScreenshotsViewController *presenter = self.editor;
-    if (!presenter || !image) return;
-    STEditorViewController *vc = [[STEditorViewController alloc] initWithImage:image completion:^{
-        STPost(ST_SHOW);
-    }];
+    if (!image) return;
+    NSData *png = UIImagePNGRepresentation(image);
+    NSString *dir = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:@"edit_input.png"];
+    BOOL saved = png.length && [png writeToFile:path atomically:YES];
+    if (saved) {
+        STPost(ST_HIDE);
+        STPost(ST_EDIT_SHOW);
+        return;
+    }
+    if (!presenter) return;
+    STEditorViewController *vc = [[STEditorViewController alloc] initWithImage:image completion:^{ STPost(ST_SHOW); }];
     STPost(ST_HIDE);
     [presenter presentViewController:vc animated:YES completion:nil];
 }
@@ -215,10 +224,15 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         totalWidth += w;
         height = MAX(height, h);
     }
-    if (totalWidth <= 0 || height <= 0 || totalWidth * height > 24000000 || totalWidth > 16000 || height > 16000) {
+    if (totalWidth <= 0 || height <= 0) {
         free(heights); free(widths); return nil;
     }
-    CGSize size = CGSizeMake(ceil(totalWidth), ceil(height));
+    CGFloat fitScale = 1.0;
+    if (totalWidth * height > 24000000.0) fitScale = sqrt(24000000.0 / (totalWidth * height));
+    if (totalWidth * fitScale > 16000.0) fitScale = MIN(fitScale, 16000.0 / totalWidth);
+    if (height * fitScale > 16000.0) fitScale = MIN(fitScale, 16000.0 / height);
+    if (fitScale <= 0) { free(heights); free(widths); return nil; }
+    CGSize size = CGSizeMake(ceil(totalWidth * fitScale), ceil(height * fitScale));
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     format.scale = 1; format.opaque = YES;
@@ -226,9 +240,11 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         [[UIColor whiteColor] setFill]; CGContextFillRect(context.CGContext, (CGRect){CGPointZero, size});
         CGFloat x = 0;
+        CGFloat outH = height * fitScale;
         for (NSUInteger i = 0; i < count; i++) {
-            [images[i] drawInRect:CGRectMake(x, (height - heights[i]) / 2, widths[i], heights[i])];
-            x += widths[i];
+            CGFloat w = widths[i] * fitScale, h = heights[i] * fitScale;
+            [images[i] drawInRect:CGRectMake(x, (outH - h) / 2, w, h)];
+            x += w;
         }
     }];
     free(heights); free(widths);

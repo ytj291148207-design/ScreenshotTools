@@ -180,6 +180,7 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
         if (scale<1) scale=1;
     }
     if (w*scale>6000 || h*scale>6000) scale=fmin(6000/w,6000/h);
+    if ((w*scale)*(h*scale) > 24000000.0) scale=sqrt(24000000.0/(w*h));
     if (scale<1) scale=1;
     static CIContext *context;
     static dispatch_once_t once;

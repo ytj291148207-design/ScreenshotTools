@@ -20,6 +20,7 @@
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")
+#define ST_EDIT_SHOW CFSTR(ST_PREFIX "overlay.editshow")
 #define ST_SAVED CFSTR(ST_PREFIX "result.saved")
 #define ST_NEED_TWO CFSTR(ST_PREFIX "result.needtwo")
 #define ST_NO_IMAGE CFSTR(ST_PREFIX "result.noimage")
