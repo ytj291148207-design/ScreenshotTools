@@ -284,13 +284,15 @@ static UIImage *STNormalizeImage(UIImage *image) {
     self.frameButton.configuration = style;
 }
 - (void)finishEditor {
-    [self dismissViewControllerAnimated:YES completion:^{
+    void (^done)(void) = ^{
         if (self.completion) {
             void (^callback)(void) = self.completion;
             self.completion = nil;
             callback();
         }
-    }];
+    };
+    if (self.presentingViewController) [self dismissViewControllerAnimated:YES completion:done];
+    else done();
 }
 - (void)showAlertTitle:(NSString *)title message:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -887,26 +889,49 @@ static CGRect STNormalizedRect(CGPoint a, CGPoint b) {
 static UIWindow *gEditorWindow;
 static STEditorViewController *gEditorVC;
 
-void STShowEditorInWindow(UIImage *image) {
-    if (!image) return;
-    UIWindowScene *scene = nil;
+static void STIncludeInSnapshotRecursive(UIView *view) {
+    static NSString *const key = @"disableUpdateMask";
+    SEL selector = NSSelectorFromString(key);
+    if (view.layer && [view.layer respondsToSelector:selector]) {
+        @try { [view.layer setValue:@0 forKey:key]; } @catch (__unused NSException *e) {}
+    }
+    for (UIView *sub in view.subviews) STIncludeInSnapshotRecursive(sub);
+}
+
+static UIWindowScene *STEditorPersistentScene(void) {
+    UIWindowScene *fallback = nil;
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *s = (UIWindowScene *)candidate;
-        if (s.screen != UIScreen.mainScreen || s.activationState != UISceneActivationStateForegroundActive) continue;
-        scene = s;
-        if (s.keyWindow) break;
+        UIWindowScene *scene = (UIWindowScene *)candidate;
+        if (scene.screen != UIScreen.mainScreen || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (!fallback) fallback = scene;
+        for (UIWindow *w in scene.windows) {
+            NSString *cls = NSStringFromClass(w.rootViewController.class) ?: @"";
+            if ([cls containsString:@"Screenshot"]) continue;
+            if (!w.hidden) return scene;
+        }
     }
+    return fallback;
+}
+
+void STShowEditorInWindow(UIImage *image) {
+    if (!image) return;
+    UIWindowScene *scene = STEditorPersistentScene();
     gEditorWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     gEditorWindow.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-    gEditorWindow.windowLevel = UIWindowLevelAlert + 18000;
+    gEditorWindow.windowLevel = UIWindowLevelAlert + 9000;
     gEditorWindow.backgroundColor = UIColor.clearColor;
     gEditorVC = [[STEditorViewController alloc] initWithImage:image completion:^{
-        gEditorWindow.hidden = YES;
-        gEditorWindow = nil;
-        gEditorVC = nil;
-        STPost(ST_SHOW);
+        UIWindow *closing = gEditorWindow;
+        [UIView animateWithDuration:0.18 animations:^{ closing.alpha = 0; } completion:^(BOOL finished) {
+            closing.hidden = YES;
+            if (gEditorWindow == closing) { gEditorWindow = nil; gEditorVC = nil; }
+            STPost(ST_SHOW);
+        }];
     }];
     gEditorWindow.rootViewController = gEditorVC;
-    [gEditorWindow makeKeyAndVisible];
+    gEditorWindow.hidden = NO;
+    STIncludeInSnapshotRecursive(gEditorWindow);
+    gEditorWindow.alpha = 0;
+    [UIView animateWithDuration:0.2 animations:^{ gEditorWindow.alpha = 1; }];
 }

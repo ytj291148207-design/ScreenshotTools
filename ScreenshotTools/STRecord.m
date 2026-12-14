@@ -116,20 +116,24 @@ void STAskDeleteScreenshots(NSUInteger count) {
 
 // ---------------------------------------------------------------- progress HUD
 static UIWindow *gHUDWindow;
-static UIProgressView *gHUDProgress;
-static UILabel *gHUDLabel;
+static UIView *gHUDFill;
+static UILabel *gHUDPercent;
+static CGFloat gHUDTrackWidth = 222;
 
 static void STHideHUD(void) {
     gHUDWindow.hidden = YES;
     gHUDWindow = nil;
-    gHUDProgress = nil;
-    gHUDLabel = nil;
+    gHUDFill = nil;
+    gHUDPercent = nil;
 }
 
 static void STUpdateHUD(float progress) {
-    if (!gHUDProgress) return;
-    gHUDProgress.progress = progress;
-    gHUDLabel.text = [NSString stringWithFormat:@"录屏套壳中… %d%%", (int)(progress * 100.0f)];
+    if (!gHUDFill) return;
+    progress = MIN(1.0f, MAX(0.0f, progress));
+    CGRect f = gHUDFill.frame;
+    f.size.width = MAX(0, gHUDTrackWidth * progress);
+    gHUDFill.frame = f;
+    gHUDPercent.text = [NSString stringWithFormat:@"%d%%", (int)(progress * 100.0f)];
 }
 
 static void STShowHUD(void) {
@@ -142,23 +146,41 @@ static void STShowHUD(void) {
     gHUDWindow.backgroundColor = UIColor.clearColor;
     UIViewController *root = [UIViewController new];
     root.view.backgroundColor = UIColor.clearColor;
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 240, 62)];
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 246, 46)];
     CGFloat statusTop = 54;
     if (scene && scene.statusBarManager) statusTop = MAX(scene.statusBarManager.statusBarFrame.size.height, 24);
-    box.center = CGPointMake(screen.size.width / 2.0, statusTop + 10 + 31);
-    box.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.86];
-    box.layer.cornerRadius = 16;
-    gHUDLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 9, 216, 20)];
-    gHUDLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    gHUDLabel.textColor = UIColor.whiteColor;
-    gHUDLabel.text = @"录屏套壳中… 0%";
-    gHUDLabel.textAlignment = NSTextAlignmentCenter;
-    gHUDProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleBar];
-    gHUDProgress.frame = CGRectMake(12, 36, 216, 4);
-    gHUDProgress.progress = 0;
-    gHUDProgress.progressTintColor = UIColor.systemBlueColor;
-    [box addSubview:gHUDLabel];
-    [box addSubview:gHUDProgress];
+    box.center = CGPointMake(screen.size.width / 2.0, statusTop + 10 + 23);
+    box.backgroundColor = [UIColor colorWithWhite:1 alpha:0.86];
+    box.layer.cornerRadius = 23;
+    box.layer.shadowColor = UIColor.blackColor.CGColor;
+    box.layer.shadowOpacity = 0.14;
+    box.layer.shadowRadius = 7;
+    box.layer.shadowOffset = CGSizeMake(0, 2);
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12, 9, 18, 18)];
+    icon.image = [UIImage systemImageNamed:@"record.circle"];
+    icon.tintColor = UIColor.systemBlueColor;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    [box addSubview:icon];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(34, 7, 150, 20)];
+    title.text = @"录屏套壳";
+    title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    title.textColor = UIColor.labelColor;
+    [box addSubview:title];
+    gHUDPercent = [[UILabel alloc] initWithFrame:CGRectMake(190, 7, 44, 20)];
+    gHUDPercent.text = @"0%";
+    gHUDPercent.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    gHUDPercent.textColor = UIColor.secondaryLabelColor;
+    gHUDPercent.textAlignment = NSTextAlignmentRight;
+    [box addSubview:gHUDPercent];
+    UIView *track = [[UIView alloc] initWithFrame:CGRectMake(12, 31, gHUDTrackWidth, 4)];
+    track.backgroundColor = [UIColor colorWithWhite:0 alpha:0.09];
+    track.layer.cornerRadius = 2;
+    track.clipsToBounds = YES;
+    [box addSubview:track];
+    gHUDFill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 4)];
+    gHUDFill.backgroundColor = UIColor.systemBlueColor;
+    gHUDFill.layer.cornerRadius = 2;
+    [track addSubview:gHUDFill];
     [root.view addSubview:box];
     gHUDWindow.rootViewController = root;
     gHUDWindow.hidden = NO;
@@ -180,6 +202,8 @@ static UIWindow *gFrameWindow;
 @property (nonatomic) BOOL recording;
 @property (nonatomic) BOOL processing;
 @property (nonatomic) BOOL waitingVideo;
+@property (nonatomic,strong) NSDate *recordStartDate;
+@property (nonatomic,copy) NSString *baselineVideoID;
 @property (nonatomic, strong) AVAssetExportSession *exportSession;
 @property (nonatomic, strong) NSTimer *progressTimer;
 + (instancetype)shared;
@@ -236,8 +260,19 @@ static UIWindow *gFrameWindow;
 - (void)captureChanged {
     BOOL captured = UIScreen.mainScreen.isCaptured;
     if (captured && !self.recording) {
-        // Post-processing only: never draw the frame over the live screen.
+        // Post-processing only: remember when recording starts and the newest
+        // existing video so we can detect the new recording arriving in Photos.
         self.recording = YES;
+        self.recordStartDate = [NSDate date];
+        self.baselineVideoID = nil;
+        PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
+        if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
+            PHFetchOptions *options = [PHFetchOptions new];
+            options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+            options.fetchLimit = 1;
+            PHAsset *latest = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeVideo options:options].firstObject;
+            self.baselineVideoID = latest.localIdentifier;
+        }
     } else if (!captured && self.recording) {
         self.recording = NO;
         [self hideFrameWindow];
@@ -295,8 +330,20 @@ static UIWindow *gFrameWindow;
     options.fetchLimit = 1;
     PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeVideo options:options];
     PHAsset *asset = result.firstObject;
-    if (asset && asset.creationDate && -[asset.creationDate timeIntervalSinceNow] <= 600) {
+    BOOL fresh = NO;
+    if (asset && asset.creationDate) {
+        if (self.baselineVideoID && [asset.localIdentifier isEqualToString:self.baselineVideoID]) {
+            fresh = NO;
+        } else if (self.recordStartDate) {
+            fresh = [asset.creationDate compare:[self.recordStartDate dateByAddingTimeInterval:-3]] != NSOrderedAscending;
+        } else {
+            fresh = (-[asset.creationDate timeIntervalSinceNow] <= 600);
+        }
+    }
+    if (fresh) {
         self.waitingVideo = NO;
+        self.recordStartDate = nil;
+        self.baselineVideoID = nil;
         [self promptAudioForAsset:asset];
         return;
     }

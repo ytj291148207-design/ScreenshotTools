@@ -135,7 +135,25 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     self.pairButton.hidden = !self.active || !STEnabled(ST_PAIR_KEY);
     self.frameButton.enabled = self.editButton.enabled = self.longButton.enabled = self.pairButton.enabled = !self.busy;
     [self.view setNeedsLayout];
-    window.hidden = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.status.hidden;
+    BOOL shouldHide = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.status.hidden;
+    if (shouldHide) {
+        if (!window.hidden && window.alpha > 0.01) {
+            [UIView animateWithDuration:0.18 animations:^{ window.alpha = 0; } completion:^(BOOL finished) {
+                if (window.alpha < 0.01) window.hidden = YES;
+            }];
+        } else if (window.alpha <= 0.01) {
+            window.hidden = YES;
+        }
+    } else {
+        BOOL wasHidden = window.hidden;
+        window.hidden = NO;
+        if (wasHidden) {
+            window.alpha = 0;
+            [UIView animateWithDuration:0.18 animations:^{ window.alpha = 1; }];
+        } else if (window.alpha < 0.99) {
+            [UIView animateWithDuration:0.18 animations:^{ window.alpha = 1; }];
+        }
+    }
 }
 - (void)pressed:(UIButton *)button {
     if (self.busy || !self.active || button.hidden) return;
