@@ -45,6 +45,20 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     for (UIView *subview in view.subviews) STExcludeFromSnapshotRecursive(subview);
 }
 
+static void STDismissSystemScreenshotPreviewWindow(void) {
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)candidate).windows) {
+            NSString *cls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
+            if (![cls containsString:@"Screenshot"] || w.hidden) continue;
+            [UIView animateWithDuration:0.22 animations:^{ w.alpha = 0; } completion:^(BOOL finished) {
+                w.hidden = YES;
+                w.alpha = 1;
+            }];
+        }
+    }
+}
+
 @implementation STOverlayController
 - (UIButton *)button:(NSString *)title icon:(NSString *)icon identifier:(NSString *)identifier {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
@@ -161,7 +175,10 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     NSUInteger op = ++self.operation;
     self.status.text = @"处理中…";
     self.status.hidden = NO;
+    BOOL isEdit = (button == self.editButton);
+    self.active = NO;
     [self update];
+    if (!isEdit) STDismissSystemScreenshotPreviewWindow();
     STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : button == self.longButton ? ST_LONG : ST_EDIT);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];

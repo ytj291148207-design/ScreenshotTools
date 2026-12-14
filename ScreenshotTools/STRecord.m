@@ -12,20 +12,20 @@ static UIWindow *gAlertWindow;
 static UIViewController *gAlertRoot;
 
 static UIWindowScene *STActiveScene(void) {
+    UIWindowScene *fallback = nil;
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *scene = (UIWindowScene *)candidate;
         if (scene.screen != UIScreen.mainScreen || scene.activationState != UISceneActivationStateForegroundActive) continue;
-        if (scene.keyWindow) return scene;
+        if (!fallback) fallback = scene;
+        for (UIWindow *w in scene.windows) {
+            NSString *cls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
+            if ([cls containsString:@"Screenshot"]) continue;
+            if (!w.hidden) return scene;
+        }
     }
-    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
-        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *scene = (UIWindowScene *)candidate;
-        if (scene.screen == UIScreen.mainScreen && scene.activationState == UISceneActivationStateForegroundActive) return scene;
-    }
-    return nil;
+    return fallback;
 }
-
 void STDismissSystemAlert(void) {
     if (!gAlertWindow) return;
     UIWindow *window = gAlertWindow;
@@ -46,7 +46,7 @@ void STPresentSystemAlert(UIAlertController *alert) {
     gAlertRoot.view.backgroundColor = UIColor.clearColor;
     gAlertRoot.view.frame = gAlertWindow.bounds;
     gAlertWindow.rootViewController = gAlertRoot;
-    gAlertWindow.hidden = NO;
+    [gAlertWindow makeKeyAndVisible];
     [gAlertRoot presentViewController:alert animated:YES completion:nil];
 }
 
@@ -116,23 +116,23 @@ void STAskDeleteScreenshots(NSUInteger count) {
 
 // ---------------------------------------------------------------- progress HUD
 static UIWindow *gHUDWindow;
-static UIView *gHUDFill;
+static CAShapeLayer *gHUDRing;
 static UILabel *gHUDPercent;
-static CGFloat gHUDTrackWidth = 222;
 
 static void STHideHUD(void) {
     gHUDWindow.hidden = YES;
     gHUDWindow = nil;
-    gHUDFill = nil;
+    gHUDRing = nil;
     gHUDPercent = nil;
 }
 
 static void STUpdateHUD(float progress) {
-    if (!gHUDFill) return;
+    if (!gHUDRing) return;
     progress = MIN(1.0f, MAX(0.0f, progress));
-    CGRect f = gHUDFill.frame;
-    f.size.width = MAX(0, gHUDTrackWidth * progress);
-    gHUDFill.frame = f;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    gHUDRing.strokeEnd = progress;
+    [CATransaction commit];
     gHUDPercent.text = [NSString stringWithFormat:@"%d%%", (int)(progress * 100.0f)];
 }
 
@@ -146,42 +146,51 @@ static void STShowHUD(void) {
     gHUDWindow.backgroundColor = UIColor.clearColor;
     UIViewController *root = [UIViewController new];
     root.view.backgroundColor = UIColor.clearColor;
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 246, 46)];
     CGFloat statusTop = 54;
     if (scene && scene.statusBarManager) statusTop = MAX(scene.statusBarManager.statusBarFrame.size.height, 24);
-    box.center = CGPointMake(screen.size.width / 2.0, statusTop + 10 + 23);
-    box.backgroundColor = [UIColor colorWithWhite:1 alpha:0.86];
-    box.layer.cornerRadius = 23;
-    box.layer.shadowColor = UIColor.blackColor.CGColor;
-    box.layer.shadowOpacity = 0.14;
-    box.layer.shadowRadius = 7;
-    box.layer.shadowOffset = CGSizeMake(0, 2);
-    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12, 9, 18, 18)];
-    icon.image = [UIImage systemImageNamed:@"record.circle"];
-    icon.tintColor = UIColor.systemBlueColor;
-    icon.contentMode = UIViewContentModeScaleAspectFit;
-    [box addSubview:icon];
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(34, 7, 150, 20)];
-    title.text = @"录屏套壳";
-    title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    title.textColor = UIColor.labelColor;
-    [box addSubview:title];
-    gHUDPercent = [[UILabel alloc] initWithFrame:CGRectMake(190, 7, 44, 20)];
+
+    UIView *circle = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 84, 84)];
+    circle.center = CGPointMake(screen.size.width / 2.0, statusTop + 12 + 42);
+    circle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.88];
+    circle.layer.cornerRadius = 42;
+    circle.layer.shadowColor = UIColor.blackColor.CGColor;
+    circle.layer.shadowOpacity = 0.16;
+    circle.layer.shadowRadius = 8;
+    circle.layer.shadowOffset = CGSizeMake(0, 3);
+
+    UIBezierPath *ringPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(42, 42) radius:36 startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
+    CAShapeLayer *track = [CAShapeLayer layer];
+    track.frame = circle.bounds;
+    track.path = ringPath.CGPath;
+    track.fillColor = UIColor.clearColor.CGColor;
+    track.strokeColor = [UIColor colorWithWhite:0 alpha:0.10].CGColor;
+    track.lineWidth = 5;
+    track.lineCap = kCALineCapRound;
+    [circle.layer addSublayer:track];
+    gHUDRing = [CAShapeLayer layer];
+    gHUDRing.frame = circle.bounds;
+    gHUDRing.path = ringPath.CGPath;
+    gHUDRing.fillColor = UIColor.clearColor.CGColor;
+    gHUDRing.strokeColor = UIColor.systemBlueColor.CGColor;
+    gHUDRing.lineWidth = 5;
+    gHUDRing.lineCap = kCALineCapRound;
+    gHUDRing.strokeEnd = 0;
+    [circle.layer addSublayer:gHUDRing];
+
+    gHUDPercent = [[UILabel alloc] initWithFrame:CGRectMake(0, 24, 84, 24)];
     gHUDPercent.text = @"0%";
-    gHUDPercent.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
-    gHUDPercent.textColor = UIColor.secondaryLabelColor;
-    gHUDPercent.textAlignment = NSTextAlignmentRight;
-    [box addSubview:gHUDPercent];
-    UIView *track = [[UIView alloc] initWithFrame:CGRectMake(12, 31, gHUDTrackWidth, 4)];
-    track.backgroundColor = [UIColor colorWithWhite:0 alpha:0.09];
-    track.layer.cornerRadius = 2;
-    track.clipsToBounds = YES;
-    [box addSubview:track];
-    gHUDFill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 4)];
-    gHUDFill.backgroundColor = UIColor.systemBlueColor;
-    gHUDFill.layer.cornerRadius = 2;
-    [track addSubview:gHUDFill];
-    [root.view addSubview:box];
+    gHUDPercent.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
+    gHUDPercent.textColor = UIColor.labelColor;
+    gHUDPercent.textAlignment = NSTextAlignmentCenter;
+    [circle addSubview:gHUDPercent];
+    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 47, 84, 12)];
+    caption.text = @"录屏套壳";
+    caption.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
+    caption.textColor = UIColor.secondaryLabelColor;
+    caption.textAlignment = NSTextAlignmentCenter;
+    [circle addSubview:caption];
+
+    [root.view addSubview:circle];
     gHUDWindow.rootViewController = root;
     gHUDWindow.hidden = NO;
     gHUDWindow.userInteractionEnabled = NO;

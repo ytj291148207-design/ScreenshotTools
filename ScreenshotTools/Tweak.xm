@@ -189,23 +189,11 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 }
 - (void)presentEditorWithImage:(UIImage *)image {
     SSSScreenshotsViewController *presenter = self.editor;
-    if (!image) return;
-    NSData *png = UIImagePNGRepresentation(image);
-    NSString *dir = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *path = [dir stringByAppendingPathComponent:@"edit_input.png"];
-    BOOL saved = png.length && [png writeToFile:path atomically:YES];
-    if (saved) {
-        STPost(ST_HIDE);
-        STPost(ST_EDIT_SHOW);
-        return;
-    }
-    if (!presenter) return;
-    STEditorViewController *vc = [[STEditorViewController alloc] initWithImage:image completion:^{ STPost(ST_SHOW); }];
+    if (!presenter || !image) return;
+    UIWindowScene *scene = presenter.viewIfLoaded.window.windowScene;
     STPost(ST_HIDE);
-    [presenter presentViewController:vc animated:YES completion:nil];
-}
-- (UIImage *)composeAll:(NSArray<UIImage *> *)images {
+    STShowEditorInWindowWithScene(image, scene);
+}- (UIImage *)composeAll:(NSArray<UIImage *> *)images {
     NSUInteger count = images.count;
     if (count < 2 || count > 64) return nil;
     CGFloat *heights = (CGFloat *)calloc(count, sizeof(CGFloat));

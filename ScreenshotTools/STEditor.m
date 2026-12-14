@@ -914,9 +914,9 @@ static UIWindowScene *STEditorPersistentScene(void) {
     return fallback;
 }
 
-void STShowEditorInWindow(UIImage *image) {
+void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
     if (!image) return;
-    UIWindowScene *scene = STEditorPersistentScene();
+    if (!scene) scene = STEditorPersistentScene();
     gEditorWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     gEditorWindow.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     gEditorWindow.windowLevel = UIWindowLevelAlert + 9000;
@@ -934,4 +934,8 @@ void STShowEditorInWindow(UIImage *image) {
     STIncludeInSnapshotRecursive(gEditorWindow);
     gEditorWindow.alpha = 0;
     [UIView animateWithDuration:0.2 animations:^{ gEditorWindow.alpha = 1; }];
+}
+
+void STShowEditorInWindow(UIImage *image) {
+    STShowEditorInWindowWithScene(image, nil);
 }
