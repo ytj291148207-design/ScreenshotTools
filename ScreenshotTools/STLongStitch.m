@@ -228,7 +228,7 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
         if (abs(d - bestD) > 2 && scores[d] < second) second = scores[d];
     }
     free(scores);
-    if (isfinite(second) && second < best * 1.25) goto done;
+    if (isfinite(second) && second < best * 1.10) goto done;
 
     int center = bestD * factor;
     int skipBFull = (int)(H * 0.10);

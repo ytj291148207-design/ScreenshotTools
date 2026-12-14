@@ -116,9 +116,22 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                     UIImage *output = nil;
                     if (action == 1) output = [self composeAll:images];
                     else if (action == 2) {
-                        output = images.firstObject;
-                        for (NSUInteger i = 1; i < images.count && output; i++) {
-                            output = STStitchLongScreenshot(output, images[i]);
+                        NSUInteger count = images.count;
+                        NSUInteger bestStart = 0, bestEnd = 0;
+                        for (NSUInteger start = 0; start + 1 < count; start++) {
+                            UIImage *acc = images[start];
+                            NSUInteger end = start;
+                            for (NSUInteger i = start + 1; i < count; i++) {
+                                UIImage *next = STStitchLongScreenshot(acc, images[i]);
+                                if (!next) break;
+                                acc = next;
+                                end = i;
+                            }
+                            if (end < start + 1) continue;
+                            if (end == count - 1) { output = acc; break; }
+                            if (!output || end - start > bestEnd - bestStart) {
+                                output = acc; bestStart = start; bestEnd = end;
+                            }
                         }
                     }
                     else if (selection.kind == STFrameCustom) output = [selection applyOnce:images[0]];
