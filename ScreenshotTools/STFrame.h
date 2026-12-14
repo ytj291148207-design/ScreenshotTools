@@ -23,5 +23,5 @@ FOUNDATION_EXPORT UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q
 @property(nonatomic,readonly) NSString *identifier;
 + (instancetype)openWithError:(NSError **)error;
 - (UIImage *)applyOnce:(UIImage *)image;
-- (BOOL)readOverlayImage:(UIImage * _Nullable * _Nullable)outImage quad:(STQuad * _Nullable)outQuad;
+- (BOOL)readOverlayImage:(UIImage **)outImage quad:(STQuad *)outQuad;
 @end
