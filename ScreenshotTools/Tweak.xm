@@ -2,6 +2,7 @@
 #import "STFrame.h"
 #import "STLongStitch.h"
 #import "STRecord.h"
+#import "STEditor.h"
 #import <Photos/Photos.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 @property (nonatomic) NSUInteger longShotCount;
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
+- (void)presentEditorWithImage:(UIImage *)image;
 - (UIImage *)composeAll:(NSArray<UIImage *> *)images;
 - (UIImage *)deviceFrame:(UIImage *)image;
 - (void)save:(UIImage *)image job:(NSUInteger)job;
@@ -70,13 +72,14 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     if (self.busy) { STPost(ST_BUSY); return; }
     CFPreferencesAppSynchronize(ST_DOMAIN);
     BOOL frame = action == 0;
-    CFStringRef key = frame ? ST_FRAME_KEY : action == 1 ? ST_PAIR_KEY : ST_LONG_KEY;
+    BOOL edit = action == 3;
+    CFStringRef key = frame ? ST_FRAME_KEY : action == 1 ? ST_PAIR_KEY : action == 2 ? ST_LONG_KEY : ST_EDIT_KEY;
     if (!STEnabled(key)) return;
     SSSScreenshotsViewController *editor = self.editor;
     if (!editor || !editor.viewIfLoaded.window) { STPost(ST_NO_IMAGE); return; }
     NSArray *shots = [editor respondsToSelector:@selector(visibleScreenshots)] ? [editor.visibleScreenshots copy] : nil;
     if (![shots isKindOfClass:NSArray.class]) shots = nil;
-    if (frame) {
+    if (frame || edit) {
         id current = [editor respondsToSelector:@selector(currentScreenshot)] ? editor.currentScreenshot : nil;
         if (!current) current = shots.lastObject;
         if (!current) { STPost(ST_NO_IMAGE); return; }
@@ -115,9 +118,39 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             if (--remaining) return;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
+                    if (action == 3) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            self.busy = NO;
+                            [self presentEditorWithImage:images[0]];
+                        });
+                        return;
+                    }
                     UIImage *output = nil;
                     NSUInteger usedShots = 0;
-                    if (action == 1) output = [self composeAll:images];
+                    if (action == 1) {
+                        NSArray<UIImage *> *pairImages = images;
+                        if (STEnabled(ST_PAIR_FRAME_KEY)) {
+                            NSMutableArray<UIImage *> *framed = [NSMutableArray arrayWithCapacity:images.count];
+                            CFStringRef frameError = nil;
+                            for (UIImage *shotImage in images) {
+                                STActiveFrame *sel = [STActiveFrame openWithError:NULL];
+                                if (!sel) { frameError = ST_NO_FRAME; break; }
+                                UIImage *decorated = nil;
+                                if (sel.kind == STFrameCustom) decorated = [sel applyOnce:shotImage];
+                                else if (sel.kind == STFrameBuiltin) decorated = STApplyBuiltinDeviceFrame(shotImage);
+                                if (!decorated) { frameError = ST_BAD_FRAME; break; }
+                                [framed addObject:decorated];
+                            }
+                            if (frameError) {
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                    [self finish:job result:frameError];
+                                });
+                                return;
+                            }
+                            pairImages = framed;
+                        }
+                        output = [self composeAll:pairImages];
+                    }
                     else if (action == 2) {
                         NSUInteger count = images.count;
                         NSUInteger bestStart = 0, bestEnd = 0;
@@ -153,6 +186,15 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             });
         });
     }
+}
+- (void)presentEditorWithImage:(UIImage *)image {
+    SSSScreenshotsViewController *presenter = self.editor;
+    if (!presenter || !image) return;
+    STEditorViewController *vc = [[STEditorViewController alloc] initWithImage:image completion:^{
+        STPost(ST_SHOW);
+    }];
+    STPost(ST_HIDE);
+    [presenter presentViewController:vc animated:YES completion:nil];
 }
 - (UIImage *)composeAll:(NSArray<UIImage *> *)images {
     NSUInteger count = images.count;
@@ -267,9 +309,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     } else [self finish:job result:ST_NO_ACCESS];
 }
 - (void)writeAsset:(UIImage *)image job:(NSUInteger)job {
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest creationRequestForAssetFromImage:image];
-    } completionHandler:^(BOOL success, NSError *error) {
+    void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
             if (success && self.action == 2 && self.longShotCount >= 2) {
@@ -286,12 +326,28 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
             [self finish:job result:success ? saved : ST_FAILED];
         });
-    }];
+    };
+    NSData *pngData = image ? UIImagePNGRepresentation(image) : nil;
+    NSString *pngPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ST_%@.png", NSUUID.UUID.UUIDString]];
+    if (pngData.length && [pngData writeToFile:pngPath atomically:YES]) {
+        NSURL *fileURL = [NSURL fileURLWithPath:pngPath];
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
+        } completionHandler:^(BOOL success, NSError *error) {
+            [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+            finish(success, error);
+        }];
+        return;
+    }
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        [PHAssetChangeRequest creationRequestForAssetFromImage:image];
+    } completionHandler:finish];
 }
 @end
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : 2;
+    NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : CFEqual(name, ST_LONG) ? 2 : 3;
     dispatch_async(dispatch_get_main_queue(), ^{ [[STScreenshotManager shared] performAction:action]; });
 }
 
@@ -349,6 +405,7 @@ static void STSetupHooks(void) {
         STListen(ST_FRAME, STAction);
         STListen(ST_PAIR, STAction);
         STListen(ST_LONG, STAction);
+        STListen(ST_EDIT, STAction);
         %init(ScreenshotEditorHooks);
         if ([editor instancesRespondToSelector:@selector(parentScreenshotView:animated:)]) {
             %init(ScreenshotAddedHooks);

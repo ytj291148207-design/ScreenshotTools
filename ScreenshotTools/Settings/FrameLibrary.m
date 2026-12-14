@@ -2,6 +2,7 @@
 #import "FrameZip.h"
 #import "../STShared.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <PhotosUI/PhotosUI.h>
 
 @interface STZipSetPicker : UITableViewController
 @property(nonatomic,strong) NSData *catalogData;
@@ -39,7 +40,7 @@
 }
 @end
 
-@interface STFrameLibraryController () <UIDocumentPickerDelegate>
+@interface STFrameLibraryController () <UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @property(nonatomic,strong) NSMutableArray<NSDictionary *> *items;
 @property(nonatomic,copy) NSString *selection;
 @property(nonatomic) NSInteger importMode;
@@ -113,11 +114,54 @@
         }
     });
 }
+- (void)pickPNGFile {
+    self.importMode = 0;
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypePNG] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)pickPNGFromAlbum {
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] initWithPhotoLibrary:PHPhotoLibrary.sharedPhotoLibrary];
+    config.filter = [PHPickerFilter imagesFilter];
+    config.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (!results.count) return;
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    NSString *type = UTTypeImage.identifier;
+    if (![provider hasItemConformingToTypeIdentifier:type]) { STAlert(self, @"请选择一张图片。"); return; }
+    [self setReading:YES];
+    [provider loadDataRepresentationForTypeIdentifier:type completionHandler:^(NSData *data, NSError *error) {
+        UIImage *image = data ? [UIImage imageWithData:data] : nil;
+        NSData *png = image ? UIImagePNGRepresentation(image) : nil;
+        NSString *suggested = provider.suggestedName ?: @"相册图片";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setReading:NO];
+            if (!png.length) { STAlert(self, @"读取相册图片失败，请重新选择。"); return; }
+            [self editPNG:png config:nil name:suggested identifier:nil];
+        });
+    }];
+}
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (path.section) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
+    if (path.row == 0) {
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"只选 PNG，生成 CFG" message:@"选择图片来源" preferredStyle:UIAlertControllerStyleActionSheet];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"从系统相册选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self pickPNGFromAlbum]; }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"从文件选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self pickPNGFile]; }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        sheet.popoverPresentationController.sourceView = table;
+        sheet.popoverPresentationController.sourceRect = [table rectForRowAtIndexPath:path];
+        [self presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
     self.importMode=path.row;
-    UTType *kind=path.row==0?UTTypePNG:(path.row==2?UTTypeZIP:UTTypeData);
+    UTType *kind=path.row==2?UTTypeZIP:UTTypeData;
     UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[kind] asCopy:NO];
     picker.delegate=self; picker.allowsMultipleSelection=path.row==1;
     [self presentViewController:picker animated:YES completion:nil];

@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreVideo/CoreVideo.h>
 
 // ---------------------------------------------------------------- alert window
 static UIWindow *gAlertWindow;
@@ -142,7 +143,9 @@ static void STShowHUD(void) {
     UIViewController *root = [UIViewController new];
     root.view.backgroundColor = UIColor.clearColor;
     UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 240, 62)];
-    box.center = CGPointMake(screen.size.width / 2.0, screen.size.height * 0.72);
+    CGFloat statusTop = 54;
+    if (scene && scene.statusBarManager) statusTop = MAX(scene.statusBarManager.statusBarFrame.size.height, 24);
+    box.center = CGPointMake(screen.size.width / 2.0, statusTop + 10 + 31);
     box.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.86];
     box.layer.cornerRadius = 16;
     gHUDLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 9, 216, 20)];
@@ -159,6 +162,7 @@ static void STShowHUD(void) {
     [root.view addSubview:box];
     gHUDWindow.rootViewController = root;
     gHUDWindow.hidden = NO;
+    gHUDWindow.userInteractionEnabled = NO;
     STExcludeFromSnapshotRecursive(gHUDWindow);
 }
 
@@ -382,49 +386,60 @@ static UIWindow *gFrameWindow;
         [self failWithMessage:@"录屏中没有视频轨道。"];
         return;
     }
-    NSError *error = nil;
-    AVMutableComposition *composition = [AVMutableComposition composition];
-    AVMutableCompositionTrack *videoTrack = [composition addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
-    if (![videoTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceVideo atTime:kCMTimeZero error:&error]) {
-        [self failWithMessage:@"无法载入录屏视频。"];
+    CGFloat shellW = shell.size.width, shellH = shell.size.height;
+    if (shellW <= 0 || shellH <= 0) {
+        [self failWithMessage:@"套壳素材尺寸无效。"];
         return;
     }
-    videoTrack.preferredTransform = sourceVideo.preferredTransform;
+    // Same canvas as screenshot framing: template PNG dimensions, uniformly
+    // scaled down only if too large for H.264.
+    CGFloat scale = MIN(1.0, 3840.0 / MAX(shellW, shellH));
+    size_t outW = (size_t)lround(shellW * scale), outH = (size_t)lround(shellH * scale);
+    if (outW & 1) outW--;
+    if (outH & 1) outH--;
+    if (outW < 16 || outH < 16) { [self failWithMessage:@"套壳素材尺寸无效。"]; return; }
 
-    NSURL *bgmURL = STBGMFileURL();
-    AVURLAsset *bgmAsset = (useBGM && bgmURL) ? [AVURLAsset URLAssetWithURL:bgmURL options:nil] : nil;
-    AVAssetTrack *bgmAudio = [[bgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-    BOOL bgmActive = (useBGM && bgmAudio && CMTimeGetSeconds(bgmAsset.duration) > 0.05);
-    BOOL keepOriginal = !bgmActive || !STFlag(ST_REC_BGM_MUTE_KEY, NO);
-    AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-    if (sourceAudio && keepOriginal) {
-        AVMutableCompositionTrack *originalAudioTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-        [originalAudioTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error];
-    }
-    if (bgmActive) {
-        AVMutableCompositionTrack *bgmTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-        CMTime total = composition.duration;
-        CMTime cursor = kCMTimeZero;
-        while (CMTimeCompare(cursor, total) < 0) {
-            CMTime remaining = CMTimeSubtract(total, cursor);
-            CMTime segment = CMTimeMinimum(bgmAsset.duration, remaining);
-            if (CMTimeGetSeconds(segment) <= 0.02) break;
-            [bgmTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:bgmAudio atTime:cursor error:&error];
-            cursor = CMTimeAdd(cursor, segment);
-        }
-    }
-    NSMutableArray<AVAudioMixInputParameters *> *mixParameters = [NSMutableArray array];
-    for (AVCompositionTrack *track in composition.tracks) {
-        if (![track.mediaType isEqualToString:AVMediaTypeAudio]) continue;
-        AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
-        [params setVolume:1.0f atTime:kCMTimeZero];
-        [mixParameters addObject:params];
-    }
-    AVMutableAudioMix *audioMix = nil;
-    if (mixParameters.count) {
-        audioMix = [AVMutableAudioMix audioMix];
-        audioMix.inputParameters = mixParameters;
-    }
+    NSString *tempDir = NSTemporaryDirectory();
+    NSURL *videoOnlyURL = [NSURL fileURLWithPath:[tempDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"STRecVideo_%@.mov", NSUUID.UUID.UUIDString]]];
+    [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+
+    NSError *error = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:sourceAsset error:&error];
+    if (!reader) { [self failWithMessage:@"无法读取录屏视频。"]; return; }
+    NSDictionary *readerSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+    AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:readerSettings];
+    videoOut.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:videoOut]) { [self failWithMessage:@"无法读取录屏视频轨道。"]; return; }
+    [reader addOutput:videoOut];
+
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeQuickTimeMovie error:&error];
+    if (!writer) { [self failWithMessage:@"无法创建录屏套壳文件。"]; return; }
+    NSDictionary *compression = @{
+        AVVideoAverageBitRateKey: @(MAX(4000000LL, (long long)outW * (long long)outH * 5)),
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+        AVVideoMaxKeyFrameIntervalKey: @30
+    };
+    NSDictionary *writerSettings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(outW),
+        AVVideoHeightKey: @(outH),
+        AVVideoCompressionPropertiesKey: compression
+    };
+    AVAssetWriterInput *videoIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:writerSettings];
+    videoIn.expectsMediaDataInRealTime = NO;
+    NSDictionary *bufferAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferWidthKey: @(outW),
+        (id)kCVPixelBufferHeightKey: @(outH)
+    };
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor
+        assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoIn sourcePixelBufferAttributes:bufferAttrs];
+    if (![writer canAddInput:videoIn]) { [self failWithMessage:@"无法写入录屏套壳视频。"]; return; }
+    [writer addInput:videoIn];
+    if (![reader startReading]) { [self failWithMessage:@"无法开始读取录屏视频。"]; return; }
+    if (![writer startWriting]) { [reader cancelReading]; [self failWithMessage:@"无法开始写入录屏套壳视频。"]; return; }
+    [writer startSessionAtSourceTime:kCMTimeZero];
 
     static CIContext *ciContext;
     static dispatch_once_t onceToken;
@@ -432,73 +447,164 @@ static UIWindow *gFrameWindow;
         ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
-    CGSize shellSize = shellImage.extent.size;
+    if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
     STQuad quadCopy = quad;
-    AVVideoComposition *videoComposition = [AVVideoComposition videoCompositionWithAsset:composition
-        applyingCIFiltersWithHandler:^(AVAsynchronousCIImageFilteringRequest *request) {
-        CIImage *source = request.sourceImage;
-        CGRect extent = source.extent;
-        CGFloat vw = extent.size.width, vh = extent.size.height;
-        if (vw <= 0 || vh <= 0 || shellSize.width <= 0 || shellSize.height <= 0) {
-            [request finishWithImage:source context:nil];
-            return;
-        }
-        // Work in the video's own coordinate space so AVVideoComposition's
-        // render size matches: scale the shell and CFG quad to the video frame.
-        CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
-        CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
-        [warp setValue:normalized forKey:kCIInputImageKey];
-        NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
-        for (int i = 0; i < 4; i++) {
-            CGFloat x = quadCopy.p[i].x / shellSize.width * vw;
-            CGFloat y = vh - quadCopy.p[i].y / shellSize.height * vh;
-            [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
-        }
-        CIImage *background = warp.outputImage;
-        if (!background) {
-            [request finishWithImage:source context:nil];
-            return;
-        }
-        CIImage *shellScaled = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(vw / shellSize.width, vh / shellSize.height)];
-        CGRect canvas = CGRectMake(0, 0, vw, vh);
-        CIImage *render = [shellScaled imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
-        if (!render) {
-            [request finishWithImage:source context:nil];
-            return;
-        }
-        [request finishWithImage:render context:ciContext];
-    }];
-
-    NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"STRecFrame_%@.mov", NSUUID.UUID.UUIDString]];
-    NSURL *outputURL = [NSURL fileURLWithPath:tempPath];
-    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
-    AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:AVAssetExportPresetHighestQuality];
-    if (!exportSession) {
-        [self failWithMessage:@"无法创建视频导出任务。"];
-        return;
-    }
-    exportSession.outputURL = outputURL;
-    exportSession.outputFileType = AVFileTypeQuickTimeMovie;
-    exportSession.shouldOptimizeForNetworkUse = NO;
-    exportSession.videoComposition = videoComposition;
-    if (audioMix) exportSession.audioMix = audioMix;
-    self.exportSession = exportSession;
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    double duration = CMTimeGetSeconds(sourceAsset.duration);
+    if (duration <= 0.01) duration = 1;
 
     STShowHUD();
     STUpdateHUD(0);
-    self.progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
-        STUpdateHUD(exportSession.progress);
+    dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
+    __block BOOL videoFinished = NO;
+    __block CFTimeInterval lastHUD = 0;
+    [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
+        while (videoIn.isReadyForMoreMediaData && !videoFinished) {
+            CMSampleBufferRef sample = [videoOut copyNextSampleBuffer];
+            if (!sample) {
+                videoFinished = YES;
+                [videoIn markAsFinished];
+                [writer finishWritingWithCompletionHandler:^{
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (writer.status != AVAssetWriterStatusCompleted) {
+                            [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                            [self failWithMessage:@"录屏套壳视频渲染失败。"];
+                            return;
+                        }
+                        [self finishAudioAndExport:videoOnlyURL sourceAsset:sourceAsset useBGM:useBGM];
+                    });
+                }];
+                break;
+            }
+            CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sample);
+            CVPixelBufferRef outputBuffer = NULL;
+            BOOL wrote = NO;
+            if (pixelBuffer && adaptor.pixelBufferPool) {
+                if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outputBuffer) == kCVReturnSuccess && outputBuffer) {
+                    CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+                    CGRect extent = source.extent;
+                    if (extent.size.width > 0 && extent.size.height > 0) {
+                        CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+                        CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
+                        [warp setValue:normalized forKey:kCIInputImageKey];
+                        NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
+                        for (int i = 0; i < 4; i++) {
+                            CGFloat x = quadCopy.p[i].x * scale;
+                            CGFloat y = (shellH - quadCopy.p[i].y) * scale;
+                            [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
+                        }
+                        CIImage *background = warp.outputImage;
+                        if (background) {
+                            CGRect canvas = CGRectMake(0, 0, outW, outH);
+                            CIImage *render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+                            if (render) {
+                                [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
+                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:CMSampleBufferGetPresentationTimeStamp(sample)];
+                            }
+                        }
+                    }
+                    CVPixelBufferRelease(outputBuffer);
+                }
+            }
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+            CFRelease(sample);
+            if (!wrote) {
+                videoFinished = YES;
+                [reader cancelReading];
+                [writer cancelWriting];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                    [self failWithMessage:@"录屏套壳渲染失败。"];
+                });
+                break;
+            }
+            CFTimeInterval now = CACurrentMediaTime();
+            if (now - lastHUD > 0.1) {
+                lastHUD = now;
+                float progress = (float)MIN(1.0, CMTimeGetSeconds(pts) / duration) * 0.72f;
+                dispatch_async(dispatch_get_main_queue(), ^{ STUpdateHUD(progress); });
+            }
+        }
+    }];
+    // colorSpace is retained by the block usage above; release after copy in block? keep alive via static leak-safe
+    // (tiny one-off color space; harmless to leak per export)
+}
+
+- (void)finishAudioAndExport:(NSURL *)videoOnlyURL sourceAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
+    AVURLAsset *videoAsset = [AVURLAsset URLAssetWithURL:videoOnlyURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    AVAssetTrack *videoTrackSrc = [[videoAsset tracksWithMediaType:AVMediaTypeVideo] firstObject];
+    if (!videoTrackSrc) { [self failWithMessage:@"录屏套壳视频生成失败。"]; return; }
+    NSURL *bgmURL = STBGMFileURL();
+    AVURLAsset *bgmAsset = (useBGM && bgmURL) ? [AVURLAsset URLAssetWithURL:bgmURL options:nil] : nil;
+    AVAssetTrack *bgmAudio = [[bgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    BOOL bgmActive = (useBGM && bgmAudio && CMTimeGetSeconds(bgmAsset.duration) > 0.05);
+    BOOL keepOriginal = !bgmActive || !STFlag(ST_REC_BGM_MUTE_KEY, NO);
+    AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    if (!bgmActive && !sourceAudio) {
+        // No audio at all: the rendered video is final.
+        [self saveVideoAtURL:videoOnlyURL];
+        return;
+    }
+    NSError *error = nil;
+    AVMutableComposition *composition = [AVMutableComposition composition];
+    AVMutableCompositionTrack *vTrack = [composition addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
+    if (![vTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, videoAsset.duration) ofTrack:videoTrackSrc atTime:kCMTimeZero error:&error]) {
+        [self failWithMessage:@"无法合成录屏套壳视频。"];
+        return;
+    }
+    NSInteger audioTracks = 0;
+    if (keepOriginal && sourceAudio) {
+        AVMutableCompositionTrack *aTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+        if ([aTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error]) audioTracks++;
+    }
+    if (bgmActive) {
+        AVMutableCompositionTrack *bTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+        CMTime total = composition.duration, cursor = kCMTimeZero;
+        while (CMTimeCompare(cursor, total) < 0) {
+            CMTime remaining = CMTimeSubtract(total, cursor);
+            CMTime segment = CMTimeMinimum(bgmAsset.duration, remaining);
+            if (CMTimeGetSeconds(segment) <= 0.02) break;
+            if ([bTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:bgmAudio atTime:cursor error:&error]) audioTracks++;
+            cursor = CMTimeAdd(cursor, segment);
+        }
+    }
+    NSMutableArray<AVAudioMixInputParameters *> *mixParams = [NSMutableArray array];
+    for (AVCompositionTrack *track in composition.tracks) {
+        if (![track.mediaType isEqualToString:AVMediaTypeAudio]) continue;
+        AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+        [params setVolume:1.0f atTime:kCMTimeZero];
+        [mixParams addObject:params];
+    }
+    AVMutableAudioMix *audioMix = nil;
+    if (mixParams.count > 1) {
+        audioMix = [AVMutableAudioMix audioMix];
+        audioMix.inputParameters = mixParams;
+    }
+    NSString *finalPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"STRecFrame_%@.mov", NSUUID.UUID.UUIDString]];
+    NSURL *finalURL = [NSURL fileURLWithPath:finalPath];
+    [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
+    NSString *preset = (audioMix || audioTracks > 1) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
+    AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:preset];
+    if (!exportSession) { [self failWithMessage:@"无法创建录屏套壳导出任务。"]; return; }
+    exportSession.outputURL = finalURL;
+    exportSession.outputFileType = AVFileTypeQuickTimeMovie;
+    exportSession.shouldOptimizeForNetworkUse = NO;
+    if (audioMix) exportSession.audioMix = audioMix;
+    self.exportSession = exportSession;
+    self.progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
+        STUpdateHUD(0.72f + (float)exportSession.progress * 0.28f);
     }];
     [exportSession exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.progressTimer invalidate];
             self.progressTimer = nil;
-            STUpdateHUD(1.0f);
+            [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
             if (exportSession.status == AVAssetExportSessionStatusCompleted) {
-                [self saveVideoAtURL:outputURL];
+                STUpdateHUD(1.0f);
+                [self saveVideoAtURL:finalURL];
             } else {
-                [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+                [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
                 [self failWithMessage:[NSString stringWithFormat:@"录屏套壳导出失败（%ld）。", (long)exportSession.status]];
             }
         });

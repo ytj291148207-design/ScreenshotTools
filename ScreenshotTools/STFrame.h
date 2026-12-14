@@ -17,6 +17,7 @@ FOUNDATION_EXPORT NSURL *STFrameFolder(NSString *identifier);
 FOUNDATION_EXPORT NSData *STReadFile(NSURL *url, NSUInteger maximum);
 FOUNDATION_EXPORT UIImage *STReadPNG(NSData *data, NSUInteger maxSide);
 FOUNDATION_EXPORT UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad quad);
+FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrame(UIImage *image);
 
 @interface STActiveFrame : NSObject
 @property(nonatomic,readonly) STFrameKind kind;

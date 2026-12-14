@@ -3,14 +3,16 @@
 #import "../STShared.h"
 #import "../STFrame.h"
 #import "STFrameUI.h"
+#import "STOrder.h"
 
-// Do not depend on PSListController's plist parser or its specifier cache.
 @interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
 @property(nonatomic, strong) UITableView *toolsTable;
 @property(nonatomic, strong) UISwitch *masterSwitch;
 @property(nonatomic, strong) UISwitch *frameSwitch;
 @property(nonatomic, strong) UISwitch *pairSwitch;
 @property(nonatomic, strong) UISwitch *longSwitch;
+@property(nonatomic, strong) UISwitch *editSwitch;
+@property(nonatomic, strong) UISwitch *pairFrameSwitch;
 @property(nonatomic, strong) UISwitch *recSwitch;
 @property(nonatomic, strong) UISwitch *askSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
@@ -24,6 +26,8 @@
     self.frameSwitch = [self makeSwitch:@"套壳"];
     self.pairSwitch = [self makeSwitch:@"左右拼图"];
     self.longSwitch = [self makeSwitch:@"长截图"];
+    self.editSwitch = [self makeSwitch:@"图片编辑"];
+    self.pairFrameSwitch = [self makeSwitch:@"拼图套壳"];
     self.recSwitch = [self makeSwitch:@"录屏套壳"];
     self.askSwitch = [self makeSwitch:@"录屏套壳询问 BGM"];
     self.bgmMuteSwitch = [self makeSwitch:@"导入 BGM 不保留原视频音频"];
@@ -53,6 +57,8 @@
     self.frameSwitch.on = STRawEnabled(ST_FRAME_KEY);
     self.pairSwitch.on = STRawEnabled(ST_PAIR_KEY);
     self.longSwitch.on = STRawEnabled(ST_LONG_KEY);
+    self.editSwitch.on = STRawEnabled(ST_EDIT_KEY);
+    self.pairFrameSwitch.on = STRawEnabled(ST_PAIR_FRAME_KEY);
     self.recSwitch.on = STRawEnabled(ST_REC_KEY);
     self.askSwitch.on = STRawEnabled(ST_REC_ASK_KEY);
     self.bgmMuteSwitch.on = STFlag(ST_REC_BGM_MUTE_KEY, NO);
@@ -63,6 +69,8 @@
     if (sender == self.masterSwitch) key = ST_MASTER_KEY;
     else if (sender == self.pairSwitch) key = ST_PAIR_KEY;
     else if (sender == self.longSwitch) key = ST_LONG_KEY;
+    else if (sender == self.editSwitch) key = ST_EDIT_KEY;
+    else if (sender == self.pairFrameSwitch) key = ST_PAIR_FRAME_KEY;
     else if (sender == self.recSwitch) key = ST_REC_KEY;
     else if (sender == self.askSwitch) key = ST_REC_ASK_KEY;
     else if (sender == self.bgmMuteSwitch) key = ST_REC_BGM_MUTE_KEY;
@@ -73,7 +81,7 @@
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
-    if (section == 1) return 3;
+    if (section == 1) return 6;
     if (section == 2) return 1;
     return 4;
 }
@@ -85,12 +93,12 @@
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (section == 0)
-        return @"关闭后隐藏截图预览旁的所有按键，并停用录屏套壳与长截图。";
+        return @"关闭后隐藏截图预览旁的所有按键，并停用长截图、图片编辑与录屏套壳。";
     if (section == 1)
-        return @"选择在截图预览旁显示哪些按键。";
+        return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
     if (section == 2)
-        return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，或手动定位并导出 CFG。";
-    return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。可导入一个音频作为 BGM；默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。";
+        return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
+    return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。";
 }
 - (void)showMessage:(NSString *)text {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:text preferredStyle:UIAlertControllerStyleAlert];
@@ -99,10 +107,13 @@
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 2 && path.row == 0) {
+    if (path.section == 1 && path.row == 5) {
+        STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:order animated:YES];
+    } else if (path.section == 2 && path.row == 0) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
-    } else if (path.section == 3 && path.row == 2) {
+    } else if (path.section == 3 && path.row == 3) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeAudio] asCopy:NO];
         picker.delegate = self;
         picker.allowsMultipleSelection = NO;
@@ -132,6 +143,15 @@
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
 }
+- (NSString *)orderSummary {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
+    NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : @[@"frame", @"edit", @"long", @"pair"];
+    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"左右拼图"};
+    NSMutableArray *parts = [NSMutableArray array];
+    for (id key in order) if (names[key]) [parts addObject:names[key]];
+    return [parts componentsJoinedByString:@" › "];
+}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     if (path.section == 2 && path.row == 0) {
@@ -147,12 +167,21 @@
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.section == 3 && path.row == 2) {
+    if (path.section == 3 && path.row == 3) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"导入 BGM";
         content.image = [UIImage systemImageNamed:@"music.note.list"];
         NSURL *bgm = STBGMFileURL();
         content.secondaryText = bgm ? bgm.lastPathComponent : @"未导入";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
+    if (path.section == 1 && path.row == 5) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = @"按键排序";
+        content.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
+        content.secondaryText = [self orderSummary];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
         return cell;
@@ -172,10 +201,18 @@
             content.text = @"显示左右拼图按键";
             content.image = [UIImage systemImageNamed:@"rectangle.split.2x1"];
             cell.accessoryView = self.pairSwitch;
-        } else {
+        } else if (path.row == 2) {
             content.text = @"显示长截图按键";
             content.image = [UIImage systemImageNamed:@"square.stack"];
             cell.accessoryView = self.longSwitch;
+        } else if (path.row == 3) {
+            content.text = @"显示图片编辑按键";
+            content.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+            cell.accessoryView = self.editSwitch;
+        } else {
+            content.text = @"拼图套壳";
+            content.image = [UIImage systemImageNamed:@"photo.on.rectangle.angled"];
+            cell.accessoryView = self.pairFrameSwitch;
         }
     } else {
         if (path.row == 0) {

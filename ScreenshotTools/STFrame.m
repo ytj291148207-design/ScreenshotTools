@@ -166,6 +166,21 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     if (!shot.CGImage || !overlay.CGImage) return nil;
     CGFloat w=CGImageGetWidth(overlay.CGImage), h=CGImageGetHeight(overlay.CGImage);
     if (!STValidQuad(q,w,h)) return nil;
+    // Preserve screenshot detail: if the template canvas is smaller than the
+    // screenshot area defined by CFG, scale the whole canvas up uniformly.
+    double minX=q.p[0].x, maxX=q.p[0].x, minY=q.p[0].y, maxY=q.p[0].y;
+    for (int i=1;i<4;i++) { minX=fmin(minX,q.p[i].x); maxX=fmax(maxX,q.p[i].x); minY=fmin(minY,q.p[i].y); maxY=fmax(maxY,q.p[i].y); }
+    double qw=maxX-minX, qh=maxY-minY;
+    CGFloat shotScale=MAX(shot.scale,1);
+    CGFloat shotW=shot.size.width*shotScale, shotH=shot.size.height*shotScale;
+    CGFloat scale=1;
+    if (qw>0 && qh>0 && shotW>0 && shotH>0) {
+        scale=MAX(shotW/qw, shotH/qh);
+        if (scale>4) scale=4;
+        if (scale<1) scale=1;
+    }
+    if (w*scale>6000 || h*scale>6000) scale=fmin(6000/w,6000/h);
+    if (scale<1) scale=1;
     static CIContext *context;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ context=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });
@@ -176,15 +191,73 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     [warp setValue:image forKey:kCIInputImageKey];
     NSArray *keys=@[@"inputTopLeft",@"inputTopRight",@"inputBottomRight",@"inputBottomLeft"];
     // CFG is top-left based; Core Image has a bottom-left origin.
-    for (int i=0; i<4; i++) [warp setValue:[CIVector vectorWithX:q.p[i].x Y:h-q.p[i].y] forKey:keys[i]];
+    for (int i=0; i<4; i++) [warp setValue:[CIVector vectorWithX:q.p[i].x*scale Y:(h-q.p[i].y)*scale] forKey:keys[i]];
     CIImage *background=warp.outputImage;
     if (!background) return nil;
-    CGRect canvas=CGRectMake(0,0,w,h);
+    CGFloat outW=ceil(w*scale), outH=ceil(h*scale);
+    CGRect canvas=CGRectMake(0,0,outW,outH);
     CIImage *shell=[CIImage imageWithCGImage:overlay.CGImage];
+    if (scale!=1) shell=[shell imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
     CIImage *render=[shell imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
     CGImageRef result=[context createCGImage:render fromRect:canvas];
     if (!result) return nil;
     UIImage *output=[UIImage imageWithCGImage:result];
     CGImageRelease(result);
     return output;
+}
+
+UIImage *STApplyBuiltinDeviceFrame(UIImage *image) {
+    if (!image.CGImage) return nil;
+    UIImage *source = [UIImage imageWithCGImage:image.CGImage scale:1 orientation:image.imageOrientation];
+    CGFloat w = source.size.width, h = source.size.height;
+    if (w <= 0 || h <= 0) return nil;
+    CGFloat unit = MIN(w,h) / 390.0;
+    CGFloat bezel = ceil(unit * 13), gap = ceil(unit * 29), inset = bezel + gap;
+    CGSize size = CGSizeMake(w + 2 * inset, h + 2 * inset);
+    if (size.width * size.height > 24000000 || MAX(size.width,size.height) > 16000) return nil;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextRef cg = context.CGContext;
+        [[UIColor colorWithRed:0.93 green:0.94 blue:0.96 alpha:1] setFill];
+        CGContextFillRect(cg, (CGRect){CGPointZero,size});
+        CGRect screen = CGRectMake(inset, inset, w, h);
+        CGRect body = CGRectInset(screen, -bezel, -bezel);
+        CGFloat radius = 38 * unit;
+        UIBezierPath *rim = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:radius + bezel];
+        CGContextSaveGState(cg);
+        CGContextSetShadowWithColor(cg, CGSizeMake(0,unit*8), unit*15, [UIColor colorWithWhite:0 alpha:0.27].CGColor);
+        [[UIColor colorWithWhite:0.16 alpha:1] setFill];
+        [rim fill];
+        CGContextRestoreGState(cg);
+        CGContextSaveGState(cg);
+        if (w > h) {
+            CGContextTranslateCTM(cg, 0, size.height);
+            CGContextRotateCTM(cg, -M_PI_2);
+        }
+        CGFloat outerWidth = MIN(size.width,size.height), length = MAX(w,h);
+        CGFloat offsets[] = {0.16, 0.25, 0.34, 0.27};
+        CGFloat lengths[] = {0.045, 0.072, 0.072, 0.11};
+        [[UIColor colorWithWhite:0.24 alpha:1] setFill];
+        for (int i=0; i<4; i++) {
+            CGFloat x = i == 3 ? outerWidth-gap-unit : gap-3*unit;
+            CGRect key = CGRectMake(x, inset+offsets[i]*length, 4*unit, lengths[i]*length);
+            [[UIBezierPath bezierPathWithRoundedRect:key cornerRadius:unit*1.6] fill];
+        }
+        CGContextRestoreGState(cg);
+        for (int i=1; i<=3; i++) {
+            CGFloat d = unit*i;
+            [[UIColor colorWithWhite:i==1 ? 0.60 : (i==2 ? 0.32 : 0.035) alpha:1] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectInset(body,d,d) cornerRadius:radius+bezel-d] fill];
+        }
+        CGRect speaker = w > h ? CGRectMake(gap+unit*5, size.height/2-26*unit, 2*unit, 52*unit)
+                               : CGRectMake(size.width/2-26*unit, gap+unit*5, 52*unit, 2*unit);
+        [[UIColor colorWithWhite:0.22 alpha:1] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:speaker cornerRadius:unit] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:screen cornerRadius:radius] addClip];
+        [source drawInRect:screen];
+    }];
 }

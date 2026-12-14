@@ -3,6 +3,7 @@
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
+@property(nonatomic, strong) UIButton *editButton;
 @property(nonatomic, strong) UIButton *longButton;
 @property(nonatomic, strong) UIButton *pairButton;
 @property(nonatomic, strong) UILabel *status;
@@ -21,8 +22,8 @@
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *view = [super hitTest:point withEvent:event];
     STOverlayController *controller = (STOverlayController *)self.rootViewController;
-    if ([view isDescendantOfView:controller.frameButton] || [view isDescendantOfView:controller.longButton] ||
-        [view isDescendantOfView:controller.pairButton]) return view;
+    if ([view isDescendantOfView:controller.frameButton] || [view isDescendantOfView:controller.editButton] ||
+        [view isDescendantOfView:controller.longButton] || [view isDescendantOfView:controller.pairButton]) return view;
     return nil;
 }
 @end
@@ -79,18 +80,36 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
     self.frameButton = [self button:@"套壳" icon:@"iphone" identifier:@"deviceframe"];
+    self.editButton = [self button:@"编辑" icon:@"slider.horizontal.3" identifier:@"edit"];
     self.longButton = [self button:@"长截图" icon:@"square.stack" identifier:@"longscreenshot"];
     self.pairButton = [self button:@"左右拼图" icon:@"rectangle.split.2x1" identifier:@"sidebyside"];
     self.status = [UILabel new];
-    self.status.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    self.status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     self.status.textColor = UIColor.whiteColor;
     self.status.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.9];
     self.status.textAlignment = NSTextAlignmentCenter;
-    self.status.layer.cornerRadius = 16;
+    self.status.layer.cornerRadius = 17;
     self.status.clipsToBounds = YES;
     self.status.hidden = YES;
     self.status.adjustsFontSizeToFitWidth = YES;
     [self.view addSubview:self.status];
+}
+- (NSArray<UIButton *> *)orderedButtons {
+    NSDictionary<NSString *, UIButton *> *map = @{@"frame": self.frameButton, @"edit": self.editButton,
+                                                   @"long": self.longButton, @"pair": self.pairButton};
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
+    NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : nil;
+    NSMutableArray<UIButton *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id key in order) {
+        if (![key isKindOfClass:NSString.class] || !map[key] || [seen containsObject:key]) continue;
+        [result addObject:map[key]]; [seen addObject:key];
+    }
+    for (NSString *key in @[@"frame", @"edit", @"long", @"pair"]) {
+        if (![seen containsObject:key]) [result addObject:map[key]];
+    }
+    return result;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -98,25 +117,24 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     CGFloat width = MIN(104, CGRectGetWidth(area)-16);
     CGFloat x = MIN(CGRectGetMinX(area)+(area.size.width > area.size.height ? 188 : 132) + 6, CGRectGetMaxX(area)-width-8);
     CGFloat y = CGRectGetMaxY(area)-48;
-    CGFloat top = y;
-    // Bottom to top: 左右拼图, 长截图, 套壳. Hidden buttons collapse the stack.
-    NSArray<UIButton *> *buttons = @[self.pairButton, self.longButton, self.frameButton];
-    for (UIButton *button in buttons) {
+    // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
+    NSArray<UIButton *> *ordered = [self orderedButtons];
+    for (UIButton *button in ordered.reverseObjectEnumerator) {
         if (button.hidden) continue;
         button.frame = CGRectMake(x,y,width,36);
-        top = y;
         y -= 42;
     }
-    CGFloat statusWidth = MIN(200, CGRectGetWidth(area)-16);
-    self.status.frame = CGRectMake(MIN(x,CGRectGetMaxX(area)-statusWidth-8), top-40, statusWidth, 32);
+    CGFloat statusWidth = MIN(240, CGRectGetWidth(area)-24);
+    self.status.frame = CGRectMake(CGRectGetMidX(self.view.bounds)-statusWidth/2, CGRectGetMinY(area)+6, statusWidth, 34);
 }
 - (void)update {
     self.frameButton.hidden = !self.active || !STEnabled(ST_FRAME_KEY);
+    self.editButton.hidden = !self.active || !STEnabled(ST_EDIT_KEY);
     self.longButton.hidden = !self.active || !STEnabled(ST_LONG_KEY);
     self.pairButton.hidden = !self.active || !STEnabled(ST_PAIR_KEY);
-    self.frameButton.enabled = self.longButton.enabled = self.pairButton.enabled = !self.busy;
+    self.frameButton.enabled = self.editButton.enabled = self.longButton.enabled = self.pairButton.enabled = !self.busy;
     [self.view setNeedsLayout];
-    window.hidden = self.frameButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.status.hidden;
+    window.hidden = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.status.hidden;
 }
 - (void)pressed:(UIButton *)button {
     if (self.busy || !self.active || button.hidden) return;
@@ -125,7 +143,7 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     self.status.text = @"处理中…";
     self.status.hidden = NO;
     [self update];
-    STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : ST_LONG);
+    STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : button == self.longButton ? ST_LONG : ST_EDIT);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];
     });
@@ -145,7 +163,7 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
 
 static void STShow(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    if (!STEnabled(ST_PAIR_KEY) && !STEnabled(ST_FRAME_KEY) && !STEnabled(ST_LONG_KEY)) return;
+    if (!STEnabled(ST_PAIR_KEY) && !STEnabled(ST_FRAME_KEY) && !STEnabled(ST_LONG_KEY) && !STEnabled(ST_EDIT_KEY)) return;
     if (!window || (window.windowScene && window.windowScene.activationState == UISceneActivationStateUnattached)) {
         UIWindowScene *scene = nil;
         for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
