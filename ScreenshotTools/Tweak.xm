@@ -276,6 +276,10 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                 NSNumber *longCount = @(self.longShotCount);
                 CFPreferencesSetAppValue(ST_LONG_COUNT_KEY, (__bridge CFPropertyListRef)longCount, ST_DOMAIN);
                 CFPreferencesAppSynchronize(ST_DOMAIN);
+                NSString *dirPath = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+                [[NSFileManager defaultManager] createDirectoryAtPath:dirPath withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *countText = [NSString stringWithFormat:@"%lu", (unsigned long)self.longShotCount];
+                [countText writeToFile:[dirPath stringByAppendingPathComponent:@"lastlong.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
             }
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :

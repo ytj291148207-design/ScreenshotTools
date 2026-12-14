@@ -185,7 +185,14 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             CFPreferencesAppSynchronize(ST_DOMAIN);
             NSNumber *count = CFBridgingRelease(CFPreferencesCopyAppValue(ST_LONG_COUNT_KEY, ST_DOMAIN));
             NSUInteger n = [count isKindOfClass:NSNumber.class] ? count.unsignedIntegerValue : 0;
-            if (n >= 2) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (n < 2) {
+                NSData *data = [NSData dataWithContentsOfFile:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/lastlong.txt"];
+                NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+                NSInteger parsed = text.integerValue;
+                if (parsed >= 2) n = (NSUInteger)parsed;
+            }
+            if (n < 2) n = 2;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                 STAskDeleteScreenshots(n);
             });
         }

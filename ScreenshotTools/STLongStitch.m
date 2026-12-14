@@ -193,11 +193,11 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
     size_t dw = 0, dh = 0;
     uint8_t *da = STGrayDownscale(&upperView, factor, &dw, &dh);
     uint8_t *db = STGrayDownscale(&b, factor, &dw, &dh);
-    if (!da || !db || dw < 32 || dh < 64) { free(da); free(db); goto done; }
+    if (!da || !db || dw < 32 || dh < 64) { free(da); free(db); goto fallback; }
     int16_t *ea = STEdgeMap(da, dw, dh);
     int16_t *eb = STEdgeMap(db, dw, dh);
     free(da); free(db);
-    if (!ea || !eb) { free(ea); free(eb); goto done; }
+    if (!ea || !eb) { free(ea); free(eb); goto fallback; }
 
     int skipB = (int)(dh * 0.10);
     int skipBottom = (int)(dh * 0.03);
@@ -210,7 +210,7 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
     double best = INFINITY;
     if (dMax > dMin) {
         scores = malloc((size_t)(dMax + 1) * sizeof(double));
-        if (!scores) { free(ea); free(eb); goto done; }
+        if (!scores) { free(ea); free(eb); goto fallback; }
         for (int i = 0; i <= dMax; i++) scores[i] = INFINITY;
         long minFeatures = (long)(dw / 5);
         if (minFeatures < 80) minFeatures = 80;
@@ -222,13 +222,13 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
         }
     }
     free(ea); free(eb);
-    if (bestD < 0 || !isfinite(best) || best > 40.0) { free(scores); goto done; }
+    if (bestD < 0 || !isfinite(best) || best > 40.0) { free(scores); goto fallback; }
     double second = INFINITY;
     for (int d = dMin; d <= dMax; d++) {
         if (abs(d - bestD) > 2 && scores[d] < second) second = scores[d];
     }
     free(scores);
-    if (isfinite(second) && second < best * 1.10) goto done;
+    if (isfinite(second) && second < best * 1.10) goto fallback;
 
     int center = bestD * factor;
     int skipBFull = (int)(H * 0.10);
@@ -247,8 +247,19 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
         double s = STFullScore(&upperView, &b, d, skipBFull, skipBottomFull, 30, minFeaturesFull, &features);
         if (s < bestFull) { bestFull = s; bestFullD = d; }
     }
-    if (bestFullD < 1 || !isfinite(bestFull) || bestFull > 60.0) goto done;
-    result = STCompositeLongScreenshot(upper, lower, H - (size_t)bestFullD);
+    if (bestFullD >= 1 && isfinite(bestFull) && bestFull <= 60.0) {
+        result = STCompositeLongScreenshot(upper, lower, H - (size_t)bestFullD);
+        goto done;
+    }
+
+fallback:
+    // No confident overlap: still deliver a long screenshot. Drop the top
+    // status/navigation strip of the next image and append the rest.
+    if (a.gray && b.gray && a.width == b.width && a.height >= b.height && b.height > 32) {
+        size_t cut = (size_t)llround((double)b.height * 0.10);
+        if (cut < 1) cut = 1;
+        result = STCompositeLongScreenshot(upper, lower, cut);
+    }
 
 done:
     free(a.gray); free(b.gray);

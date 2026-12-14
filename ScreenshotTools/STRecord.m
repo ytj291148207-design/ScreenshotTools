@@ -38,9 +38,12 @@ void STPresentSystemAlert(UIAlertController *alert) {
     STDismissSystemAlert();
     UIWindowScene *scene = STActiveScene();
     gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    if (scene) gAlertWindow.frame = scene.coordinateSpace.bounds;
     gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
     gAlertWindow.backgroundColor = UIColor.clearColor;
     gAlertRoot = [UIViewController new];
+    gAlertRoot.view.backgroundColor = UIColor.clearColor;
+    gAlertRoot.view.frame = gAlertWindow.bounds;
     gAlertWindow.rootViewController = gAlertRoot;
     gAlertWindow.hidden = NO;
     [gAlertRoot presentViewController:alert animated:YES completion:nil];
@@ -57,6 +60,16 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 // ---------------------------------------------------------------- delete originals
 static void STDeleteRecentScreenshots(NSUInteger count) {
     PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
+    if (status == PHAuthorizationStatusNotDetermined &&
+        [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"] length]) {
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (chosen == PHAuthorizationStatusAuthorized || chosen == PHAuthorizationStatusLimited) STDeleteRecentScreenshots(count);
+                else STShowResultAlert(@"无法删除原图", @"需要相册读写权限，当前未授权，原图仍保留。");
+            });
+        }];
+        return;
+    }
     if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
         STShowResultAlert(@"无法删除原图", @"需要相册读写权限，当前未授权，原图仍保留。");
         return;
