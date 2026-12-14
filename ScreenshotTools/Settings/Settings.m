@@ -58,7 +58,7 @@
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     return section == 0 ? @"在截图预览旁点「套壳」，为当前截图添加所选外框，另存到照片。原图不变。"
-                        : @"趁预览还在时连续截两张，点「左右拼图」或「长截图」另存。控制中心的「截图拼图」只控制左右拼图按键。";
+                        : @"趁预览还在时连续截图（几张就拼几张），点「左右拼图」或「长截图」另存。控制中心的「截图拼图」只控制左右拼图按键。";
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];

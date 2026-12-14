@@ -29,6 +29,18 @@
 static STOverlayWindow *window;
 static STOverlayController *controller;
 
+// iOS 18+ lets a CALayer opt out of screen capture with this private mask
+// (same technique as ScreenShieldKit). Older systems simply skip it.
+static void STExcludeFromScreenCapture(UIView *view) {
+    static NSString *const key = @"disableUpdateMask";
+    SEL selector = NSSelectorFromString(key);
+    if (view.layer && [view.layer respondsToSelector:selector]) {
+        @try { [view.layer setValue:@((1 << 1) | (1 << 4)) forKey:key]; }
+        @catch (__unused NSException *exception) {}
+    }
+    for (UIView *subview in view.subviews) STExcludeFromScreenCapture(subview);
+}
+
 @implementation STOverlayController
 - (UIButton *)button:(NSString *)title icon:(NSString *)icon identifier:(NSString *)identifier {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
@@ -140,6 +152,7 @@ static void STShow(void) {
         controller = [STOverlayController new];
         window.rootViewController = controller;
         [controller loadViewIfNeeded];
+        STExcludeFromScreenCapture(window);
     }
     controller.active = YES;
     [controller update];

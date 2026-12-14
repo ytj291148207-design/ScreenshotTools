@@ -3,6 +3,7 @@
 #import "STLongStitch.h"
 #import <Photos/Photos.h>
 #include <errno.h>
+#include <stdlib.h>
 
 @interface SSSScreenshot : NSObject
 @property (nonatomic, readonly) UIImage *backingImage;
@@ -22,7 +23,7 @@
 @property (nonatomic) NSInteger action; // 0 frame, 1 side-by-side, 2 long screenshot
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
-- (UIImage *)compose:(UIImage *)a with:(UIImage *)b;
+- (UIImage *)composeAll:(NSArray<UIImage *> *)images;
 - (UIImage *)deviceFrame:(UIImage *)image;
 - (void)save:(UIImage *)image job:(NSUInteger)job;
 @end
@@ -80,7 +81,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         shots = @[current];
     } else {
         if (shots.count < 2) { STPost(ST_NEED_TWO); return; }
-        shots = [shots subarrayWithRange:NSMakeRange(shots.count - 2, 2)];
+        // Use every screenshot currently in the preview queue, in order.
     }
     // Pin one complete snapshot at tap time. Never infer a built-in request
     // from a missing preference, an unreadable library, or failed decoding.
@@ -99,7 +100,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     self.action = action;
     NSUInteger job = ++self.job;
     __block NSUInteger remaining = shots.count;
-    NSMutableArray *images = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, nil];
+    NSMutableArray *images = [NSMutableArray arrayWithCapacity:shots.count];
+    for (NSUInteger i = 0; i < shots.count; i++) [images addObject:NSNull.null];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (remaining) [self finish:job result:ST_NO_IMAGE];
     });
@@ -112,8 +114,13 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
                     UIImage *output = nil;
-                    if (action == 1) output = [self compose:images[0] with:images[1]];
-                    else if (action == 2) output = STStitchLongScreenshot(images[0], images[1]);
+                    if (action == 1) output = [self composeAll:images];
+                    else if (action == 2) {
+                        output = images.firstObject;
+                        for (NSUInteger i = 1; i < images.count && output; i++) {
+                            output = STStitchLongScreenshot(output, images[i]);
+                        }
+                    }
                     else if (selection.kind == STFrameCustom) output = [selection applyOnce:images[0]];
                     else if (selection.kind == STFrameBuiltin) output = [self deviceFrame:images[0]];
                     dispatch_async(dispatch_get_main_queue(), ^{
@@ -127,23 +134,43 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         });
     }
 }
-- (UIImage *)compose:(UIImage *)a with:(UIImage *)b {
-    if (!a.CGImage || !b.CGImage) return nil;
-    CGFloat scaleA = MAX(a.scale, 1), scaleB = MAX(b.scale, 1);
-    CGFloat heightA = a.size.height * scaleA, heightB = b.size.height * scaleB;
-    CGFloat ratioA = a.size.width / MAX(a.size.height, 1), ratioB = b.size.width / MAX(b.size.height, 1);
-    CGFloat widthA = heightA * ratioA, widthB = heightB * ratioB, width = widthA + widthB, height = MAX(heightA, heightB);
-    if (width <= 0 || height <= 0 || width * height > 24000000 || width > 16000 || height > 16000) return nil;
-    CGSize size = CGSizeMake(ceil(width), ceil(height));
+- (UIImage *)composeAll:(NSArray<UIImage *> *)images {
+    NSUInteger count = images.count;
+    if (count < 2 || count > 64) return nil;
+    CGFloat *heights = calloc(count, sizeof(CGFloat));
+    CGFloat *widths = calloc(count, sizeof(CGFloat));
+    if (!heights || !widths) { free(heights); free(widths); return nil; }
+    CGFloat totalWidth = 0, height = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        UIImage *image = images[i];
+        if (![image isKindOfClass:UIImage.class] || !image.CGImage) {
+            free(heights); free(widths); return nil;
+        }
+        CGFloat scale = MAX(image.scale, 1);
+        CGFloat h = image.size.height * scale;
+        CGFloat w = h * (image.size.width / MAX(image.size.height, 1));
+        heights[i] = h; widths[i] = w;
+        totalWidth += w;
+        height = MAX(height, h);
+    }
+    if (totalWidth <= 0 || height <= 0 || totalWidth * height > 24000000 || totalWidth > 16000 || height > 16000) {
+        free(heights); free(widths); return nil;
+    }
+    CGSize size = CGSizeMake(ceil(totalWidth), ceil(height));
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     format.scale = 1; format.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+    UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         [[UIColor whiteColor] setFill]; CGContextFillRect(context.CGContext, (CGRect){CGPointZero, size});
-        [a drawInRect:CGRectMake(0, (height-heightA)/2, widthA, heightA)];
-        [b drawInRect:CGRectMake(widthA, (height-heightB)/2, widthB, heightB)];
+        CGFloat x = 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            [images[i] drawInRect:CGRectMake(x, (height - heights[i]) / 2, widths[i], heights[i])];
+            x += widths[i];
+        }
     }];
+    free(heights); free(widths);
+    return result;
 }
 - (UIImage *)deviceFrame:(UIImage *)image {
     if (!image.CGImage) return nil;
