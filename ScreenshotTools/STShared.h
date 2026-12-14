@@ -10,6 +10,7 @@
 #define ST_HIDE CFSTR(ST_PREFIX "overlay.hide")
 #define ST_FRAME CFSTR(ST_PREFIX "action.deviceframe.v2")
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
+#define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_SAVED CFSTR(ST_PREFIX "result.saved")
 #define ST_NEED_TWO CFSTR(ST_PREFIX "result.needtwo")
 #define ST_NO_IMAGE CFSTR(ST_PREFIX "result.noimage")
@@ -20,6 +21,8 @@
 #define ST_CUSTOM_SAVED CFSTR(ST_PREFIX "result.customsaved")
 #define ST_BUILTIN_SAVED CFSTR(ST_PREFIX "result.builtinsaved")
 #define ST_BAD_FRAME CFSTR(ST_PREFIX "result.badframe")
+#define ST_LONG_SAVED CFSTR(ST_PREFIX "result.longsaved")
+#define ST_NO_OVERLAP CFSTR(ST_PREFIX "result.nooverlap")
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
 
 static inline BOOL STEnabled(CFStringRef key) {
@@ -34,5 +37,3 @@ static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
-d);
-ION_EXPORT void STInstallScreenshotOverlayObservers(void);
