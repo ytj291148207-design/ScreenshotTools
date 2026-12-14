@@ -47,20 +47,29 @@ static void STExcludeFromScreenCapture(UIView *view) {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
     style.image = [UIImage systemImageNamed:icon];
-    style.imagePadding = 6;
-    style.contentInsets = NSDirectionalEdgeInsetsMake(6, 8, 6, 8);
+    style.imagePadding = 4;
+    style.contentInsets = NSDirectionalEdgeInsetsMake(5, 9, 5, 9);
     style.baseForegroundColor = UIColor.labelColor;
-    style.baseBackgroundColor = UIColor.systemBackgroundColor;
+    style.baseBackgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:0.14 alpha:0.84] : [UIColor colorWithWhite:1.0 alpha:0.84];
+    }];
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightMedium];
+    style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+        NSMutableDictionary *updated = [attributes mutableCopy];
+        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        return updated;
+    };
     UIButton *button = [UIButton buttonWithConfiguration:style primaryAction:nil];
     button.accessibilityIdentifier = [@"com.netskao.screenshottools." stringByAppendingString:identifier];
     button.accessibilityLabel = [title stringByAppendingString:@"并另存到照片"];
     button.titleLabel.adjustsFontSizeToFitWidth = YES;
     button.titleLabel.minimumScaleFactor = 0.75;
     button.layer.shadowColor = UIColor.blackColor.CGColor;
-    button.layer.shadowOpacity = 0.23;
-    button.layer.shadowRadius = 8;
-    button.layer.shadowOffset = CGSizeMake(0, 3);
+    button.layer.shadowOpacity = 0.14;
+    button.layer.shadowRadius = 5;
+    button.layer.shadowOffset = CGSizeMake(0, 2);
     [button addTarget:self action:@selector(pressed:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:button];
     return button;
@@ -72,7 +81,7 @@ static void STExcludeFromScreenCapture(UIView *view) {
     self.longButton = [self button:@"长截图" icon:@"square.stack" identifier:@"longscreenshot"];
     self.pairButton = [self button:@"左右拼图" icon:@"rectangle.split.2x1" identifier:@"sidebyside"];
     self.status = [UILabel new];
-    self.status.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.status.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     self.status.textColor = UIColor.whiteColor;
     self.status.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.9];
     self.status.textAlignment = NSTextAlignmentCenter;
@@ -85,20 +94,20 @@ static void STExcludeFromScreenCapture(UIView *view) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
-    CGFloat width = MIN(142, CGRectGetWidth(area)-16);
+    CGFloat width = MIN(104, CGRectGetWidth(area)-16);
     CGFloat x = MIN(CGRectGetMinX(area)+(area.size.width > area.size.height ? 188 : 132), CGRectGetMaxX(area)-width-8);
-    CGFloat y = CGRectGetMaxY(area)-58;
+    CGFloat y = CGRectGetMaxY(area)-48;
     CGFloat top = y;
     // Bottom to top: 左右拼图, 长截图, 套壳. Hidden buttons collapse the stack.
     NSArray<UIButton *> *buttons = @[self.pairButton, self.longButton, self.frameButton];
     for (UIButton *button in buttons) {
         if (button.hidden) continue;
-        button.frame = CGRectMake(x,y,width,46);
+        button.frame = CGRectMake(x,y,width,36);
         top = y;
-        y -= 54;
+        y -= 42;
     }
-    CGFloat statusWidth = MIN(220, CGRectGetWidth(area)-16);
-    self.status.frame = CGRectMake(MIN(x,CGRectGetMaxX(area)-statusWidth-8), top-46, statusWidth, 38);
+    CGFloat statusWidth = MIN(200, CGRectGetWidth(area)-16);
+    self.status.frame = CGRectMake(MIN(x,CGRectGetMaxX(area)-statusWidth-8), top-40, statusWidth, 32);
 }
 - (void)update {
     self.frameButton.hidden = !self.active || !STEnabled(ST_FRAME_KEY);
