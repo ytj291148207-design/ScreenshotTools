@@ -137,8 +137,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 - (UIImage *)composeAll:(NSArray<UIImage *> *)images {
     NSUInteger count = images.count;
     if (count < 2 || count > 64) return nil;
-    CGFloat *heights = calloc(count, sizeof(CGFloat));
-    CGFloat *widths = calloc(count, sizeof(CGFloat));
+    CGFloat *heights = (CGFloat *)calloc(count, sizeof(CGFloat));
+    CGFloat *widths = (CGFloat *)calloc(count, sizeof(CGFloat));
     if (!heights || !widths) { free(heights); free(widths); return nil; }
     CGFloat totalWidth = 0, height = 0;
     for (NSUInteger i = 0; i < count; i++) {
