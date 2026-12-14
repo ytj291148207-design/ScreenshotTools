@@ -206,10 +206,20 @@ static UIWindow *gFrameWindow;
     window.windowLevel = UIWindowLevelAlert + 5000;
     UIViewController *root = [UIViewController new];
     root.view.backgroundColor = UIColor.clearColor;
+    // Use the CFG quad's bounding box to align the shell's screen hole to the display.
+    CGFloat minX = quad.p[0].x, maxX = quad.p[0].x, minY = quad.p[0].y, maxY = quad.p[0].y;
+    for (int i = 1; i < 4; i++) {
+        minX = MIN(minX, quad.p[i].x); maxX = MAX(maxX, quad.p[i].x);
+        minY = MIN(minY, quad.p[i].y); maxY = MAX(maxY, quad.p[i].y);
+    }
+    CGFloat quadW = MAX(maxX - minX, 1.0), quadH = MAX(maxY - minY, 1.0);
+    CGFloat shellW = shell.size.width, shellH = shell.size.height;
+    CGRect bounds = window.bounds;
+    CGFloat sx = bounds.size.width / quadW, sy = bounds.size.height / quadH;
+    root.view.clipsToBounds = YES;
     UIImageView *imageView = [[UIImageView alloc] initWithImage:shell];
-    imageView.contentMode = UIViewContentModeScaleAspectFit;
-    imageView.frame = root.view.bounds;
-    imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    imageView.contentMode = UIViewContentModeScaleToFill;
+    imageView.frame = CGRectMake(-minX * sx, -minY * sy, shellW * sx, shellH * sy);
     [root.view addSubview:imageView];
     window.rootViewController = root;
     window.hidden = NO;
