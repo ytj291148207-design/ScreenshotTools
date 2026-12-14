@@ -103,6 +103,13 @@ static UIImage *STNormalizeImage(UIImage *image) {
 @property(nonatomic,assign) BOOL hasCrop;
 @property(nonatomic,assign) BOOL pickingTextColor;
 @property(nonatomic,assign) CGFloat builtOptionWidth;
+- (void)rebuildOptionBar;
+- (void)refreshToolButtons;
+- (void)refreshFrameButton;
+- (void)toolTapped:(UIButton *)sender;
+- (void)cancelPressed;
+- (void)savePressed;
+- (void)framePressed;
 @end
 
 @implementation STEditorViewController
@@ -111,8 +118,8 @@ static UIImage *STNormalizeImage(UIImage *image) {
         _baseImage = STNormalizeImage(image);
         _undoStack = [NSMutableArray array];
         _completion = [completion copy];
-        _modalPresentationStyle = UIModalPresentationFullScreen;
-        _modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        self.modalPresentationStyle = UIModalPresentationFullScreen;
+        self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
         _strokeColor = STHexColor(0xFF3B30, 1);
         _textColor = STHexColor(0xFF3B30, 1);
         _strokeWidth = 4; _cornerRadius = 16; _highlightStrength = 0.45f;
