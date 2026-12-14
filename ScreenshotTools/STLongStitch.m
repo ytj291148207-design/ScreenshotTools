@@ -155,16 +155,19 @@ static UIImage *STCompositeLongScreenshot(UIImage *upper, UIImage *lower, size_t
     if (outH > 16000 || (uint64_t)w * outH > 24000000ull) return nil;
     CGImageRef cropped = CGImageCreateWithImageInRect(cgB, CGRectMake(0, (CGFloat)cutTop, (CGFloat)w, (CGFloat)appendH));
     if (!cropped) return nil;
+    // Use UIImage drawing inside UIGraphicsImageRenderer's UIKit-flipped context.
+    // Raw CGContextDrawImage would render both halves upside down here.
+    UIImage *upperImage = [UIImage imageWithCGImage:cgA scale:1 orientation:UIImageOrientationUp];
+    UIImage *lowerImage = [UIImage imageWithCGImage:cropped scale:1 orientation:UIImageOrientationUp];
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1;
     format.opaque = YES;
     format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake((CGFloat)w, (CGFloat)outH) format:format];
     UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        CGContextRef cg = context.CGContext;
-        CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
-        CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)w, (CGFloat)hA), cgA);
-        CGContextDrawImage(cg, CGRectMake(0, (CGFloat)hA, (CGFloat)w, (CGFloat)appendH), cropped);
+        CGContextSetInterpolationQuality(context.CGContext, kCGInterpolationNone);
+        [upperImage drawInRect:CGRectMake(0, 0, (CGFloat)w, (CGFloat)hA)];
+        [lowerImage drawInRect:CGRectMake(0, (CGFloat)hA, (CGFloat)w, (CGFloat)appendH)];
     }];
     CGImageRelease(cropped);
     return result;

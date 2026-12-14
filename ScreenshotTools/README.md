@@ -1,4 +1,4 @@
-# 截图工具 0.6.0-longshot-test1
+# 截图工具 0.6.0-longshot-test2
 
 ## 长截图
 
