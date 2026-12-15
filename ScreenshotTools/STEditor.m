@@ -111,8 +111,9 @@ static UIImage *STNormalizeImage(UIImage *image) {
         _baseImage = STNormalizeImage(image);
         _undoStack = [NSMutableArray array];
         _completion = [completion copy];
-        self.modalPresentationStyle = UIModalPresentationFullScreen;
+        self.modalPresentationStyle = UIModalPresentationOverFullScreen;
         self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        self.modalInPresentation = YES;
         _strokeColor = STHexColor(0xFF3B30, 1);
         _textColor = STHexColor(0xFF3B30, 1);
         _strokeWidth = 4; _cornerRadius = 16; _highlightStrength = 0.45f;

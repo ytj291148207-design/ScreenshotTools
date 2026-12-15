@@ -134,6 +134,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) NSTimer *progressTimer;
 @property (nonatomic, strong) AVAssetReader *videoReader;
 @property (nonatomic, strong) AVAssetWriter *videoWriter;
+@property (nonatomic, strong) AVAssetReader *audioReader;
 @property (nonatomic, strong) NSURL *tempVideoURL;
 @property (nonatomic, strong) NSURL *tempFinalURL;
 @property (nonatomic) BOOL cancelled;
@@ -332,6 +333,8 @@ static UIWindow *gFrameWindow;
     self.exportSession = nil;
     [self.videoReader cancelReading];
     self.videoReader = nil;
+    [self.audioReader cancelReading];
+    self.audioReader = nil;
     if (self.videoWriter && self.videoWriter.status == AVAssetWriterStatusWriting) [self.videoWriter cancelWriting];
     self.videoWriter = nil;
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -559,13 +562,86 @@ static UIWindow *gFrameWindow;
     NSDictionary *bufferAttrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
         (id)kCVPixelBufferWidthKey: @(outW),
-        (id)kCVPixelBufferHeightKey: @(outH)
+        (id)kCVPixelBufferHeightKey: @(outH),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES
     };
     AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor
         assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoIn sourcePixelBufferAttributes:bufferAttrs];
     if (![writer canAddInput:videoIn]) { [self failWithMessage:@"无法写入录屏套壳视频。"]; return; }
     [writer addInput:videoIn];
     self.videoWriter = writer;
+
+    // Build audio in the same writer pass (mixed from original audio and/or BGM).
+    NSURL *audioBgmURL = STBGMFileURL();
+    AVURLAsset *audioBgmAsset = (useBGM && audioBgmURL) ? [AVURLAsset URLAssetWithURL:audioBgmURL options:nil] : nil;
+    AVAssetTrack *audioBgmTrack = [[audioBgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    BOOL audioBgmActive = (useBGM && audioBgmTrack && CMTimeGetSeconds(audioBgmAsset.duration) > 0.05);
+    BOOL audioKeepOriginal = !audioBgmActive || !STFlag(ST_REC_BGM_MUTE_KEY, NO);
+    AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    AVAssetReader *audioReader = nil;
+    AVAssetReaderAudioMixOutput *audioOut = nil;
+    BOOL hasAudio = NO;
+    if ((audioKeepOriginal && sourceAudio) || audioBgmActive) {
+        AVMutableComposition *audioComp = [AVMutableComposition composition];
+        NSMutableArray<AVAudioMixInputParameters *> *mixParams = [NSMutableArray array];
+        if (audioKeepOriginal && sourceAudio) {
+            AVMutableCompositionTrack *track = [audioComp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+            [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error];
+            AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+            [params setVolume:1.0f atTime:kCMTimeZero];
+            [mixParams addObject:params];
+        }
+        if (audioBgmActive) {
+            AVMutableCompositionTrack *track = [audioComp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+            CMTime total = sourceAsset.duration, cursor = kCMTimeZero;
+            while (CMTimeCompare(cursor, total) < 0) {
+                CMTime remaining = CMTimeSubtract(total, cursor);
+                CMTime segment = CMTimeMinimum(audioBgmAsset.duration, remaining);
+                if (CMTimeGetSeconds(segment) <= 0.02) break;
+                [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:audioBgmTrack atTime:cursor error:&error];
+                cursor = CMTimeAdd(cursor, segment);
+            }
+            AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+            [params setVolume:1.0f atTime:kCMTimeZero];
+            [mixParams addObject:params];
+        }
+        AVAssetReader *aReader = [[AVAssetReader alloc] initWithAsset:audioComp error:&error];
+        if (aReader) {
+            NSDictionary *pcmSettings = @{
+                (id)AVFormatIDKey: @(kAudioFormatLinearPCM),
+                AVSampleRateKey: @44100,
+                AVNumberOfChannelsKey: @2,
+                AVLinearPCMBitDepthKey: @16,
+                AVLinearPCMIsFloatKey: @NO,
+                AVLinearPCMIsBigEndianKey: @NO,
+                AVLinearPCMIsNonInterleaved: @NO
+            };
+            AVAssetReaderAudioMixOutput *aOut = [AVAssetReaderAudioMixOutput assetReaderAudioMixOutputWithAudioTracks:audioComp.tracks audioSettings:pcmSettings];
+            AVMutableAudioMix *audioMix = [AVMutableAudioMix audioMix];
+            audioMix.inputParameters = mixParams;
+            aOut.audioMix = audioMix;
+            if ([aReader canAddOutput:aOut]) {
+                [aReader addOutput:aOut];
+                if ([aReader startReading]) { audioReader = aReader; audioOut = aOut; hasAudio = YES; }
+            }
+        }
+    }
+    AVAssetWriterInput *audioIn = nil;
+    if (hasAudio) {
+        NSDictionary *aacSettings = @{
+            (id)AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: @44100,
+            AVNumberOfChannelsKey: @2,
+            AVEncoderBitRateKey: @128000
+        };
+        audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aacSettings];
+        audioIn.expectsMediaDataInRealTime = NO;
+        if ([writer canAddInput:audioIn]) [writer addInput:audioIn];
+        else { audioIn = nil; hasAudio = NO; audioReader = nil; audioOut = nil; }
+    }
+    self.audioReader = audioReader;
+
     if (![reader startReading]) { [self failWithMessage:@"无法开始读取录屏视频。"]; return; }
     if (![writer startWriting]) { [reader cancelReading]; [self failWithMessage:@"无法开始写入录屏套壳视频。"]; return; }
     [writer startSessionAtSourceTime:kCMTimeZero];
@@ -584,6 +660,28 @@ static UIWindow *gFrameWindow;
 
     STShowHUD();
     STUpdateHUD(0);
+    dispatch_queue_t finishQueue = dispatch_queue_create("com.netskao.screenshottools.recfinish", DISPATCH_QUEUE_SERIAL);
+    __block NSInteger pendingInputs = hasAudio ? 2 : 1;
+    __block BOOL finishStarted = NO;
+    void (^finishWriterIfReady)(void) = ^{
+        dispatch_async(finishQueue, ^{
+            pendingInputs -= 1;
+            if (pendingInputs > 0 || finishStarted) return;
+            finishStarted = YES;
+            [writer finishWritingWithCompletionHandler:^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.cancelled) return;
+                    if (writer.status != AVAssetWriterStatusCompleted) {
+                        [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                        [self failWithMessage:@"录屏套壳视频渲染失败。"];
+                        return;
+                    }
+                    [self saveVideoAtURL:videoOnlyURL];
+                });
+            }];
+        });
+    };
+
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
     __block CFTimeInterval lastHUD = 0;
@@ -595,17 +693,7 @@ static UIWindow *gFrameWindow;
             if (!sample) {
                 videoFinished = YES;
                 [videoIn markAsFinished];
-                [writer finishWritingWithCompletionHandler:^{
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (self.cancelled) return;
-                        if (writer.status != AVAssetWriterStatusCompleted) {
-                            [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
-                            [self failWithMessage:@"录屏套壳视频渲染失败。"];
-                            return;
-                        }
-                        [self finishAudioAndExport:videoOnlyURL sourceAsset:sourceAsset useBGM:useBGM];
-                    });
-                }];
+                finishWriterIfReady();
                 break;
             }
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
@@ -637,7 +725,7 @@ static UIWindow *gFrameWindow;
                             CIImage *render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
                             if (render) {
                                 [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
-                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:CMSampleBufferGetPresentationTimeStamp(sample)];
+                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
                             }
                         }
                     }
@@ -659,11 +747,35 @@ static UIWindow *gFrameWindow;
             CFTimeInterval now = CACurrentMediaTime();
             if (now - lastHUD > 0.1) {
                 lastHUD = now;
-                float progress = (float)MIN(1.0, CMTimeGetSeconds(pts) / duration) * 0.72f;
+                float progress = (float)MIN(1.0, ptsSeconds / duration) * 0.96f;
                 dispatch_async(dispatch_get_main_queue(), ^{ STUpdateHUD(progress); });
             }
         }
     }];
+    if (hasAudio && audioIn && audioOut) {
+        dispatch_queue_t audioQueue = dispatch_queue_create("com.netskao.screenshottools.recaudio", DISPATCH_QUEUE_SERIAL);
+        __block BOOL audioFinished = NO;
+        [audioIn requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
+            while (audioIn.isReadyForMoreMediaData && !audioFinished) {
+                if (self.cancelled) { audioFinished = YES; [audioIn markAsFinished]; return; }
+                CMSampleBufferRef sample = [audioOut copyNextSampleBuffer];
+                if (!sample) {
+                    audioFinished = YES;
+                    [audioIn markAsFinished];
+                    finishWriterIfReady();
+                    break;
+                }
+                BOOL ok = [audioIn appendSampleBuffer:sample];
+                CFRelease(sample);
+                if (!ok) {
+                    audioFinished = YES;
+                    [audioIn markAsFinished];
+                    finishWriterIfReady();
+                    break;
+                }
+            }
+        }];
+    }
     // colorSpace is retained by the block usage above; release after copy in block? keep alive via static leak-safe
     // (tiny one-off color space; harmless to leak per export)
 }
