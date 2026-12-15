@@ -93,8 +93,7 @@ static void STDeleteRecentScreenshots(NSUInteger count) {
         [PHAssetChangeRequest deleteAssets:targets];
     } completionHandler:^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (success) STShowResultAlert(@"已删除原图", [NSString stringWithFormat:@"已删除 %lu 张原截图。", (unsigned long)targets.count]);
-            else STShowResultAlert(@"无法删除原图", @"删除请求失败，原图仍保留。");
+            if (!success) STShowResultAlert(@"无法删除原图", @"删除请求失败，原图仍保留。");
         });
     }];
 }
