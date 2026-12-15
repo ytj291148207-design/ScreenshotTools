@@ -84,6 +84,10 @@ static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
+static inline NSArray<NSString *> *STLiveMarkerPaths(void) {
+    return @[@"/var/tmp/STLiveFramed", @"/private/var/tmp/STLiveFramed",
+             @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/liveframed"];
+}
 static inline NSArray<NSString *> *STEditorTransferPaths(void) {
     return @[@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/edit_input.png",
              @"/var/jb/Library/Application Support/ScreenshotTools/edit_input.png",

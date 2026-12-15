@@ -7,8 +7,10 @@ def check(root):
     prefs = lib/'PreferenceBundles/ScreenshotToolsSettings.bundle'
     cc = lib/'ControlCenter/Bundles/ScreenshotToolsCC.bundle'
     def plist(p): return plistlib.loads(p.read_bytes())
-    targets = plist(tweak.with_suffix('.plist'))['Filter']['Bundles']
+    filt = plist(tweak.with_suffix('.plist'))['Filter']
+    targets = filt['Bundles']
     assert set(targets) == {'com.apple.springboard','com.apple.ScreenshotServicesService'}, targets
+    assert 'replayd' in filt.get('Executables', []), filt
     entry = plist(lib/'PreferenceLoader/Preferences/ScreenshotTools.plist')['entry']
     info = plist(prefs/'Info.plist')
     assert entry['bundle'] == info['CFBundleExecutable'] == 'ScreenshotToolsSettings'

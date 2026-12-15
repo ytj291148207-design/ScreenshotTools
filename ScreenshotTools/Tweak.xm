@@ -3,6 +3,8 @@
 #import "STLongStitch.h"
 #import "STRecord.h"
 #import "STEditor.h"
+#import "STLiveRecord.h"
+#import <CoreMedia/CoreMedia.h>
 #import <Photos/Photos.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -457,12 +459,65 @@ static void STSetupHooks(void) {
     }
 }
 
+%group STLiveCaptureHooks
+%hook RPScreenCaptureManagerIOS
+- (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)sampleBuffer transformFlags:(unsigned long long)flags {
+    CMSampleBufferRef out = STLiveTransformVideoSample(sampleBuffer);
+    %orig(controller, out ? out : sampleBuffer, flags);
+    if (out) CFRelease(out);
+}
+%end
+%end
+
+%group STLiveWriterHooks
+%hook RPMovieWriter
+- (BOOL)appendVideoSampleBuffer:(CMSampleBufferRef)sampleBuffer withWindowTransform:(CGAffineTransform)transform {
+    CMSampleBufferRef out = STLiveTransformVideoSample(sampleBuffer);
+    BOOL result = %orig(out ? out : sampleBuffer, transform);
+    if (out) CFRelease(out);
+    return result;
+}
+%end
+%end
+
+%group STLiveSessionHooks
+%hook RPSystemRecordSession
+- (void)didCaptureSampleWithType:(int)type withSampleBuffer:(CMSampleBufferRef)sampleBuffer withTransformFlags:(unsigned long long)flags {
+    CMSampleBufferRef out = NULL;
+    if (sampleBuffer && CMSampleBufferGetImageBuffer(sampleBuffer)) out = STLiveTransformVideoSample(sampleBuffer);
+    %orig(type, out ? out : sampleBuffer, flags);
+    if (out) CFRelease(out);
+}
+%end
+%end
+
+static void STSetupLiveRecordingHooks(void) {
+    Class capture = NSClassFromString(@"RPScreenCaptureManagerIOS");
+    if (capture && [capture instancesRespondToSelector:@selector(screenCaptureController:didReceiveSampleBuffer:transformFlags:)]) {
+        %init(STLiveCaptureHooks);
+        return;
+    }
+    Class writer = NSClassFromString(@"RPMovieWriter");
+    if (writer && [writer instancesRespondToSelector:@selector(appendVideoSampleBuffer:withWindowTransform:)]) {
+        %init(STLiveWriterHooks);
+        return;
+    }
+    Class session = NSClassFromString(@"RPSystemRecordSession");
+    if (session && [session instancesRespondToSelector:@selector(didCaptureSampleWithType:withSampleBuffer:withTransformFlags:)]) {
+        %init(STLiveSessionHooks);
+        return;
+    }
+}
+
 %ctor {
     @autoreleasepool {
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
+        } else if ([process isEqualToString:@"replayd"]) {
+            STSetupLiveRecordingHooks();
+            return;
         } else if (![process isEqualToString:@"ScreenshotServicesService"]) return;
         STSetupHooks();
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification

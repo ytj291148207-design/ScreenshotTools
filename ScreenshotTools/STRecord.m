@@ -298,6 +298,9 @@ static UIWindow *gFrameWindow;
         self.recording = YES;
         self.recordStartDate = [NSDate date];
         self.baselineVideoID = nil;
+        for (NSString *marker in STLiveMarkerPaths()) {
+            [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+        }
         PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
         if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
             PHFetchOptions *options = [PHFetchOptions new];
@@ -309,6 +312,17 @@ static UIWindow *gFrameWindow;
     } else if (!captured && self.recording) {
         self.recording = NO;
         [self hideFrameWindow];
+        BOOL liveFramed = NO;
+        for (NSString *marker in STLiveMarkerPaths()) {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:marker]) {
+                liveFramed = YES;
+                [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+            }
+        }
+        if (liveFramed) {
+            self.waitingVideo = NO;
+            return;
+        }
         CFPreferencesAppSynchronize(ST_DOMAIN);
         if (STEnabled(ST_REC_KEY) && !self.processing) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
