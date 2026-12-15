@@ -195,7 +195,52 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     }];
     STPost(ST_HIDE);
     [presenter presentViewController:vc animated:YES completion:nil];
-}- (UIImage *)deviceFrame:(UIImage *)image {
+}- (UIImage *)composeAll:(NSArray<UIImage *> *)images {
+    NSUInteger count = images.count;
+    if (count < 2 || count > 64) return nil;
+    CGFloat *heights = (CGFloat *)calloc(count, sizeof(CGFloat));
+    CGFloat *widths = (CGFloat *)calloc(count, sizeof(CGFloat));
+    if (!heights || !widths) { free(heights); free(widths); return nil; }
+    CGFloat totalWidth = 0, height = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        UIImage *image = images[i];
+        if (![image isKindOfClass:UIImage.class] || !image.CGImage) {
+            free(heights); free(widths); return nil;
+        }
+        CGFloat scale = MAX(image.scale, 1);
+        CGFloat h = image.size.height * scale;
+        CGFloat w = h * (image.size.width / MAX(image.size.height, 1));
+        heights[i] = h; widths[i] = w;
+        totalWidth += w;
+        height = MAX(height, h);
+    }
+    if (totalWidth <= 0 || height <= 0) {
+        free(heights); free(widths); return nil;
+    }
+    CGFloat fitScale = 1.0;
+    if (totalWidth * height > 24000000.0) fitScale = sqrt(24000000.0 / (totalWidth * height));
+    if (totalWidth * fitScale > 16000.0) fitScale = MIN(fitScale, 16000.0 / totalWidth);
+    if (height * fitScale > 16000.0) fitScale = MIN(fitScale, 16000.0 / height);
+    if (fitScale <= 0) { free(heights); free(widths); return nil; }
+    CGSize size = CGSizeMake(ceil(totalWidth * fitScale), ceil(height * fitScale));
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    format.scale = 1; format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor whiteColor] setFill]; CGContextFillRect(context.CGContext, (CGRect){CGPointZero, size});
+        CGFloat x = 0;
+        CGFloat outH = height * fitScale;
+        for (NSUInteger i = 0; i < count; i++) {
+            CGFloat w = widths[i] * fitScale, h = heights[i] * fitScale;
+            [images[i] drawInRect:CGRectMake(x, (outH - h) / 2, w, h)];
+            x += w;
+        }
+    }];
+    free(heights); free(widths);
+    return result;
+}
+- (UIImage *)deviceFrame:(UIImage *)image {
     if (!image.CGImage) return nil;
     UIImage *source = [UIImage imageWithCGImage:image.CGImage scale:1 orientation:image.imageOrientation];
     CGFloat w = source.size.width, h = source.size.height;

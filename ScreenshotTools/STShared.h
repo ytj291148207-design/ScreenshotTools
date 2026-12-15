@@ -9,6 +9,10 @@
 #define ST_EDIT_KEY CFSTR("STImageEditEnabled")
 #define ST_PAIR_FRAME_KEY CFSTR("STPairFrameEnabled")
 #define ST_BUTTON_ORDER_KEY CFSTR("STButtonOrder")
+#define ST_OVERLAY_X_KEY CFSTR("STOverlayXPosition")
+#define ST_OVERLAY_Y_KEY CFSTR("STOverlayYPosition")
+#define ST_OVERLAY_BG_KEY CFSTR("STOverlayBackgroundColor")
+#define ST_OVERLAY_ALPHA_KEY CFSTR("STOverlayBackgroundOpacity")
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
@@ -44,6 +48,28 @@ static inline BOOL STRawEnabled(CFStringRef key) {
 }
 static inline BOOL STMasterEnabled(void) {
     return STRawEnabled(ST_MASTER_KEY);
+}
+static inline CGFloat STFloatValue(CFStringRef key, CGFloat defaultValue) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : defaultValue;
+}
+static inline UIColor *STOverlayButtonBackgroundColor(void) {
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_BG_KEY, ST_DOMAIN));
+    CGFloat alpha = STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84);
+    alpha = MAX(0.0, MIN(1.0, alpha));
+    if ([stored isKindOfClass:NSString.class] && [stored length] == 6) {
+        unsigned int rgb = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:stored];
+        if ([scanner scanHexInt:&rgb]) {
+            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                   green:((rgb >> 8) & 0xFF) / 255.0
+                                    blue:(rgb & 0xFF) / 255.0 alpha:alpha];
+        }
+    }
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:0.14 alpha:alpha] : [UIColor colorWithWhite:1.0 alpha:alpha];
+    }];
 }
 static inline BOOL STEnabled(CFStringRef key) {
     if (CFEqual(key, ST_MASTER_KEY)) return STMasterEnabled();

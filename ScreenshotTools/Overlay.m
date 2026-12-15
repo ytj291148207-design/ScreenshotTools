@@ -12,6 +12,7 @@
 @property(nonatomic) BOOL busy;
 @property(nonatomic) NSUInteger lifetime;
 @property(nonatomic) NSUInteger operation;
+@property(nonatomic,copy) NSString *bgSignature;
 - (void)update;
 - (void)receive:(NSString *)message;
 @end
@@ -67,10 +68,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     style.imagePadding = 4;
     style.contentInsets = NSDirectionalEdgeInsetsMake(5, 9, 5, 9);
     style.baseForegroundColor = UIColor.labelColor;
-    style.baseBackgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:0.14 alpha:0.84] : [UIColor colorWithWhite:1.0 alpha:0.84];
-    }];
+    style.baseBackgroundColor = STOverlayButtonBackgroundColor();
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightMedium];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
@@ -108,6 +106,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.status.hidden = YES;
     self.status.adjustsFontSizeToFitWidth = YES;
     [self.view addSubview:self.status];
+    [self refreshButtonBackgrounds];
 }
 - (NSArray<UIButton *> *)orderedButtons {
     NSDictionary<NSString *, UIButton *> *map = @{@"frame": self.frameButton, @"edit": self.editButton,
@@ -126,14 +125,41 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     }
     return result;
 }
+- (void)refreshButtonBackgrounds {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id hex = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_BG_KEY, ST_DOMAIN));
+    CGFloat alpha = STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84);
+    NSString *sig = [NSString stringWithFormat:@"%@|%.3f", [hex isKindOfClass:NSString.class] ? hex : @"auto", alpha];
+    if ([sig isEqualToString:self.bgSignature]) return;
+    self.bgSignature = sig;
+    UIColor *bg = STOverlayButtonBackgroundColor();
+    for (UIButton *button in @[self.frameButton, self.editButton, self.longButton, self.pairButton]) {
+        UIButtonConfiguration *cfg = button.configuration;
+        if (!cfg) continue;
+        cfg.baseBackgroundColor = bg;
+        button.configuration = cfg;
+    }
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
     CGFloat width = MIN(104, CGRectGetWidth(area)-16);
-    CGFloat x = MIN(CGRectGetMinX(area)+(area.size.width > area.size.height ? 188 : 132) + 6, CGRectGetMaxX(area)-width-8);
-    CGFloat y = CGRectGetMaxY(area)-48;
-    // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
     NSArray<UIButton *> *ordered = [self orderedButtons];
+    NSUInteger visibleCount = 0;
+    for (UIButton *button in ordered) if (!button.hidden) visibleCount++;
+    CGFloat xFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_X_KEY, 0.42)));
+    CGFloat yFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_Y_KEY, 0.0)));
+    CGFloat availW = MAX(0.0, CGRectGetWidth(area) - width - 16);
+    CGFloat x = CGRectGetMinX(area) + 8 + xFrac * availW;
+    CGFloat stackSpan = visibleCount > 1 ? 42.0 * (visibleCount - 1) : 0;
+    CGFloat yMax = CGRectGetMaxY(area) - 48;
+    CGFloat yMin = CGRectGetMinY(area) + 8 + stackSpan;
+    CGFloat y = yMax;
+    if (visibleCount > 0) {
+        y = yMax - yFrac * MAX(0.0, yMax - yMin);
+        y = MAX(yMin, MIN(yMax, y));
+    }
+    // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
     for (UIButton *button in ordered.reverseObjectEnumerator) {
         if (button.hidden) continue;
         button.frame = CGRectMake(x,y,width,36);
@@ -148,6 +174,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.longButton.hidden = !self.active || !STEnabled(ST_LONG_KEY);
     self.pairButton.hidden = !self.active || !STEnabled(ST_PAIR_KEY);
     self.frameButton.enabled = self.editButton.enabled = self.longButton.enabled = self.pairButton.enabled = !self.busy;
+    [self refreshButtonBackgrounds];
     [self.view setNeedsLayout];
     BOOL shouldHide = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.status.hidden;
     if (shouldHide) {

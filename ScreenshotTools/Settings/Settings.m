@@ -4,6 +4,7 @@
 #import "../STFrame.h"
 #import "STFrameUI.h"
 #import "STOrder.h"
+#import "STOverlayStyle.h"
 
 @interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
 @property(nonatomic, strong) UITableView *toolsTable;
@@ -78,17 +79,19 @@
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
     if (section == 1) return 6;
     if (section == 2) return 1;
+    if (section == 3) return 1;
     return 4;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"插件";
     if (section == 1) return @"按键功能";
-    if (section == 2) return @"套壳素材";
+    if (section == 2) return @"按键外观";
+    if (section == 3) return @"套壳素材";
     return @"录屏套壳";
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
@@ -97,6 +100,8 @@
     if (section == 1)
         return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
     if (section == 2)
+        return @"调整截图预览旁按键的位置（水平/垂直位置）以及按键背景颜色与不透明度。";
+    if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
     return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。";
 }
@@ -111,9 +116,12 @@
         STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:order animated:YES];
     } else if (path.section == 2 && path.row == 0) {
+        STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:style animated:YES];
+    } else if (path.section == 3 && path.row == 0) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
-    } else if (path.section == 3 && path.row == 3) {
+    } else if (path.section == 4 && path.row == 3) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeAudio] asCopy:NO];
         picker.delegate = self;
         picker.allowsMultipleSelection = NO;
@@ -156,6 +164,15 @@
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = @"按键位置与背景";
+        content.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+        content.secondaryText = @"位置 · 背景";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
+    if (path.section == 3 && path.row == 0) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"套壳选择";
         content.image = [UIImage systemImageNamed:@"rectangle.on.rectangle"];
         NSString *uid = STSelectedFrame();
@@ -167,7 +184,7 @@
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.section == 3 && path.row == 3) {
+    if (path.section == 4 && path.row == 3) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"导入 BGM";
         content.image = [UIImage systemImageNamed:@"music.note.list"];
