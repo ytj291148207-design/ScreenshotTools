@@ -8,6 +8,8 @@
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
 
+typedef struct { int32_t y, x0, x1; } STHoleOverlaySpan;
+
 // ---------------------------------------------------------------- alert window
 static UIWindow *gAlertWindow;
 static UIViewController *gAlertRoot;
@@ -149,6 +151,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)captureChanged;
 - (void)hudTapped;
 - (void)cancelProcessing;
+- (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM;
+- (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA;
 @end
 // ---------------------------------------------------------------- progress HUD
 static STHUDWindow *gHUDWindow;
@@ -332,7 +336,7 @@ static UIWindow *gFrameWindow;
         }
         CFPreferencesAppSynchronize(ST_DOMAIN);
         if (STEnabled(ST_REC_KEY) && !self.processing) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self beginFastPostProcess];
             });
         }
@@ -426,21 +430,43 @@ static UIWindow *gFrameWindow;
     long long bestSize = 0;
     NSArray<NSString *> *roots = @[@"/var/mobile/Media/DCIM", @"/var/mobile/Media/Photos"];
     for (NSString *root in roots) {
-        NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:root];
-        for (NSString *relative in enumerator) {
-            NSString *ext = relative.pathExtension.lowercaseString;
-            if (![ext isEqualToString:@"mov"] && ![ext isEqualToString:@"mp4"] && ![ext isEqualToString:@"m4v"]) continue;
-            NSString *full = [root stringByAppendingPathComponent:relative];
+        NSArray<NSString *> *top = [fm contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *name in top) {
+            if (name.length == 0 || [name hasPrefix:@"."]) continue;
+            NSString *full = [root stringByAppendingPathComponent:name];
             NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
             if (!attrs) continue;
-            long long size = [attrs[NSFileSize] longLongValue];
-            if (size < 20000) continue;
-            NSDate *mod = attrs[NSFileModificationDate];
-            if (!mod || [mod compare:since] == NSOrderedAscending) continue;
-            if (!bestDate || [mod compare:bestDate] == NSOrderedDescending) {
-                best = [NSURL fileURLWithPath:full];
-                bestDate = mod;
-                bestSize = size;
+            BOOL isDir = [attrs[NSFileType] isEqualToString:NSFileTypeDirectory];
+            if (isDir) {
+                // Creating a recording updates its immediate DCIM/Photos folder's mtime.
+                NSDate *dirMod = attrs[NSFileModificationDate];
+                if (!dirMod || [dirMod compare:since] == NSOrderedAscending) continue;
+                NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:full error:nil];
+                for (NSString *sub in subs) {
+                    if (sub.length == 0 || [sub hasPrefix:@"."]) continue;
+                    NSString *ext = sub.pathExtension.lowercaseString;
+                    if (![ext isEqualToString:@"mov"] && ![ext isEqualToString:@"mp4"] && ![ext isEqualToString:@"m4v"]) continue;
+                    NSString *subFull = [full stringByAppendingPathComponent:sub];
+                    NSDictionary *a = [fm attributesOfItemAtPath:subFull error:nil];
+                    if (!a) continue;
+                    long long size = [a[NSFileSize] longLongValue];
+                    if (size < 20000) continue;
+                    NSDate *mod = a[NSFileModificationDate];
+                    if (!mod || [mod compare:since] == NSOrderedAscending) continue;
+                    if (!bestDate || [mod compare:bestDate] == NSOrderedDescending) {
+                        best = [NSURL fileURLWithPath:subFull]; bestDate = mod; bestSize = size;
+                    }
+                }
+            } else {
+                NSString *ext = name.pathExtension.lowercaseString;
+                if (![ext isEqualToString:@"mov"] && ![ext isEqualToString:@"mp4"] && ![ext isEqualToString:@"m4v"]) continue;
+                long long size = [attrs[NSFileSize] longLongValue];
+                if (size < 20000) continue;
+                NSDate *mod = attrs[NSFileModificationDate];
+                if (!mod || [mod compare:since] == NSOrderedAscending) continue;
+                if (!bestDate || [mod compare:bestDate] == NSOrderedDescending) {
+                    best = [NSURL fileURLWithPath:full]; bestDate = mod; bestSize = size;
+                }
             }
         }
     }
@@ -460,7 +486,7 @@ static UIWindow *gFrameWindow;
         return;
     }
     if (attempts > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self scanDCIMWithAttempts:attempts - 1 previousSize:(url ? size : previousSize)];
         });
     } else {
@@ -619,6 +645,10 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
+    [self exportAsset:sourceAsset useBGM:useBGM forceBGRA:NO];
+}
+
+- (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA {
     self.cancelled = NO;
     self.exportStartTime = CACurrentMediaTime();
     self.readerStartTime = 0; self.videoDoneTime = 0; self.audioDoneTime = 0;
@@ -656,9 +686,11 @@ static UIWindow *gFrameWindow;
     NSError *error = nil;
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:sourceAsset error:&error];
     if (!reader) { [self failWithMessage:@"无法读取录屏视频。"]; return; }
-    // Request BGRA via VideoToolbox's hardware pixel transfer. Native NV12 was tested in self-test3
-    // but that branch had render failures on some recordings; keep the proven BGRA path for stability.
-    NSDictionary *readerSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+    // Prefer native 8-bit NV12 decode (no per-frame BGRA conversion; Core Image converts on GPU).
+    // If the native pipeline fails, the frame loop retries once with BGRA for compatibility.
+    NSDictionary *readerSettings = forceBGRA
+        ? @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}
+        : @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
     AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:readerSettings];
     videoOut.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:videoOut]) { [self failWithMessage:@"无法读取录屏视频轨道。"]; return; }
@@ -823,6 +855,63 @@ static UIWindow *gFrameWindow;
     double duration = CMTimeGetSeconds(sourceAsset.duration);
     if (duration <= 0.01) duration = 1;
 
+    // Fast rectangular path: rasterize the static shell canvas once. Per frame we only copy it,
+    // render the scaled video into the screen hole, and blend the few shell corner/border pixels
+    // that overlap the hole. This avoids running a full-canvas composite through Core Image per frame.
+    NSData *holeShellData = nil;
+    NSData *overlaySpansData = nil;
+    BOOL useHoleRender = NO;
+    if (rectangular) {
+        CVPixelBufferRef shellBuffer = NULL;
+        NSDictionary *shellAttrs = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey: @(outW),
+            (id)kCVPixelBufferHeightKey: @(outH),
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        if (CVPixelBufferCreate(kCFAllocatorDefault, outW, outH, kCVPixelFormatType_32BGRA,
+                                (__bridge CFDictionaryRef)shellAttrs, &shellBuffer) == kCVReturnSuccess && shellBuffer) {
+            [ciContext render:shellImage toCVPixelBuffer:shellBuffer bounds:CGRectMake(0, 0, outW, outH) colorSpace:colorSpace];
+            CVPixelBufferLockBaseAddress(shellBuffer, kCVPixelBufferLock_ReadOnly);
+            const uint8_t *srcBase = CVPixelBufferGetBaseAddress(shellBuffer);
+            size_t srcBpr = CVPixelBufferGetBytesPerRow(shellBuffer);
+            if (srcBase) {
+                size_t rowBytes = (size_t)outW * 4;
+                NSMutableData *data = [NSMutableData dataWithLength:rowBytes * outH];
+                uint8_t *dstBase = data.mutableBytes;
+                for (size_t y = 0; y < outH; y++) memcpy(dstBase + y * rowBytes, srcBase + y * srcBpr, rowBytes);
+                holeShellData = data;
+
+                int hx0 = MAX(0, (int)floor(holeX));
+                int hx1 = MIN((int)outW - 1, (int)ceil(holeX + holeW) - 1);
+                int hy0 = MAX(0, (int)floor((CGFloat)outH - holeCIY - holeH));
+                int hy1 = MIN((int)outH - 1, (int)ceil((CGFloat)outH - holeCIY) - 1);
+                NSMutableData *spans = [NSMutableData data];
+                for (int y = hy0; y <= hy1; y++) {
+                    const uint8_t *row = dstBase + (size_t)y * rowBytes;
+                    int start = -1;
+                    for (int x = hx0; x <= hx1; x++) {
+                        uint8_t a = row[(size_t)x * 4 + 3];
+                        if (a > 0) { if (start < 0) start = x; }
+                        else if (start >= 0) {
+                            STHoleOverlaySpan sp = { y, start, x - 1 };
+                            [spans appendBytes:&sp length:sizeof(sp)];
+                            start = -1;
+                        }
+                    }
+                    if (start >= 0) {
+                        STHoleOverlaySpan sp = { y, start, hx1 };
+                        [spans appendBytes:&sp length:sizeof(sp)];
+                    }
+                }
+                overlaySpansData = spans;
+                useHoleRender = YES;
+            }
+            CVPixelBufferUnlockBaseAddress(shellBuffer, kCVPixelBufferLock_ReadOnly);
+        }
+        if (shellBuffer) CVPixelBufferRelease(shellBuffer);
+    }
+
     STShowHUD();
     STUpdateHUD(0);
     dispatch_queue_t finishQueue = dispatch_queue_create("com.netskao.screenshottools.recfinish", DISPATCH_QUEUE_SERIAL);
@@ -833,14 +922,16 @@ static UIWindow *gFrameWindow;
     __block double audioWorkSeconds = 0;
     __block NSInteger pendingInputs = hasAudio ? 2 : 1;
     __block BOOL finishStarted = NO;
+    __block BOOL attemptAborted = NO;
     void (^finishWriterIfReady)(void) = ^{
         dispatch_async(finishQueue, ^{
+            if (attemptAborted) return;
             pendingInputs -= 1;
             if (pendingInputs > 0 || finishStarted) return;
             finishStarted = YES;
             [writer finishWritingWithCompletionHandler:^{
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (self.cancelled) return;
+                    if (self.cancelled || attemptAborted) return;
                     CFTimeInterval completedAt = CACurrentMediaTime();
                     NSLog(@"[ScreenshotTools][Perf] total=%.2fs video=%.2fs audio=%.2fs readV=%.2fs workV=%.2fs readA=%.2fs workA=%.2fs frames=%lu fps=%.1f audioPass=%@ output=%zux%zu",
                           completedAt - self.exportStartTime,
@@ -894,34 +985,79 @@ static UIWindow *gFrameWindow;
                     CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
                     CGRect extent = source.extent;
                     if (extent.size.width > 0 && extent.size.height > 0) {
-                        CIImage *render = nil;
-                        if (rectangular) {
-                            // Same approach as 全局水印: GPU Lanczos scale the frame into the screen hole,
-                            // composite the shell on top (keeps rounded corners/borders), render to buffer.
-                            CGFloat sw = extent.size.width, sh = extent.size.height;
-                            CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
-                            CIImage *scaled = [[source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
-                            if (scaled) {
-                                CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
-                                render = [shellImage imageByCompositingOverImage:[placed imageByCroppingToRect:canvas]];
+                        CGFloat sw = extent.size.width, sh = extent.size.height;
+                        CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
+                        CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+                        if (useHoleRender && holeShellData && overlaySpansData) {
+                            // Copy the pre-rendered shell into the output buffer (rows may have padding).
+                            const uint8_t *shellBytes = holeShellData.bytes;
+                            size_t rowBytes = (size_t)outW * 4;
+                            CVPixelBufferLockBaseAddress(outputBuffer, 0);
+                            uint8_t *dstBase = CVPixelBufferGetBaseAddress(outputBuffer);
+                            size_t dstBpr = CVPixelBufferGetBytesPerRow(outputBuffer);
+                            if (dstBase) {
+                                for (size_t y = 0; y < outH; y++) memcpy(dstBase + y * dstBpr, shellBytes + y * rowBytes, rowBytes);
                             }
-                        } else {
-                            CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
-                            CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
-                            [warp setValue:normalized forKey:kCIInputImageKey];
-                            NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
-                            for (int i = 0; i < 4; i++) {
-                                CGFloat x = quadCopy.p[i].x * scale;
-                                CGFloat y = (shellH - quadCopy.p[i].y) * scale;
-                                [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
+                            CVPixelBufferUnlockBaseAddress(outputBuffer, 0);
+                            CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
+                            CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
+                            CGRect holeBounds = CGRectMake(holeX, holeCIY, holeW, holeH);
+                            [ciContext render:placed toCVPixelBuffer:outputBuffer bounds:holeBounds colorSpace:colorSpace];
+                            // Restore shell pixels that overlap the hole (rounded corners, bezel).
+                            if (overlaySpansData.length > 0) {
+                                CVPixelBufferLockBaseAddress(outputBuffer, 0);
+                                dstBase = CVPixelBufferGetBaseAddress(outputBuffer);
+                                dstBpr = CVPixelBufferGetBytesPerRow(outputBuffer);
+                                if (dstBase) {
+                                    const STHoleOverlaySpan *spans = overlaySpansData.bytes;
+                                    size_t spanCount = overlaySpansData.length / sizeof(STHoleOverlaySpan);
+                                    for (size_t i = 0; i < spanCount; i++) {
+                                        int y = spans[i].y;
+                                        if (y < 0 || y >= (int)outH) continue;
+                                        uint8_t *row = dstBase + (size_t)y * dstBpr;
+                                        const uint8_t *srow = shellBytes + (size_t)y * rowBytes;
+                                        for (int x = spans[i].x0; x <= spans[i].x1; x++) {
+                                            const uint8_t *sp = srow + (size_t)x * 4;
+                                            uint8_t a = sp[3];
+                                            if (!a) continue;
+                                            uint8_t *dp = row + (size_t)x * 4;
+                                            unsigned inv = 255u - a;
+                                            dp[0] = (uint8_t)(sp[0] + (dp[0] * inv + 127u) / 255u);
+                                            dp[1] = (uint8_t)(sp[1] + (dp[1] * inv + 127u) / 255u);
+                                            dp[2] = (uint8_t)(sp[2] + (dp[2] * inv + 127u) / 255u);
+                                            dp[3] = 255;
+                                        }
+                                    }
+                                }
+                                CVPixelBufferUnlockBaseAddress(outputBuffer, 0);
                             }
-                            CIImage *background = warp.outputImage;
-                            if (background) render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
-                        }
-                        if (render) {
-                            [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
                             wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
                             if (!wrote) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
+                        } else {
+                            CIImage *render = nil;
+                            if (rectangular) {
+                                CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
+                                if (scaled) {
+                                    CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
+                                    render = [shellImage imageByCompositingOverImage:[placed imageByCroppingToRect:canvas]];
+                                }
+                            } else {
+                                CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
+                                [warp setValue:normalized forKey:kCIInputImageKey];
+                                NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
+                                for (int i = 0; i < 4; i++) {
+                                    CGFloat x = quadCopy.p[i].x * scale;
+                                    CGFloat y = (shellH - quadCopy.p[i].y) * scale;
+                                    [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
+                                }
+                                CIImage *background = warp.outputImage;
+                                if (background) render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+                            }
+                            if (render) {
+                                [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
+                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
+                                if (!wrote) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
+                            }
                         }
                     }
                     CVPixelBufferRelease(outputBuffer);
@@ -931,12 +1067,23 @@ static UIWindow *gFrameWindow;
             videoWorkSeconds += CACurrentMediaTime() - videoWorkStart;
             if (!wrote) {
                 videoFinished = YES;
+                attemptAborted = YES;
                 [reader cancelReading];
                 [writer cancelWriting];
+                self.videoReader = nil;
+                self.videoWriter = nil;
+                self.audioReader = nil;
                 NSString *detail = self.failDetail ?: @"";
+                BOOL retryWithBGRA = !forceBGRA && !self.cancelled;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
-                    [self failWithMessage:detail.length ? [NSString stringWithFormat:@"录屏套壳渲染失败（%@）", detail] : @"录屏套壳渲染失败。"];
+                    if (self.cancelled) return;
+                    if (retryWithBGRA) {
+                        NSLog(@"[ScreenshotTools][Perf] native NV12 render failed (%@), retry BGRA", detail);
+                        [self exportAsset:sourceAsset useBGM:useBGM forceBGRA:YES];
+                    } else {
+                        [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                        [self failWithMessage:detail.length ? [NSString stringWithFormat:@"录屏套壳渲染失败（%@）", detail] : @"录屏套壳渲染失败。"];
+                    }
                 });
                 break;
             }
@@ -955,7 +1102,7 @@ static UIWindow *gFrameWindow;
         __block BOOL audioFinished = NO;
         [audioIn requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
             while (audioIn.isReadyForMoreMediaData && !audioFinished) {
-                if (self.cancelled) { audioFinished = YES; [audioIn markAsFinished]; return; }
+                if (self.cancelled || attemptAborted) { audioFinished = YES; [audioIn markAsFinished]; return; }
                 CFTimeInterval audioReadStart = CACurrentMediaTime();
                 CMSampleBufferRef sample = audioPassthrough ? [audioPassthroughOut copyNextSampleBuffer] : [audioOut copyNextSampleBuffer];
                 audioReadSeconds += CACurrentMediaTime() - audioReadStart;
