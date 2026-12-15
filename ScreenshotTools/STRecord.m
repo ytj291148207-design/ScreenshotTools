@@ -1,6 +1,7 @@
 #import "STRecord.h"
 #import "STShared.h"
 #import "STFrame.h"
+#import "STFastShell.h"
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -760,6 +761,7 @@ static UIWindow *gFrameWindow;
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
     if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    STFastShell *fastShell = [STFastShell shellWithImage:shell quad:quad outputWidth:outW outputHeight:outH];
     STQuad quadCopy = quad;
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     double duration = CMTimeGetSeconds(sourceAsset.duration);
@@ -814,25 +816,29 @@ static UIWindow *gFrameWindow;
             BOOL wrote = NO;
             if (pixelBuffer && adaptor.pixelBufferPool) {
                 if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outputBuffer) == kCVReturnSuccess && outputBuffer) {
-                    CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-                    CGRect extent = source.extent;
-                    if (extent.size.width > 0 && extent.size.height > 0) {
-                        CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
-                        CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
-                        [warp setValue:normalized forKey:kCIInputImageKey];
-                        NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
-                        for (int i = 0; i < 4; i++) {
-                            CGFloat x = quadCopy.p[i].x * scale;
-                            CGFloat y = (shellH - quadCopy.p[i].y) * scale;
-                            [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
-                        }
-                        CIImage *background = warp.outputImage;
-                        if (background) {
-                            CGRect canvas = CGRectMake(0, 0, outW, outH);
-                            CIImage *render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
-                            if (render) {
-                                [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
-                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
+                    if (fastShell && [fastShell composePixelBuffer:pixelBuffer into:outputBuffer]) {
+                        wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
+                    } else {
+                        CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+                        CGRect extent = source.extent;
+                        if (extent.size.width > 0 && extent.size.height > 0) {
+                            CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+                            CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
+                            [warp setValue:normalized forKey:kCIInputImageKey];
+                            NSArray<NSString *> *keys = @[@"inputTopLeft", @"inputTopRight", @"inputBottomRight", @"inputBottomLeft"];
+                            for (int i = 0; i < 4; i++) {
+                                CGFloat x = quadCopy.p[i].x * scale;
+                                CGFloat y = (shellH - quadCopy.p[i].y) * scale;
+                                [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
+                            }
+                            CIImage *background = warp.outputImage;
+                            if (background) {
+                                CGRect canvas = CGRectMake(0, 0, outW, outH);
+                                CIImage *render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+                                if (render) {
+                                    [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
+                                    wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
+                                }
                             }
                         }
                     }
