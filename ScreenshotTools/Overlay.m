@@ -253,6 +253,28 @@ static void STShow(void) {
         if (controller.lifetime == life) { controller.active = NO; [controller update]; }
     });
 }
+static void STOpenEditorFromPasteboard(NSInteger attempts) {
+    UIImage *image = UIPasteboard.generalPasteboard.image;
+    if (!image) {
+        NSData *data = [UIPasteboard.generalPasteboard dataForPasteboardType:@"public.png"];
+        if (data.length) image = [UIImage imageWithData:data];
+    }
+    if (!image && attempts > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            STOpenEditorFromPasteboard(attempts - 1);
+        });
+        return;
+    }
+    if (!image) {
+        for (NSString *path in STEditorTransferPaths()) {
+            image = [UIImage imageWithContentsOfFile:path];
+            if (image) break;
+        }
+    }
+    if (image) STShowEditorInWindow(image);
+    else STPost(ST_SHOW);
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -263,16 +285,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_EDIT_SHOW)) {
             controller.active = NO; controller.busy = NO; controller.status.hidden = YES;
             [controller update];
-            UIImage *image = nil;
-            for (NSString *path in STEditorTransferPaths()) {
-                image = [UIImage imageWithContentsOfFile:path];
-                if (image) break;
-            }
-            if (image) {
-                STShowEditorInWindow(image);
-            } else {
-                STPost(ST_SHOW);
-            }
+            STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) [controller receive:@"已另存到照片"];
         else if (CFEqual(key, ST_LONG_SAVED)) {

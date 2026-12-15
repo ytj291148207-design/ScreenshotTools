@@ -7,6 +7,17 @@
 #include <errno.h>
 #include <stdlib.h>
 
+static NSArray *gSTSavedPasteboardItems;
+
+static void STEditClosedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gSTSavedPasteboardItems) {
+            [UIPasteboard generalPasteboard].items = gSTSavedPasteboardItems;
+            gSTSavedPasteboardItems = nil;
+        }
+    });
+}
+
 @interface SSSScreenshot : NSObject
 @property (nonatomic, readonly) UIImage *backingImage;
 - (void)requestImageInTransition:(BOOL)transition withBlock:(void (^)(id value))block;
@@ -190,14 +201,14 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 - (void)presentEditorWithImage:(UIImage *)image {
     SSSScreenshotsViewController *presenter = self.editor;
     if (!image) return;
+    UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
     NSData *png = UIImagePNGRepresentation(image);
     BOOL saved = NO;
     if (png.length) {
-        for (NSString *path in STEditorTransferPaths()) {
-            NSString *dir = path.stringByDeletingLastPathComponent;
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            if ([png writeToFile:path atomically:YES]) { saved = YES; break; }
-        }
+        gSTSavedPasteboardItems = [pasteboard.items copy];
+        saved = [pasteboard setData:png forPasteboardType:@"public.png"];
+        if (!saved && pasteboard.image != nil) saved = YES;
+        if (!saved) gSTSavedPasteboardItems = nil;
     }
     if (saved) {
         STPost(ST_HIDE);
@@ -428,6 +439,7 @@ static void STSetupHooks(void) {
         STListen(ST_PAIR, STAction);
         STListen(ST_LONG, STAction);
         STListen(ST_EDIT, STAction);
+        STListen(ST_EDIT_CLOSED, STEditClosedCallback);
         %init(ScreenshotEditorHooks);
         if ([editor instancesRespondToSelector:@selector(parentScreenshotView:animated:)]) {
             %init(ScreenshotAddedHooks);

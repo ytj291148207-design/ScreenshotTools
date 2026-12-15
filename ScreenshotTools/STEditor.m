@@ -927,6 +927,7 @@ void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
         [UIView animateWithDuration:0.18 animations:^{ closing.alpha = 0; } completion:^(BOOL finished) {
             closing.hidden = YES;
             if (gEditorWindow == closing) { gEditorWindow = nil; gEditorVC = nil; }
+            STPost(ST_EDIT_CLOSED);
             STPost(ST_SHOW);
         }];
     }];
