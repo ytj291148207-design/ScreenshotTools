@@ -367,9 +367,11 @@ static UIWindow *gFrameWindow;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (self.tempVideoURL) { [fm removeItemAtURL:self.tempVideoURL error:nil]; self.tempVideoURL = nil; }
     if (self.tempFinalURL) { [fm removeItemAtURL:self.tempFinalURL error:nil]; self.tempFinalURL = nil; }
-    [self releaseFastHoleBuffer];
     STHideHUD();
     STShowResultAlert(@"录屏套壳", @"已取消套壳。");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.processing && !self.waitingVideo) [self releaseFastHoleBuffer];
+    });
 }
 
 - (void)failWithMessage:(NSString *)message {
