@@ -134,6 +134,11 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) AVAssetExportSession *exportSession;
 @property (nonatomic, strong) NSTimer *progressTimer;
 @property (nonatomic, copy) NSString *failDetail;
+@property (nonatomic) BOOL audioPassthroughUsed;
+@property (nonatomic) CFTimeInterval exportStartTime;
+@property (nonatomic) CFTimeInterval readerStartTime;
+@property (nonatomic) CFTimeInterval videoDoneTime;
+@property (nonatomic) CFTimeInterval audioDoneTime;
 @property (nonatomic, strong) AVAssetReader *videoReader;
 @property (nonatomic, strong) AVAssetWriter *videoWriter;
 @property (nonatomic, strong) AVAssetReader *audioReader;
@@ -448,6 +453,8 @@ static UIWindow *gFrameWindow;
     NSURL *url = [self newestDCIMRecordingWithSize:&size];
     BOOL stable = url && size > 20000 && (previousSize < 0 || size == previousSize);
     if (stable) {
+        NSLog(@"[ScreenshotTools][Perf] dcimStable size=%lld wait=%.2fs", size,
+              self.recordStartDate ? -[self.recordStartDate timeIntervalSinceNow] : -1);
         self.waitingVideo = NO;
         [self promptAudioForURL:url];
         return;
@@ -487,9 +494,12 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM {
+    NSLog(@"[ScreenshotTools][Perf] userAudioChoice useBGM=%@", useBGM ? @"YES" : @"NO");
     if (self.processing) return;
     self.processing = YES;
+    CFTimeInterval assetStart = CACurrentMediaTime();
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    NSLog(@"[ScreenshotTools][Perf] createURLAsset=%.3fs file=%@", CACurrentMediaTime()-assetStart, fileURL.lastPathComponent);
     [self exportAsset:asset useBGM:useBGM];
 }
 
@@ -601,6 +611,7 @@ static UIWindow *gFrameWindow;
             STHideHUD();
             self.processing = NO;
             self.exportSession = nil;
+            NSLog(@"[ScreenshotTools][Perf] photoSave completion success=%@", success ? @"YES" : @"NO");
             if (success) [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
             else [self failWithMessage:@"保存视频失败，请重试。"];
         });
@@ -609,6 +620,9 @@ static UIWindow *gFrameWindow;
 
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
     self.cancelled = NO;
+    self.exportStartTime = CACurrentMediaTime();
+    self.readerStartTime = 0; self.videoDoneTime = 0; self.audioDoneTime = 0;
+    self.failDetail = nil;
     STActiveFrame *active = [STActiveFrame openWithError:NULL];
     UIImage *shell = nil;
     STQuad quad;
@@ -642,7 +656,8 @@ static UIWindow *gFrameWindow;
     NSError *error = nil;
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:sourceAsset error:&error];
     if (!reader) { [self failWithMessage:@"无法读取录屏视频。"]; return; }
-    // Request BGRA directly from VideoToolbox (hardware pixel transfer) so Core Image gets a GPU-friendly buffer.
+    // Request BGRA via VideoToolbox's hardware pixel transfer. Native NV12 was tested in self-test3
+    // but that branch had render failures on some recordings; keep the proven BGRA path for stability.
     NSDictionary *readerSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
     AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:readerSettings];
     videoOut.alwaysCopiesSampleData = NO;
@@ -659,7 +674,7 @@ static UIWindow *gFrameWindow;
         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
         AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
         AVVideoMaxKeyFrameIntervalKey: @(MAX(30, (int)lround(sourceFPS))),
-        AVVideoExpectedSourceFrameRateKey: @(MAX(24, (int)lround(sourceFPS / 2.0)))
+        AVVideoExpectedSourceFrameRateKey: @(MIN(30, MAX(24, (int)lround(sourceFPS))))
     };
     NSDictionary *writerSettings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,
@@ -682,7 +697,8 @@ static UIWindow *gFrameWindow;
     [writer addInput:videoIn];
     self.videoWriter = writer;
 
-    // Build audio in the same writer pass (mixed from original audio and/or BGM).
+    // Fast path: when using the original audio only, pass compressed audio samples
+    // directly through AVAssetReader -> AVAssetWriter (no PCM decode/AAC re-encode).
     NSURL *audioBgmURL = STBGMFileURL();
     AVURLAsset *audioBgmAsset = (useBGM && audioBgmURL) ? [AVURLAsset URLAssetWithURL:audioBgmURL options:nil] : nil;
     AVAssetTrack *audioBgmTrack = [[audioBgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
@@ -691,8 +707,32 @@ static UIWindow *gFrameWindow;
     AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
     AVAssetReader *audioReader = nil;
     AVAssetReaderAudioMixOutput *audioOut = nil;
+    AVAssetReaderTrackOutput *audioPassthroughOut = nil;
+    AVAssetWriterInput *audioIn = nil;
     BOOL hasAudio = NO;
-    if ((audioKeepOriginal && sourceAudio) || audioBgmActive) {
+    BOOL audioPassthrough = NO;
+
+    if (!audioBgmActive && audioKeepOriginal && sourceAudio) {
+        NSArray *descriptions = sourceAudio.formatDescriptions;
+        CMFormatDescriptionRef formatHint = descriptions.count ? (__bridge CMFormatDescriptionRef)descriptions.firstObject : NULL;
+        AVAssetReaderTrackOutput *passOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceAudio outputSettings:nil];
+        passOut.alwaysCopiesSampleData = NO;
+        if ([reader canAddOutput:passOut] && formatHint) {
+            AVAssetWriterInput *passIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:nil sourceFormatHint:formatHint];
+            passIn.expectsMediaDataInRealTime = NO;
+            if ([writer canAddInput:passIn]) {
+                [reader addOutput:passOut];
+                [writer addInput:passIn];
+                audioPassthroughOut = passOut;
+                audioIn = passIn;
+                hasAudio = YES;
+                audioPassthrough = YES;
+            }
+        }
+    }
+
+    // BGM needs mixing, so decode only this branch to PCM and encode AAC once in the same writer.
+    if (!audioPassthrough && ((audioKeepOriginal && sourceAudio) || audioBgmActive)) {
         AVMutableComposition *audioComp = [AVMutableComposition composition];
         NSMutableArray<AVAudioMixInputParameters *> *mixParams = [NSMutableArray array];
         if (audioKeepOriginal && sourceAudio) {
@@ -736,21 +776,21 @@ static UIWindow *gFrameWindow;
                 if ([aReader startReading]) { audioReader = aReader; audioOut = aOut; hasAudio = YES; }
             }
         }
-    }
-    AVAssetWriterInput *audioIn = nil;
-    if (hasAudio) {
-        NSDictionary *aacSettings = @{
-            (id)AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: @44100,
-            AVNumberOfChannelsKey: @2,
-            AVEncoderBitRateKey: @128000
-        };
-        audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aacSettings];
-        audioIn.expectsMediaDataInRealTime = NO;
-        if ([writer canAddInput:audioIn]) [writer addInput:audioIn];
-        else { audioIn = nil; hasAudio = NO; audioReader = nil; audioOut = nil; }
+        if (hasAudio) {
+            NSDictionary *aacSettings = @{
+                (id)AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: @44100,
+                AVNumberOfChannelsKey: @2,
+                AVEncoderBitRateKey: @128000
+            };
+            audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aacSettings];
+            audioIn.expectsMediaDataInRealTime = NO;
+            if ([writer canAddInput:audioIn]) [writer addInput:audioIn];
+            else { audioIn = nil; hasAudio = NO; audioReader = nil; audioOut = nil; }
+        }
     }
     self.audioReader = audioReader;
+    self.audioPassthroughUsed = audioPassthrough;
 
     if (![reader startReading]) { [self failWithMessage:@"无法开始读取录屏视频。"]; return; }
     if (![writer startWriting]) { [reader cancelReading]; [self failWithMessage:@"无法开始写入录屏套壳视频。"]; return; }
@@ -759,7 +799,7 @@ static UIWindow *gFrameWindow;
     static CIContext *ciContext;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO, kCIContextUseSoftwareRenderer: @NO}];
+        ciContext = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}];
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
     if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
@@ -796,6 +836,15 @@ static UIWindow *gFrameWindow;
             [writer finishWritingWithCompletionHandler:^{
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self.cancelled) return;
+                    CFTimeInterval completedAt = CACurrentMediaTime();
+                    NSLog(@"[ScreenshotTools][Perf] total=%.2fs video=%.2fs audio=%.2fs readV=%.2fs workV=%.2fs readA=%.2fs workA=%.2fs frames=%lu fps=%.1f audioPass=%@ output=%zux%zu",
+                          completedAt - self.exportStartTime,
+                          self.videoDoneTime > 0 && self.readerStartTime > 0 ? self.videoDoneTime - self.readerStartTime : -1,
+                          self.audioDoneTime > 0 && self.readerStartTime > 0 ? self.audioDoneTime - self.readerStartTime : -1,
+                          videoReadSeconds, videoWorkSeconds, audioReadSeconds, audioWorkSeconds,
+                          (unsigned long)processedFrameCount,
+                          (self.videoDoneTime > self.readerStartTime) ? processedFrameCount / (self.videoDoneTime-self.readerStartTime) : 0,
+                          audioPassthrough ? @"YES" : @"NO", outW, outH);
                     if (writer.status != AVAssetWriterStatusCompleted) {
                         [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
                         [self failWithMessage:@"录屏套壳视频渲染失败。"];
@@ -809,14 +858,22 @@ static UIWindow *gFrameWindow;
 
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
+    __block NSUInteger processedFrameCount = 0;
+    __block double videoReadSeconds = 0;
+    __block double videoWorkSeconds = 0;
+    __block double audioReadSeconds = 0;
+    __block double audioWorkSeconds = 0;
     __block CFTimeInterval lastHUD = 0;
     __block double lastAppendedTime = -1;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
             if (self.cancelled) { videoFinished = YES; [videoIn markAsFinished]; return; }
+            CFTimeInterval videoReadStart = CACurrentMediaTime();
             CMSampleBufferRef sample = [videoOut copyNextSampleBuffer];
+            videoReadSeconds += CACurrentMediaTime() - videoReadStart;
             if (!sample) {
                 videoFinished = YES;
+                self.videoDoneTime = CACurrentMediaTime();
                 [videoIn markAsFinished];
                 finishWriterIfReady();
                 break;
@@ -827,6 +884,7 @@ static UIWindow *gFrameWindow;
                 CFRelease(sample);
                 continue;
             }
+            CFTimeInterval videoWorkStart = CACurrentMediaTime();
             CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sample);
             CVPixelBufferRef outputBuffer = NULL;
             BOOL wrote = NO;
@@ -870,6 +928,7 @@ static UIWindow *gFrameWindow;
                 }
             }
             CFRelease(sample);
+            videoWorkSeconds += CACurrentMediaTime() - videoWorkStart;
             if (!wrote) {
                 videoFinished = YES;
                 [reader cancelReading];
@@ -882,6 +941,7 @@ static UIWindow *gFrameWindow;
                 break;
             }
             lastAppendedTime = ptsSeconds;
+            processedFrameCount++;
             CFTimeInterval now = CACurrentMediaTime();
             if (now - lastHUD > 0.1) {
                 lastHUD = now;
@@ -890,21 +950,26 @@ static UIWindow *gFrameWindow;
             }
         }
     }];
-    if (hasAudio && audioIn && audioOut) {
+    if (hasAudio && audioIn && (audioOut || audioPassthroughOut)) {
         dispatch_queue_t audioQueue = dispatch_queue_create("com.netskao.screenshottools.recaudio", DISPATCH_QUEUE_SERIAL);
         __block BOOL audioFinished = NO;
         [audioIn requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
             while (audioIn.isReadyForMoreMediaData && !audioFinished) {
                 if (self.cancelled) { audioFinished = YES; [audioIn markAsFinished]; return; }
-                CMSampleBufferRef sample = [audioOut copyNextSampleBuffer];
+                CFTimeInterval audioReadStart = CACurrentMediaTime();
+                CMSampleBufferRef sample = audioPassthrough ? [audioPassthroughOut copyNextSampleBuffer] : [audioOut copyNextSampleBuffer];
+                audioReadSeconds += CACurrentMediaTime() - audioReadStart;
                 if (!sample) {
                     audioFinished = YES;
+                    self.audioDoneTime = CACurrentMediaTime();
                     [audioIn markAsFinished];
                     finishWriterIfReady();
                     break;
                 }
+                CFTimeInterval audioWorkStart = CACurrentMediaTime();
                 BOOL ok = [audioIn appendSampleBuffer:sample];
                 CFRelease(sample);
+                audioWorkSeconds += CACurrentMediaTime() - audioWorkStart;
                 if (!ok) {
                     audioFinished = YES;
                     [audioIn markAsFinished];
