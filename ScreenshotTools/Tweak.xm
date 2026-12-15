@@ -206,9 +206,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     BOOL saved = NO;
     if (png.length) {
         gSTSavedPasteboardItems = [pasteboard.items copy];
-        saved = [pasteboard setData:png forPasteboardType:@"public.png"];
-        if (!saved && pasteboard.image != nil) saved = YES;
-        if (!saved) gSTSavedPasteboardItems = nil;
+        [pasteboard setData:png forPasteboardType:@"public.png"];
+        saved = YES;
     }
     if (saved) {
         STPost(ST_HIDE);
