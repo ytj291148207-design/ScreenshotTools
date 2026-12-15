@@ -6,12 +6,12 @@ INSTALL_TARGET_PROCESSES = ScreenshotServicesService SpringBoard
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ScreenshotTools
-CL_EDITOR_SOURCES := $(shell find CLImageEditor -name '*.m' | sort)
-CL_EDITOR_INCLUDE_DIRS := $(shell find CLImageEditor -type d | sort | sed 's/^/-I/')
-ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m $(CL_EDITOR_SOURCES)
-ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error $(CL_EDITOR_INCLUDE_DIRS)
+IMK_SWIFT_SOURCES := $(shell find ImageMarkupKit -name '*.swift' | sort)
+ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIMKBridge.swift $(IMK_SWIFT_SOURCES)
+ScreenshotTools_SWIFT_VERSION = 5
+ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
-ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate
+ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate PhotosUI UniformTypeIdentifiers
 
 BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCC
 ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/STOrder.m Settings/STOverlayStyle.m Settings/FrameZip.c FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c

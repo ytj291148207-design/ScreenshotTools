@@ -1,7 +1,7 @@
 #import "STEditor.h"
 #import "STShared.h"
 #import "STFrame.h"
-#import "CLImageEditor.h"
+#import "STIMKBridge.h"
 #import <Photos/Photos.h>
 
 static UIImage *STEditorNormalizeImage(UIImage *image) {
@@ -19,10 +19,11 @@ static UIImage *STEditorNormalizeImage(UIImage *image) {
     }];
 }
 
-@interface STEditorViewController () <CLImageEditorDelegate>
+@interface STEditorViewController ()
 @property(nonatomic,strong) UIImage *originalImage;
 @property(nonatomic,copy) void (^completion)(void);
-@property(nonatomic,strong) CLImageEditor *editor;
+@property(nonatomic,strong) UIViewController *editorController;
+- (void)editorFinishedWithImage:(UIImage *)image;
 @property(nonatomic,strong) UIButton *frameButton;
 @property(nonatomic,assign) BOOL frameOn;
 @property(nonatomic,assign) BOOL finished;
@@ -41,12 +42,19 @@ static UIImage *STEditorNormalizeImage(UIImage *image) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
-    self.editor = [[CLImageEditor alloc] initWithImage:self.originalImage delegate:self];
-    [self addChildViewController:self.editor];
-    self.editor.view.frame = self.view.bounds;
-    self.editor.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:self.editor.view];
-    [self.editor didMoveToParentViewController:self];
+    __weak typeof(self) weakSelf = self;
+    self.editorController = [STIMKBridge makeEditorWithImage:self.originalImage
+        onFinish:^(UIImage *editedImage) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf editorFinishedWithImage:editedImage]; });
+        }
+        onCancel:^{
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf finishEditor]; });
+        }];
+    [self addChildViewController:self.editorController];
+    self.editorController.view.frame = self.view.bounds;
+    self.editorController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.editorController.view];
+    [self.editorController didMoveToParentViewController:self];
 
     self.frameButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.frameButton addTarget:self action:@selector(framePressed) forControlEvents:UIControlEventTouchUpInside];
@@ -111,8 +119,8 @@ static UIImage *STEditorNormalizeImage(UIImage *image) {
     if (self.presentingViewController) [self dismissViewControllerAnimated:YES completion:done];
     else done();
 }
-#pragma mark - CLImageEditorDelegate
-- (void)imageEditor:(CLImageEditor *)editor didFinishEditingWithImage:(UIImage *)image {
+#pragma mark - Editor result
+- (void)editorFinishedWithImage:(UIImage *)image {
     UIImage *output = image ?: self.originalImage;
     if (self.frameOn) {
         STActiveFrame *active = [STActiveFrame openWithError:NULL];
@@ -126,9 +134,6 @@ static UIImage *STEditorNormalizeImage(UIImage *image) {
         }
     }
     [self saveImage:output];
-}
-- (void)imageEditorDidCancel:(CLImageEditor *)editor {
-    [self finishEditor];
 }
 #pragma mark - Save
 - (void)saveImage:(UIImage *)image {
