@@ -349,7 +349,7 @@ public final class MarkupEditorViewController: UIViewController {
             textEnabled = item.isText
         } else {
             switch store.tool {
-            case .pen, .highlighter, .arrow, .curve, .eraser, .mosaic, .magnifier: fillEnabled = false
+            case .pen, .highlighter, .spotlight, .arrow, .curve, .eraser, .mosaic, .magnifier: fillEnabled = false
             default: fillEnabled = true
             }
             textEnabled = store.tool == .text || store.tool == .note || store.tool == .select
@@ -387,6 +387,7 @@ public final class MarkupEditorViewController: UIViewController {
         case .curve: return ArrowCreateInteraction(env: env, kind: .curve)
         case .text: return TextCreateInteraction(env: env, isNote: false)
         case .note: return TextCreateInteraction(env: env, isNote: true)
+        case .spotlight: return SpotlightCreateInteraction(env: env)
         case .mosaic: return MosaicCreateInteraction(env: env)
         case .magnifier: return MagnifierCreateInteraction(env: env)
         case .eraser: return EraserInteraction(env: env)

@@ -45,6 +45,7 @@ public struct MarkupExportOptions: Equatable, Sendable {
 public enum MarkupLocale: String, CaseIterable, Sendable {
     case english = "en"
     case japanese = "ja"
+    case chinese = "zh"
 }
 
 /// Titles of the navigation bar buttons and of the alert Cancel shows when there are unsaved changes, e.g. to
@@ -89,6 +90,8 @@ public struct MarkupNavigationTexts: Equatable, Sendable {
     public static let english = MarkupNavigationTexts(locale: .english)
     /// The built-in Japanese texts: 「完了」「キャンセル」「変更を破棄しますか？」…
     public static let japanese = MarkupNavigationTexts(locale: .japanese)
+    /// The built-in Chinese texts: 「完成」「取消」「放弃修改？」…
+    public static let chinese = MarkupNavigationTexts(locale: .chinese)
 }
 
 /// Editor options.

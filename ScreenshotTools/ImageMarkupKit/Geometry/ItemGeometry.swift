@@ -63,6 +63,8 @@ enum ItemGeometry {
         case .magnifier(let content):
             let path = CGPath(ellipseIn: CGRect(origin: .zero, size: content.box.frame.size), transform: nil)
             return strokedBounds(of: path, placedBy: content.box.boxToWorld, half: half, join: .round)
+        case .spotlight(let content):
+            return document.policy.canvasRect ?? content.box.boundingRect
         }
     }
 

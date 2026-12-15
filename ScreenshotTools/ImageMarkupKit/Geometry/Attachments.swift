@@ -18,7 +18,7 @@ enum Attachments {
         for child in source.items where child.parentID == old.id {
             document.update(child.id) { item in
                 switch item.content {
-                case .shape, .stroke, .mosaic, .magnifier:
+                case .shape, .stroke, .mosaic, .magnifier, .spotlight:
                     guard let box = item.box else { return }
                     let size = CGSize(width: box.frame.width * k, height: box.frame.height * k)
                     item.box = Box(frame: CGRect(center: map(box.center), size: size), rotation: box.rotation + deltaAngle)

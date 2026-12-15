@@ -353,3 +353,26 @@ extension MagnifierContent: Codable {
         zoom = try c.decodeIfPresent(CGFloat.self, forKey: .zoom) ?? 2.0
     }
 }
+
+
+/// Highlight (spotlight) rectangle: a rounded rectangle where the area outside stays bright and everything
+/// else is dimmed. `strength` is the darkness of the dimming (0…1); corner radius comes from `style.cornerRadius`.
+public struct SpotlightContent: Equatable, Sendable {
+    public var box: Box
+    public var strength: CGFloat
+
+    public init(box: Box, strength: CGFloat = 0.55) {
+        self.box = box
+        self.strength = strength
+    }
+}
+
+extension SpotlightContent: Codable {
+    private enum CodingKeys: String, CodingKey { case box, strength }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        box = try c.decode(Box.self, forKey: .box)
+        strength = try c.decodeIfPresent(CGFloat.self, forKey: .strength) ?? 0.55
+    }
+}

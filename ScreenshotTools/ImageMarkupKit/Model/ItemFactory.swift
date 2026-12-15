@@ -36,6 +36,11 @@ public extension MarkupItem {
         MarkupItem(content: .mosaic(MosaicContent(box: Box(frame: frame.standardized, rotation: rotation), blockSize: blockSize)), style: style)
     }
 
+    /// A highlight (spotlight) rectangle: darkens everything outside the rounded rectangle.
+    static func spotlight(frame: CGRect, rotation: CGFloat = 0, strength: CGFloat = 0.55, style: ItemStyle) -> MarkupItem {
+        MarkupItem(content: .spotlight(SpotlightContent(box: Box(frame: frame.standardized, rotation: rotation), strength: strength)), style: style)
+    }
+
     /// A circular magnifier loupe in canvas coordinates.
     static func magnifier(frame: CGRect, rotation: CGFloat = 0, zoom: CGFloat = 2.0, style: ItemStyle) -> MarkupItem {
         MarkupItem(content: .magnifier(MagnifierContent(box: Box(frame: frame.standardized, rotation: rotation), zoom: zoom)), style: style)

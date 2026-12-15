@@ -26,7 +26,7 @@ public enum MarkupFeatureGroup: String, CaseIterable, Sendable {
 /// One feature that can be turned off. Raw values are the names used in the JSON configuration.
 public enum MarkupFeature: String, CaseIterable, Sendable {
     // draw
-    case pen, highlighter
+    case pen, highlighter, spotlight
     // shapes
     case rectangle, roundedRectangle, oval, circle, square, triangle, diamond, star, pentagon, speechBubble, highlightBox
     // lines
@@ -51,7 +51,7 @@ public enum MarkupFeature: String, CaseIterable, Sendable {
 
     public var group: MarkupFeatureGroup {
         switch self {
-        case .pen, .highlighter: return .draw
+        case .pen, .highlighter, .spotlight: return .draw
         case .rectangle, .roundedRectangle, .oval, .circle, .square, .triangle, .diamond, .star, .pentagon, .speechBubble, .highlightBox:
             return .shapes
         case .arrow, .polyline, .curve: return .lines
@@ -70,6 +70,7 @@ public enum MarkupFeature: String, CaseIterable, Sendable {
         case .select: return nil
         case .pen: self = .pen
         case .highlighter: self = .highlighter
+        case .spotlight: self = .spotlight
         case .shape(let kind, let lockAspect): self = Self(shape: kind, lockAspect: lockAspect)
         case .arrow: self = .arrow
         case .polyline: self = .polyline

@@ -11,13 +11,48 @@ struct Strings: Sendable {
 
     static let english = Strings(locale: .english)
     static let japanese = Strings(locale: .japanese)
+    static let chinese = Strings(locale: .chinese)
 
     private func text(_ english: String, _ japanese: String) -> String {
         switch locale {
         case .english: return english
         case .japanese: return japanese
+        case .chinese: return Strings.zh[english] ?? english
         }
     }
+
+    /// Chinese translations keyed by the English text.
+    static let zh: [String: String] = [
+        "Cancel": "取消", "Done": "完成", "Undo": "撤销", "Redo": "重做",
+        "Markup": "标注", "Board": "画板",
+        "Discard changes?": "放弃修改？", "Your markup will not be saved.": "你的标注不会被保存。",
+        "Discard": "放弃", "Keep Editing": "继续编辑",
+        "Exporting…": "正在导出…", "Could not save the image.": "无法保存图片。",
+        "Delete": "删除", "Duplicate": "复制", "Bring to Front": "置于顶层", "Send to Back": "置于底层",
+        "Lock": "锁定", "Unlock": "解锁", "Change Style": "修改样式", "Move": "移动", "Resize": "缩放",
+        "Rotate": "旋转", "Adjust Tail": "调整气泡尾巴", "Draw": "绘制", "Highlight": "荧光笔",
+        "Add Shape": "添加形状", "Add Arrow": "添加箭头", "Move Endpoint": "移动端点",
+        "Add Polyline": "添加折线", "Add Curve": "添加曲线", "Add Point": "添加点", "Move Point": "移动点",
+        "Delete Point": "删除点", "Close Shape": "闭合形状", "Open Shape": "打开形状",
+        "Add Text": "添加文字", "Edit Text": "编辑文字", "Erase": "擦除", "Arrange": "排列",
+        "Add Images": "添加图片", "Select": "选择", "Sketch": "涂鸦", "Shapes": "形状",
+        "Arrow / Line": "箭头 / 线", "Polyline": "折线", "Curve": "曲线", "Lines": "线条",
+        "Text": "文字", "Note": "便签", "Eraser": "橡皮擦", "Mosaic": "打码", "Magnifier": "放大镜",
+        "Add Mosaic": "添加打码", "Add Magnifier": "添加放大镜", "Mosaic Strength": "打码强度", "Zoom": "放大倍数",
+        "Shape Style": "样式", "Border Color": "描边颜色", "Fill Color": "填充颜色", "Text Style": "文字样式",
+        "Photo Library": "相册", "Camera": "相机", "Row": "横排", "Column": "竖排", "Grid": "网格",
+        "Tidy Up": "整理", "Zoom to Fit": "适应屏幕",
+        "Square": "正方形", "Rectangle": "矩形", "Rounded Rectangle": "圆角矩形", "Circle": "圆形",
+        "Oval": "椭圆", "Triangle": "三角形", "Diamond": "菱形", "Star": "五角星", "Pentagon": "五边形",
+        "Speech Bubble": "气泡", "Highlight Box": "高亮框",
+        "Finish": "完成", "Line Width": "线条粗细", "Line Style": "线型", "Solid": "实线", "Dashed": "虚线",
+        "Dotted": "点线", "Arrowheads": "箭头", "Opacity": "不透明度", "Corners": "圆角", "Shadow": "阴影",
+        "None": "无", "Custom…": "自定义…", "Font": "字体", "Size": "字号", "Smaller": "缩小", "Larger": "放大",
+        "Bold": "粗体", "Italic": "斜体", "Alignment": "对齐", "Text Color": "文字颜色",
+        "System": "系统", "Rounded": "圆体", "Serif": "衬线", "Mono": "等宽",
+        "Hiragino Sans": "黑体", "Hiragino Mincho": "明朝",
+        "Spotlight": "高亮", "Add Spotlight": "添加高亮", "Highlight Strength": "高亮程度",
+    ]
 
     // Navigation
     var cancel: String { text("Cancel", "キャンセル") }
@@ -67,6 +102,9 @@ struct Strings: Sendable {
     var toolSelect: String { text("Select", "選択") }
     var toolSketch: String { text("Sketch", "スケッチ") }
     var toolHighlight: String { text("Highlight", "ハイライト") }
+    var toolSpotlight: String { text("Spotlight", "スポットライト") }
+    var actionAddSpotlight: String { text("Add Spotlight", "スポットライトの追加") }
+    var spotlightStrength: String { text("Highlight Strength", "ハイライトの強さ") }
     var toolShapes: String { text("Shapes", "図形") }
     var toolArrow: String { text("Arrow / Line", "矢印 / 線") }
     var toolPolyline: String { text("Polyline", "折れ線") }

@@ -5,7 +5,7 @@ import UIKit
 /// audited in one place: names in `SymbolCatalog.sf(...)` must exist on iOS 15.0.
 enum ToolbarCatalog {
     enum Item: Hashable {
-        case select, sketch, highlight, shapes, arrow, text, note, mosaic, magnifier, eraser
+        case select, sketch, highlight, spotlight, shapes, arrow, text, note, mosaic, magnifier, eraser
         case shapeStyle, borderColor, fillColor, textStyle
         case addImages, arrange
     }
@@ -18,6 +18,7 @@ enum ToolbarCatalog {
         case .select: return SymbolCatalog.sf("cursorarrow", "hand.point.up.left", configuration: c)
         case .sketch: return SymbolCatalog.sf("scribble", "pencil.tip", configuration: c)
         case .highlight: return SymbolCatalog.sf("highlighter", configuration: c)
+        case .spotlight: return SymbolCatalog.sf("rectangle.inset.filled", "rectangle.dashed", configuration: c)
         case .shapes: return SymbolCatalog.sf("square.on.circle", configuration: c)
         case .arrow: return SymbolCatalog.sf("line.diagonal.arrow", "arrow.up.right", configuration: c)
         case .text: return SymbolCatalog.sf("textbox", "t.square", configuration: c)
@@ -41,6 +42,7 @@ enum ToolbarCatalog {
         case .shapes: return strings.toolShapes
         case .arrow: return strings.toolArrow
         case .text: return strings.toolText
+        case .spotlight: return strings.toolSpotlight
         case .note: return strings.toolNote
         case .mosaic: return strings.toolMosaic
         case .magnifier: return strings.toolMagnifier

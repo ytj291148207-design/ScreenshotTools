@@ -97,6 +97,10 @@ enum ItemDrawing {
             ctx.concatenate(content.box.boxToWorld)
             let mapping = MosaicMagnifierDrawing.Mapping(image: bgImage, frame: bg.box.frame)
             MosaicMagnifierDrawing.drawMagnifier(in: ctx, itemFrame: content.box.frame, zoom: content.zoom, style: style, mapping: mapping)
+
+        case .spotlight(let content):
+            ctx.concatenate(content.box.boxToWorld)
+            SpotlightDrawing.draw(content: content, cornerRadius: style.cornerRadius, canvas: document.policy.canvasRect ?? content.box.boundingRect, in: ctx)
         }
     }
 

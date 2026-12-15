@@ -24,6 +24,9 @@ final class ShapeStylePanel: PanelViewController {
     private let zoomSlider = UISlider()
     private let zoomLabel = UILabel()
     private var zoomRow: UIView?
+    private let spotlightSlider = UISlider()
+    private let spotlightLabel = UILabel()
+    private var spotlightRow: UIView?
 
     override func buildContent() {
         addTitle(editor.strings.shapeStyle)
@@ -78,6 +81,16 @@ final class ShapeStylePanel: PanelViewController {
         zoomStack.spacing = 12
         zoomRow = addRow(editor.strings.magnifierZoom, zoomStack)
 
+        spotlightSlider.minimumValue = 0.05
+        spotlightSlider.maximumValue = 0.9
+        spotlightSlider.addTarget(self, action: #selector(spotlightChanged), for: .valueChanged)
+        spotlightSlider.addTarget(self, action: #selector(endCoalescing), for: [.touchUpInside, .touchUpOutside])
+        spotlightLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        spotlightLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let spotlightStack = UIStackView(arrangedSubviews: [spotlightSlider, spotlightLabel])
+        spotlightStack.spacing = 12
+        spotlightRow = addRow(editor.strings.spotlightStrength, spotlightStack)
+
         let shadowRow = UIStackView(arrangedSubviews: [UILabel.panelLabel(editor.strings.shadow), shadowSwitch])
         shadowSwitch.addTarget(self, action: #selector(shadowChanged), for: .valueChanged)
         stack.addArrangedSubview(shadowRow)
@@ -107,7 +120,7 @@ final class ShapeStylePanel: PanelViewController {
         var showsCorners = false
         if let item {
             if let shape = item.shapeContent { showsCorners = [.rectangle, .roundedRectangle, .highlightBox, .speechBubble].contains(shape.kind) }
-            showsCorners = showsCorners || item.isText
+            showsCorners = showsCorners || item.isText || item.isSpotlight
         } else if case .shape(let kind, _) = store.tool {
             showsCorners = [.rectangle, .roundedRectangle, .highlightBox, .speechBubble].contains(kind)
         } else {
@@ -122,6 +135,10 @@ final class ShapeStylePanel: PanelViewController {
         mosaicLabel.text = "\(Int(store.currentMosaicBlockSize.rounded())) pt"
         zoomSlider.value = Float(store.currentMagnifierZoom)
         zoomLabel.text = String(format: "%.1fx", store.currentMagnifierZoom)
+        let showsSpotlight = item?.isSpotlight ?? (store.tool == .spotlight)
+        spotlightRow?.isHidden = !showsSpotlight
+        spotlightSlider.value = Float(store.currentSpotlightStrength)
+        spotlightLabel.text = "\(Int((store.currentSpotlightStrength * 100).rounded()))%"
     }
 
     @objc private func widthChanged() {
@@ -150,6 +167,12 @@ final class ShapeStylePanel: PanelViewController {
         let value = CGFloat(mosaicSlider.value.rounded())
         mosaicLabel.text = "\(Int(value)) pt"
         store.updateMosaicBlockSize(value, coalescingKey: "mosaicBlockSize")
+    }
+
+    @objc private func spotlightChanged() {
+        let value = CGFloat(spotlightSlider.value)
+        spotlightLabel.text = "\(Int((value * 100).rounded()))%"
+        store.updateSpotlightStrength(value, coalescingKey: "spotlightStrength")
     }
 
     @objc private func zoomChanged() {

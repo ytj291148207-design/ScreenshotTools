@@ -37,6 +37,7 @@ class ItemView: UIView {
         case .line: return LineItemView(itemID: item.id)
         case .mosaic: return MosaicItemView(itemID: item.id)
         case .magnifier: return MagnifierItemView(itemID: item.id)
+        case .spotlight: return SpotlightItemView(itemID: item.id)
         }
     }
 
@@ -45,7 +46,8 @@ class ItemView: UIView {
         switch (self, item.content) {
         case (is ImageItemView, .image), (is ShapeItemView, .shape), (is TextItemView, .text),
              (is StrokeItemView, .stroke), (is LineItemView, .line),
-             (is MosaicItemView, .mosaic), (is MagnifierItemView, .magnifier):
+             (is MosaicItemView, .mosaic), (is MagnifierItemView, .magnifier),
+             (is SpotlightItemView, .spotlight):
             return true
         default:
             return false

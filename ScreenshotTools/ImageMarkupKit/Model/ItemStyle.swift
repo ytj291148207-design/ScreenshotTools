@@ -179,6 +179,8 @@ public struct StyleDefaults: Equatable, Sendable {
     public var magnifier: ItemStyle = ItemStyle(strokeColor: .red, fillColor: nil, lineWidth: 4)
     public var mosaicBlockSize: CGFloat = 24
     public var magnifierZoom: CGFloat = 2.0
+    public var spotlight: ItemStyle = ItemStyle(strokeColor: nil, fillColor: nil, lineWidth: 0, opacity: 1, cornerRadius: 16)
+    public var spotlightStrength: CGFloat = 0.55
 
     public static let standard = StyleDefaults(
         shape: ItemStyle(strokeColor: .red, fillColor: nil, lineWidth: 6),

@@ -165,6 +165,7 @@ final class MarkupToolbar: UIView {
         toolViews.append(makeToolButton(.select, tool: .select))
         if features.isEnabled(.pen) { toolViews.append(makeToolButton(.sketch, tool: .pen)) }
         if features.isEnabled(.highlighter) { toolViews.append(makeToolButton(.highlight, tool: .highlighter)) }
+        if features.isEnabled(.spotlight) { toolViews.append(makeToolButton(.spotlight, tool: .spotlight)) }
         if let only = shapeEntries.first, shapeEntries.count == 1 {
             toolViews.append(makeToolButton(.shapes, tool: .shape(only.kind, lockAspect: only.lockAspect)))
         } else if !shapeEntries.isEmpty {
@@ -348,12 +349,13 @@ final class MarkupToolbar: UIView {
             selectedItem = .arrow
             lastLineTool = state.tool
         case .text: selectedItem = .text
+        case .spotlight: selectedItem = .spotlight
         case .note: selectedItem = .note
         case .mosaic: selectedItem = .mosaic
         case .magnifier: selectedItem = .magnifier
         case .eraser: selectedItem = .eraser
         }
-        for item in [ToolbarCatalog.Item.select, .sketch, .highlight, .shapes, .arrow, .text, .note, .mosaic, .magnifier, .eraser] {
+        for item in [ToolbarCatalog.Item.select, .sketch, .highlight, .spotlight, .shapes, .arrow, .text, .note, .mosaic, .magnifier, .eraser] {
             buttons[item]?.isSelected = item == selectedItem
         }
         if let shapes = buttons[.shapes] {

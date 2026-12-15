@@ -9,6 +9,7 @@ public enum ItemContent: Equatable, Sendable {
     case line(LineContent)
     case mosaic(MosaicContent)
     case magnifier(MagnifierContent)
+    case spotlight(SpotlightContent)
 
     /// Discriminator written to JSON as `"type"`.
     public var typeName: String {
@@ -20,6 +21,7 @@ public enum ItemContent: Equatable, Sendable {
         case .line: return "line"
         case .mosaic: return "mosaic"
         case .magnifier: return "magnifier"
+        case .spotlight: return "spotlight"
         }
     }
 }
@@ -57,6 +59,7 @@ public struct MarkupItem: Equatable, Sendable, Identifiable {
             case .stroke(let c): return c.box
             case .mosaic(let c): return c.box
             case .magnifier(let c): return c.box
+            case .spotlight(let c): return c.box
             case .line: return nil
             }
         }
@@ -69,6 +72,7 @@ public struct MarkupItem: Equatable, Sendable, Identifiable {
             case .stroke(var c): c.box = newValue; content = .stroke(c)
             case .mosaic(var c): c.box = newValue; content = .mosaic(c)
             case .magnifier(var c): c.box = newValue; content = .magnifier(c)
+            case .spotlight(var c): c.box = newValue; content = .spotlight(c)
             case .line: break
             }
         }
@@ -80,6 +84,7 @@ public struct MarkupItem: Equatable, Sendable, Identifiable {
     public var isStroke: Bool { if case .stroke = content { return true } else { return false } }
     public var isMosaic: Bool { if case .mosaic = content { return true } else { return false } }
     public var isMagnifier: Bool { if case .magnifier = content { return true } else { return false } }
+    public var isSpotlight: Bool { if case .spotlight = content { return true } else { return false } }
 
     public var imageContent: ImageContent? { if case .image(let c) = content { return c } else { return nil } }
     public var shapeContent: ShapeContent? { if case .shape(let c) = content { return c } else { return nil } }
@@ -88,6 +93,7 @@ public struct MarkupItem: Equatable, Sendable, Identifiable {
     public var lineContent: LineContent? { if case .line(let c) = content { return c } else { return nil } }
     public var mosaicContent: MosaicContent? { if case .mosaic(let c) = content { return c } else { return nil } }
     public var magnifierContent: MagnifierContent? { if case .magnifier(let c) = content { return c } else { return nil } }
+    public var spotlightContent: SpotlightContent? { if case .spotlight(let c) = content { return c } else { return nil } }
 
     /// Whether resizing must keep the width/height ratio.
     var locksAspectRatio: Bool {
@@ -115,6 +121,7 @@ extension MarkupItem: Codable {
         case "line": content = .line(try c.decode(LineContent.self, forKey: .content))
         case "mosaic": content = .mosaic(try c.decode(MosaicContent.self, forKey: .content))
         case "magnifier": content = .magnifier(try c.decode(MagnifierContent.self, forKey: .content))
+        case "spotlight": content = .spotlight(try c.decode(SpotlightContent.self, forKey: .content))
         default: throw MarkupDecodingError.unknownItemType(type)
         }
         style = try c.decodeIfPresent(ItemStyle.self, forKey: .style) ?? ItemStyle()
@@ -134,6 +141,7 @@ extension MarkupItem: Codable {
         case .line(let v): try c.encode(v, forKey: .content)
         case .mosaic(let v): try c.encode(v, forKey: .content)
         case .magnifier(let v): try c.encode(v, forKey: .content)
+        case .spotlight(let v): try c.encode(v, forKey: .content)
         }
         try c.encode(style, forKey: .style)
         if isLocked { try c.encode(isLocked, forKey: .isLocked) }

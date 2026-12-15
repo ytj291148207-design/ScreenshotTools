@@ -17,6 +17,7 @@ public final class STIMKBridge: NSObject, MarkupEditorDelegate {
         bridge.onFinish = onFinish
         bridge.onCancel = onCancel
         var configuration = MarkupEditorConfiguration()
+        configuration.locale = .chinese
         configuration.navigationTexts = MarkupNavigationTexts(
             done: "完成",
             cancel: "取消",

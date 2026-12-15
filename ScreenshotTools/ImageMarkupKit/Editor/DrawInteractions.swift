@@ -543,3 +543,52 @@ final class MagnifierCreateInteraction: CanvasInteraction {
         return document
     }
 }
+
+
+/// Drags out a highlight (spotlight) rectangle that dims everything outside it; a tap inserts a default-size one.
+final class SpotlightCreateInteraction: CanvasInteraction {
+    private let env: InteractionEnvironment
+    private let itemID = UUID()
+    private var start: CGPoint = .zero
+    private var startDocument: MarkupDocument
+
+    init(env: InteractionEnvironment) {
+        self.env = env
+        self.startDocument = env.store.document
+    }
+
+    func begin(at point: CGPoint) {
+        start = point
+        startDocument = env.store.document
+    }
+
+    func move(to point: CGPoint, samples: [CGPoint], predicted: [CGPoint]) {
+        let rect = TransformMath.creationRect(from: start, to: point, lockAspect: false)
+        guard max(rect.width, rect.height) * env.zoom > 4 else { return }
+        env.store.setPreview(document(with: rect))
+    }
+
+    func end(at point: CGPoint) {
+        var rect = TransformMath.creationRect(from: start, to: point, lockAspect: false)
+        let minimum = TransformMath.minimumSize(zoom: env.zoom)
+        if rect.width < minimum || rect.height < minimum {
+            rect = CGRect(center: start, size: CGSize(width: 220, height: 140))
+        }
+        var document = document(with: rect)
+        document = Attachments.reassigningParents(of: [itemID], in: document)
+        env.store.commit(document, actionName: env.store.strings.actionAddSpotlight, select: [itemID])
+        env.finishCreating(itemID, keepTool: false)
+    }
+
+    func cancel() {
+        env.store.setPreview(nil)
+    }
+
+    private func document(with rect: CGRect) -> MarkupDocument {
+        var document = startDocument
+        var item = MarkupItem.spotlight(frame: rect, strength: env.store.defaults.spotlightStrength, style: env.store.defaults.spotlight)
+        item.id = itemID
+        document.items.append(item)
+        return document
+    }
+}

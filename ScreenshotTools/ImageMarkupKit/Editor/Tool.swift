@@ -5,6 +5,8 @@ public enum MarkupTool: Equatable, Sendable {
     case select
     case pen
     case highlighter
+    /// Highlight (spotlight): a rounded rectangle that dims everything outside it.
+    case spotlight
     /// Closed shapes. Circle and square are ellipse and rectangle with `lockAspect`.
     case shape(ShapeKind, lockAspect: Bool)
     /// Lines and arrows; endpoints dropped on an item attach to it.

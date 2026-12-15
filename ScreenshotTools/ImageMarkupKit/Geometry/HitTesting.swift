@@ -46,6 +46,8 @@ enum HitTesting {
             return content.box.contains(point, tolerance: t)
         case .magnifier(let content):
             return content.box.contains(point, tolerance: t)
+        case .spotlight(let content):
+            return content.box.contains(point, tolerance: t)
         case .shape(let content):
             // The frame, and the tail of a speech bubble wherever its tip is.
             let reach = t + lineWidth / 2
@@ -107,6 +109,8 @@ enum HitTesting {
             case .mosaic(let content):
                 hit = samples.contains { content.box.contains($0, tolerance: r) }
             case .magnifier(let content):
+                hit = samples.contains { content.box.contains($0, tolerance: r) }
+            case .spotlight(let content):
                 hit = samples.contains { content.box.contains($0, tolerance: r) }
             case .image:
                 hit = false

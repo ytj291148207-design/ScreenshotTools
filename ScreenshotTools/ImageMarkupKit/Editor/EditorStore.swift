@@ -247,6 +247,7 @@ final class EditorStore {
         switch tool {
         case .pen: return defaults.pen
         case .highlighter: return defaults.highlighter
+        case .spotlight: return defaults.spotlight
         case .shape(let kind, _): return kind == .highlightBox ? defaults.highlightBox : defaults.shape
         case .arrow, .polyline, .curve: return defaults.line
         case .text: return defaults.text
@@ -385,6 +386,7 @@ final class EditorStore {
         switch tool {
         case .pen: defaults.pen = style
         case .highlighter: defaults.highlighter = style
+        case .spotlight: defaults.spotlight = style
         case .shape(let kind, _):
             if kind == .highlightBox { defaults.highlightBox = style } else { defaults.shape = style }
         case .arrow, .polyline, .curve: defaults.line = style
@@ -423,7 +425,34 @@ final class EditorStore {
         case .magnifier(let content):
             defaults.magnifier = item.style
             defaults.magnifierZoom = content.zoom
+        case .spotlight(let content):
+            defaults.spotlight = item.style
+            defaults.spotlightStrength = content.strength
         }
+    }
+
+    /// Dimming strength of the selected spotlight or the active tool's default.
+    var currentSpotlightStrength: CGFloat {
+        selectedItem?.spotlightContent?.strength ?? defaults.spotlightStrength
+    }
+
+    /// Updates the strength of selected spotlight regions (or the default when nothing is selected).
+    func updateSpotlightStrength(_ value: CGFloat, coalescingKey: String? = nil) {
+        let items = selectedItems.filter(\.isSpotlight)
+        guard !items.isEmpty else {
+            defaults.spotlightStrength = value
+            return
+        }
+        perform(strings.actionStyle, coalescingKey: coalescingKey) { document in
+            for item in items {
+                document.update(item.id) { target in
+                    guard case .spotlight(var content) = target.content else { return }
+                    content.strength = value
+                    target.content = .spotlight(content)
+                }
+            }
+        }
+        if let updated = selectedItem { adoptDefaults(from: updated) }
     }
 
     /// Block size (mosaic strength) of the selected mosaic region or the active tool's default.
