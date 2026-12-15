@@ -103,9 +103,8 @@ CMSampleBufferRef STLiveTransformVideoSample(CMSampleBufferRef sample) {
     timing.duration = CMSampleBufferGetOutputDuration(sample);
     timing.presentationTimeStamp = CMSampleBufferGetOutputPresentationTimeStamp(sample);
     timing.decodeTimeStamp = kCMTimeInvalid;
-    size_t sampleSize = CVPixelBufferGetDataSize(outBuffer);
     CMSampleBufferRef output = NULL;
-    OSStatus status = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, outBuffer, true, NULL, NULL, format, &timing, &sampleSize, &output);
+    OSStatus status = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, outBuffer, true, NULL, NULL, format, &timing, &output);
     CVPixelBufferRelease(outBuffer);
     if (status != noErr || !output) return NULL;
     STLiveWriteMarker();
