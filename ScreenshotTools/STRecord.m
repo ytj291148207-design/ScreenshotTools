@@ -1,11 +1,11 @@
 #import "STRecord.h"
 #import "STShared.h"
 #import "STFrame.h"
-#import "STFastShell.h"
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
 
 // ---------------------------------------------------------------- alert window
@@ -641,8 +641,8 @@ static UIWindow *gFrameWindow;
     NSError *error = nil;
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:sourceAsset error:&error];
     if (!reader) { [self failWithMessage:@"无法读取录屏视频。"]; return; }
-    NSDictionary *readerSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
-    AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:readerSettings];
+    // Let VideoToolbox output its native decoder format (NV12) – no per-frame BGRA conversion.
+    AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:nil];
     videoOut.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:videoOut]) { [self failWithMessage:@"无法读取录屏视频轨道。"]; return; }
     [reader addOutput:videoOut];
@@ -651,13 +651,13 @@ static UIWindow *gFrameWindow;
 
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeQuickTimeMovie error:&error];
     if (!writer) { [self failWithMessage:@"无法创建录屏套壳文件。"]; return; }
+    double sourceFPS = sourceVideo.nominalFrameRate > 1 ? sourceVideo.nominalFrameRate : 30.0;
     NSDictionary *compression = @{
         AVVideoAverageBitRateKey: @(MAX(1500000LL, (long long)outW * (long long)outH * 4)),
-        AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
-        AVVideoMaxKeyFrameIntervalKey: @60,
-        AVVideoExpectedSourceFrameRateKey: @30,
-        AVVideoAllowFrameReorderingKey: @NO,
-        AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCAVLC
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+        AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
+        AVVideoMaxKeyFrameIntervalKey: @(MAX(30, (int)lround(sourceFPS))),
+        AVVideoExpectedSourceFrameRateKey: @(MAX(24, (int)lround(sourceFPS / 2.0)))
     };
     NSDictionary *writerSettings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,
@@ -757,11 +757,32 @@ static UIWindow *gFrameWindow;
     static CIContext *ciContext;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO, kCIContextUseSoftwareRenderer:@NO}];
+        NSDictionary *options = @{
+            kCIContextUseSoftwareRenderer: @NO,
+            kCIContextCacheIntermediates: @NO,
+            kCIContextPriorityRequestLow: @NO
+        };
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device) ciContext = [CIContext contextWithMTLDevice:device options:options];
+        else ciContext = [CIContext contextWithOptions:options];
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
     if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
-    STFastShell *fastShell = [STFastShell shellWithImage:shell quad:quad outputWidth:outW outputHeight:outH];
+    // Precompute the screen hole in output pixels (top-left origin) and in Core Image coordinates (bottom-left).
+    double qminX = quad.p[0].x, qmaxX = quad.p[0].x, qminY = quad.p[0].y, qmaxY = quad.p[0].y;
+    for (int i = 1; i < 4; i++) {
+        qminX = fmin(qminX, quad.p[i].x); qmaxX = fmax(qmaxX, quad.p[i].x);
+        qminY = fmin(qminY, quad.p[i].y); qmaxY = fmax(qmaxY, quad.p[i].y);
+    }
+    double tolQ = fmax(2.0, 0.01 * fmax(outW, outH));
+    BOOL rectangular = fabs(quad.p[0].x - qminX) * scale < tolQ && fabs(quad.p[0].y - qminY) * scale < tolQ &&
+                       fabs(quad.p[1].x - qmaxX) * scale < tolQ && fabs(quad.p[1].y - qminY) * scale < tolQ &&
+                       fabs(quad.p[2].x - qmaxX) * scale < tolQ && fabs(quad.p[2].y - qmaxY) * scale < tolQ &&
+                       fabs(quad.p[3].x - qminX) * scale < tolQ && fabs(quad.p[3].y - qmaxY) * scale < tolQ;
+    CGFloat holeX = (CGFloat)(qminX * scale), holeW = (CGFloat)((qmaxX - qminX) * scale);
+    CGFloat holeH = (CGFloat)((qmaxY - qminY) * scale);
+    CGFloat holeCIY = (CGFloat)outH - (CGFloat)(qmaxY * scale);
+    if (holeW < 8 || holeH < 8) rectangular = NO;
     STQuad quadCopy = quad;
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     double duration = CMTimeGetSeconds(sourceAsset.duration);
@@ -816,12 +837,26 @@ static UIWindow *gFrameWindow;
             BOOL wrote = NO;
             if (pixelBuffer && adaptor.pixelBufferPool) {
                 if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outputBuffer) == kCVReturnSuccess && outputBuffer) {
-                    if (fastShell && [fastShell composePixelBuffer:pixelBuffer into:outputBuffer]) {
-                        wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
-                    } else {
-                        CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-                        CGRect extent = source.extent;
-                        if (extent.size.width > 0 && extent.size.height > 0) {
+                    CGRect canvas = CGRectMake(0, 0, outW, outH);
+                    CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+                    CGRect extent = source.extent;
+                    if (extent.size.width > 0 && extent.size.height > 0) {
+                        CIImage *render = nil;
+                        if (rectangular) {
+                            // Same approach as 全局水印: GPU Lanczos scale the frame into the screen hole,
+                            // composite the shell on top (keeps rounded corners/borders), render to buffer.
+                            CGFloat sw = extent.size.width, sh = extent.size.height;
+                            CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
+                            CIImage *scaled = [[source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
+                            if (scaled) {
+                                CIFilter *clamp = [CIFilter filterWithName:@"CIAffineClamp"];
+                                [clamp setValue:scaled forKey:kCIInputImageKey];
+                                [clamp setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity] forKey:@"inputTransform"];
+                                CIImage *clamped = clamp.outputImage ?: scaled;
+                                CIImage *placed = [clamped imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
+                                render = [shellImage imageByCompositingOverImage:[placed imageByCroppingToRect:canvas]];
+                            }
+                        } else {
                             CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
                             CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
                             [warp setValue:normalized forKey:kCIInputImageKey];
@@ -832,14 +867,11 @@ static UIWindow *gFrameWindow;
                                 [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
                             }
                             CIImage *background = warp.outputImage;
-                            if (background) {
-                                CGRect canvas = CGRectMake(0, 0, outW, outH);
-                                CIImage *render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
-                                if (render) {
-                                    [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
-                                    wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
-                                }
-                            }
+                            if (background) render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+                        }
+                        if (render) {
+                            [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
+                            wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
                         }
                     }
                     CVPixelBufferRelease(outputBuffer);
