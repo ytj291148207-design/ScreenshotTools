@@ -114,12 +114,42 @@ void STAskDeleteScreenshots(NSUInteger count) {
     STPresentSystemAlert(alert);
 }
 
+@interface STHUDWindow : UIWindow
+@property (nonatomic, weak) UIView *hitBox;
+@end
+@implementation STHUDWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *view = [super hitTest:point withEvent:event];
+    if (self.hitBox && view && (view == self.hitBox || [view isDescendantOfView:self.hitBox])) return view;
+    return nil;
+}
+@end
+
+@interface STRecordManager : NSObject
+@property (nonatomic) BOOL recording;
+@property (nonatomic) BOOL processing;
+@property (nonatomic) BOOL waitingVideo;
+@property (nonatomic,strong) NSDate *recordStartDate;
+@property (nonatomic,copy) NSString *baselineVideoID;
+@property (nonatomic, strong) AVAssetExportSession *exportSession;
+@property (nonatomic, strong) NSTimer *progressTimer;
+@property (nonatomic, strong) AVAssetReader *videoReader;
+@property (nonatomic, strong) AVAssetWriter *videoWriter;
+@property (nonatomic, strong) NSURL *tempVideoURL;
+@property (nonatomic, strong) NSURL *tempFinalURL;
+@property (nonatomic) BOOL cancelled;
++ (instancetype)shared;
+- (void)captureChanged;
+- (void)hudTapped;
+- (void)cancelProcessing;
+@end
 // ---------------------------------------------------------------- progress HUD
-static UIWindow *gHUDWindow;
+static STHUDWindow *gHUDWindow;
 static CAShapeLayer *gHUDRing;
 static UILabel *gHUDPercent;
 
 static void STHideHUD(void) {
+    gHUDWindow.hitBox = nil;
     gHUDWindow.hidden = YES;
     gHUDWindow = nil;
     gHUDRing = nil;
@@ -140,7 +170,7 @@ static void STShowHUD(void) {
     STHideHUD();
     UIWindowScene *scene = STActiveScene();
     CGRect screen = UIScreen.mainScreen.bounds;
-    gHUDWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:screen];
+    gHUDWindow = scene ? [[STHUDWindow alloc] initWithWindowScene:scene] : [[STHUDWindow alloc] initWithFrame:screen];
     gHUDWindow.frame = screen;
     gHUDWindow.windowLevel = UIWindowLevelAlert + 15000;
     gHUDWindow.backgroundColor = UIColor.clearColor;
@@ -184,16 +214,20 @@ static void STShowHUD(void) {
     gHUDPercent.textAlignment = NSTextAlignmentCenter;
     [circle addSubview:gHUDPercent];
     UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 47, 84, 12)];
-    caption.text = @"录屏套壳";
+    caption.text = @"套壳中 · 点按取消";
     caption.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
     caption.textColor = UIColor.secondaryLabelColor;
     caption.textAlignment = NSTextAlignmentCenter;
     [circle addSubview:caption];
 
     [root.view addSubview:circle];
+    circle.userInteractionEnabled = YES;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[STRecordManager shared] action:@selector(hudTapped)];
+    [circle addGestureRecognizer:tap];
     gHUDWindow.rootViewController = root;
+    gHUDWindow.hitBox = circle;
     gHUDWindow.hidden = NO;
-    gHUDWindow.userInteractionEnabled = NO;
+    gHUDWindow.userInteractionEnabled = YES;
     STExcludeFromSnapshotRecursive(gHUDWindow);
 }
 
@@ -207,17 +241,7 @@ static void STShowHUD(void) {
 static UIWindow *gFrameWindow;
 
 // ---------------------------------------------------------------- manager
-@interface STRecordManager : NSObject
-@property (nonatomic) BOOL recording;
-@property (nonatomic) BOOL processing;
-@property (nonatomic) BOOL waitingVideo;
-@property (nonatomic,strong) NSDate *recordStartDate;
-@property (nonatomic,copy) NSString *baselineVideoID;
-@property (nonatomic, strong) AVAssetExportSession *exportSession;
-@property (nonatomic, strong) NSTimer *progressTimer;
-+ (instancetype)shared;
-- (void)captureChanged;
-@end
+
 
 @implementation STRecordManager
 + (instancetype)shared {
@@ -294,7 +318,32 @@ static UIWindow *gFrameWindow;
     }
 }
 
+- (void)hudTapped {
+    [self cancelProcessing];
+}
+
+- (void)cancelProcessing {
+    if (!self.processing && !self.waitingVideo && !self.exportSession) { STHideHUD(); return; }
+    self.cancelled = YES;
+    self.processing = NO;
+    self.waitingVideo = NO;
+    [self.progressTimer invalidate];
+    self.progressTimer = nil;
+    [self.exportSession cancelExport];
+    self.exportSession = nil;
+    [self.videoReader cancelReading];
+    self.videoReader = nil;
+    if (self.videoWriter && self.videoWriter.status == AVAssetWriterStatusWriting) [self.videoWriter cancelWriting];
+    self.videoWriter = nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (self.tempVideoURL) { [fm removeItemAtURL:self.tempVideoURL error:nil]; self.tempVideoURL = nil; }
+    if (self.tempFinalURL) { [fm removeItemAtURL:self.tempFinalURL error:nil]; self.tempFinalURL = nil; }
+    STHideHUD();
+    STShowResultAlert(@"录屏套壳", @"已取消套壳。");
+}
+
 - (void)failWithMessage:(NSString *)message {
+    if (self.cancelled) return;
     self.processing = NO;
     self.exportSession = nil;
     STHideHUD();
@@ -448,6 +497,7 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
+    self.cancelled = NO;
     STActiveFrame *active = [STActiveFrame openWithError:NULL];
     UIImage *shell = nil;
     STQuad quad;
@@ -467,7 +517,7 @@ static UIWindow *gFrameWindow;
     }
     // Same canvas as screenshot framing: template PNG dimensions, uniformly
     // scaled down only if too large for H.264.
-    CGFloat scale = MIN(1.0, 3840.0 / MAX(shellW, shellH));
+    CGFloat scale = MIN(1.0, 1920.0 / MAX(shellW, shellH));
     size_t outW = (size_t)lround(shellW * scale), outH = (size_t)lround(shellH * scale);
     if (outW & 1) outW--;
     if (outH & 1) outH--;
@@ -486,13 +536,18 @@ static UIWindow *gFrameWindow;
     videoOut.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:videoOut]) { [self failWithMessage:@"无法读取录屏视频轨道。"]; return; }
     [reader addOutput:videoOut];
+    self.videoReader = reader;
+    self.tempVideoURL = videoOnlyURL;
 
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeQuickTimeMovie error:&error];
     if (!writer) { [self failWithMessage:@"无法创建录屏套壳文件。"]; return; }
     NSDictionary *compression = @{
-        AVVideoAverageBitRateKey: @(MAX(4000000LL, (long long)outW * (long long)outH * 5)),
-        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-        AVVideoMaxKeyFrameIntervalKey: @30
+        AVVideoAverageBitRateKey: @(MAX(1500000LL, (long long)outW * (long long)outH * 4)),
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
+        AVVideoMaxKeyFrameIntervalKey: @60,
+        AVVideoExpectedSourceFrameRateKey: @30,
+        AVVideoAllowFrameReorderingKey: @NO,
+        AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCAVLC
     };
     NSDictionary *writerSettings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,
@@ -511,6 +566,7 @@ static UIWindow *gFrameWindow;
         assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoIn sourcePixelBufferAttributes:bufferAttrs];
     if (![writer canAddInput:videoIn]) { [self failWithMessage:@"无法写入录屏套壳视频。"]; return; }
     [writer addInput:videoIn];
+    self.videoWriter = writer;
     if (![reader startReading]) { [self failWithMessage:@"无法开始读取录屏视频。"]; return; }
     if (![writer startWriting]) { [reader cancelReading]; [self failWithMessage:@"无法开始写入录屏套壳视频。"]; return; }
     [writer startSessionAtSourceTime:kCMTimeZero];
@@ -518,7 +574,7 @@ static UIWindow *gFrameWindow;
     static CIContext *ciContext;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
+        ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO, kCIContextUseSoftwareRenderer:@NO}];
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
     if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
@@ -532,14 +588,17 @@ static UIWindow *gFrameWindow;
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
     __block CFTimeInterval lastHUD = 0;
+    __block double lastAppendedTime = -1;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
+            if (self.cancelled) { videoFinished = YES; [videoIn markAsFinished]; return; }
             CMSampleBufferRef sample = [videoOut copyNextSampleBuffer];
             if (!sample) {
                 videoFinished = YES;
                 [videoIn markAsFinished];
                 [writer finishWritingWithCompletionHandler:^{
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self.cancelled) return;
                         if (writer.status != AVAssetWriterStatusCompleted) {
                             [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
                             [self failWithMessage:@"录屏套壳视频渲染失败。"];
@@ -549,6 +608,12 @@ static UIWindow *gFrameWindow;
                     });
                 }];
                 break;
+            }
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+            double ptsSeconds = CMTimeGetSeconds(pts);
+            if (lastAppendedTime >= 0 && ptsSeconds - lastAppendedTime < 0.031) {
+                CFRelease(sample);
+                continue;
             }
             CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sample);
             CVPixelBufferRef outputBuffer = NULL;
@@ -580,7 +645,6 @@ static UIWindow *gFrameWindow;
                     CVPixelBufferRelease(outputBuffer);
                 }
             }
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
             CFRelease(sample);
             if (!wrote) {
                 videoFinished = YES;
@@ -592,6 +656,7 @@ static UIWindow *gFrameWindow;
                 });
                 break;
             }
+            lastAppendedTime = ptsSeconds;
             CFTimeInterval now = CACurrentMediaTime();
             if (now - lastHUD > 0.1) {
                 lastHUD = now;
@@ -605,6 +670,7 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)finishAudioAndExport:(NSURL *)videoOnlyURL sourceAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
+    if (self.cancelled) return;
     AVURLAsset *videoAsset = [AVURLAsset URLAssetWithURL:videoOnlyURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
     AVAssetTrack *videoTrackSrc = [[videoAsset tracksWithMediaType:AVMediaTypeVideo] firstObject];
     if (!videoTrackSrc) { [self failWithMessage:@"录屏套壳视频生成失败。"]; return; }
@@ -658,6 +724,7 @@ static UIWindow *gFrameWindow;
         [NSString stringWithFormat:@"STRecFrame_%@.mov", NSUUID.UUID.UUIDString]];
     NSURL *finalURL = [NSURL fileURLWithPath:finalPath];
     [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
+    self.tempFinalURL = finalURL;
     NSString *preset = (audioMix || audioTracks > 1) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
     AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:preset];
     if (!exportSession) { [self failWithMessage:@"无法创建录屏套壳导出任务。"]; return; }
@@ -671,6 +738,7 @@ static UIWindow *gFrameWindow;
     }];
     [exportSession exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.cancelled) return;
             [self.progressTimer invalidate];
             self.progressTimer = nil;
             [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
