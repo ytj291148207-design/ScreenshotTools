@@ -20,8 +20,8 @@
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSArray<NSString *> *candidates = @[
-            @"/var/jb/Library/Application Support/ScreenshotToolsEditor/CLImageEditor.bundle",
-            @"/Library/Application Support/ScreenshotToolsEditor/CLImageEditor.bundle"
+            @"/var/jb/Library/Application Support/STEditorBundle/CLImageEditor.bundle",
+            @"/Library/Application Support/STEditorBundle/CLImageEditor.bundle"
         ];
         for (NSString *candidate in candidates) {
             if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
