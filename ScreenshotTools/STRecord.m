@@ -146,6 +146,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) AVAssetReader *audioReader;
 @property (nonatomic, strong) NSURL *tempVideoURL;
 @property (nonatomic, strong) NSURL *tempFinalURL;
+@property (nonatomic) CVPixelBufferRef fastHoleBuffer;
 @property (nonatomic) BOOL cancelled;
 + (instancetype)shared;
 - (void)captureChanged;
@@ -153,6 +154,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)cancelProcessing;
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM;
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA;
+- (void)releaseFastHoleBuffer;
 @end
 // ---------------------------------------------------------------- progress HUD
 static STHUDWindow *gHUDWindow;
@@ -365,12 +367,14 @@ static UIWindow *gFrameWindow;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (self.tempVideoURL) { [fm removeItemAtURL:self.tempVideoURL error:nil]; self.tempVideoURL = nil; }
     if (self.tempFinalURL) { [fm removeItemAtURL:self.tempFinalURL error:nil]; self.tempFinalURL = nil; }
+    [self releaseFastHoleBuffer];
     STHideHUD();
     STShowResultAlert(@"录屏套壳", @"已取消套壳。");
 }
 
 - (void)failWithMessage:(NSString *)message {
     if (self.cancelled) return;
+    [self releaseFastHoleBuffer];
     self.processing = NO;
     self.exportSession = nil;
     STHideHUD();
@@ -628,6 +632,13 @@ static UIWindow *gFrameWindow;
     [self failWithMessage:@"没有照片写入权限，无法保存视频。"];
 }
 
+- (void)releaseFastHoleBuffer {
+    if (self.fastHoleBuffer) {
+        CVPixelBufferRelease(self.fastHoleBuffer);
+        self.fastHoleBuffer = NULL;
+    }
+}
+
 - (void)writeVideoAtURL:(NSURL *)url {
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
@@ -637,6 +648,7 @@ static UIWindow *gFrameWindow;
             STHideHUD();
             self.processing = NO;
             self.exportSession = nil;
+            [self releaseFastHoleBuffer];
             NSLog(@"[ScreenshotTools][Perf] photoSave completion success=%@", success ? @"YES" : @"NO");
             if (success) [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
             else [self failWithMessage:@"保存视频失败，请重试。"];
@@ -650,6 +662,7 @@ static UIWindow *gFrameWindow;
 
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA {
     self.cancelled = NO;
+    [self releaseFastHoleBuffer];
     self.exportStartTime = CACurrentMediaTime();
     self.readerStartTime = 0; self.videoDoneTime = 0; self.audioDoneTime = 0;
     self.failDetail = nil;
@@ -882,34 +895,54 @@ static UIWindow *gFrameWindow;
                 for (size_t y = 0; y < outH; y++) memcpy(dstBase + y * rowBytes, srcBase + y * srcBpr, rowBytes);
                 holeShellData = data;
 
-                int hx0 = MAX(0, (int)floor(holeX));
-                int hx1 = MIN((int)outW - 1, (int)ceil(holeX + holeW) - 1);
-                int hy0 = MAX(0, (int)floor((CGFloat)outH - holeCIY - holeH));
-                int hy1 = MIN((int)outH - 1, (int)ceil((CGFloat)outH - holeCIY) - 1);
-                NSMutableData *spans = [NSMutableData data];
-                for (int y = hy0; y <= hy1; y++) {
-                    const uint8_t *row = dstBase + (size_t)y * rowBytes;
-                    int start = -1;
-                    for (int x = hx0; x <= hx1; x++) {
-                        uint8_t a = row[(size_t)x * 4 + 3];
-                        if (a > 0) { if (start < 0) start = x; }
-                        else if (start >= 0) {
-                            STHoleOverlaySpan sp = { y, start, x - 1 };
-                            [spans appendBytes:&sp length:sizeof(sp)];
-                            start = -1;
-                        }
-                    }
-                    if (start >= 0) {
-                        STHoleOverlaySpan sp = { y, start, hx1 };
-                        [spans appendBytes:&sp length:sizeof(sp)];
-                    }
-                }
-                overlaySpansData = spans;
                 useHoleRender = YES;
             }
             CVPixelBufferUnlockBaseAddress(shellBuffer, kCVPixelBufferLock_ReadOnly);
         }
         if (shellBuffer) CVPixelBufferRelease(shellBuffer);
+    }
+    int fastHolePX = 0, fastHolePY = 0, fastHolePW = 0, fastHolePH = 0;
+    if (useHoleRender) {
+        fastHolePX = MAX(0, MIN((int)outW - 1, (int)lround(holeX)));
+        fastHolePY = MAX(0, MIN((int)outH - 1, (int)lround((CGFloat)outH - holeCIY - holeH)));
+        fastHolePW = MAX(1, MIN((int)outW - fastHolePX, (int)lround(holeW)));
+        fastHolePH = MAX(1, MIN((int)outH - fastHolePY, (int)lround(holeH)));
+        NSMutableData *spans = [NSMutableData data];
+        const uint8_t *dstBase = holeShellData.bytes;
+        size_t rowBytes = (size_t)outW * 4;
+        int hx1 = fastHolePX + fastHolePW - 1, hy1 = fastHolePY + fastHolePH - 1;
+        for (int y = fastHolePY; y <= hy1; y++) {
+            const uint8_t *row = dstBase + (size_t)y * rowBytes;
+            int start = -1;
+            for (int x = fastHolePX; x <= hx1; x++) {
+                uint8_t a = row[(size_t)x * 4 + 3];
+                if (a > 0) { if (start < 0) start = x; }
+                else if (start >= 0) {
+                    STHoleOverlaySpan sp = { y, start, x - 1 };
+                    [spans appendBytes:&sp length:sizeof(sp)];
+                    start = -1;
+                }
+            }
+            if (start >= 0) {
+                STHoleOverlaySpan sp = { y, start, hx1 };
+                [spans appendBytes:&sp length:sizeof(sp)];
+            }
+        }
+        overlaySpansData = spans;
+        NSDictionary *holeAttrs = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey: @(fastHolePW),
+            (id)kCVPixelBufferHeightKey: @(fastHolePH),
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES
+        };
+        CVPixelBufferRef holeBuf = NULL;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)fastHolePW, (size_t)fastHolePH, kCVPixelFormatType_32BGRA,
+                                (__bridge CFDictionaryRef)holeAttrs, &holeBuf) == kCVReturnSuccess && holeBuf) {
+            self.fastHoleBuffer = holeBuf;
+        } else {
+            useHoleRender = NO;
+        }
     }
 
     STShowHUD();
@@ -988,7 +1021,7 @@ static UIWindow *gFrameWindow;
                         CGFloat sw = extent.size.width, sh = extent.size.height;
                         CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
                         CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
-                        if (useHoleRender && holeShellData && overlaySpansData) {
+                        if (useHoleRender && holeShellData && overlaySpansData && self.fastHoleBuffer) {
                             // Copy the pre-rendered shell into the output buffer (rows may have padding).
                             const uint8_t *shellBytes = holeShellData.bytes;
                             size_t rowBytes = (size_t)outW * 4;
@@ -999,10 +1032,26 @@ static UIWindow *gFrameWindow;
                                 for (size_t y = 0; y < outH; y++) memcpy(dstBase + y * dstBpr, shellBytes + y * rowBytes, rowBytes);
                             }
                             CVPixelBufferUnlockBaseAddress(outputBuffer, 0);
-                            CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
-                            CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
-                            CGRect holeBounds = CGRectMake(holeX, holeCIY, holeW, holeH);
-                            [ciContext render:placed toCVPixelBuffer:outputBuffer bounds:holeBounds colorSpace:colorSpace];
+                            // Render only the scaled video frame into a reusable hole-sized buffer.
+                            CGFloat fastScaleX = (CGFloat)fastHolePW / sw, fastScaleY = (CGFloat)fastHolePH / sh;
+                            CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(fastScaleX, fastScaleY)];
+                            [ciContext render:scaled toCVPixelBuffer:self.fastHoleBuffer bounds:CGRectMake(0, 0, fastHolePW, fastHolePH) colorSpace:colorSpace];
+                            // Copy hole pixels into the precomposited canvas.
+                            CVPixelBufferLockBaseAddress(self.fastHoleBuffer, kCVPixelBufferLock_ReadOnly);
+                            const uint8_t *holeBase = CVPixelBufferGetBaseAddress(self.fastHoleBuffer);
+                            size_t holeBpr = CVPixelBufferGetBytesPerRow(self.fastHoleBuffer);
+                            CVPixelBufferLockBaseAddress(outputBuffer, 0);
+                            dstBase = CVPixelBufferGetBaseAddress(outputBuffer);
+                            dstBpr = CVPixelBufferGetBytesPerRow(outputBuffer);
+                            if (dstBase && holeBase) {
+                                uint8_t *holeDst = dstBase + (size_t)fastHolePY * dstBpr + (size_t)fastHolePX * 4;
+                                size_t copyBytes = (size_t)fastHolePW * 4;
+                                for (int y = 0; y < fastHolePH; y++) {
+                                    memcpy(holeDst + (size_t)y * dstBpr, holeBase + (size_t)y * holeBpr, copyBytes);
+                                }
+                            }
+                            CVPixelBufferUnlockBaseAddress(outputBuffer, 0);
+                            CVPixelBufferUnlockBaseAddress(self.fastHoleBuffer, kCVPixelBufferLock_ReadOnly);
                             // Restore shell pixels that overlap the hole (rounded corners, bezel).
                             if (overlaySpansData.length > 0) {
                                 CVPixelBufferLockBaseAddress(outputBuffer, 0);
@@ -1079,6 +1128,7 @@ static UIWindow *gFrameWindow;
                     if (self.cancelled) return;
                     if (retryWithBGRA) {
                         NSLog(@"[ScreenshotTools][Perf] native NV12 render failed (%@), retry BGRA", detail);
+                        [self releaseFastHoleBuffer];
                         [self exportAsset:sourceAsset useBGM:useBGM forceBGRA:YES];
                     } else {
                         [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
