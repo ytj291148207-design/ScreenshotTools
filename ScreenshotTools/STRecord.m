@@ -826,6 +826,11 @@ static UIWindow *gFrameWindow;
     STShowHUD();
     STUpdateHUD(0);
     dispatch_queue_t finishQueue = dispatch_queue_create("com.netskao.screenshottools.recfinish", DISPATCH_QUEUE_SERIAL);
+    __block NSUInteger processedFrameCount = 0;
+    __block double videoReadSeconds = 0;
+    __block double videoWorkSeconds = 0;
+    __block double audioReadSeconds = 0;
+    __block double audioWorkSeconds = 0;
     __block NSInteger pendingInputs = hasAudio ? 2 : 1;
     __block BOOL finishStarted = NO;
     void (^finishWriterIfReady)(void) = ^{
@@ -858,11 +863,6 @@ static UIWindow *gFrameWindow;
 
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
-    __block NSUInteger processedFrameCount = 0;
-    __block double videoReadSeconds = 0;
-    __block double videoWorkSeconds = 0;
-    __block double audioReadSeconds = 0;
-    __block double audioWorkSeconds = 0;
     __block CFTimeInterval lastHUD = 0;
     __block double lastAppendedTime = -1;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
