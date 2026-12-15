@@ -60,7 +60,7 @@ static NSString* const kCLStickerToolDeleteIconName = @"deleteIconAssetsName";
 + (NSDictionary*)optionalInfo
 {
     return @{
-             kCLStickerToolStickerPathKey:[self defaultStickerPath],
+             kCLStickerToolStickerPathKey:([self defaultStickerPath] ?: @""),
              kCLStickerToolDeleteIconName:@"",
              };
 }

@@ -61,7 +61,7 @@ static NSString* const kCLEmoticonToolDeleteIconName = @"deleteIconAssetsName";
 + (NSDictionary*)optionalInfo
 {
     return @{
-             kCLEmoticonToolEmoticonPathKey:[self defaultEmoticonPath],
+             kCLEmoticonToolEmoticonPathKey:([self defaultEmoticonPath] ?: @""),
              kCLEmoticonToolDeleteIconName:@"",
              };
 }

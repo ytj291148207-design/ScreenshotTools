@@ -6,6 +6,7 @@
 //
 
 #import "CLImageEditorTheme+Private.h"
+#import <dlfcn.h>
 
 #import "CLImageEditor.h"
 #import "UIImage+Utility.h"
@@ -19,19 +20,25 @@
     static NSBundle *cachedBundle;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSArray<NSString *> *candidates = @[
-            @"/var/jb/Library/Application Support/STEditorBundle/CLImageEditor.bundle",
-            @"/Library/Application Support/STEditorBundle/CLImageEditor.bundle"
-        ];
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        [candidates addObject:@"/var/jb/Library/Application Support/STEditorBundle/CLImageEditor.bundle"];
+        Dl_info info;
+        if (dladdr((__bridge void *)[CLImageEditorTheme class], &info) && info.dli_fname) {
+            NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
+            NSString *current = dylibPath.stringByDeletingLastPathComponent;
+            for (int i = 0; i < 5; i++) {
+                NSString *candidate = [current stringByAppendingPathComponent:@"Library/Application Support/STEditorBundle/CLImageEditor.bundle"];
+                [candidates addObject:candidate];
+                current = current.stringByDeletingLastPathComponent;
+            }
+        }
+        NSString *mainPath = [[NSBundle mainBundle] pathForResource:self.bundleName ofType:@"bundle"];
+        if (mainPath) [candidates addObject:mainPath];
         for (NSString *candidate in candidates) {
             if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
                 cachedBundle = [NSBundle bundleWithPath:candidate];
                 if (cachedBundle) break;
             }
-        }
-        if (!cachedBundle) {
-            NSString *path = [[NSBundle mainBundle] pathForResource:self.bundleName ofType:@"bundle"];
-            if (path) cachedBundle = [NSBundle bundleWithPath:path];
         }
         if (!cachedBundle) {
             NSString *path = [[NSBundle bundleForClass:self.class] pathForResource:self.bundleName ofType:@"bundle"];
@@ -56,9 +63,24 @@
 + (UIImage*)imageNamed:(Class)path image:(NSString*)image
 {
     CLImageEditorTheme *theme = [CLImageEditorTheme theme];
-    NSString *imagePath = [self.bundle.bundlePath stringByAppendingString:[NSString stringWithFormat:@"/%@/%@/%@", path, theme.toolIconColor, image]];
-    
-    return [UIImage fastImageWithContentsOfFile:imagePath];
+    NSBundle *bundle = self.bundle;
+    UIImage *result = nil;
+    if (bundle) {
+        NSString *imagePath = [bundle.bundlePath stringByAppendingString:[NSString stringWithFormat:@"/%@/%@/%@", path, theme.toolIconColor, image]];
+        result = [UIImage fastImageWithContentsOfFile:imagePath];
+    }
+    if (!result) {
+        static UIImage *placeholder;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = 1;
+            UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(1, 1) format:fmt];
+            placeholder = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {}];
+        });
+        result = placeholder;
+    }
+    return result;
 }
 
 + (NSString*)localizedString:(NSString*)key withDefault:defaultValue
@@ -67,10 +89,10 @@
     if(str && ![str isEqualToString:key]){ return str; }
     NSBundle *bundle = [CLImageEditorTheme bundle];
     if(bundle){
-        str = [bundle localizedStringForKey:key value:defaultValue table:nil];
+        str = [bundle localizedStringForKey:key value:(defaultValue ?: @"") table:nil];
         if(str) return str;
     }
-    return defaultValue;
+    return defaultValue ?: @"";
 }
 
 #pragma mark color settings
