@@ -325,8 +325,8 @@ static UIWindow *gFrameWindow;
         }
         CFPreferencesAppSynchronize(ST_DOMAIN);
         if (STEnabled(ST_REC_KEY) && !self.processing) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self beginPostProcess];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self beginFastPostProcess];
             });
         }
     }
@@ -396,6 +396,99 @@ static UIWindow *gFrameWindow;
     }
     self.waitingVideo = YES;
     [self findRecentVideoWithAttempts:12];
+}
+
+- (void)beginFastPostProcess {
+    if (self.processing || self.waitingVideo) return;
+    STActiveFrame *active = [STActiveFrame openWithError:NULL];
+    UIImage *checkShell = nil;
+    STQuad checkQuad;
+    if (!active || ![active readOverlayImage:&checkShell quad:&checkQuad]) {
+        STShowResultAlert(@"录屏套壳", @"请先在「套壳选择」中选用一套自定义素材。");
+        return;
+    }
+    self.waitingVideo = YES;
+    [self scanDCIMWithAttempts:10 previousSize:-1];
+}
+
+- (NSURL *)newestDCIMRecordingWithSize:(long long *)outSize {
+    NSDate *since = self.recordStartDate ? [self.recordStartDate dateByAddingTimeInterval:-3] : [NSDate dateWithTimeIntervalSinceNow:-180];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *best = nil;
+    NSDate *bestDate = nil;
+    long long bestSize = 0;
+    NSArray<NSString *> *roots = @[@"/var/mobile/Media/DCIM", @"/var/mobile/Media/Photos"];
+    for (NSString *root in roots) {
+        NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:root];
+        for (NSString *relative in enumerator) {
+            NSString *ext = relative.pathExtension.lowercaseString;
+            if (![ext isEqualToString:@"mov"] && ![ext isEqualToString:@"mp4"] && ![ext isEqualToString:@"m4v"]) continue;
+            NSString *full = [root stringByAppendingPathComponent:relative];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            if (!attrs) continue;
+            long long size = [attrs[NSFileSize] longLongValue];
+            if (size < 20000) continue;
+            NSDate *mod = attrs[NSFileModificationDate];
+            if (!mod || [mod compare:since] == NSOrderedAscending) continue;
+            if (!bestDate || [mod compare:bestDate] == NSOrderedDescending) {
+                best = [NSURL fileURLWithPath:full];
+                bestDate = mod;
+                bestSize = size;
+            }
+        }
+    }
+    if (outSize) *outSize = bestSize;
+    return best;
+}
+
+- (void)scanDCIMWithAttempts:(NSInteger)attempts previousSize:(long long)previousSize {
+    long long size = 0;
+    NSURL *url = [self newestDCIMRecordingWithSize:&size];
+    BOOL stable = url && size > 20000 && (previousSize < 0 || size == previousSize);
+    if (stable) {
+        self.waitingVideo = NO;
+        [self promptAudioForURL:url];
+        return;
+    }
+    if (attempts > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self scanDCIMWithAttempts:attempts - 1 previousSize:(url ? size : previousSize)];
+        });
+    } else {
+        self.waitingVideo = NO;
+        [self beginPostProcess];
+    }
+}
+
+- (void)promptAudioForURL:(NSURL *)fileURL {
+    NSURL *bgmURL = STBGMFileURL();
+    if (STEnabled(ST_REC_ASK_KEY) && bgmURL) {
+        NSString *name = bgmURL.lastPathComponent;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"录屏套壳"
+            message:@"请选择音频：使用 BGM 还是保留原视频音频？"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"使用 BGM（%@）", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            STDismissSystemAlert();
+            [self processAssetURL:fileURL useBGM:YES];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"使用原视频音频" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            STDismissSystemAlert();
+            [self processAssetURL:fileURL useBGM:NO];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+            STDismissSystemAlert();
+        }]];
+        STPresentSystemAlert(alert);
+    } else {
+        [self processAssetURL:fileURL useBGM:NO];
+    }
+}
+
+- (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM {
+    if (self.processing) return;
+    self.processing = YES;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    [self exportAsset:asset useBGM:useBGM];
 }
 
 - (void)findRecentVideoWithAttempts:(NSInteger)attempts {
