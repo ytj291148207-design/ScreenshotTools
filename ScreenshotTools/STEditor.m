@@ -931,9 +931,9 @@ void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
         }];
     }];
     gEditorWindow.rootViewController = gEditorVC;
-    gEditorWindow.hidden = NO;
-    STIncludeInSnapshotRecursive(gEditorWindow);
     gEditorWindow.alpha = 0;
+    [gEditorWindow makeKeyAndVisible];
+    STIncludeInSnapshotRecursive(gEditorWindow);
     [UIView animateWithDuration:0.2 animations:^{ gEditorWindow.alpha = 1; }];
 }
 

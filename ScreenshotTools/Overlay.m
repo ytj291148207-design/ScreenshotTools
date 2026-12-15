@@ -263,8 +263,11 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_EDIT_SHOW)) {
             controller.active = NO; controller.busy = NO; controller.status.hidden = YES;
             [controller update];
-            NSString *path = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/edit_input.png";
-            UIImage *image = [UIImage imageWithContentsOfFile:path];
+            UIImage *image = nil;
+            for (NSString *path in STEditorTransferPaths()) {
+                image = [UIImage imageWithContentsOfFile:path];
+                if (image) break;
+            }
             if (image) {
                 STShowEditorInWindow(image);
             } else {

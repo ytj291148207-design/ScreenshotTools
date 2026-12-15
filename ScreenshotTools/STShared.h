@@ -83,6 +83,12 @@ static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
+static inline NSArray<NSString *> *STEditorTransferPaths(void) {
+    return @[@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/edit_input.png",
+             @"/var/jb/Library/Application Support/ScreenshotTools/edit_input.png",
+             @"/private/var/tmp/STEdit_input.png",
+             @"/var/tmp/STEdit_input.png"];
+}
 static inline NSURL *STBGMFolder(void) {
     return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];
 }
