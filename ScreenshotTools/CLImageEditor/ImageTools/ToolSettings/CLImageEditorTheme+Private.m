@@ -64,8 +64,13 @@
 + (NSString*)localizedString:(NSString*)key withDefault:defaultValue
 {
     NSString *str = NSLocalizedString(key, @"");
-    if(![str isEqualToString:key]){ return str; }
-    return NSLocalizedStringWithDefaultValue(key, nil, [CLImageEditorTheme bundle], defaultValue, @"");
+    if(str && ![str isEqualToString:key]){ return str; }
+    NSBundle *bundle = [CLImageEditorTheme bundle];
+    if(bundle){
+        str = [bundle localizedStringForKey:key value:defaultValue table:nil];
+        if(str) return str;
+    }
+    return defaultValue;
 }
 
 #pragma mark color settings
