@@ -133,6 +133,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic,copy) NSString *baselineVideoID;
 @property (nonatomic, strong) AVAssetExportSession *exportSession;
 @property (nonatomic, strong) NSTimer *progressTimer;
+@property (nonatomic, copy) NSString *failDetail;
 @property (nonatomic, strong) AVAssetReader *videoReader;
 @property (nonatomic, strong) AVAssetWriter *videoWriter;
 @property (nonatomic, strong) AVAssetReader *audioReader;
@@ -641,8 +642,9 @@ static UIWindow *gFrameWindow;
     NSError *error = nil;
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:sourceAsset error:&error];
     if (!reader) { [self failWithMessage:@"无法读取录屏视频。"]; return; }
-    // Let VideoToolbox output its native decoder format (NV12) – no per-frame BGRA conversion.
-    AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:nil];
+    // Request BGRA directly from VideoToolbox (hardware pixel transfer) so Core Image gets a GPU-friendly buffer.
+    NSDictionary *readerSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+    AVAssetReaderTrackOutput *videoOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceVideo outputSettings:readerSettings];
     videoOut.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:videoOut]) { [self failWithMessage:@"无法读取录屏视频轨道。"]; return; }
     [reader addOutput:videoOut];
@@ -757,14 +759,7 @@ static UIWindow *gFrameWindow;
     static CIContext *ciContext;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSDictionary *options = @{
-            kCIContextUseSoftwareRenderer: @NO,
-            kCIContextCacheIntermediates: @NO,
-            kCIContextPriorityRequestLow: @NO
-        };
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (device) ciContext = [CIContext contextWithMTLDevice:device options:options];
-        else ciContext = [CIContext contextWithOptions:options];
+        ciContext = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO, kCIContextUseSoftwareRenderer: @NO}];
     });
     CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
     if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
@@ -849,11 +844,7 @@ static UIWindow *gFrameWindow;
                             CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
                             CIImage *scaled = [[source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
                             if (scaled) {
-                                CIFilter *clamp = [CIFilter filterWithName:@"CIAffineClamp"];
-                                [clamp setValue:scaled forKey:kCIInputImageKey];
-                                [clamp setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity] forKey:@"inputTransform"];
-                                CIImage *clamped = clamp.outputImage ?: scaled;
-                                CIImage *placed = [clamped imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
+                                CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
                                 render = [shellImage imageByCompositingOverImage:[placed imageByCroppingToRect:canvas]];
                             }
                         } else {
@@ -872,6 +863,7 @@ static UIWindow *gFrameWindow;
                         if (render) {
                             [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
                             wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
+                            if (!wrote) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
                         }
                     }
                     CVPixelBufferRelease(outputBuffer);
@@ -882,9 +874,10 @@ static UIWindow *gFrameWindow;
                 videoFinished = YES;
                 [reader cancelReading];
                 [writer cancelWriting];
+                NSString *detail = self.failDetail ?: @"";
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
-                    [self failWithMessage:@"录屏套壳渲染失败。"];
+                    [self failWithMessage:detail.length ? [NSString stringWithFormat:@"录屏套壳渲染失败（%@）", detail] : @"录屏套壳渲染失败。"];
                 });
                 break;
             }
