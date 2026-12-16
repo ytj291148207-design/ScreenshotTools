@@ -65,6 +65,11 @@ static inline NSString *STRecHUDStyleTitle(NSInteger style) {
 #define ST_NO_OVERLAP CFSTR(ST_PREFIX "result.nooverlap")
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
 
+static inline CGFloat STOverlayButtonScale(void) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_SCALE_KEY, ST_DOMAIN));
+    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
+    return MAX(0.75, MIN(1.40, scale));
+}
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     return [value isKindOfClass:NSNumber.class] ? [value boolValue] : defaultValue;
