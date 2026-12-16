@@ -145,6 +145,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) NSURL *tempVideoURL;
 @property (nonatomic, strong) NSURL *tempFinalURL;
 @property (nonatomic) CVPixelBufferRef fastHoleBuffer;
+@property (nonatomic, strong) UIImage *rasterizedTemplate;
 @property (nonatomic) BOOL cancelled;
 + (instancetype)shared;
 - (void)captureChanged;
@@ -542,6 +543,7 @@ static UIWindow *gFrameWindow;
 
 - (void)failWithMessage:(NSString *)message {
     if (self.cancelled) return;
+    self.rasterizedTemplate = nil;
     [self releaseFastHoleBuffer];
     self.processing = NO;
     self.exportSession = nil;
@@ -816,6 +818,7 @@ static UIWindow *gFrameWindow;
             STHideHUD();
             self.processing = NO;
             self.exportSession = nil;
+            self.rasterizedTemplate = nil;
             [self releaseFastHoleBuffer];
             NSLog(@"[ScreenshotTools][Perf] photoSave completion success=%@", success ? @"YES" : @"NO");
             if (success) [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
@@ -1046,15 +1049,31 @@ static UIWindow *gFrameWindow;
             ? [CIContext contextWithMTLDevice:metalDevice options:ciOptions]
             : [CIContext contextWithOptions:ciOptions];
     });
-    CIImage *shellImage = [CIImage imageWithCGImage:shell.CGImage];
-    if (scale != 1.0) shellImage = [shellImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    // Rasterize the static shell once at output size (SnapFrame-Lite does the same via
+    // UIGraphicsImageRenderer). Wrapping a huge shell PNG in a per-frame CIImage scale
+    // transform forces Core Image to re-evaluate the large source every frame.
+    UIImage *templateImage = nil;
+    {
+        UIGraphicsImageRendererFormat *templateFormat = [UIGraphicsImageRendererFormat defaultFormat];
+        templateFormat.scale = 1;
+        templateFormat.opaque = NO;
+        templateFormat.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+        UIGraphicsImageRenderer *templateRenderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(outW, outH) format:templateFormat];
+        templateImage = [templateRenderer imageWithActions:^(UIGraphicsImageRendererContext *rendererContext) {
+            CGContextSetInterpolationQuality(rendererContext.CGContext, kCGInterpolationHigh);
+            [shell drawInRect:CGRectMake(0, 0, outW, outH)];
+        }];
+    }
+    self.rasterizedTemplate = templateImage;
+    CIImage *shellImage = templateImage ? [CIImage imageWithCGImage:templateImage.CGImage] : nil;
+    if (!shellImage) { [self failWithMessage:@"套壳素材不可用，无法处理录屏。"]; return; }
     // Precompute the screen hole in output pixels (top-left origin) and in Core Image coordinates (bottom-left).
     double qminX = quad.p[0].x, qmaxX = quad.p[0].x, qminY = quad.p[0].y, qmaxY = quad.p[0].y;
     for (int i = 1; i < 4; i++) {
         qminX = fmin(qminX, quad.p[i].x); qmaxX = fmax(qmaxX, quad.p[i].x);
         qminY = fmin(qminY, quad.p[i].y); qmaxY = fmax(qmaxY, quad.p[i].y);
     }
-    double tolQ = fmax(2.0, 0.01 * fmax(outW, outH));
+    double tolQ = fmax(4.0, 0.02 * fmax(outW, outH));
     BOOL rectangular = fabs(quad.p[0].x - qminX) * scale < tolQ && fabs(quad.p[0].y - qminY) * scale < tolQ &&
                        fabs(quad.p[1].x - qmaxX) * scale < tolQ && fabs(quad.p[1].y - qminY) * scale < tolQ &&
                        fabs(quad.p[2].x - qmaxX) * scale < tolQ && fabs(quad.p[2].y - qmaxY) * scale < tolQ &&
