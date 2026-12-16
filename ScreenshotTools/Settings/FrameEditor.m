@@ -31,6 +31,14 @@
     self.shell=STReadPNG(self.png,1400);
     self.canvas=[[UIImageView alloc] initWithImage:self.shell];
     self.canvas.backgroundColor=[UIColor colorWithWhite:0.66 alpha:0.24];
+    self.canvas.layer.cornerRadius=12;
+    self.canvas.layer.cornerCurve=kCACornerCurveContinuous;
+    self.canvas.layer.borderWidth=0.5;
+    self.canvas.layer.borderColor=[UIColor colorWithWhite:0.5 alpha:0.25].CGColor;
+    self.canvas.layer.shadowColor=UIColor.blackColor.CGColor;
+    self.canvas.layer.shadowOpacity=0.16;
+    self.canvas.layer.shadowRadius=14;
+    self.canvas.layer.shadowOffset=CGSizeMake(0,5);
     [self.view addSubview:self.canvas];
     self.guide=[CAShapeLayer layer];
     self.guide.strokeColor=UIColor.systemBlueColor.CGColor;
@@ -47,7 +55,11 @@
         p.accessibilityLabel=(@[@"左上角",@"右上角",@"右下角",@"左下角"])[i];
         CALayer *disk=[CALayer layer]; disk.frame=CGRectMake(9,9,26,26);
         disk.cornerRadius=13; disk.borderWidth=2; disk.borderColor=UIColor.whiteColor.CGColor;
+        disk.shadowColor=UIColor.blackColor.CGColor; disk.shadowOpacity=0.28;
+        disk.shadowRadius=5; disk.shadowOffset=CGSizeMake(0,2);
         [p.layer insertSublayer:disk atIndex:0];
+        p.layer.shadowColor=UIColor.blackColor.CGColor; p.layer.shadowOpacity=0.12;
+        p.layer.shadowRadius=3; p.layer.shadowOffset=CGSizeMake(0,1);
         [p addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
         [self.dots addObject:p]; [self.view addSubview:p];
     }
@@ -67,7 +79,13 @@
     self.footer.axis=UILayoutConstraintAxisVertical;
     self.footer.distribution=UIStackViewDistributionFillEqually;
     self.footer.backgroundColor=UIColor.secondarySystemGroupedBackgroundColor;
-    self.footer.layer.cornerRadius=15;
+    self.footer.layer.cornerRadius=18;
+    self.footer.layer.cornerCurve=kCACornerCurveContinuous;
+    self.footer.layer.shadowColor=UIColor.blackColor.CGColor;
+    self.footer.layer.shadowOpacity=0.12;
+    self.footer.layer.shadowRadius=14;
+    self.footer.layer.shadowOffset=CGSizeMake(0,5);
+    self.footer.layoutMargins=UIEdgeInsetsMake(0,8,0,8);
     [self.view addSubview:self.footer];
 }
 - (void)viewDidLayoutSubviews {
@@ -91,6 +109,7 @@
         UIButton *p=self.dots[i];
         p.hidden=self.previewing;
         p.layer.sublayers.firstObject.backgroundColor=(self.selected==i ? UIColor.systemOrangeColor : UIColor.systemBlueColor).CGColor;
+        p.transform=CGAffineTransformMakeScale(self.selected==i ? 1.12 : 1.0, self.selected==i ? 1.12 : 1.0);
         CGPoint local=CGPointMake(q.p[i].x*self.canvas.bounds.size.width/self.pixels.width,
                                   q.p[i].y*self.canvas.bounds.size.height/self.pixels.height);
         p.center=[self.canvas convertPoint:local toView:self.view];
@@ -105,7 +124,10 @@
         [NSString stringWithFormat:@"%@\n%@   X %.1f   Y %.1f",valid?@"拖动圆点对齐屏幕，点箭头微调 1 像素":@"四点须按顺时针排列，不能交叉",self.dots[self.selected].accessibilityLabel,point.x,point.y];
 }
 - (void)selectPoint:(UIButton *)sender {
-    self.selected=sender.tag; [self redraw];
+    self.selected=sender.tag;
+    UISelectionFeedbackGenerator *feedback=[[UISelectionFeedbackGenerator alloc] init];
+    [feedback selectionChanged];
+    [self redraw];
 }
 - (void)moveTo:(STPixel)point {
     STQuad q=self.quad;
@@ -116,19 +138,29 @@
     if (pan.state==UIGestureRecognizerStateBegan) {
         self.selected=pan.view.tag;
         self.origin=self.quad.p[self.selected];
+        UISelectionFeedbackGenerator *feedback=[[UISelectionFeedbackGenerator alloc] init];
+        [feedback selectionChanged];
     }
     CGPoint delta=[pan translationInView:self.view];
     [self moveTo:(STPixel){self.origin.x+delta.x*self.pixels.width/self.canvas.bounds.size.width,
                            self.origin.y+delta.y*self.pixels.height/self.canvas.bounds.size.height}];
+    if (pan.state==UIGestureRecognizerStateEnded) {
+        UIImpactFeedbackGenerator *feedback=[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [feedback impactOccurred];
+    }
 }
 - (void)nudge:(UIButton *)button {
     if (self.previewing) [self togglePreview];
+    UIImpactFeedbackGenerator *feedback=[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
     STPixel point=self.quad.p[self.selected];
     point.x+=(button.tag==3)-(button.tag==0); point.y+=(button.tag==2)-(button.tag==1);
     [self moveTo:point];
 }
 - (void)reset {
     if (self.previewing) [self togglePreview];
+    UIImpactFeedbackGenerator *feedback=[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
     self.quad=self.initial; self.selected=0; [self redraw];
 }
 - (NSData *)config {
@@ -140,7 +172,7 @@
 }
 - (void)togglePreview {
     if (self.previewing) {
-        self.canvas.image=self.shell;
+        // Restore the raw shell with a cross-dissolve below.
     } else {
         if (![self config]) return;
         UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat defaultFormat]; fmt.scale=1;
@@ -159,10 +191,19 @@
         for(int i=0;i<4;i++) { q.p[i].x*=self.shell.size.width/self.pixels.width; q.p[i].y*=self.shell.size.height/self.pixels.height; }
         UIImage *result=STComposite(demo,self.shell,q);
         if(!result) { STAlert(self,@"无法合成预览，请检查四角位置或更换 PNG。"); return; }
-        self.canvas.image=result;
+        [UIView transitionWithView:self.canvas duration:0.28 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+            self.canvas.image=result;
+        } completion:nil];
     }
     self.previewing=!self.previewing;
+    if (!self.previewing) {
+        [UIView transitionWithView:self.canvas duration:0.24 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+            self.canvas.image=self.shell;
+        } completion:nil];
+    }
     [self.previewButton setTitle:self.previewing?@"继续定位":@"预览效果" forState:UIControlStateNormal];
+    UIImpactFeedbackGenerator *feedback=[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
     [self redraw];
 }
 - (void)exportCFG {

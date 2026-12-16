@@ -26,7 +26,7 @@
     return @"背景颜色默认跟随系统深浅色；点「背景颜色」可自定义颜色，不透明度对自定义颜色和默认背景都生效。";
 }
 - (UISlider *)sliderMin:(CGFloat)min max:(CGFloat)max value:(CGFloat)value action:(SEL)action {
-    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 170, 32)];
+    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 130, 32)];
     slider.minimumValue = min;
     slider.maximumValue = max;
     slider.value = value;
@@ -48,37 +48,52 @@
     [self.tableView reloadData];
 }
 - (void)sliderChanged:(UISlider *)slider {
-    NSInteger section = slider.tag / 10, row = slider.tag % 10;
+    NSInteger section = slider.tag / 20, row = slider.tag % 20;
     if (section == 0) [self saveFloat:slider.value forKey:(row == 0 ? ST_OVERLAY_X_KEY : ST_OVERLAY_Y_KEY)];
     else [self saveFloat:slider.value forKey:ST_OVERLAY_ALPHA_KEY];
+    UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
+    if (valueLabel) valueLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.section == 0) {
-        content.text = path.row == 0 ? @"水平位置" : @"垂直位置";
-        content.image = [UIImage systemImageNamed:path.row == 0 ? @"arrow.left.and.right" : @"arrow.up.and.down"];
+    if (path.section == 0 || path.row == 0) {
+        BOOL isPosition = path.section == 0;
+        if (isPosition) {
+            content.text = path.row == 0 ? @"水平位置" : @"垂直位置";
+            content.image = [UIImage systemImageNamed:path.row == 0 ? @"arrow.left.and.right" : @"arrow.up.and.down"];
+            content.imageProperties.tintColor = path.row == 0 ? UIColor.systemBlueColor : UIColor.systemIndigoColor;
+            content.secondaryText = path.row == 0 ? @"从左到右" : @"从底部到顶部";
+        } else {
+            content.text = @"背景不透明度";
+            content.image = [UIImage systemImageNamed:@"circle.lefthalf.filled"];
+            content.imageProperties.tintColor = UIColor.systemTealColor;
+            content.secondaryText = @"对自定义颜色和默认背景都生效";
+        }
         cell.contentConfiguration = content;
-        UISlider *slider = [self sliderMin:0 max:1 value:STFloatValue(path.row == 0 ? ST_OVERLAY_X_KEY : ST_OVERLAY_Y_KEY, path.row == 0 ? 0.42 : 0.0)
-                                   action:@selector(sliderChanged:)];
-        slider.tag = path.row;
-        cell.accessoryView = slider;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
-    }
-    if (path.row == 0) {
-        content.text = @"背景不透明度";
-        content.image = [UIImage systemImageNamed:@"circle.lefthalf.filled"];
-        cell.contentConfiguration = content;
-        UISlider *slider = [self sliderMin:0.05 max:1.0 value:STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84) action:@selector(sliderChanged:)];
-        slider.tag = 10;
-        cell.accessoryView = slider;
+        UISlider *slider = isPosition
+            ? [self sliderMin:0 max:1 value:STFloatValue(path.row == 0 ? ST_OVERLAY_X_KEY : ST_OVERLAY_Y_KEY, path.row == 0 ? 0.42 : 0.0)
+                       action:@selector(sliderChanged:)]
+            : [self sliderMin:0.05 max:1.0 value:STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84) action:@selector(sliderChanged:)];
+        slider.tag = isPosition ? path.row : 20;
+        slider.frame = CGRectMake(0, 0, 130, 32);
+        UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 180, 32)];
+        [box addSubview:slider];
+        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(134, 0, 46, 32)];
+        value.tag = 900;
+        value.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+        value.textColor = UIColor.secondaryLabelColor;
+        value.textAlignment = NSTextAlignmentRight;
+        value.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
+        [box addSubview:value];
+        cell.accessoryView = box;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
     if (path.row == 1) {
         content.text = @"背景颜色";
         content.image = [UIImage systemImageNamed:@"paintpalette"];
+        content.imageProperties.tintColor = UIColor.systemPinkColor;
         content.secondaryText = [self colorDescription];
         cell.contentConfiguration = content;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -86,6 +101,7 @@
     }
     content.text = @"恢复默认外观";
     content.image = [UIImage systemImageNamed:@"arrow.counterclockwise"];
+    content.imageProperties.tintColor = UIColor.systemRedColor;
     content.textProperties.color = UIColor.systemRedColor;
     cell.contentConfiguration = content;
     return cell;

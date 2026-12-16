@@ -52,7 +52,7 @@
 @implementation STFrameLibraryController
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title=@"套壳选择";
-    self.tableView.rowHeight=60;
+    self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
     self.scopedInputURLs=[NSMutableArray array];
     self.selection=STSelectedFrame();
@@ -80,15 +80,22 @@
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;
     if (!path.section) {
-        c.text=(@[@"只选 PNG，生成 CFG",@"导入 PNG + CFG",@"导入 ZIP 素材包"])[path.row];
+        NSArray<NSString *> *titles=@[@"只选 PNG，生成 CFG",@"导入 PNG + CFG",@"导入 ZIP 素材包"];
+        NSArray<NSString *> *subtitles=@[@"从相册或文件选图，手动拖动四角定位",@"同时选择同名或配对的 PNG 和 CFG",@"直接选 ZIP，自动列出里面所有套壳"];
+        NSArray<UIColor *> *tints=@[UIColor.systemBlueColor,UIColor.systemIndigoColor,UIColor.systemTealColor];
+        c.text=titles[path.row];
+        c.secondaryText=subtitles[path.row];
         c.image=[UIImage systemImageNamed:(@[@"viewfinder",@"folder.badge.plus",@"doc.zipper"])[path.row]];
+        c.imageProperties.tintColor=tints[path.row];
         cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
     } else {
         NSDictionary *item=path.row?self.items[path.row-1]:nil;
         BOOL on=item?[self.selection isEqual:item[@"id"]]:[self.selection isEqual:ST_BUILTIN_ID];
         c.text=item?item[@"name"]:@"内置深色手机壳";
+        c.secondaryText=on?@"当前正在使用":(item?@"点击选用，右侧按钮可重新定位或导出":@"系统内置，无需导入");
         c.image=[UIImage systemImageNamed:on?@"checkmark.circle.fill":@"circle"];
         c.imageProperties.tintColor=on?UIColor.systemBlueColor:UIColor.tertiaryLabelColor;
+        c.textProperties.color=on?UIColor.systemBlueColor:UIColor.labelColor;
         if (on) cell.accessibilityTraits|=UIAccessibilityTraitSelected;
         if (item) cell.accessoryType=UITableViewCellAccessoryDetailButton;
     }

@@ -7,17 +7,24 @@
 @property(nonatomic, strong) UIButton *editButton;
 @property(nonatomic, strong) UIButton *longButton;
 @property(nonatomic, strong) UIButton *pairButton;
-@property(nonatomic, strong) UILabel *status;
+@property(nonatomic, strong) UIView *statusPill;
+@property(nonatomic, strong) UIVisualEffectView *statusBlur;
+@property(nonatomic, strong) UIImageView *statusIcon;
+@property(nonatomic, strong) UILabel *statusLabel;
+@property(nonatomic, strong) UIActivityIndicatorView *statusSpinner;
+@property(nonatomic) CGFloat statusPillWidth;
 @property(nonatomic) BOOL active;
 @property(nonatomic) BOOL busy;
+@property(nonatomic) BOOL wasActive;
 @property(nonatomic) NSUInteger lifetime;
 @property(nonatomic) NSUInteger operation;
 @property(nonatomic,copy) NSString *bgSignature;
 - (void)update;
 - (void)receive:(NSString *)message;
+- (void)clearStatus;
 @end
 
-// Only the two controls take touches; do not make the overlay a key window.
+// Only the controls take touches; do not make the overlay a key window.
 @interface STOverlayWindow : UIWindow
 @end
 @implementation STOverlayWindow
@@ -65,26 +72,29 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
     style.image = [UIImage systemImageNamed:icon];
-    style.imagePadding = 4;
-    style.contentInsets = NSDirectionalEdgeInsetsMake(5, 9, 5, 9);
+    style.imagePadding = 5;
+    style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.baseForegroundColor = UIColor.labelColor;
     style.baseBackgroundColor = STOverlayButtonBackgroundColor();
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightMedium];
+    style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
         NSMutableDictionary *updated = [attributes mutableCopy];
-        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
         return updated;
     };
     UIButton *button = [UIButton buttonWithConfiguration:style primaryAction:nil];
     button.accessibilityIdentifier = [@"com.netskao.screenshottools." stringByAppendingString:identifier];
     button.accessibilityLabel = [title stringByAppendingString:@"并另存到照片"];
+    button.accessibilityHint = @"点击后处理当前截图";
     button.titleLabel.adjustsFontSizeToFitWidth = YES;
     button.titleLabel.minimumScaleFactor = 0.75;
     button.layer.shadowColor = UIColor.blackColor.CGColor;
-    button.layer.shadowOpacity = 0.14;
-    button.layer.shadowRadius = 5;
-    button.layer.shadowOffset = CGSizeMake(0, 2);
+    button.layer.shadowOpacity = 0.18;
+    button.layer.shadowRadius = 8;
+    button.layer.shadowOffset = CGSizeMake(0, 3);
+    button.layer.borderWidth = 0.5;
+    button.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.22].CGColor;
     [button addTarget:self action:@selector(pressed:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:button];
     return button;
@@ -96,16 +106,45 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.editButton = [self button:@"编辑" icon:@"slider.horizontal.3" identifier:@"edit"];
     self.longButton = [self button:@"长截图" icon:@"square.stack" identifier:@"longscreenshot"];
     self.pairButton = [self button:@"左右拼图" icon:@"rectangle.split.2x1" identifier:@"sidebyside"];
-    self.status = [UILabel new];
-    self.status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    self.status.textColor = UIColor.whiteColor;
-    self.status.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.9];
-    self.status.textAlignment = NSTextAlignmentCenter;
-    self.status.layer.cornerRadius = 17;
-    self.status.clipsToBounds = YES;
-    self.status.hidden = YES;
-    self.status.adjustsFontSizeToFitWidth = YES;
-    [self.view addSubview:self.status];
+
+    // Animated status pill (spinner / success / error).
+    self.statusPill = [[UIView alloc] init];
+    self.statusPill.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.86];
+    self.statusPill.layer.cornerRadius = 19;
+    self.statusPill.layer.borderWidth = 0.5;
+    self.statusPill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.16].CGColor;
+    self.statusPill.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.statusPill.layer.shadowOpacity = 0.24;
+    self.statusPill.layer.shadowRadius = 10;
+    self.statusPill.layer.shadowOffset = CGSizeMake(0, 4);
+    self.statusPill.clipsToBounds = YES;
+    self.statusBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+    self.statusBlur.userInteractionEnabled = NO;
+    [self.statusPill addSubview:self.statusBlur];
+
+    self.statusIcon = [[UIImageView alloc] init];
+    self.statusIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [self.statusPill addSubview:self.statusIcon];
+    self.statusSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.statusSpinner.color = UIColor.whiteColor;
+    self.statusSpinner.hidesWhenStopped = YES;
+    [self.statusPill addSubview:self.statusSpinner];
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.statusLabel.textColor = UIColor.whiteColor;
+    self.statusLabel.adjustsFontSizeToFitWidth = YES;
+    self.statusLabel.minimumScaleFactor = 0.8;
+    [self.statusPill addSubview:self.statusLabel];
+
+    self.statusPill.hidden = YES;
+    self.statusPill.alpha = 0.0;
+    self.statusPill.userInteractionEnabled = NO;
+    [self.view addSubview:self.statusPill];
+    [self refreshButtonBackgrounds];
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    self.bgSignature = nil;
     [self refreshButtonBackgrounds];
 }
 - (NSArray<UIButton *> *)orderedButtons {
@@ -129,7 +168,8 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id hex = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_BG_KEY, ST_DOMAIN));
     CGFloat alpha = STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84);
-    NSString *sig = [NSString stringWithFormat:@"%@|%.3f", [hex isKindOfClass:NSString.class] ? hex : @"auto", alpha];
+    NSString *sig = [NSString stringWithFormat:@"%@|%.3f|%ld", [hex isKindOfClass:NSString.class] ? hex : @"auto", alpha,
+                     (long)self.traitCollection.userInterfaceStyle];
     if ([sig isEqualToString:self.bgSignature]) return;
     self.bgSignature = sig;
     UIColor *bg = STOverlayButtonBackgroundColor();
@@ -138,12 +178,17 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         if (!cfg) continue;
         cfg.baseBackgroundColor = bg;
         button.configuration = cfg;
+        UIColor *border = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+            return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.16]
+                                                                         : [UIColor colorWithWhite:0 alpha:0.08];
+        }];
+        button.layer.borderColor = border.CGColor;
     }
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
-    CGFloat width = MIN(104, CGRectGetWidth(area)-16);
+    CGFloat width = MIN(108, CGRectGetWidth(area)-16);
     NSArray<UIButton *> *ordered = [self orderedButtons];
     NSUInteger visibleCount = 0;
     for (UIButton *button in ordered) if (!button.hidden) visibleCount++;
@@ -151,8 +196,8 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     CGFloat yFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_Y_KEY, 0.0)));
     CGFloat availW = MAX(0.0, CGRectGetWidth(area) - width - 16);
     CGFloat x = CGRectGetMinX(area) + 8 + xFrac * availW;
-    CGFloat stackSpan = visibleCount > 1 ? 42.0 * (visibleCount - 1) : 0;
-    CGFloat yMax = CGRectGetMaxY(area) - 48;
+    CGFloat stackSpan = visibleCount > 1 ? 44.0 * (visibleCount - 1) : 0;
+    CGFloat yMax = CGRectGetMaxY(area) - 50;
     CGFloat yMin = CGRectGetMinY(area) + 8 + stackSpan;
     CGFloat y = yMax;
     if (visibleCount > 0) {
@@ -162,11 +207,70 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
     for (UIButton *button in ordered.reverseObjectEnumerator) {
         if (button.hidden) continue;
-        button.frame = CGRectMake(x,y,width,36);
-        y -= 42;
+        button.frame = CGRectMake(x,y,width,38);
+        y -= 44;
     }
-    CGFloat statusWidth = MIN(240, CGRectGetWidth(area)-24);
-    self.status.frame = CGRectMake(CGRectGetMidX(self.view.bounds)-statusWidth/2, CGRectGetMinY(area)+6, statusWidth, 34);
+    CGFloat pillWidth = self.statusPillWidth > 0 ? self.statusPillWidth : 132;
+    pillWidth = MIN(pillWidth, CGRectGetWidth(area) - 24);
+    CGFloat pillHeight = 38;
+    self.statusPill.frame = CGRectMake(CGRectGetMidX(self.view.bounds) - pillWidth / 2.0,
+                                       CGRectGetMinY(area) + 6, pillWidth, pillHeight);
+    self.statusBlur.frame = self.statusPill.bounds;
+    self.statusSpinner.frame = CGRectMake(12, (pillHeight - 20) / 2.0, 20, 20);
+    self.statusIcon.frame = CGRectMake(12, (pillHeight - 18) / 2.0, 18, 18);
+    CGFloat labelX = 12 + 20 + 7;
+    self.statusLabel.frame = CGRectMake(labelX, 0, pillWidth - labelX - 12, pillHeight);
+}
+- (void)animateButtonsIn {
+    [self.view layoutIfNeeded];
+    NSArray<UIButton *> *ordered = [self orderedButtons];
+    NSUInteger index = 0;
+    for (UIButton *button in ordered) {
+        if (button.hidden) continue;
+        button.transform = CGAffineTransformMakeTranslation(14, 6);
+        button.transform = CGAffineTransformScale(button.transform, 0.92, 0.92);
+        button.alpha = 0.0;
+        [UIView animateWithDuration:0.48 delay:0.035 * index usingSpringWithDamping:0.74 initialSpringVelocity:0.7
+                            options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            button.transform = CGAffineTransformIdentity;
+            button.alpha = 1.0;
+        } completion:nil];
+        index++;
+    }
+}
+- (void)showStatusText:(NSString *)text icon:(NSString *)symbol tint:(UIColor *)tint busy:(BOOL)busy {
+    self.statusLabel.text = text;
+    CGSize textSize = [text sizeWithAttributes:@{NSFontAttributeName: self.statusLabel.font}];
+    CGFloat width = MAX(108, textSize.width + (busy ? 12 + 20 : 12 + 18) + 7 + 14);
+    self.statusPillWidth = MIN(width, 300);
+    self.statusSpinner.hidden = !busy;
+    self.statusIcon.hidden = busy;
+    if (busy) {
+        [self.statusSpinner startAnimating];
+    } else {
+        [self.statusSpinner stopAnimating];
+        self.statusIcon.image = [UIImage systemImageNamed:symbol];
+        self.statusIcon.tintColor = tint ?: UIColor.whiteColor;
+    }
+    self.statusPill.hidden = NO;
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    if (self.statusPill.alpha < 0.99) {
+        self.statusPill.transform = CGAffineTransformMakeTranslation(0, -8);
+        self.statusPill.transform = CGAffineTransformScale(self.statusPill.transform, 0.94, 0.94);
+        [UIView animateWithDuration:0.38 delay:0 usingSpringWithDamping:0.80 initialSpringVelocity:0.55
+                            options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.statusPill.transform = CGAffineTransformIdentity;
+            self.statusPill.alpha = 1.0;
+        } completion:nil];
+    }
+}
+- (void)clearStatus {
+    [self.statusSpinner stopAnimating];
+    self.statusPill.hidden = YES;
+    self.statusPill.alpha = 0.0;
+    self.statusPill.transform = CGAffineTransformIdentity;
+    [self.view setNeedsLayout];
 }
 - (void)update {
     self.frameButton.hidden = !self.active || !STEnabled(ST_FRAME_KEY);
@@ -176,10 +280,17 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.frameButton.enabled = self.editButton.enabled = self.longButton.enabled = self.pairButton.enabled = !self.busy;
     [self refreshButtonBackgrounds];
     [self.view setNeedsLayout];
-    BOOL shouldHide = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.status.hidden;
+    BOOL anyVisible = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.statusPill.hidden;
+    BOOL shouldHide = anyVisible;
+    if (self.active && !self.wasActive && !shouldHide) {
+        self.wasActive = YES;
+        [self animateButtonsIn];
+    } else if (!self.active) {
+        self.wasActive = NO;
+    }
     if (shouldHide) {
         if (!window.hidden && window.alpha > 0.01) {
-            [UIView animateWithDuration:0.18 animations:^{ window.alpha = 0; } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.22 animations:^{ window.alpha = 0; } completion:^(BOOL finished) {
                 if (window.alpha < 0.01) window.hidden = YES;
             }];
         } else if (window.alpha <= 0.01) {
@@ -188,20 +299,22 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     } else {
         BOOL wasHidden = window.hidden;
         window.hidden = NO;
-        if (wasHidden) {
-            window.alpha = 0;
-            [UIView animateWithDuration:0.18 animations:^{ window.alpha = 1; }];
-        } else if (window.alpha < 0.99) {
-            [UIView animateWithDuration:0.18 animations:^{ window.alpha = 1; }];
+        if (wasHidden) window.alpha = 0;
+        if (window.alpha < 0.99) {
+            [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
+                                options:UIViewAnimationOptionAllowUserInteraction animations:^{
+                window.alpha = 1;
+            } completion:nil];
         }
     }
 }
 - (void)pressed:(UIButton *)button {
     if (self.busy || !self.active || button.hidden) return;
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
     self.busy = YES;
     NSUInteger op = ++self.operation;
-    self.status.text = @"处理中…";
-    self.status.hidden = NO;
+    [self showStatusText:@"处理中…" icon:nil tint:nil busy:YES];
     BOOL isEdit = (button == self.editButton);
     self.active = NO;
     [self update];
@@ -215,11 +328,20 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     if (!self.busy) return;
     self.busy = NO;
     NSUInteger op = self.operation;
-    self.status.text = message;
-    self.status.hidden = NO;
+    BOOL success = [message containsString:@"已"];
+    [self showStatusText:message
+                    icon:success ? @"checkmark.circle.fill" : @"exclamationmark.triangle.fill"
+                    tint:success ? UIColor.systemGreenColor : UIColor.systemOrangeColor
+                    busy:NO];
+    UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
+    [feedback notificationOccurred:success ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
     [self update];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self.operation == op) { self.status.hidden = YES; [self update]; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self.operation == op && !self.busy) {
+            self.statusPill.hidden = YES;
+            self.statusPill.alpha = 0;
+            [self update];
+        }
     });
 }
 @end
@@ -280,10 +402,10 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     dispatch_async(dispatch_get_main_queue(), ^{
         CFStringRef key = (__bridge CFStringRef)event;
         if (CFEqual(key, ST_SHOW)) STShow();
-        else if (CFEqual(key, ST_HIDE)) { controller.active = NO; controller.busy = NO; controller.status.hidden = YES; [controller update]; }
+        else if (CFEqual(key, ST_HIDE)) { controller.active = NO; controller.busy = NO; [controller clearStatus]; [controller update]; }
         else if (CFEqual(key, ST_CHANGED)) { CFPreferencesAppSynchronize(ST_DOMAIN); [controller update]; }
         else if (CFEqual(key, ST_EDIT_SHOW)) {
-            controller.active = NO; controller.busy = NO; controller.status.hidden = YES;
+            controller.active = NO; controller.busy = NO; [controller clearStatus];
             [controller update];
             STOpenEditorFromPasteboard(8);
         }

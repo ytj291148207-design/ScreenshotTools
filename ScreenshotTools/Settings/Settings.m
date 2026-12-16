@@ -17,6 +17,7 @@
 @property(nonatomic, strong) UISwitch *recSwitch;
 @property(nonatomic, strong) UISwitch *askSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
+@property(nonatomic, strong) UIView *brandHeader;
 @end
 
 @implementation ScreenshotToolsSettingsController
@@ -40,7 +41,75 @@
     table.estimatedRowHeight = 52;
     self.toolsTable = table;
     [self.view addSubview:table];
+    table.tableHeaderView = [self makeBrandHeader];
     [self refreshSwitches];
+}
+
+- (UIImage *)brandIcon {
+    NSBundle *bundle = [NSBundle bundleForClass:self.class];
+    UIImage *image = [UIImage imageNamed:@"icon@3x.png" inBundle:bundle compatibleWithTraitCollection:nil];
+    if (!image) image = [UIImage imageNamed:@"icon@2x.png" inBundle:bundle compatibleWithTraitCollection:nil];
+    if (!image) image = [UIImage systemImageNamed:@"iphone.gen3"];
+    return image;
+}
+
+- (UIView *)makeBrandHeader {
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 128)];
+    header.backgroundColor = UIColor.clearColor;
+    self.brandHeader = header;
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 14;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:row];
+
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[self brandIcon]];
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.layer.cornerRadius = 16;
+    icon.layer.cornerCurve = kCACornerCurveContinuous;
+    icon.clipsToBounds = YES;
+    icon.layer.shadowColor = UIColor.blackColor.CGColor;
+    icon.layer.shadowOpacity = 0.18;
+    icon.layer.shadowRadius = 10;
+    icon.layer.shadowOffset = CGSizeMake(0, 4);
+    [icon.widthAnchor constraintEqualToConstant:66].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:66].active = YES;
+    [row addArrangedSubview:icon];
+
+    UIStackView *text = [[UIStackView alloc] init];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.alignment = UIStackViewAlignmentLeading;
+    text.spacing = 3;
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"截图工具";
+    title.font = [UIFont systemFontOfSize:23 weight:UIFontWeightHeavy];
+    title.textColor = UIColor.labelColor;
+    [text addArrangedSubview:title];
+    UILabel *subtitle = [[UILabel alloc] init];
+    subtitle.text = @"套壳 · 拼图 · 长截图 · 录屏套壳 · 图片编辑";
+    subtitle.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    subtitle.textColor = UIColor.secondaryLabelColor;
+    subtitle.numberOfLines = 1;
+    subtitle.adjustsFontSizeToFitWidth = YES;
+    [text addArrangedSubview:subtitle];
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+    UILabel *badge = [[UILabel alloc] init];
+    badge.text = [NSString stringWithFormat:@"  v%@ · 精修版  ", version];
+    badge.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    badge.textColor = UIColor.systemBlueColor;
+    badge.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.12];
+    badge.layer.cornerRadius = 7;
+    badge.clipsToBounds = YES;
+    [text addArrangedSubview:badge];
+    [row addArrangedSubview:text];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:20],
+        [row.trailingAnchor constraintLessThanOrEqualToAnchor:header.trailingAnchor constant:-20],
+        [row.centerYAnchor constraintEqualToAnchor:header.centerYAnchor constant:2]
+    ]];
+    return header;
 }
 - (UISwitch *)makeSwitch:(NSString *)label {
     UISwitch *toggle = [UISwitch new];
@@ -79,20 +148,22 @@
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
     if (section == 1) return 6;
     if (section == 2) return 1;
     if (section == 3) return 1;
-    return 5;
+    if (section == 4) return 5;
+    return 2;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"插件";
     if (section == 1) return @"按键功能";
     if (section == 2) return @"按键外观";
     if (section == 3) return @"套壳素材";
-    return @"录屏套壳";
+    if (section == 4) return @"录屏套壳";
+    return @"其他";
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (section == 0)
@@ -103,7 +174,9 @@
         return @"调整截图预览旁按键的位置（水平/垂直位置）以及按键背景颜色与不透明度。";
     if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
-    return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。进度条样式可选圆环、胶囊填充条、卡片横条、分段进度条、方块百分比。";
+    if (section == 4)
+        return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。进度条样式可选圆环、胶囊填充条、卡片横条、分段进度条、方块百分比。";
+    return @"所有开关与外观设置即时生效。重置设置不会删除已导入的套壳素材与 BGM 文件。";
 }
 - (void)showMessage:(NSString *)text {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:text preferredStyle:UIAlertControllerStyleAlert];
@@ -128,7 +201,44 @@
         [self presentViewController:picker animated:YES completion:nil];
     } else if (path.section == 4 && path.row == 4) {
         [self showHUDStyleChooser];
+    } else if (path.section == 5 && path.row == 0) {
+        [self confirmResetSettings];
+    } else if (path.section == 5 && path.row == 1) {
+        [self showAbout];
     }
+}
+
+- (void)confirmResetSettings {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认设置" message:@"将重置所有开关、按键外观、按键顺序、录屏进度条样式等设置；已导入的套壳素材和 BGM 不会被删除。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        CFStringRef keys[] = {
+            ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
+            ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY, ST_REC_HUD_STYLE_KEY,
+            ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY
+        };
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
+        }
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [self refreshSwitches];
+        [self showMessage:@"已恢复默认设置。"];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showAbout {
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+    NSString *message = [NSString stringWithFormat:
+        @"版本 %@ · 精修版\n\n"
+        @"截图预览旁快捷按键：套壳、编辑、长截图、左右拼图。\n"
+        @"图片编辑器：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、撤销/重做、复制、一键套壳。\n"
+        @"录屏套壳：GPU 加速合成，支持自定义进度条样式。\n\n"
+        @"在 设置 → 截图工具 中可自由开关功能与调整外观。", version];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)showHUDStyleChooser {
@@ -186,6 +296,7 @@
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键位置与背景";
         content.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"位置 · 背景";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
@@ -195,6 +306,7 @@
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"套壳选择";
         content.image = [UIImage systemImageNamed:@"rectangle.on.rectangle"];
+        content.imageProperties.tintColor = UIColor.systemIndigoColor;
         NSString *uid = STSelectedFrame();
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
         NSData *text = uid && !builtin ? STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"name.txt"], 1024) : nil;
@@ -204,10 +316,29 @@
         cell.contentConfiguration = content;
         return cell;
     }
+    if (path.section == 5) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        if (path.row == 0) {
+            content.text = @"恢复默认设置";
+            content.image = [UIImage systemImageNamed:@"arrow.counterclockwise.circle"];
+            content.imageProperties.tintColor = UIColor.systemRedColor;
+            content.textProperties.color = UIColor.systemRedColor;
+        } else {
+            content.text = @"关于截图工具";
+            content.image = [UIImage systemImageNamed:@"info.circle"];
+            content.imageProperties.tintColor = UIColor.systemBlueColor;
+            NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+            content.secondaryText = [@"v" stringByAppendingString:version];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        cell.contentConfiguration = content;
+        return cell;
+    }
     if (path.section == 4 && path.row == 4) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"录屏进度条样式";
         content.image = [UIImage systemImageNamed:@"chart.bar.xaxis"];
+        content.imageProperties.tintColor = UIColor.systemTealColor;
         content.secondaryText = STRecHUDStyleTitle(STRecHUDStyleValue());
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
@@ -217,6 +348,7 @@
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"导入 BGM";
         content.image = [UIImage systemImageNamed:@"music.note.list"];
+        content.imageProperties.tintColor = UIColor.systemGreenColor;
         NSURL *bgm = STBGMFileURL();
         content.secondaryText = bgm ? bgm.lastPathComponent : @"未导入";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -227,6 +359,7 @@
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键排序";
         content.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
+        content.imageProperties.tintColor = UIColor.systemGrayColor;
         content.secondaryText = [self orderSummary];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
@@ -274,6 +407,17 @@
             content.image = [UIImage systemImageNamed:@"speaker.slash"];
             cell.accessoryView = self.bgmMuteSwitch;
         }
+    }
+    if (path.section == 0) {
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
+    } else if (path.section == 1) {
+        NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor,
+                                       UIColor.systemOrangeColor, UIColor.systemPinkColor, UIColor.systemGrayColor];
+        if (path.row < (NSInteger)colors.count) content.imageProperties.tintColor = colors[(NSUInteger)path.row];
+    } else if (path.section == 4) {
+        NSArray<UIColor *> *colors = @[UIColor.systemRedColor, UIColor.systemOrangeColor, UIColor.systemGrayColor,
+                                       UIColor.systemGreenColor, UIColor.systemTealColor];
+        if (path.row < (NSInteger)colors.count) content.imageProperties.tintColor = colors[(NSUInteger)path.row];
     }
     cell.contentConfiguration = content;
     return cell;
