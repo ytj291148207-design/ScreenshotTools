@@ -86,7 +86,7 @@
         NSArray<UIColor *> *tints=@[UIColor.systemBlueColor,UIColor.systemIndigoColor,UIColor.systemTealColor];
         c.text=titles[path.row];
         c.secondaryText=subtitles[path.row];
-        c.image=STIconNamedSized((@[@"crop",@"folder",@"filezip"], 26.0)[path.row]);
+        NSArray<NSString *> *importIcons=@[@"crop",@"folder",@"filezip"]; c.image=STIconNamedSized(importIcons[path.row], 26.0);
         c.imageProperties.tintColor=tints[path.row];
         cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
     } else {
