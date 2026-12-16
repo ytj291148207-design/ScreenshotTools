@@ -387,6 +387,7 @@ static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef
 
 static void STBind(SSSScreenshotsViewController *editor) {
     [STScreenshotManager shared].editor = editor;
+    STPost(ST_CAPTURE);
     STPost(ST_SHOW);
 }
 
@@ -418,14 +419,15 @@ static void STBind(SSSScreenshotsViewController *editor) {
 // The host window lives in SpringBoard. The separate remote editor owns the images.
 %group ScreenshotWindowHooks
 %hook SSScreenshotsWindowRootViewController
-- (void)viewDidAppear:(BOOL)animated { %orig; STPost(ST_SHOW); }
+// Do not post ST_SHOW here: this controller can appear during respring for the
+// preloaded screenshot window, which used to pop the overlay on the Home Screen.
 - (void)viewWillDisappear:(BOOL)animated { %orig; STPost(ST_HIDE); }
 %end
 %end
 
 %group CaptureHooks
 %hook SSScreenCapturer
-- (void)screenshotWindowWillBeDisplayed { %orig; STPost(ST_SHOW); }
+- (void)screenshotWindowWillBeDisplayed { %orig; STPost(ST_CAPTURE); STPost(ST_SHOW); }
 - (void)screenshotWindowWasDismissed { %orig; STPost(ST_HIDE); }
 %end
 %end

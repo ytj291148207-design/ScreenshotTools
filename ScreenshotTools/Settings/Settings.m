@@ -49,7 +49,7 @@
     NSBundle *bundle = [NSBundle bundleForClass:self.class];
     UIImage *image = [UIImage imageNamed:@"icon@3x.png" inBundle:bundle compatibleWithTraitCollection:nil];
     if (!image) image = [UIImage imageNamed:@"icon@2x.png" inBundle:bundle compatibleWithTraitCollection:nil];
-    if (!image) image = [UIImage systemImageNamed:@"iphone.gen3"];
+    if (!image) image = STIconNamed(@"frame");
     return image;
 }
 
@@ -152,7 +152,7 @@
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
     if (section == 1) return 6;
-    if (section == 2) return 2;
+    if (section == 2) return 1;
     if (section == 3) return 1;
     if (section == 4) return 5;
     return 2;
@@ -171,7 +171,7 @@
     if (section == 1)
         return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
     if (section == 2)
-        return @"调整截图预览旁按键的位置（水平/垂直位置）、按键背景颜色、不透明度与大小；「编辑器样式」可选择浅色磨砂、深色玻璃或纯黑极简。";
+        return @"调整截图预览旁按键的位置（水平/垂直位置）、按键背景颜色、不透明度与大小。";
     if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
     if (section == 4)
@@ -191,8 +191,6 @@
     } else if (path.section == 2 && path.row == 0) {
         STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:style animated:YES];
-    } else if (path.section == 2 && path.row == 1) {
-        [self showEditorThemeChooser];
     } else if (path.section == 3 && path.row == 0) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
@@ -218,7 +216,7 @@
             ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
             ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY, ST_REC_HUD_STYLE_KEY,
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
-            ST_OVERLAY_SCALE_KEY, STEditorThemeKey
+            ST_OVERLAY_SCALE_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -241,24 +239,6 @@
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。", version];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)showEditorThemeChooser {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"编辑器样式" message:@"选择图片编辑器的界面风格，下次打开编辑器生效。" preferredStyle:UIAlertControllerStyleAlert];
-    NSInteger current = STEditorThemeValue();
-    NSArray<NSNumber *> *themes = @[@(STEditorThemeLightGlass), @(STEditorThemeDarkGlass), @(STEditorThemeMidnight)];
-    for (NSNumber *number in themes) {
-        NSInteger theme = number.integerValue;
-        NSString *title = [NSString stringWithFormat:@"%@%@", theme == current ? @"✓ " : @"", STEditorThemeTitle(theme)];
-        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            CFPreferencesSetAppValue(STEditorThemeKey, (__bridge CFPropertyListRef)@(theme), ST_DOMAIN);
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            STPost(ST_CHANGED);
-            [self.toolsTable reloadData];
-        }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -313,20 +293,10 @@
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (path.section == 2 && path.row == 1) {
-        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
-        content.text = @"编辑器样式";
-        content.image = [UIImage systemImageNamed:@"paintbrush.pointed"];
-        content.imageProperties.tintColor = UIColor.systemPurpleColor;
-        content.secondaryText = STEditorThemeTitle(STEditorThemeValue());
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.contentConfiguration = content;
-        return cell;
-    }
     if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键位置与背景";
-        content.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+        content.image = STIconNamed(@"tuning");
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"位置 · 背景";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -336,7 +306,7 @@
     if (path.section == 3 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"套壳选择";
-        content.image = [UIImage systemImageNamed:@"rectangle.on.rectangle"];
+        content.image = STIconNamed(@"gallery");
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
         NSString *uid = STSelectedFrame();
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
@@ -351,12 +321,12 @@
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         if (path.row == 0) {
             content.text = @"恢复默认设置";
-            content.image = [UIImage systemImageNamed:@"arrow.counterclockwise.circle"];
+            content.image = STIconNamed(@"reset");
             content.imageProperties.tintColor = UIColor.systemRedColor;
             content.textProperties.color = UIColor.systemRedColor;
         } else {
             content.text = @"关于截图工具";
-            content.image = [UIImage systemImageNamed:@"info.circle"];
+            content.image = STIconNamed(@"info");
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
             content.secondaryText = [@"v" stringByAppendingString:version];
@@ -368,7 +338,7 @@
     if (path.section == 4 && path.row == 4) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"录屏进度条样式";
-        content.image = [UIImage systemImageNamed:@"chart.bar.xaxis"];
+        content.image = STIconNamed(@"chart");
         content.imageProperties.tintColor = UIColor.systemTealColor;
         content.secondaryText = STRecHUDStyleTitle(STRecHUDStyleValue());
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -378,7 +348,7 @@
     if (path.section == 4 && path.row == 3) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"导入 BGM";
-        content.image = [UIImage systemImageNamed:@"music.note.list"];
+        content.image = STIconNamed(@"music");
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         NSURL *bgm = STBGMFileURL();
         content.secondaryText = bgm ? bgm.lastPathComponent : @"未导入";
@@ -389,7 +359,7 @@
     if (path.section == 1 && path.row == 5) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键排序";
-        content.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
+        content.image = STIconNamed(@"sort");
         content.imageProperties.tintColor = UIColor.systemGrayColor;
         content.secondaryText = [self orderSummary];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -400,42 +370,42 @@
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (path.section == 0) {
         content.text = @"插件开启功能";
-        content.image = [UIImage systemImageNamed:@"power"];
+        content.image = STIconNamed(@"power");
         cell.accessoryView = self.masterSwitch;
     } else if (path.section == 1) {
         if (path.row == 0) {
             content.text = @"显示套壳按键";
-            content.image = [UIImage systemImageNamed:@"iphone"];
+            content.image = STIconNamed(@"frame");
             cell.accessoryView = self.frameSwitch;
         } else if (path.row == 1) {
             content.text = @"显示左右拼图按键";
-            content.image = [UIImage systemImageNamed:@"rectangle.split.2x1"];
+            content.image = STIconNamed(@"pair");
             cell.accessoryView = self.pairSwitch;
         } else if (path.row == 2) {
             content.text = @"显示长截图按键";
-            content.image = [UIImage systemImageNamed:@"square.stack"];
+            content.image = STIconNamed(@"long");
             cell.accessoryView = self.longSwitch;
         } else if (path.row == 3) {
             content.text = @"显示图片编辑按键";
-            content.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+            content.image = STIconNamed(@"edit");
             cell.accessoryView = self.editSwitch;
         } else {
             content.text = @"拼图套壳";
-            content.image = [UIImage systemImageNamed:@"photo.on.rectangle.angled"];
+            content.image = STIconNamed(@"pairframe");
             cell.accessoryView = self.pairFrameSwitch;
         }
     } else {
         if (path.row == 0) {
             content.text = @"启用录屏套壳";
-            content.image = [UIImage systemImageNamed:@"record.circle"];
+            content.image = STIconNamed(@"record");
             cell.accessoryView = self.recSwitch;
         } else if (path.row == 1) {
             content.text = @"套壳时询问 BGM";
-            content.image = [UIImage systemImageNamed:@"questionmark.circle"];
+            content.image = STIconNamed(@"question");
             cell.accessoryView = self.askSwitch;
         } else {
             content.text = @"导入 BGM 不保留原视频音频";
-            content.image = [UIImage systemImageNamed:@"speaker.slash"];
+            content.image = STIconNamed(@"volumeoff");
             cell.accessoryView = self.bgmMuteSwitch;
         }
     }

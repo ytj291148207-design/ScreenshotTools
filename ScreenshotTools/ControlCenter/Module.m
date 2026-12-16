@@ -3,6 +3,7 @@
 #import <ControlCenterUIKit/CCUIContentModuleContentViewController-Protocol.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import "../STIcons.h"
 
 static void STCCPreferencesChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
                                    const void *object, CFDictionaryRef userInfo);
@@ -43,6 +44,8 @@ static void STWriteEnabled(BOOL enabled) {
 }
 
 static UIImage *STTileGlyph(void) {
+    UIImage *solar = STIconNamed(@"pair");
+    if (solar) return [solar imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     UIImage *symbol = [UIImage systemImageNamed:@"rectangle.split.2x1"];
     if (symbol) return [symbol imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(48, 48)];

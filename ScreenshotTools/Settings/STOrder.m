@@ -1,5 +1,6 @@
 #import "STOrder.h"
 #import "../STShared.h"
+#import "../STIcons.h"
 
 @interface STButtonOrderController ()
 @property(nonatomic,strong) NSMutableArray<NSString *> *order;
@@ -39,8 +40,8 @@
     return names[key] ?: key;
 }
 - (NSString *)iconFor:(NSString *)key {
-    NSDictionary *icons = @{@"frame": @"iphone", @"edit": @"slider.horizontal.3", @"long": @"square.stack", @"pair": @"rectangle.split.2x1"};
-    return icons[key] ?: @"square";
+    NSDictionary *icons = @{@"frame": @"frame", @"edit": @"edit", @"long": @"long", @"pair": @"pair"};
+    return icons[key] ?: @"rect";
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return self.order.count; }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return @"预览按键顺序（从上到下）"; }
@@ -52,7 +53,7 @@
     NSString *key = self.order[path.row];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = [self nameFor:key];
-    content.image = [UIImage systemImageNamed:[self iconFor:key]];
+    content.image = STIconNamed([self iconFor:key]);
     cell.contentConfiguration = content;
     cell.showsReorderControl = YES;
     return cell;

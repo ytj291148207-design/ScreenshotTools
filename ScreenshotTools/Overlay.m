@@ -1,6 +1,7 @@
 #import "STShared.h"
 #import "STRecord.h"
 #import "STEditor.h"
+#import "STIcons.h"
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
@@ -73,7 +74,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 - (void)applyConfigurationToButton:(UIButton *)button title:(NSString *)title icon:(NSString *)icon scale:(CGFloat)scale {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
-    style.image = [UIImage systemImageNamed:icon];
+    style.image = STIconNamed(icon) ?: [UIImage systemImageNamed:@"circle"];
     style.imagePadding = 5 * scale;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6 * scale, 10 * scale, 6 * scale, 10 * scale);
     style.baseForegroundColor = UIColor.labelColor;
@@ -108,10 +109,10 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
-    self.frameButton = [self button:@"套壳" icon:@"iphone" identifier:@"deviceframe"];
-    self.editButton = [self button:@"编辑" icon:@"slider.horizontal.3" identifier:@"edit"];
-    self.longButton = [self button:@"长截图" icon:@"square.stack" identifier:@"longscreenshot"];
-    self.pairButton = [self button:@"左右拼图" icon:@"rectangle.split.2x1" identifier:@"sidebyside"];
+    self.frameButton = [self button:@"套壳" icon:@"frame" identifier:@"deviceframe"];
+    self.editButton = [self button:@"编辑" icon:@"edit" identifier:@"edit"];
+    self.longButton = [self button:@"长截图" icon:@"long" identifier:@"longscreenshot"];
+    self.pairButton = [self button:@"左右拼图" icon:@"pair" identifier:@"sidebyside"];
 
     // Animated status pill (spinner / success / error).
     self.statusPill = [[UIView alloc] init];
@@ -182,7 +183,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.bgSignature = sig;
     self.appliedButtonScale = scale;
     NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图", @"左右拼图"];
-    NSArray<NSString *> *icons = @[@"iphone", @"slider.horizontal.3", @"square.stack", @"rectangle.split.2x1"];
+    NSArray<NSString *> *icons = @[@"frame", @"edit", @"long", @"pair"];
     NSArray<UIButton *> *buttons = @[self.frameButton, self.editButton, self.longButton, self.pairButton];
     for (NSUInteger i = 0; i < buttons.count; i++) {
         UIButton *button = buttons[i];
@@ -262,7 +263,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         [self.statusSpinner startAnimating];
     } else {
         [self.statusSpinner stopAnimating];
-        self.statusIcon.image = [UIImage systemImageNamed:symbol];
+        self.statusIcon.image = STIconNamed(symbol) ?: [UIImage systemImageNamed:symbol];
         self.statusIcon.tintColor = tint ?: UIColor.whiteColor;
     }
     self.statusPill.hidden = NO;
@@ -353,7 +354,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     NSUInteger op = self.operation;
     BOOL success = [message containsString:@"已"];
     [self showStatusText:message
-                    icon:success ? @"checkmark.circle.fill" : @"exclamationmark.triangle.fill"
+                    icon:success ? @"check" : @"warning"
                     tint:success ? UIColor.systemGreenColor : UIColor.systemOrangeColor
                     busy:NO];
     UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
@@ -383,8 +384,10 @@ static BOOL STVisibleScreenshotPreviewWindow(void) {
 }
 static void STShowStatePresent(void);
 static NSInteger gShowAttemptsLeft = 0;
+static CFTimeInterval gCaptureArmedUntil = 0;
 static void STShowAttempt(void) {
     if (controller && CACurrentMediaTime() < controller.suppressUntil) return;
+    if (CACurrentMediaTime() > gCaptureArmedUntil) return;
     if (!STVisibleScreenshotPreviewWindow()) {
         if (gShowAttemptsLeft-- > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -456,8 +459,10 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     NSString *event = [(__bridge NSString *)name copy];
     dispatch_async(dispatch_get_main_queue(), ^{
         CFStringRef key = (__bridge CFStringRef)event;
-        if (CFEqual(key, ST_SHOW)) STShow();
+        if (CFEqual(key, ST_CAPTURE)) { gCaptureArmedUntil = CACurrentMediaTime() + 10.0; }
+        else if (CFEqual(key, ST_SHOW)) STShow();
         else if (CFEqual(key, ST_HIDE)) {
+            gCaptureArmedUntil = 0;
             controller.active = NO;
             if (!controller.busy) [controller clearStatus];
             [controller update];
@@ -500,6 +505,6 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED};
+    CFStringRef names[] = {ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
 }
