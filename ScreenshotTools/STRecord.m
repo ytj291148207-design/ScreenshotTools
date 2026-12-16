@@ -157,26 +157,232 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)releaseFastHoleBuffer;
 @end
 // ---------------------------------------------------------------- progress HUD
+@interface STHUDProgressView : UIView
+@property(nonatomic) STRecHUDStyle style;
+@property(nonatomic) float progress;
+@property(nonatomic,strong) CAShapeLayer *ringFill;
+@property(nonatomic,strong) CAGradientLayer *capsuleFill;
+@property(nonatomic,strong) UILabel *percentLabel;
+@property(nonatomic,strong) UILabel *mainLabel;
+@property(nonatomic,strong) UIView *barFill;
+@property(nonatomic,strong) NSMutableArray<UIView *> *segments;
+@property(nonatomic) CGFloat barTrackWidth;
++ (CGSize)sizeForStyle:(STRecHUDStyle)style;
+- (instancetype)initWithStyle:(STRecHUDStyle)style;
+@end
+
+@implementation STHUDProgressView
+
++ (CGSize)sizeForStyle:(STRecHUDStyle)style {
+    switch (style) {
+        case STRecHUDStyleRing: return CGSizeMake(84, 84);
+        case STRecHUDStyleCapsule: return CGSizeMake(236, 46);
+        case STRecHUDStyleCard: return CGSizeMake(188, 58);
+        case STRecHUDStyleSegments: return CGSizeMake(224, 44);
+        case STRecHUDStyleSquare: return CGSizeMake(88, 88);
+    }
+    return CGSizeMake(236, 46);
+}
+
+- (instancetype)initWithStyle:(STRecHUDStyle)style {
+    CGSize size = [STHUDProgressView sizeForStyle:style];
+    if ((self = [super initWithFrame:CGRectMake(0, 0, size.width, size.height)])) {
+        _style = style;
+        _segments = [NSMutableArray array];
+        self.userInteractionEnabled = YES;
+        [self buildStyle];
+        [self setProgress:0.0f];
+    }
+    return self;
+}
+
+- (void)buildStyle {
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    self.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.layer.shadowOpacity = 0.16;
+    self.layer.shadowRadius = 8;
+    self.layer.shadowOffset = CGSizeMake(0, 3);
+
+    if (self.style == STRecHUDStyleRing) {
+        self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.88];
+        self.layer.cornerRadius = 42;
+        UIBezierPath *ringPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(42, 42) radius:36 startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
+        CAShapeLayer *track = [CAShapeLayer layer];
+        track.frame = self.bounds;
+        track.path = ringPath.CGPath;
+        track.fillColor = UIColor.clearColor.CGColor;
+        track.strokeColor = [UIColor colorWithWhite:0 alpha:0.10].CGColor;
+        track.lineWidth = 5;
+        track.lineCap = kCALineCapRound;
+        [self.layer addSublayer:track];
+        self.ringFill = [CAShapeLayer layer];
+        self.ringFill.frame = self.bounds;
+        self.ringFill.path = ringPath.CGPath;
+        self.ringFill.fillColor = UIColor.clearColor.CGColor;
+        self.ringFill.strokeColor = UIColor.systemBlueColor.CGColor;
+        self.ringFill.lineWidth = 5;
+        self.ringFill.lineCap = kCALineCapRound;
+        self.ringFill.strokeEnd = 0;
+        [self.layer addSublayer:self.ringFill];
+        self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 24, w, 24)];
+        self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
+        self.percentLabel.textColor = UIColor.labelColor;
+        self.percentLabel.textAlignment = NSTextAlignmentCenter;
+        [self addSubview:self.percentLabel];
+        UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 47, w, 12)];
+        caption.text = @"套壳中 · 点按取消";
+        caption.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
+        caption.textColor = UIColor.secondaryLabelColor;
+        caption.textAlignment = NSTextAlignmentCenter;
+        [self addSubview:caption];
+        return;
+    }
+
+    if (self.style == STRecHUDStyleCapsule) {
+        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
+        self.layer.cornerRadius = h / 2.0;
+        self.layer.borderWidth = 0.5;
+        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+        self.clipsToBounds = YES;
+        self.capsuleFill = [CAGradientLayer layer];
+        self.capsuleFill.frame = CGRectZero;
+        self.capsuleFill.colors = @[(id)UIColor.systemBlueColor.CGColor,
+                                    (id)[UIColor colorWithRed:0.20 green:0.78 blue:1.0 alpha:1].CGColor];
+        self.capsuleFill.startPoint = CGPointMake(0, 0.5);
+        self.capsuleFill.endPoint = CGPointMake(1, 0.5);
+        [self.layer addSublayer:self.capsuleFill];
+        self.mainLabel = [[UILabel alloc] initWithFrame:self.bounds];
+        self.mainLabel.textAlignment = NSTextAlignmentCenter;
+        self.mainLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+        self.mainLabel.textColor = UIColor.whiteColor;
+        [self addSubview:self.mainLabel];
+        return;
+    }
+
+    if (self.style == STRecHUDStyleCard) {
+        self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.93];
+        self.layer.cornerRadius = 18;
+        self.mainLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 108, 20)];
+        self.mainLabel.text = @"套壳中 · 点按取消";
+        self.mainLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
+        self.mainLabel.textColor = UIColor.secondaryLabelColor;
+        [self addSubview:self.mainLabel];
+        self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(w - 66, 5, 54, 26)];
+        self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
+        self.percentLabel.textColor = UIColor.labelColor;
+        self.percentLabel.textAlignment = NSTextAlignmentRight;
+        [self addSubview:self.percentLabel];
+        self.barTrackWidth = w - 28;
+        UIView *track = [[UIView alloc] initWithFrame:CGRectMake(14, 38, self.barTrackWidth, 6)];
+        track.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
+        track.layer.cornerRadius = 3;
+        [self addSubview:track];
+        self.barFill = [[UIView alloc] initWithFrame:CGRectMake(14, 38, 0, 6)];
+        self.barFill.backgroundColor = UIColor.systemBlueColor;
+        self.barFill.layer.cornerRadius = 3;
+        [self addSubview:self.barFill];
+        return;
+    }
+
+    if (self.style == STRecHUDStyleSegments) {
+        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
+        self.layer.cornerRadius = h / 2.0;
+        self.layer.borderWidth = 0.5;
+        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+        self.clipsToBounds = YES;
+        self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 44, h)];
+        self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightBold];
+        self.percentLabel.textColor = UIColor.whiteColor;
+        [self addSubview:self.percentLabel];
+        NSInteger count = 16;
+        CGFloat gap = 2.5;
+        CGFloat startX = 62;
+        CGFloat segW = (w - startX - 12 - gap * (count - 1)) / count;
+        for (NSInteger i = 0; i < count; i++) {
+            UIView *segment = [[UIView alloc] initWithFrame:CGRectMake(startX + i * (segW + gap), (h - 10) / 2.0, segW, 10)];
+            segment.layer.cornerRadius = 3.5;
+            segment.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
+            [self addSubview:segment];
+            [self.segments addObject:segment];
+        }
+        return;
+    }
+
+    // STRecHUDStyleSquare
+    self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
+    self.layer.cornerRadius = 24;
+    self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 14, w, 34)];
+    self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:24 weight:UIFontWeightBold];
+    self.percentLabel.textColor = UIColor.labelColor;
+    self.percentLabel.textAlignment = NSTextAlignmentCenter;
+    [self addSubview:self.percentLabel];
+    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 50, w, 12)];
+    caption.text = @"套壳中 · 点按取消";
+    caption.font = [UIFont systemFontOfSize:8 weight:UIFontWeightMedium];
+    caption.textColor = UIColor.secondaryLabelColor;
+    caption.textAlignment = NSTextAlignmentCenter;
+    [self addSubview:caption];
+    self.barTrackWidth = 44;
+    UIView *track = [[UIView alloc] initWithFrame:CGRectMake((w - 44) / 2.0, 70, 44, 4)];
+    track.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
+    track.layer.cornerRadius = 2;
+    [self addSubview:track];
+    self.barFill = [[UIView alloc] initWithFrame:CGRectMake((w - 44) / 2.0, 70, 0, 4)];
+    self.barFill.backgroundColor = UIColor.systemBlueColor;
+    self.barFill.layer.cornerRadius = 2;
+    [self addSubview:self.barFill];
+}
+
+- (void)setProgress:(float)progress {
+    progress = MIN(1.0f, MAX(0.0f, progress));
+    _progress = progress;
+    NSInteger percent = (NSInteger)lroundf(progress * 100.0f);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    switch (self.style) {
+        case STRecHUDStyleRing:
+            self.ringFill.strokeEnd = progress;
+            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
+            break;
+        case STRecHUDStyleCapsule:
+            self.capsuleFill.frame = CGRectMake(0, 0, self.bounds.size.width * progress, self.bounds.size.height);
+            self.mainLabel.text = [NSString stringWithFormat:@"套壳中 %ld%% · 点按取消", (long)percent];
+            break;
+        case STRecHUDStyleCard:
+            self.barFill.frame = CGRectMake(14, 38, self.barTrackWidth * progress, 6);
+            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
+            break;
+        case STRecHUDStyleSegments: {
+            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
+            NSInteger filled = (NSInteger)llround((double)progress * (double)self.segments.count);
+            [self.segments enumerateObjectsUsingBlock:^(UIView *segment, NSUInteger idx, BOOL *stop) {
+                segment.backgroundColor = ((NSInteger)idx < filled) ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.22];
+            }];
+            break;
+        }
+        case STRecHUDStyleSquare:
+            self.barFill.frame = CGRectMake((self.bounds.size.width - 44) / 2.0, 70, self.barTrackWidth * progress, 4);
+            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
+            break;
+    }
+    [CATransaction commit];
+}
+
+@end
+
 static STHUDWindow *gHUDWindow;
-static CAShapeLayer *gHUDRing;
-static UILabel *gHUDPercent;
+static STHUDProgressView *gHUDView;
 
 static void STHideHUD(void) {
     gHUDWindow.hitBox = nil;
     gHUDWindow.hidden = YES;
     gHUDWindow = nil;
-    gHUDRing = nil;
-    gHUDPercent = nil;
+    gHUDView = nil;
 }
 
 static void STUpdateHUD(float progress) {
-    if (!gHUDRing) return;
-    progress = MIN(1.0f, MAX(0.0f, progress));
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    gHUDRing.strokeEnd = progress;
-    [CATransaction commit];
-    gHUDPercent.text = [NSString stringWithFormat:@"%d%%", (int)(progress * 100.0f)];
+    if (!gHUDView) return;
+    gHUDView.progress = MIN(1.0f, MAX(0.0f, progress));
 }
 
 static void STShowHUD(void) {
@@ -192,53 +398,17 @@ static void STShowHUD(void) {
     CGFloat statusTop = 54;
     if (scene && scene.statusBarManager) statusTop = MAX(scene.statusBarManager.statusBarFrame.size.height, 24);
 
-    UIView *circle = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 84, 84)];
-    circle.center = CGPointMake(screen.size.width / 2.0, statusTop + 12 + 42);
-    circle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.88];
-    circle.layer.cornerRadius = 42;
-    circle.layer.shadowColor = UIColor.blackColor.CGColor;
-    circle.layer.shadowOpacity = 0.16;
-    circle.layer.shadowRadius = 8;
-    circle.layer.shadowOffset = CGSizeMake(0, 3);
-
-    UIBezierPath *ringPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(42, 42) radius:36 startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
-    CAShapeLayer *track = [CAShapeLayer layer];
-    track.frame = circle.bounds;
-    track.path = ringPath.CGPath;
-    track.fillColor = UIColor.clearColor.CGColor;
-    track.strokeColor = [UIColor colorWithWhite:0 alpha:0.10].CGColor;
-    track.lineWidth = 5;
-    track.lineCap = kCALineCapRound;
-    [circle.layer addSublayer:track];
-    gHUDRing = [CAShapeLayer layer];
-    gHUDRing.frame = circle.bounds;
-    gHUDRing.path = ringPath.CGPath;
-    gHUDRing.fillColor = UIColor.clearColor.CGColor;
-    gHUDRing.strokeColor = UIColor.systemBlueColor.CGColor;
-    gHUDRing.lineWidth = 5;
-    gHUDRing.lineCap = kCALineCapRound;
-    gHUDRing.strokeEnd = 0;
-    [circle.layer addSublayer:gHUDRing];
-
-    gHUDPercent = [[UILabel alloc] initWithFrame:CGRectMake(0, 24, 84, 24)];
-    gHUDPercent.text = @"0%";
-    gHUDPercent.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
-    gHUDPercent.textColor = UIColor.labelColor;
-    gHUDPercent.textAlignment = NSTextAlignmentCenter;
-    [circle addSubview:gHUDPercent];
-    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 47, 84, 12)];
-    caption.text = @"套壳中 · 点按取消";
-    caption.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
-    caption.textColor = UIColor.secondaryLabelColor;
-    caption.textAlignment = NSTextAlignmentCenter;
-    [circle addSubview:caption];
-
-    [root.view addSubview:circle];
-    circle.userInteractionEnabled = YES;
+    STRecHUDStyle style = (STRecHUDStyle)STRecHUDStyleValue();
+    STHUDProgressView *hud = [[STHUDProgressView alloc] initWithStyle:style];
+    CGSize size = [STHUDProgressView sizeForStyle:style];
+    CGFloat topExtra = style == STRecHUDStyleRing ? 12 : 8;
+    hud.frame = CGRectMake((screen.size.width - size.width) / 2.0, statusTop + topExtra, size.width, size.height);
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[STRecordManager shared] action:@selector(hudTapped)];
-    [circle addGestureRecognizer:tap];
+    [hud addGestureRecognizer:tap];
+    [root.view addSubview:hud];
+    gHUDView = hud;
     gHUDWindow.rootViewController = root;
-    gHUDWindow.hitBox = circle;
+    gHUDWindow.hitBox = hud;
     gHUDWindow.hidden = NO;
     gHUDWindow.userInteractionEnabled = YES;
     STExcludeFromSnapshotRecursive(gHUDWindow);

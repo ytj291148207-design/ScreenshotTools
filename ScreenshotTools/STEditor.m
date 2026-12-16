@@ -3,13 +3,975 @@
 #import "STFrame.h"
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
-#import <CoreImage/CoreImage.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <stdlib.h>
+#include <math.h>
 
-static UIColor *STEditorColor(uint32_t hex) {
+// ---------------------------------------------------------------- palette & geometry
+// Tool identifiers follow StayShot Edit 1.6.1's markup editor:
+// arrow / doodle / mosaic / rectangle / highlight, plus undo / copy actions.
+typedef NS_ENUM(NSInteger, STTool) {
+    STToolArrow = 0,
+    STToolDoodle = 1,
+    STToolMosaic = 2,
+    STToolRectangle = 3,
+    STToolHighlight = 4,
+    STToolUndo = 5,
+    STToolCopy = 6
+};
+
+typedef NS_ENUM(NSInteger, STAnnotationKind) {
+    STAnnotationKindArrow = 0,
+    STAnnotationKindBrush = 1,
+    STAnnotationKindShape = 2,
+    STAnnotationKindMosaic = 3,
+    STAnnotationKindRectangle = 4,
+    STAnnotationKindHighlight = 5
+};
+
+typedef NS_ENUM(NSInteger, STShapeKind) {
+    STShapeKindLine = 0,
+    STShapeKindRectangle = 1,
+    STShapeKindEllipse = 2
+};
+
+static UIColor *STEditorColorHex(uint32_t hex, CGFloat alpha) {
     return [UIColor colorWithRed:((hex >> 16) & 0xFF) / 255.0
                            green:((hex >> 8) & 0xFF) / 255.0
-                            blue:(hex & 0xFF) / 255.0 alpha:1];
+                            blue:(hex & 0xFF) / 255.0 alpha:alpha];
 }
+
+// StayShot palette: cyan, lime, amber, black, accent red (last two reconstructed).
+static UIColor *STEditorPaletteColor(NSInteger index) {
+    static NSArray<NSNumber *> *colors;
+    if (!colors) colors = @[@0x0AC7F2, @0xA3FF00, @0xFFC20A, @0x000000, @0xFA5151];
+    NSInteger i = MAX(0, MIN((NSInteger)colors.count - 1, index));
+    return STEditorColorHex(colors[(NSUInteger)i].unsignedIntValue, 1.0);
+}
+
+static UIColor *STEditorAccentColor(void) { return STEditorColorHex(0xFA5151, 1.0); }
+
+static CGFloat STEditorThicknessScale(NSInteger index) {
+    static const CGFloat scales[3] = {0.7, 1.0, 1.35};
+    return scales[(NSUInteger)MAX(0, MIN(2, index))];
+}
+
+static CGFloat STEditorBaseLineWidth(STTool tool) {
+    switch (tool) {
+        case STToolArrow: return 2.8;
+        case STToolDoodle: return 3.4;
+        case STToolRectangle: return 2.6;
+        default: return 3.0;
+    }
+}
+
+static inline CGPoint STPointToCanvas(CGPoint normalized, CGSize size) {
+    return CGPointMake(normalized.x * size.width, normalized.y * size.height);
+}
+
+static inline CGPoint STPointToNormalized(CGPoint point, CGSize size) {
+    if (size.width <= 0 || size.height <= 0) return CGPointZero;
+    return CGPointMake(point.x / size.width, point.y / size.height);
+}
+
+static CGRect STRectToCanvas(CGRect rect, CGSize size) {
+    rect = CGRectStandardize(rect);
+    return CGRectMake(rect.origin.x * size.width, rect.origin.y * size.height,
+                      rect.size.width * size.width, rect.size.height * size.height);
+}
+
+static CGRect STRectToNormalized(CGRect rect, CGSize size) {
+    rect = CGRectStandardize(rect);
+    if (size.width <= 0 || size.height <= 0) return CGRectZero;
+    return CGRectMake(rect.origin.x / size.width, rect.origin.y / size.height,
+                      rect.size.width / size.width, rect.size.height / size.height);
+}
+
+static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessScale, CGSize canvas) {
+    CGFloat minSide = MAX(1.0, MIN(canvas.width, canvas.height));
+    return STEditorBaseLineWidth(tool) * thicknessScale / minSide;
+}
+
+static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
+    return MAX(1.0, normalizedWidth * MIN(size.width, size.height));
+}
+
+// Average-color sampler used for mosaic cells (StayShot samples the source image per cell).
+@interface STEditorImageSampler : NSObject
+- (instancetype)initWithImage:(UIImage *)image;
+- (UIColor *)averageColorInNormalizedRect:(CGRect)normalizedRect;
+@end
+
+@implementation STEditorImageSampler {
+    uint8_t *_pixelData;
+    size_t _pixelWidth, _pixelHeight, _bytesPerRow;
+}
+
+- (instancetype)initWithImage:(UIImage *)image {
+    if ((self = [super init])) {
+        CGImageRef cg = image.CGImage;
+        if (!cg) return self;
+        _pixelWidth = CGImageGetWidth(cg);
+        _pixelHeight = CGImageGetHeight(cg);
+        _bytesPerRow = _pixelWidth * 4;
+        if (!_pixelWidth || !_pixelHeight) return self;
+        _pixelData = calloc(_pixelHeight, _bytesPerRow);
+        if (!_pixelData) { _pixelWidth = _pixelHeight = _bytesPerRow = 0; return self; }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(_pixelData, _pixelWidth, _pixelHeight, 8, _bytesPerRow, cs,
+                                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (context) {
+            CGContextTranslateCTM(context, 0, _pixelHeight);
+            CGContextScaleCTM(context, 1, -1);
+            CGContextDrawImage(context, CGRectMake(0, 0, _pixelWidth, _pixelHeight), cg);
+            CGContextRelease(context);
+        } else {
+            free(_pixelData);
+            _pixelData = NULL;
+            _pixelWidth = _pixelHeight = _bytesPerRow = 0;
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_pixelData) free(_pixelData);
+}
+
+- (UIColor *)averageColorInNormalizedRect:(CGRect)normalizedRect {
+    if (!_pixelData || !_pixelWidth || !_pixelHeight) return nil;
+    CGRect r = CGRectIntersection(CGRectStandardize(normalizedRect), CGRectMake(0, 0, 1, 1));
+    if (CGRectIsEmpty(r)) return nil;
+    size_t x0 = (size_t)floor(CGRectGetMinX(r) * _pixelWidth);
+    size_t y0 = (size_t)floor(CGRectGetMinY(r) * _pixelHeight);
+    size_t x1 = (size_t)ceil(CGRectGetMaxX(r) * _pixelWidth);
+    size_t y1 = (size_t)ceil(CGRectGetMaxY(r) * _pixelHeight);
+    x0 = MIN(x0, _pixelWidth - 1);
+    y0 = MIN(y0, _pixelHeight - 1);
+    x1 = MAX(x0 + 1, MIN(x1, _pixelWidth));
+    y1 = MAX(y0 + 1, MIN(y1, _pixelHeight));
+    size_t step = MAX((size_t)1, (size_t)sqrt((double)((x1 - x0) * (y1 - y0)) / 256.0));
+    uint64_t rr = 0, gg = 0, bb = 0, aa = 0, count = 0;
+    for (size_t y = y0; y < y1; y += step) {
+        for (size_t x = x0; x < x1; x += step) {
+            uint8_t *p = _pixelData + y * _bytesPerRow + x * 4;
+            rr += p[0]; gg += p[1]; bb += p[2]; aa += p[3];
+            count++;
+        }
+    }
+    if (!count) return nil;
+    CGFloat a = (CGFloat)aa / (255.0 * count);
+    if (a <= 0.001) return UIColor.clearColor;
+    CGFloat scale = 1.0 / a;
+    return [UIColor colorWithRed:MIN(1.0, (CGFloat)rr / (255.0 * count) * scale)
+                           green:MIN(1.0, (CGFloat)gg / (255.0 * count) * scale)
+                            blue:MIN(1.0, (CGFloat)bb / (255.0 * count) * scale)
+                           alpha:a];
+}
+
+@end
+
+// ---------------------------------------------------------------- annotation model
+@interface STEditorAnnotation : NSObject <NSCopying>
+@property(nonatomic) STAnnotationKind kind;
+@property(nonatomic) STShapeKind shapeKind;
+@property(nonatomic,strong) UIColor *color;
+@property(nonatomic) CGFloat lineWidth; // normalized by min(canvas side)
+@property(nonatomic) CGFloat thicknessScale;
+@property(nonatomic) CGPoint start; // normalized
+@property(nonatomic) CGPoint end;   // normalized
+@property(nonatomic) CGRect rect;   // normalized, standardized
+@property(nonatomic,strong) NSMutableArray<NSValue *> *points; // normalized CGPoint
+@property(nonatomic,strong) NSMutableArray<NSValue *> *cellRects; // normalized CGRect
+@property(nonatomic,strong) NSMutableArray<UIColor *> *cellColors;
+@property(nonatomic) NSInteger sequenceNumber;
+@end
+
+@implementation STEditorAnnotation
+- (instancetype)init {
+    if ((self = [super init])) {
+        _color = UIColor.systemBlueColor;
+        _points = [NSMutableArray array];
+        _cellRects = [NSMutableArray array];
+        _cellColors = [NSMutableArray array];
+    }
+    return self;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    STEditorAnnotation *copy = [[[self class] allocWithZone:zone] init];
+    copy.kind = self.kind;
+    copy.shapeKind = self.shapeKind;
+    copy.color = self.color;
+    copy.lineWidth = self.lineWidth;
+    copy.thicknessScale = self.thicknessScale;
+    copy.start = self.start;
+    copy.end = self.end;
+    copy.rect = self.rect;
+    copy.points = [self.points mutableCopy];
+    copy.cellRects = [self.cellRects mutableCopy];
+    copy.cellColors = [self.cellColors mutableCopy];
+    copy.sequenceNumber = self.sequenceNumber;
+    return copy;
+}
+@end
+
+static NSArray<STEditorAnnotation *> *STCopyAnnotations(NSArray<STEditorAnnotation *> *annotations) {
+    NSMutableArray *copy = [NSMutableArray arrayWithCapacity:annotations.count];
+    for (STEditorAnnotation *annotation in annotations) [copy addObject:[annotation copy]];
+    return [copy copy];
+}
+
+static BOOL STAnnotationIsEditable(STEditorAnnotation *annotation) {
+    return annotation.kind == STAnnotationKindArrow ||
+           annotation.kind == STAnnotationKindRectangle ||
+           annotation.kind == STAnnotationKindHighlight;
+}
+
+// ---------------------------------------------------------------- shape recognition
+// Returns -1 when the stroke should remain freehand; 0/1/2 for line/rect/ellipse.
+static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize size,
+                                  CGPoint *outStart, CGPoint *outEnd, CGRect *outRect) {
+    if (normalizedPoints.count < 3 || size.width <= 0 || size.height <= 0) return -1;
+    CGPoint first = STPointToCanvas(normalizedPoints.firstObject.CGPointValue, size);
+    CGPoint last = STPointToCanvas(normalizedPoints.lastObject.CGPointValue, size);
+    CGFloat minX = first.x, maxX = first.x, minY = first.y, maxY = first.y;
+    for (NSValue *value in normalizedPoints) {
+        CGPoint p = STPointToCanvas(value.CGPointValue, size);
+        minX = MIN(minX, p.x); maxX = MAX(maxX, p.x);
+        minY = MIN(minY, p.y); maxY = MAX(maxY, p.y);
+    }
+    CGFloat boxW = maxX - minX, boxH = maxY - minY;
+    CGFloat chord = hypot(last.x - first.x, last.y - first.y);
+
+    // Straight line: all points close to the chord.
+    if (chord >= 22.0) {
+        CGFloat dx = last.x - first.x, dy = last.y - first.y;
+        CGFloat maxDev = 0.0, totalDev = 0.0;
+        for (NSValue *value in normalizedPoints) {
+            CGPoint p = value.CGPointValue;
+            p = STPointToCanvas(p, size);
+            CGFloat dev = fabs(dy * p.x - dx * p.y + last.x * first.y - last.y * first.x) / MAX(chord, 1e-6);
+            maxDev = MAX(maxDev, dev);
+            totalDev += dev;
+        }
+        CGFloat maxLimit = MAX(7.0, chord * 0.085);
+        CGFloat avgLimit = MAX(4.5, chord * 0.035);
+        if (maxDev < maxLimit && totalDev / normalizedPoints.count < avgLimit) {
+            *outStart = normalizedPoints.firstObject.CGPointValue;
+            *outEnd = normalizedPoints.lastObject.CGPointValue;
+            return STShapeKindLine;
+        }
+    }
+
+    // Closed loops only.
+    CGFloat diagonal = hypot(boxW, boxH);
+    if (chord > MAX(26.0, diagonal * 0.30)) return -1;
+    if (boxW < 22.0 || boxH < 22.0) return -1;
+
+    CGFloat avgRect = 0.0, avgEllipse = 0.0;
+    CGFloat cx = (minX + maxX) / 2.0, cy = (minY + maxY) / 2.0;
+    CGFloat rx = MAX(1.0, boxW / 2.0), ry = MAX(1.0, boxH / 2.0);
+    for (NSValue *value in normalizedPoints) {
+        CGPoint p = STPointToCanvas(value.CGPointValue, size);
+        CGFloat dxOut = MAX(MAX(minX - p.x, 0.0), p.x - maxX);
+        CGFloat dyOut = MAX(MAX(minY - p.y, 0.0), p.y - maxY);
+        CGFloat dRect;
+        if (dxOut > 0.0 || dyOut > 0.0) {
+            dRect = hypot(dxOut, dyOut);
+        } else {
+            dRect = MIN(MIN(p.x - minX, maxX - p.x), MIN(p.y - minY, maxY - p.y));
+        }
+        avgRect += dRect;
+        CGFloat normalizedRadius = hypot((p.x - cx) / rx, (p.y - cy) / ry);
+        avgEllipse += fabs(normalizedRadius - 1.0) * MIN(rx, ry);
+    }
+    avgRect /= normalizedPoints.count;
+    avgEllipse /= normalizedPoints.count;
+    CGFloat limit = MAX(9.0, MIN(boxW, boxH) * 0.17);
+    BOOL rectOK = avgRect < limit;
+    BOOL ellipseOK = avgEllipse < limit;
+    if (!rectOK && !ellipseOK) return -1;
+    *outRect = STRectToNormalized(CGRectMake(minX, minY, boxW, boxH), size);
+    if (ellipseOK && (!rectOK || avgEllipse * 1.05 < avgRect)) return STShapeKindEllipse;
+    return STShapeKindRectangle;
+}
+
+// ---------------------------------------------------------------- shared drawing
+static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size) {
+    if (annotation.sequenceNumber <= 0) return;
+    CGFloat minSide = MIN(size.width, size.height);
+    CGPoint s = STPointToCanvas(annotation.start, size);
+    CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+    CGFloat radius = MAX(w * 2.6, minSide * 0.023);
+    CGPoint center = CGPointMake(MIN(MAX(s.x, radius + 1.0), size.width - radius - 1.0),
+                                 MIN(MAX(s.y, radius + 1.0), size.height - radius - 1.0));
+    CGRect circle = CGRectMake(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0);
+    CGContextSaveGState(ctx);
+    CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
+    CGContextFillEllipseInRect(ctx, circle);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1 alpha:0.92].CGColor);
+    CGContextSetLineWidth(ctx, MAX(1.0, radius * 0.14));
+    CGContextStrokeEllipseInRect(ctx, CGRectInset(circle, radius * 0.07, radius * 0.07));
+    CGContextRestoreGState(ctx);
+
+    NSString *text = [NSString stringWithFormat:@"%ld", (long)annotation.sequenceNumber];
+    UIFont *font = [UIFont monospacedDigitSystemFontOfSize:radius * 1.28 weight:UIFontWeightBold];
+    NSDictionary<NSAttributedStringKey, id> *attrs = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: UIColor.whiteColor
+    };
+    CGSize textSize = [text sizeWithAttributes:attrs];
+    [text drawInRect:CGRectMake(center.x - textSize.width / 2.0,
+                                center.y - textSize.height / 2.0,
+                                textSize.width, textSize.height)
+      withAttributes:attrs];
+}
+
+static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size) {
+    if (!ctx || !annotation || size.width <= 0 || size.height <= 0) return;
+    if (annotation.kind == STAnnotationKindHighlight) return; // veil handled by caller
+    CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    if (annotation.kind == STAnnotationKindArrow) {
+        CGPoint s = STPointToCanvas(annotation.start, size);
+        CGPoint e = STPointToCanvas(annotation.end, size);
+        CGContextRestoreGState(ctx);
+        CGFloat minSide = MIN(size.width, size.height);
+        CGFloat length = hypot(e.x - s.x, e.y - s.y);
+        if (length < 1.0) return;
+        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGFloat head = MAX(w * 3.2, minSide * 0.014);
+        head = MIN(head, length * 0.6);
+        CGFloat ux = (e.x - s.x) / length, uy = (e.y - s.y) / length;
+        CGPoint base = CGPointMake(e.x - ux * head, e.y - uy * head);
+        CGPoint perp = CGPointMake(-uy, ux);
+
+        CGContextSaveGState(ctx);
+        CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
+        CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
+        CGContextSetLineWidth(ctx, w);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextMoveToPoint(ctx, s.x, s.y);
+        CGContextAddLineToPoint(ctx, base.x, base.y);
+        CGContextStrokePath(ctx);
+        CGContextMoveToPoint(ctx, e.x, e.y);
+        CGContextAddLineToPoint(ctx, base.x + perp.x * head * 0.46, base.y + perp.y * head * 0.46);
+        CGContextAddLineToPoint(ctx, base.x - perp.x * head * 0.46, base.y - perp.y * head * 0.46);
+        CGContextClosePath(ctx);
+        CGContextFillPath(ctx);
+        CGContextRestoreGState(ctx);
+        STDrawArrowNumber(ctx, annotation, size);
+        return;
+    }
+
+    if (annotation.kind == STAnnotationKindBrush) {
+        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
+        CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
+        CGContextSetLineWidth(ctx, w);
+        if (annotation.points.count == 1) {
+            CGPoint p = STPointToCanvas(annotation.points.firstObject.CGPointValue, size);
+            CGContextFillEllipseInRect(ctx, CGRectMake(p.x - w / 2.0, p.y - w / 2.0, w, w));
+        } else if (annotation.points.count > 1) {
+            CGPoint p = STPointToCanvas(annotation.points.firstObject.CGPointValue, size);
+            CGContextMoveToPoint(ctx, p.x, p.y);
+            for (NSUInteger i = 1; i < annotation.points.count; i++) {
+                p = STPointToCanvas(annotation.points[i].CGPointValue, size);
+                CGContextAddLineToPoint(ctx, p.x, p.y);
+            }
+            CGContextStrokePath(ctx);
+        }
+        CGContextRestoreGState(ctx);
+        return;
+    }
+
+    if (annotation.kind == STAnnotationKindShape) {
+        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
+        CGContextSetLineWidth(ctx, w);
+        if (annotation.shapeKind == STShapeKindLine) {
+            CGPoint s = STPointToCanvas(annotation.start, size);
+            CGPoint e = STPointToCanvas(annotation.end, size);
+            CGContextMoveToPoint(ctx, s.x, s.y);
+            CGContextAddLineToPoint(ctx, e.x, e.y);
+            CGContextStrokePath(ctx);
+        } else {
+            CGRect rect = STRectToCanvas(annotation.rect, size);
+            rect = CGRectInset(rect, w / 2.0, w / 2.0);
+            if (rect.size.width <= 0 || rect.size.height <= 0) { CGContextRestoreGState(ctx); return; }
+            if (annotation.shapeKind == STShapeKindEllipse) {
+                CGContextStrokeEllipseInRect(ctx, rect);
+            } else {
+                CGContextStrokeRect(ctx, rect);
+            }
+        }
+        CGContextRestoreGState(ctx);
+        return;
+    }
+
+    if (annotation.kind == STAnnotationKindRectangle) {
+        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGRect rect = STRectToCanvas(annotation.rect, size);
+        rect = CGRectInset(rect, w / 2.0, w / 2.0);
+        if (rect.size.width > 0 && rect.size.height > 0) {
+            CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
+            CGContextSetLineWidth(ctx, w);
+            CGContextStrokeRect(ctx, rect);
+        }
+        CGContextRestoreGState(ctx);
+        return;
+    }
+
+    if (annotation.kind == STAnnotationKindMosaic) {
+        NSUInteger count = MIN(annotation.cellRects.count, annotation.cellColors.count);
+        for (NSUInteger i = 0; i < count; i++) {
+            CGRect rect = CGRectIntegral(STRectToCanvas(annotation.cellRects[i].CGRectValue, size));
+            if (rect.size.width <= 0 || rect.size.height <= 0) continue;
+            UIColor *color = annotation.cellColors[i];
+            CGContextSetFillColorWithColor(ctx, (color ?: UIColor.systemGrayColor).CGColor);
+            CGContextFillRect(ctx, rect);
+        }
+        CGContextRestoreGState(ctx);
+        return;
+    }
+
+    CGContextRestoreGState(ctx);
+}
+
+// ---------------------------------------------------------------- canvas
+@class STCanvasView;
+@protocol STCanvasViewDelegate <NSObject>
+- (void)canvasWillChange:(STCanvasView *)canvas;
+- (void)canvasDidChange:(STCanvasView *)canvas;
+@end
+
+@interface STCanvasView : UIView
+@property(nonatomic,weak) id<STCanvasViewDelegate> delegate;
+@property(nonatomic,strong) NSMutableArray<STEditorAnnotation *> *annotations;
+@property(nonatomic) STTool tool;
+@property(nonatomic,strong) UIColor *strokeColor;
+@property(nonatomic) CGFloat thicknessScale;
+@property(nonatomic) BOOL arrowNumberingEnabled;
+@property(nonatomic,strong) STEditorImageSampler *sampler;
+@property(nonatomic) NSInteger selectedIndex;
+@end
+
+@implementation STCanvasView {
+    STEditorAnnotation *_active;
+    BOOL _hasActive;
+    BOOL _draggingExisting;
+    NSInteger _editIndex;
+    NSInteger _editHandle;
+    BOOL _editChanged;
+    CGPoint _gestureStartCanvas;
+    CGPoint _editOriginalStart, _editOriginalEnd;
+    CGRect _editOriginalRect;
+    NSMutableSet<NSString *> *_mosaicKeys;
+    CGPoint _lastMosaicCanvas;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _annotations = [NSMutableArray array];
+        _selectedIndex = -1;
+        _tool = STToolArrow;
+        _strokeColor = STEditorAccentColor();
+        _thicknessScale = 1.0;
+        self.multipleTouchEnabled = NO;
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+    }
+    return self;
+}
+
+- (BOOL)isDrawingTool:(STTool)tool {
+    return tool >= STToolArrow && tool <= STToolHighlight;
+}
+
+- (CGPoint)clampedCanvasPoint:(CGPoint)p {
+    return CGPointMake(MIN(MAX(0.0, p.x), CGRectGetWidth(self.bounds)),
+                       MIN(MAX(0.0, p.y), CGRectGetHeight(self.bounds)));
+}
+
+- (CGPoint)normalizedPointForCanvasPoint:(CGPoint)p {
+    return STPointToNormalized([self clampedCanvasPoint:p], self.bounds.size);
+}
+
+#pragma mark hit testing
+
+- (NSArray<NSValue *> *)handlesForAnnotation:(STEditorAnnotation *)annotation {
+    CGSize size = self.bounds.size;
+    if (annotation.kind == STAnnotationKindArrow) {
+        return @[[NSValue valueWithCGPoint:STPointToCanvas(annotation.start, size)],
+                 [NSValue valueWithCGPoint:STPointToCanvas(annotation.end, size)]];
+    }
+    CGRect r = STRectToCanvas(annotation.rect, size);
+    return @[[NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(r), CGRectGetMinY(r))],
+             [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMinY(r))],
+             [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r))],
+             [NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(r), CGRectGetMaxY(r))]];
+}
+
+- (NSInteger)handleAtPoint:(CGPoint)point forAnnotation:(STEditorAnnotation *)annotation {
+    NSArray<NSValue *> *handles = [self handlesForAnnotation:annotation];
+    for (NSUInteger i = 0; i < handles.count; i++) {
+        CGPoint h = handles[i].CGPointValue;
+        if (hypot(point.x - h.x, point.y - h.y) <= 20.0) return (NSInteger)i;
+    }
+    return -1;
+}
+
+- (BOOL)point:(CGPoint)point insideBodyOfAnnotation:(STEditorAnnotation *)annotation {
+    CGSize size = self.bounds.size;
+    if (annotation.kind == STAnnotationKindArrow) {
+        CGPoint s = STPointToCanvas(annotation.start, size);
+        CGPoint e = STPointToCanvas(annotation.end, size);
+        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGFloat dx = e.x - s.x, dy = e.y - s.y;
+        CGFloat len2 = dx * dx + dy * dy;
+        CGFloat t = len2 > 1e-6 ? ((point.x - s.x) * dx + (point.y - s.y) * dy) / len2 : 0.0;
+        t = MAX(0.0, MIN(1.0, t));
+        CGPoint closest = CGPointMake(s.x + dx * t, s.y + dy * t);
+        return hypot(point.x - closest.x, point.y - closest.y) <= MAX(16.0, w * 1.6 + 8.0);
+    }
+    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+        CGRect r = STRectToCanvas(annotation.rect, size);
+        if (CGRectGetWidth(r) <= 0 || CGRectGetHeight(r) <= 0) return NO;
+        if (annotation.kind == STAnnotationKindHighlight) return CGRectContainsPoint(r, point);
+        CGRect expanded = CGRectInset(r, -12.0, -12.0);
+        return CGRectContainsPoint(expanded, point);
+    }
+    return NO;
+}
+
+#pragma mark touch handling
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    CGPoint p = [self clampedCanvasPoint:[touch locationInView:self]];
+    _gestureStartCanvas = p;
+    _draggingExisting = NO;
+    _editIndex = -1;
+    _editHandle = -1;
+    _editChanged = NO;
+    _hasActive = NO;
+    _active = nil;
+
+    // 1. Handles of the currently selected annotation always win.
+    if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.annotations.count) {
+        STEditorAnnotation *selected = self.annotations[(NSUInteger)self.selectedIndex];
+        NSInteger handle = [self handleAtPoint:p forAnnotation:selected];
+        if (handle >= 0) {
+            [self beginEditingIndex:self.selectedIndex handle:handle];
+            return;
+        }
+    }
+
+    // 2. Topmost editable annotation (handle first, then body).
+    NSInteger hitIndex = -1, hitHandle = -1;
+    for (NSInteger i = (NSInteger)self.annotations.count - 1; i >= 0; i--) {
+        STEditorAnnotation *annotation = self.annotations[(NSUInteger)i];
+        if (!STAnnotationIsEditable(annotation)) continue;
+        NSInteger handle = [self handleAtPoint:p forAnnotation:annotation];
+        if (handle >= 0) { hitIndex = i; hitHandle = handle; break; }
+        if ([self point:p insideBodyOfAnnotation:annotation]) { hitIndex = i; hitHandle = -1; break; }
+    }
+    if (hitIndex >= 0) {
+        self.selectedIndex = hitIndex;
+        [self beginEditingIndex:hitIndex handle:hitHandle];
+        return;
+    }
+
+    // 3. Empty space: deselect and possibly start a new annotation.
+    self.selectedIndex = -1;
+    if (![self isDrawingTool:self.tool]) { [self setNeedsDisplay]; return; }
+    [self beginActiveAtCanvasPoint:p];
+}
+
+- (void)beginEditingIndex:(NSInteger)index handle:(NSInteger)handle {
+    if (index < 0 || index >= (NSInteger)self.annotations.count) return;
+    STEditorAnnotation *annotation = self.annotations[(NSUInteger)index];
+    _draggingExisting = YES;
+    _editIndex = index;
+    _editHandle = handle;
+    _editChanged = NO;
+    _editOriginalStart = annotation.start;
+    _editOriginalEnd = annotation.end;
+    _editOriginalRect = CGRectStandardize(annotation.rect);
+    [self setNeedsDisplay];
+}
+
+- (void)beginActiveAtCanvasPoint:(CGPoint)p {
+    STEditorAnnotation *annotation = [[STEditorAnnotation alloc] init];
+    annotation.color = self.strokeColor ?: STEditorAccentColor();
+    annotation.thicknessScale = self.thicknessScale;
+    annotation.lineWidth = STNormalizedWidthForTool(self.tool, self.thicknessScale, self.bounds.size);
+    CGPoint normalized = [self normalizedPointForCanvasPoint:p];
+    annotation.start = normalized;
+    annotation.end = normalized;
+    annotation.rect = CGRectZero;
+    switch (self.tool) {
+        case STToolArrow: annotation.kind = STAnnotationKindArrow; break;
+        case STToolDoodle: annotation.kind = STAnnotationKindBrush; break;
+        case STToolMosaic: annotation.kind = STAnnotationKindMosaic; break;
+        case STToolRectangle: annotation.kind = STAnnotationKindRectangle; break;
+        case STToolHighlight: annotation.kind = STAnnotationKindHighlight; break;
+        default: return;
+    }
+    if (self.tool == STToolDoodle) {
+        [annotation.points addObject:[NSValue valueWithCGPoint:normalized]];
+    } else if (self.tool == STToolMosaic) {
+        _mosaicKeys = [NSMutableSet set];
+        _lastMosaicCanvas = p;
+        [self collectMosaicCellsInto:annotation fromCanvasPoint:p toCanvasPoint:p];
+    }
+    _active = annotation;
+    _hasActive = YES;
+    [self setNeedsDisplay];
+}
+
+- (void)updateActiveToCanvasPoint:(CGPoint)p {
+    if (!_hasActive || !_active) return;
+    STEditorAnnotation *annotation = _active;
+    CGPoint normalized = [self normalizedPointForCanvasPoint:p];
+    if (annotation.kind == STAnnotationKindArrow) {
+        annotation.end = normalized;
+    } else if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+        annotation.end = normalized;
+        annotation.rect = CGRectStandardize(STRectToNormalized(
+            CGRectMake(MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
+                       fabs(normalized.x - annotation.start.x), fabs(normalized.y - annotation.start.y)),
+            CGSizeMake(1, 1)));
+    } else if (annotation.kind == STAnnotationKindBrush) {
+        CGPoint last = annotation.points.lastObject.CGPointValue;
+        if (hypot(normalized.x - last.x, normalized.y - last.y) * MIN(self.bounds.size.width, self.bounds.size.height) >= 1.2) {
+            [annotation.points addObject:[NSValue valueWithCGPoint:normalized]];
+        }
+    } else if (annotation.kind == STAnnotationKindMosaic) {
+        [self collectMosaicCellsInto:annotation fromCanvasPoint:_lastMosaicCanvas toCanvasPoint:p];
+        _lastMosaicCanvas = p;
+    }
+}
+
+- (void)collectMosaicCellsInto:(STEditorAnnotation *)annotation fromCanvasPoint:(CGPoint)from toCanvasPoint:(CGPoint)to {
+    if (!annotation) return;
+    CGSize size = self.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return;
+    if (!_mosaicKeys) _mosaicKeys = [NSMutableSet set];
+    const CGFloat cell = 13.0;
+    CGFloat distance = hypot(to.x - from.x, to.y - from.y);
+    NSInteger steps = MAX(1, (NSInteger)ceil(distance / (cell * 0.42)));
+    for (NSInteger i = 0; i <= steps; i++) {
+        CGFloat t = steps > 0 ? (CGFloat)i / steps : 1.0;
+        CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+        NSInteger col = (NSInteger)floor(p.x / cell);
+        NSInteger row = (NSInteger)floor(p.y / cell);
+        CGFloat maxCol = ceil(size.width / cell) - 1.0;
+        CGFloat maxRow = ceil(size.height / cell) - 1.0;
+        if (col < 0) col = 0;
+        if (row < 0) row = 0;
+        if (col > (NSInteger)maxCol) col = (NSInteger)maxCol;
+        if (row > (NSInteger)maxRow) row = (NSInteger)maxRow;
+        NSString *key = [NSString stringWithFormat:@"%ld:%ld", (long)col, (long)row];
+        if ([_mosaicKeys containsObject:key]) continue;
+        [_mosaicKeys addObject:key];
+        CGRect cellRect = CGRectIntersection(CGRectMake(col * cell, row * cell, cell, cell), self.bounds);
+        if (cellRect.size.width <= 0 || cellRect.size.height <= 0) continue;
+        CGRect normalizedRect = STRectToNormalized(cellRect, size);
+        UIColor *sampled = [self.sampler averageColorInNormalizedRect:normalizedRect];
+        [annotation.cellRects addObject:[NSValue valueWithCGRect:normalizedRect]];
+        [annotation.cellColors addObject:(sampled ?: [UIColor colorWithWhite:0.5 alpha:1])];
+    }
+}
+
+- (void)applyHandleDragToPoint:(CGPoint)p {
+    if (_editIndex < 0 || _editIndex >= (NSInteger)self.annotations.count) return;
+    STEditorAnnotation *annotation = self.annotations[(NSUInteger)_editIndex];
+    CGSize size = self.bounds.size;
+    CGPoint normalized = [self normalizedPointForCanvasPoint:p];
+
+    if (annotation.kind == STAnnotationKindArrow) {
+        if (_editHandle == 0) {
+            annotation.start = normalized;
+        } else if (_editHandle == 1) {
+            annotation.end = normalized;
+        } else {
+            CGFloat dx = (p.x - _gestureStartCanvas.x) / MAX(1.0, size.width);
+            CGFloat dy = (p.y - _gestureStartCanvas.y) / MAX(1.0, size.height);
+            CGFloat minX = MIN(_editOriginalStart.x, _editOriginalEnd.x);
+            CGFloat maxX = MAX(_editOriginalStart.x, _editOriginalEnd.x);
+            CGFloat minY = MIN(_editOriginalStart.y, _editOriginalEnd.y);
+            CGFloat maxY = MAX(_editOriginalStart.y, _editOriginalEnd.y);
+            dx = MIN(MAX(dx, -minX), 1.0 - maxX);
+            dy = MIN(MAX(dy, -minY), 1.0 - maxY);
+            annotation.start = CGPointMake(_editOriginalStart.x + dx, _editOriginalStart.y + dy);
+            annotation.end = CGPointMake(_editOriginalEnd.x + dx, _editOriginalEnd.y + dy);
+        }
+        return;
+    }
+
+    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+        CGRect original = CGRectStandardize(_editOriginalRect);
+        if (_editHandle < 0) {
+            CGFloat dx = (p.x - _gestureStartCanvas.x) / MAX(1.0, size.width);
+            CGFloat dy = (p.y - _gestureStartCanvas.y) / MAX(1.0, size.height);
+            dx = MIN(MAX(dx, -original.origin.x), 1.0 - CGRectGetMaxX(original));
+            dy = MIN(MAX(dy, -original.origin.y), 1.0 - CGRectGetMaxY(original));
+            annotation.rect = CGRectOffset(original, dx, dy);
+            return;
+        }
+        CGPoint fixed = CGPointZero;
+        switch (_editHandle) {
+            case 0: fixed = CGPointMake(CGRectGetMaxX(original), CGRectGetMaxY(original)); break; // moving TL
+            case 1: fixed = CGPointMake(CGRectGetMinX(original), CGRectGetMaxY(original)); break; // moving TR
+            case 2: fixed = CGPointMake(CGRectGetMinX(original), CGRectGetMinY(original)); break; // moving BR
+            default: fixed = CGPointMake(CGRectGetMaxX(original), CGRectGetMinY(original)); break; // moving BL
+        }
+        CGRect r = CGRectStandardize(CGRectMake(MIN(fixed.x, normalized.x), MIN(fixed.y, normalized.y),
+                                                 fabs(normalized.x - fixed.x), fabs(normalized.y - fixed.y)));
+        annotation.rect = r;
+    }
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesMoved:touches withEvent:event];
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    CGPoint p = [self clampedCanvasPoint:[touch locationInView:self]];
+
+    if (_draggingExisting) {
+        if (!_editChanged) {
+            CGFloat dx = p.x - _gestureStartCanvas.x, dy = p.y - _gestureStartCanvas.y;
+            if (hypot(dx, dy) < 1.0) return;
+            _editChanged = YES;
+            [self.delegate canvasWillChange:self];
+        }
+        [self applyHandleDragToPoint:p];
+        [self setNeedsDisplay];
+        return;
+    }
+
+    if (_hasActive) {
+        [self updateActiveToCanvasPoint:p];
+        [self setNeedsDisplay];
+    }
+}
+
+- (STEditorAnnotation *)finalizeActiveAnnotation {
+    STEditorAnnotation *annotation = _active;
+    if (!annotation) return nil;
+    CGSize size = self.bounds.size;
+    CGPoint s = STPointToCanvas(annotation.start, size);
+    CGPoint e = STPointToCanvas(annotation.end, size);
+    CGFloat minSide = MIN(size.width, size.height);
+
+    if (annotation.kind == STAnnotationKindArrow) {
+        if (hypot(e.x - s.x, e.y - s.y) < 10.0) return nil;
+        if (self.arrowNumberingEnabled) {
+            NSInteger maxSequence = 0;
+            for (STEditorAnnotation *existing in self.annotations) {
+                if (existing.kind == STAnnotationKindArrow && existing.sequenceNumber > maxSequence) {
+                    maxSequence = existing.sequenceNumber;
+                }
+            }
+            annotation.sequenceNumber = maxSequence + 1;
+        } else {
+            annotation.sequenceNumber = 0;
+        }
+        return annotation;
+    }
+
+    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+        CGRect r = STRectToCanvas(annotation.rect, size);
+        if (CGRectGetWidth(r) < 9.0 || CGRectGetHeight(r) < 9.0) return nil;
+        return annotation;
+    }
+
+    if (annotation.kind == STAnnotationKindMosaic) {
+        return annotation.cellRects.count > 0 ? annotation : nil;
+    }
+
+    if (annotation.kind == STAnnotationKindBrush) {
+        if (annotation.points.count == 0) return nil;
+        CGPoint startN, endN;
+        CGRect rectN;
+        NSInteger recognized = STRecognizeShape(annotation.points, size, &startN, &endN, &rectN);
+        if (recognized >= 0) {
+            STEditorAnnotation *shape = [[STEditorAnnotation alloc] init];
+            shape.kind = STAnnotationKindShape;
+            shape.shapeKind = (STShapeKind)recognized;
+            shape.color = annotation.color;
+            shape.lineWidth = annotation.lineWidth;
+            shape.thicknessScale = annotation.thicknessScale;
+            shape.start = startN;
+            shape.end = endN;
+            shape.rect = rectN;
+            shape.points = [annotation.points mutableCopy];
+            return shape;
+        }
+        // StayShot keeps single tap dots as well as strokes.
+        if (annotation.points.count == 1 || minSide > 0) return annotation;
+    }
+    return nil;
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    UITouch *touch = touches.anyObject;
+    CGPoint p = touch ? [self clampedCanvasPoint:[touch locationInView:self]] : _gestureStartCanvas;
+
+    if (_draggingExisting) {
+        if (_editChanged) {
+            [self applyHandleDragToPoint:p];
+            [self.delegate canvasDidChange:self];
+        }
+        _draggingExisting = NO;
+        _editChanged = NO;
+        _editIndex = -1;
+        _editHandle = -1;
+        [self setNeedsDisplay];
+        return;
+    }
+
+    if (_hasActive) {
+        [self updateActiveToCanvasPoint:p];
+        STEditorAnnotation *finished = [self finalizeActiveAnnotation];
+        _active = nil;
+        _hasActive = NO;
+        _mosaicKeys = nil;
+        if (finished) {
+            [self.delegate canvasWillChange:self];
+            [self.annotations addObject:finished];
+            [self.delegate canvasDidChange:self];
+        }
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    if (_draggingExisting) {
+        if (_editChanged) [self.delegate canvasDidChange:self];
+    } else if (_hasActive && _editIndex >= 0) {
+        // no-op
+    }
+    _active = nil;
+    _hasActive = NO;
+    _draggingExisting = NO;
+    _editChanged = NO;
+    _editIndex = -1;
+    _editHandle = -1;
+    _mosaicKeys = nil;
+    [self setNeedsDisplay];
+}
+
+#pragma mark drawing
+
+- (void)drawHandleAtPoint:(CGPoint)p radius:(CGFloat)radius {
+    CGRect rect = CGRectMake(p.x - radius, p.y - radius, radius * 2.0, radius * 2.0);
+    UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:rect];
+    [[UIColor colorWithWhite:1 alpha:0.96] setFill];
+    [path fill];
+    [[STEditorAccentColor() colorWithAlphaComponent:0.95] setStroke];
+    path.lineWidth = 2.0;
+    [path stroke];
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGSize size = self.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return;
+
+    NSArray<STEditorAnnotation *> *annotations = [self.annotations copy];
+
+    // Highlight veils (StayShot "highlight" dims everything outside the chosen rects).
+    NSMutableArray<STEditorAnnotation *> *highlights = [NSMutableArray array];
+    for (STEditorAnnotation *annotation in annotations) {
+        if (annotation.kind == STAnnotationKindHighlight) [highlights addObject:annotation];
+    }
+    if (_hasActive && _active.kind == STAnnotationKindHighlight) [highlights addObject:_active];
+    if (highlights.count) {
+        CGContextSaveGState(ctx);
+        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:0.55].CGColor);
+        CGContextFillRect(ctx, self.bounds);
+        CGContextSetBlendMode(ctx, kCGBlendModeClear);
+        for (STEditorAnnotation *highlight in highlights) {
+            CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), self.bounds);
+            if (CGRectIsEmpty(hole)) continue;
+            CGContextFillRect(ctx, hole);
+        }
+        CGContextRestoreGState(ctx);
+    }
+
+    for (STEditorAnnotation *annotation in annotations) {
+        STDrawAnnotation(ctx, annotation, size);
+    }
+    if (_hasActive && _active.kind != STAnnotationKindHighlight) {
+        STDrawAnnotation(ctx, _active, size);
+    }
+
+    if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
+        STEditorAnnotation *selected = annotations[(NSUInteger)self.selectedIndex];
+        NSArray<NSValue *> *handles = [self handlesForAnnotation:selected];
+        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:6.5];
+    }
+}
+
+@end
+
+// ---------------------------------------------------------------- renderer
+static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *> *annotations) {
+    if (!image || !image.CGImage || image.size.width <= 0 || image.size.height <= 0) return nil;
+    if (annotations.count == 0) return image;
+    CGSize size = image.size;
+    CGRect full = CGRectMake(0, 0, size.width, size.height);
+    NSMutableArray<STEditorAnnotation *> *highlights = [NSMutableArray array];
+    for (STEditorAnnotation *annotation in annotations) {
+        if (annotation.kind == STAnnotationKindHighlight) [highlights addObject:annotation];
+    }
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1;
+    format.opaque = YES;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *rendererContext) {
+        CGContextRef ctx = rendererContext.CGContext;
+        [image drawInRect:full];
+        if (highlights.count) {
+            CGContextSaveGState(ctx);
+            CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:0.55].CGColor);
+            CGContextFillRect(ctx, full);
+            for (STEditorAnnotation *highlight in highlights) {
+                CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
+                if (CGRectIsEmpty(hole)) continue;
+                CGContextSaveGState(ctx);
+                CGContextClipToRect(ctx, hole);
+                [image drawInRect:full];
+                CGContextRestoreGState(ctx);
+            }
+            CGContextRestoreGState(ctx);
+        }
+        for (STEditorAnnotation *annotation in annotations) {
+            STDrawAnnotation(ctx, annotation, size);
+        }
+    }];
+}
+
+// ---------------------------------------------------------------- editor state
+@interface STEditorSnapshot : NSObject
+@property(nonatomic,strong) UIImage *image;
+@property(nonatomic,copy) NSArray<STEditorAnnotation *> *annotations;
+@property(nonatomic) BOOL framed;
+@property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
+@end
+@implementation STEditorSnapshot
+@end
 
 static UIImage *STEditorNormalize(UIImage *image) {
     if (!image.CGImage) return nil;
@@ -26,131 +988,86 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
-static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
-    return CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y), fabs(a.x - b.x), fabs(a.y - b.y));
-}
-
-@class STEditorViewController;
-@interface STEditorViewController (Canvas)
-- (NSString *)currentTool;
-- (void)canvasDrawPreview:(CGContextRef)ctx bounds:(CGRect)bounds tool:(NSString *)tool
-                    start:(CGPoint)start end:(CGPoint)end points:(NSArray<NSValue *> *)points;
-- (void)canvasCommitTool:(NSString *)tool start:(CGPoint)start end:(CGPoint)end points:(NSArray<NSValue *> *)points;
-@end
-
-@interface STCanvasView : UIView
-@property(nonatomic,weak) STEditorViewController *editor;
-@property(nonatomic) CGPoint startPoint, currentPoint;
-@property(nonatomic,strong) NSMutableArray<NSValue *> *points;
-@property(nonatomic,copy) NSString *activeTool;
-@end
-
-@implementation STCanvasView
-- (instancetype)initWithFrame:(CGRect)frame {
-    if ((self = [super initWithFrame:frame])) {
-        _points = [NSMutableArray array];
-        self.backgroundColor = UIColor.clearColor;
-        self.multipleTouchEnabled = NO;
-    }
-    return self;
-}
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *touch = touches.anyObject;
-    self.startPoint = self.currentPoint = [touch locationInView:self];
-    [self.points removeAllObjects];
-    [self.points addObject:[NSValue valueWithCGPoint:self.startPoint]];
-    self.activeTool = [self.editor currentTool];
-    [self setNeedsDisplay];
-}
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    self.currentPoint = [touches.anyObject locationInView:self];
-    if ([self.activeTool isEqualToString:@"doodle"]) [self.points addObject:[NSValue valueWithCGPoint:self.currentPoint]];
-    [self setNeedsDisplay];
-}
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    self.currentPoint = [touches.anyObject locationInView:self];
-    if ([self.activeTool isEqualToString:@"doodle"]) [self.points addObject:[NSValue valueWithCGPoint:self.currentPoint]];
-    NSString *tool = self.activeTool;
-    CGPoint st = self.startPoint, en = self.currentPoint;
-    NSArray<NSValue *> *pts = [self.points copy];
-    [self.points removeAllObjects];
-    [self setNeedsDisplay];
-    [self.editor canvasCommitTool:tool start:st end:en points:pts];
-}
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self.points removeAllObjects];
-    [self setNeedsDisplay];
-}
-- (void)drawRect:(CGRect)rect {
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) return;
-    [self.editor canvasDrawPreview:ctx bounds:self.bounds tool:self.activeTool ?: [self.editor currentTool]
-                             start:self.startPoint end:self.currentPoint points:self.points];
-}
-@end
-
-@interface STEditorViewController () <UIColorPickerViewControllerDelegate>
+@interface STEditorViewController () <STCanvasViewDelegate>
 @property(nonatomic,strong) UIImage *baseImage;
-@property(nonatomic,strong) NSMutableArray<UIImage *> *undoStack;
-@property(nonatomic,strong) NSMutableArray<UIImage *> *redoStack;
+@property(nonatomic,strong) STEditorImageSampler *sampler;
+@property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *undoStack;
+@property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
 @property(nonatomic,copy) void (^completion)(void);
 @property(nonatomic,strong) UIVisualEffectView *blurView;
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
 @property(nonatomic,strong) UIImageView *imageView;
 @property(nonatomic,strong) STCanvasView *canvas;
-@property(nonatomic,strong) UIView *toolBar, *optionBar;
+@property(nonatomic,strong) UIView *toolBar;
 @property(nonatomic,strong) UIScrollView *toolScroll;
-@property(nonatomic,strong) NSMutableDictionary<NSString *, UIButton *> *toolButtons;
-@property(nonatomic,strong) NSArray<NSArray<NSString *> *> *tools;
-@property(nonatomic,copy) NSString *currentTool;
-@property(nonatomic,strong) UIColor *strokeColor, *textColor;
-@property(nonatomic,assign) CGFloat strokeWidth, cornerRadius, highlightStrength, fontSize, mosaicStrength, zoomScale, lensRadius;
-@property(nonatomic,assign) BOOL textMask, lensStroke, framed;
-@property(nonatomic,assign) CGRect cropViewRect;
-@property(nonatomic,assign) BOOL hasCrop;
-@property(nonatomic,assign) BOOL pickingTextColor;
-@property(nonatomic,assign) CGFloat builtOptionWidth;
-@property(nonatomic,assign) BOOL finished;
+@property(nonatomic,strong) NSMutableArray<UIButton *> *toolButtons;
+@property(nonatomic,strong) UIView *stylePanel;
+@property(nonatomic,strong) NSMutableArray<UIButton *> *thicknessButtons;
+@property(nonatomic,strong) NSMutableArray<UIButton *> *colorButtons;
+@property(nonatomic,strong) UIButton *sequenceButton;
+@property(nonatomic) CGFloat stylePanelWidth;
+@property(nonatomic) STTool currentTool;
+@property(nonatomic) BOOL arrowNumberingEnabled;
+@property(nonatomic) BOOL framed;
+@property(nonatomic) BOOL finished;
 @end
 
-@implementation STEditorViewController
+@implementation STEditorViewController {
+    NSInteger _colorIndexes[5];
+    NSInteger _thicknessIndexes[5];
+}
 
 - (instancetype)initWithImage:(UIImage *)image completion:(void (^)(void))completion {
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _baseImage = STEditorNormalize(image);
+        _sampler = [[STEditorImageSampler alloc] initWithImage:_baseImage];
         _undoStack = [NSMutableArray array];
-        _redoStack = [NSMutableArray array];
         _completion = [completion copy];
         self.modalPresentationStyle = UIModalPresentationOverFullScreen;
         self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
         self.modalInPresentation = YES;
-        _strokeColor = STEditorColor(0xFF3B30);
-        _textColor = STEditorColor(0xFF3B30);
-        _strokeWidth = 4;
-        _cornerRadius = 16;
-        _highlightStrength = 0.55f;
-        _fontSize = 20;
-        _mosaicStrength = 18;
-        _zoomScale = 2.0f;
-        _lensRadius = 44;
-        _lensStroke = YES;
-        _toolButtons = [NSMutableDictionary dictionary];
-        _tools = @[
-            @[@"doodle", @"涂鸦", @"pencil.tip"],
-            @[@"highlight", @"高亮", @"rectangle.dashed"],
-            @[@"mosaic", @"打码", @"square.grid.3x3"],
-            @[@"text", @"文字", @"textformat"],
-            @[@"arrow", @"箭头", @"arrow.up.right"],
-            @[@"rect", @"方框", @"rectangle"],
-            @[@"magnifier", @"放大镜", @"magnifyingglass"],
-            @[@"crop", @"裁剪", @"crop"],
-            @[@"undo", @"撤销", @"arrow.uturn.backward"],
-            @[@"redo", @"重做", @"arrow.uturn.forward"],
-            @[@"copy", @"复制", @"doc.on.doc"]
-        ];
-        _currentTool = @"doodle";
+        _currentTool = STToolArrow;
+        for (NSInteger i = 0; i < 5; i++) {
+            _colorIndexes[i] = 4;   // accent red
+            _thicknessIndexes[i] = 1; // medium
+        }
+        _arrowNumberingEnabled = NO;
+        _toolButtons = [NSMutableArray array];
+        _thicknessButtons = [NSMutableArray array];
+        _colorButtons = [NSMutableArray array];
     }
     return self;
+}
+
+- (NSArray<NSArray<NSString *> *> *)toolItems {
+    return @[
+        @[@"箭头", @"arrow.up.right"],
+        @[@"涂鸦", @"pencil.tip"],
+        @[@"打码", @"square.grid.3x3.fill"],
+        @[@"方框", @"rectangle"],
+        @[@"高亮", @"highlighter"],
+        @[@"撤销", @"arrow.uturn.backward"],
+        @[@"复制", @"doc.on.doc"]
+    ];
+}
+
+- (UIColor *)currentStrokeColor {
+    NSInteger tool = (NSInteger)self.currentTool;
+    if (tool < 0 || tool > 4) return STEditorAccentColor();
+    return STEditorPaletteColor(_colorIndexes[tool]);
+}
+
+- (CGFloat)currentThicknessScale {
+    NSInteger tool = (NSInteger)self.currentTool;
+    if (tool < 0 || tool > 4) return 1.0;
+    return STEditorThicknessScale(_thicknessIndexes[tool]);
+}
+
+- (void)applyCanvasStyle {
+    self.canvas.tool = self.currentTool;
+    self.canvas.strokeColor = [self currentStrokeColor];
+    self.canvas.thicknessScale = [self currentThicknessScale];
+    self.canvas.arrowNumberingEnabled = self.arrowNumberingEnabled;
 }
 
 - (UIButton *)pillButton:(NSString *)title primary:(BOOL)primary {
@@ -193,34 +1110,45 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
     self.imageView.layer.shadowOffset = CGSizeMake(0, 4);
     self.imageView.clipsToBounds = NO;
     [self.view addSubview:self.imageView];
+
     self.canvas = [[STCanvasView alloc] initWithFrame:CGRectZero];
-    self.canvas.editor = self;
+    self.canvas.delegate = self;
+    self.canvas.sampler = self.sampler;
     self.canvas.layer.cornerRadius = 10;
     self.canvas.clipsToBounds = YES;
     [self.view addSubview:self.canvas];
 
-    self.optionBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.optionBar.backgroundColor = [UIColor colorWithWhite:1 alpha:0.72];
-    self.optionBar.layer.cornerRadius = 16;
-    self.optionBar.clipsToBounds = YES;
-    [self.view addSubview:self.optionBar];
-
+    // StayShot-style dark floating toolbar.
     self.toolBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.toolBar.backgroundColor = [UIColor colorWithWhite:1 alpha:0.62];
-    self.toolBar.layer.cornerRadius = 20;
+    self.toolBar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.86];
+    self.toolBar.layer.cornerRadius = 18;
+    self.toolBar.layer.borderWidth = 0.5;
+    self.toolBar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
     self.toolBar.clipsToBounds = YES;
     [self.view addSubview:self.toolBar];
     self.toolScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
     self.toolScroll.showsHorizontalScrollIndicator = NO;
     self.toolScroll.alwaysBounceHorizontal = YES;
     [self.toolBar addSubview:self.toolScroll];
-    for (NSArray<NSString *> *tool in self.tools) {
+
+    NSArray<NSArray<NSString *> *> *items = [self toolItems];
+    for (NSUInteger i = 0; i < items.count; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-        button.accessibilityIdentifier = tool[0];
-        [button addTarget:self action:@selector(toolTapped:) forControlEvents:UIControlEventTouchUpInside];
-        self.toolButtons[tool[0]] = button;
+        button.tag = (NSInteger)i;
+        button.accessibilityLabel = items[i][0];
+        [button addTarget:self action:@selector(toolButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
         [self.toolScroll addSubview:button];
+        [self.toolButtons addObject:button];
     }
+
+    // Style panel (thickness / palette / arrow numbering) floats above the toolbar.
+    self.stylePanel = [[UIView alloc] initWithFrame:CGRectZero];
+    self.stylePanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.80];
+    self.stylePanel.layer.cornerRadius = 14;
+    self.stylePanel.layer.borderWidth = 0.5;
+    self.stylePanel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+    self.stylePanel.clipsToBounds = YES;
+    [self.view addSubview:self.stylePanel];
 
     self.cancelButton = [self pillButton:@"取消" primary:NO];
     [self.cancelButton addTarget:self action:@selector(cancelPressed) forControlEvents:UIControlEventTouchUpInside];
@@ -232,6 +1160,8 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
     [self.view addSubview:self.frameButton];
     [self.view addSubview:self.saveButton];
 
+    [self applyCanvasStyle];
+    [self rebuildStylePanel];
     [self refreshToolButtons];
     [self refreshFrameButton];
 }
@@ -248,30 +1178,27 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
     CGFloat frameW = 86;
     self.frameButton.frame = CGRectMake((bounds.size.width - frameW) / 2.0, topY, frameW, topH);
 
-    CGFloat toolH = 62;
-    CGFloat toolY = bounds.size.height - safeBottom - 8 - toolH;
-    self.toolBar.frame = CGRectMake(8, toolY, bounds.size.width - 16, toolH);
-    self.toolScroll.frame = CGRectMake(6, 2, self.toolBar.bounds.size.width - 12, toolH - 4);
-    NSUInteger count = self.tools.count;
-    CGFloat itemW = 54;
-    CGFloat contentW = MAX(itemW * count, self.toolScroll.bounds.size.width);
-    itemW = contentW / MAX(count, 1);
-    itemW = MAX(52, MIN(itemW, 66));
-    contentW = itemW * count;
-    self.toolScroll.contentSize = CGSizeMake(contentW, toolH - 4);
-    [self.tools enumerateObjectsUsingBlock:^(NSArray<NSString *> *tool, NSUInteger idx, BOOL *stop) {
-        UIButton *button = self.toolButtons[tool[0]];
+    CGFloat toolH = 58;
+    CGFloat toolW = MIN(bounds.size.width - 16, 352);
+    CGFloat toolY = bounds.size.height - safeBottom - 10 - toolH;
+    self.toolBar.frame = CGRectMake((bounds.size.width - toolW) / 2.0, toolY, toolW, toolH);
+    self.toolScroll.frame = CGRectMake(4, 2, toolW - 8, toolH - 4);
+    NSUInteger count = self.toolButtons.count;
+    CGFloat innerW = self.toolScroll.bounds.size.width;
+    CGFloat itemW = count ? MAX(44, innerW / count) : 44;
+    itemW = MIN(itemW, 54);
+    self.toolScroll.contentSize = CGSizeMake(itemW * count, toolH - 4);
+    [self.toolButtons enumerateObjectsUsingBlock:^(UIButton *button, NSUInteger idx, BOOL *stop) {
         button.frame = CGRectMake(idx * itemW, 0, itemW, toolH - 4);
     }];
 
-    CGFloat optionH = 44;
-    self.optionBar.frame = CGRectMake(8, CGRectGetMinY(self.toolBar.frame) - 6 - optionH, bounds.size.width - 16, optionH);
-    if (fabs(self.optionBar.frame.size.width - self.builtOptionWidth) > 0.5) {
-        self.builtOptionWidth = self.optionBar.frame.size.width;
-        [self rebuildOptionBar];
-    }
+    CGFloat spH = 44;
+    CGFloat spW = MIN(self.stylePanelWidth > 0 ? self.stylePanelWidth : 270, bounds.size.width - 12);
+    CGFloat spY = CGRectGetMinY(self.toolBar.frame) - 8 - spH;
+    self.stylePanel.frame = CGRectMake((bounds.size.width - spW) / 2.0, spY, spW, spH);
+
     CGFloat imageTop = topY + topH + 8;
-    CGFloat imageBottom = CGRectGetMinY(self.optionBar.frame) - 8;
+    CGFloat imageBottom = CGRectGetMinY(self.stylePanel.frame) - 8;
     CGFloat availW = bounds.size.width - 12;
     CGFloat availH = imageBottom - imageTop;
     CGSize img = self.baseImage.size;
@@ -285,31 +1212,37 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
     }
 }
 
+#pragma mark toolbar UI
+
 - (void)refreshToolButtons {
-    for (NSArray<NSString *> *tool in self.tools) {
-        NSString *toolId = tool[0];
-        UIButton *button = self.toolButtons[toolId];
-        BOOL actionTool = [toolId isEqualToString:@"undo"] || [toolId isEqualToString:@"redo"] || [toolId isEqualToString:@"copy"];
-        BOOL selected = !actionTool && [self.currentTool isEqualToString:toolId];
+    NSArray<NSArray<NSString *> *> *items = [self toolItems];
+    for (NSUInteger i = 0; i < self.toolButtons.count && i < items.count; i++) {
+        UIButton *button = self.toolButtons[i];
+        BOOL drawing = (NSInteger)i <= STToolHighlight;
+        BOOL selected = drawing && ((NSInteger)i == (NSInteger)self.currentTool);
         UIButtonConfiguration *style = [UIButtonConfiguration plainButtonConfiguration];
-        style.image = [UIImage systemImageNamed:tool[2]];
-        style.title = tool[1];
+        style.image = [UIImage systemImageNamed:items[i][1]];
+        style.title = items[i][0];
         style.imagePlacement = NSDirectionalRectEdgeTop;
         style.imagePadding = 1;
-        style.contentInsets = NSDirectionalEdgeInsetsMake(4, 0, 3, 0);
-        style.baseForegroundColor = selected ? UIColor.whiteColor : UIColor.labelColor;
-        style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium];
+        style.contentInsets = NSDirectionalEdgeInsetsMake(5, 0, 3, 0);
+        style.baseForegroundColor = UIColor.whiteColor;
+        style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
         style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
             NSMutableDictionary *d = [attrs mutableCopy];
-            d[NSFontAttributeName] = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
+            d[NSFontAttributeName] = [UIFont systemFontOfSize:8.5 weight:UIFontWeightMedium];
             return d;
         };
         button.configuration = style;
-        button.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.clearColor;
-        button.layer.cornerRadius = 14;
+        button.backgroundColor = selected ? STEditorAccentColor() : UIColor.clearColor;
+        button.layer.cornerRadius = 12;
         button.clipsToBounds = YES;
-        if ([toolId isEqualToString:@"undo"]) button.enabled = self.undoStack.count > 0;
-        if ([toolId isEqualToString:@"redo"]) button.enabled = self.redoStack.count > 0;
+        if ((NSInteger)i == STToolUndo) {
+            button.enabled = self.undoStack.count > 0;
+        } else {
+            button.enabled = YES;
+        }
+        button.alpha = button.enabled ? 1.0 : 0.36;
     }
 }
 
@@ -330,577 +1263,239 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
     self.frameButton.configuration = style;
 }
 
-- (void)finishEditor {
-    if (self.finished) return;
-    self.finished = YES;
-    void (^done)(void) = ^{
-        if (self.completion) {
-            void (^callback)(void) = self.completion;
-            self.completion = nil;
-            callback();
-        }
-    };
-    if (self.presentingViewController) [self dismissViewControllerAnimated:YES completion:done];
-    else done();
-}
+- (void)rebuildStylePanel {
+    for (UIView *view in self.stylePanel.subviews) [view removeFromSuperview];
+    [self.thicknessButtons removeAllObjects];
+    [self.colorButtons removeAllObjects];
+    self.sequenceButton = nil;
 
-- (void)showAlertTitle:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-
-- (UILabel *)optLabel:(NSString *)text {
-    UILabel *label = [UILabel new];
-    label.text = text;
-    label.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium];
-    label.textColor = UIColor.labelColor;
-    [label setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    return label;
-}
-
-- (UISlider *)optSliderMin:(float)min max:(float)max value:(float)value action:(SEL)action width:(CGFloat)width {
-    UISlider *slider = [UISlider new];
-    slider.minimumValue = min;
-    slider.maximumValue = max;
-    slider.value = value;
-    slider.minimumTrackTintColor = UIColor.systemBlueColor;
-    [slider.widthAnchor constraintEqualToConstant:width].active = YES;
-    [slider addTarget:self action:action forControlEvents:UIControlEventValueChanged];
-    return slider;
-}
-
-- (UIButton *)textOptionButton:(NSString *)title action:(SEL)action {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setTitle:title forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-    button.contentEdgeInsets = UIEdgeInsetsMake(4, 6, 4, 6);
-    button.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
-    button.layer.cornerRadius = 9;
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    return button;
-}
-
-- (void)addColorDotsToStack:(UIStackView *)stack {
-    NSArray<NSNumber *> *colors = @[@0xFF3B30, @0xFFCC00, @0x34C759, @0x007AFF, @0x1C1C1E, @0xFFFFFF];
-    UIColor *selected = [self.currentTool isEqualToString:@"text"] ? self.textColor : self.strokeColor;
-    for (NSNumber *hex in colors) {
-        UIColor *color = STEditorColor(hex.unsignedIntValue);
-        UIButton *dot = [UIButton buttonWithType:UIButtonTypeCustom];
-        dot.backgroundColor = color;
-        dot.layer.cornerRadius = 9;
-        dot.layer.borderWidth = 2;
-        BOOL isSel = CGColorEqualToColor(color.CGColor, selected.CGColor);
-        dot.layer.borderColor = (isSel ? UIColor.systemBlueColor : [UIColor colorWithWhite:0.5 alpha:0.35]).CGColor;
-        [dot.widthAnchor constraintEqualToConstant:18].active = YES;
-        [dot.heightAnchor constraintEqualToConstant:18].active = YES;
-        [dot addTarget:self action:@selector(colorDotTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [stack addArrangedSubview:dot];
+    CGFloat x = 10.0;
+    const CGFloat centerY = 22.0;
+    const CGFloat dotSizes[3] = {4.0, 7.0, 10.0};
+    for (NSInteger i = 0; i < 3; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.tag = i;
+        button.frame = CGRectMake(x, centerY - 15.0, 30.0, 30.0);
+        button.layer.cornerRadius = 9.0;
+        [button addTarget:self action:@selector(thicknessButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake((30.0 - dotSizes[i]) / 2.0, (30.0 - dotSizes[i]) / 2.0, dotSizes[i], dotSizes[i])];
+        dot.tag = 600;
+        dot.userInteractionEnabled = NO;
+        dot.backgroundColor = UIColor.whiteColor;
+        dot.layer.cornerRadius = dotSizes[i] / 2.0;
+        [button addSubview:dot];
+        [self.stylePanel addSubview:button];
+        [self.thicknessButtons addObject:button];
+        x += 34.0;
     }
-    UIButton *custom = [UIButton buttonWithType:UIButtonTypeSystem];
-    [custom setTitle:@"＋" forState:UIControlStateNormal];
-    custom.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
-    [custom.widthAnchor constraintEqualToConstant:22].active = YES;
-    [custom addTarget:self action:@selector(customColorTapped:) forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:custom];
+    x += 4.0;
+    for (NSInteger i = 0; i < 5; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.tag = 100 + i;
+        button.frame = CGRectMake(x, centerY - 12.0, 24.0, 24.0);
+        button.backgroundColor = STEditorPaletteColor(i);
+        button.layer.cornerRadius = 12.0;
+        button.layer.borderWidth = 1.0;
+        button.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        [button addTarget:self action:@selector(colorButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
+        [self.stylePanel addSubview:button];
+        [self.colorButtons addObject:button];
+        x += 28.0;
+    }
+    if (self.currentTool == STToolArrow) {
+        x += 4.0;
+        UIButton *sequence = [UIButton buttonWithType:UIButtonTypeCustom];
+        sequence.frame = CGRectMake(x, centerY - 15.0, 30.0, 30.0);
+        sequence.layer.cornerRadius = 9.0;
+        [sequence setTitle:@"#" forState:UIControlStateNormal];
+        [sequence setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        sequence.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+        sequence.accessibilityLabel = @"箭头编号";
+        [sequence addTarget:self action:@selector(sequenceButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
+        [self.stylePanel addSubview:sequence];
+        self.sequenceButton = sequence;
+        x += 30.0;
+    }
+    self.stylePanelWidth = x + 6.0;
+    [self refreshStylePanelSelection];
+    [self.view setNeedsLayout];
 }
 
-- (void)colorDotTapped:(UIButton *)sender {
-    if ([self.currentTool isEqualToString:@"text"]) self.textColor = sender.backgroundColor;
-    else self.strokeColor = sender.backgroundColor;
-    [self rebuildOptionBar];
+- (void)refreshStylePanelSelection {
+    NSInteger tool = (NSInteger)self.currentTool;
+    if (tool < 0 || tool > 4) return;
+    NSInteger thicknessIndex = _thicknessIndexes[tool];
+    for (UIButton *button in self.thicknessButtons) {
+        BOOL selected = button.tag == thicknessIndex;
+        button.backgroundColor = selected ? [UIColor colorWithWhite:1 alpha:0.22] : UIColor.clearColor;
+        UIView *dot = [button viewWithTag:600];
+        dot.backgroundColor = [UIColor colorWithWhite:1 alpha:selected ? 1.0 : 0.72];
+    }
+    NSInteger colorIndex = _colorIndexes[tool];
+    for (UIButton *button in self.colorButtons) {
+        BOOL selected = (button.tag - 100) == colorIndex;
+        button.layer.borderWidth = selected ? 2.5 : 1.0;
+        button.layer.borderColor = (selected ? UIColor.whiteColor : [UIColor colorWithWhite:1 alpha:0.35]).CGColor;
+        button.layer.shadowColor = UIColor.blackColor.CGColor;
+        button.layer.shadowOpacity = selected ? 0.45 : 0.0;
+        button.layer.shadowRadius = selected ? 4.0 : 0.0;
+        button.layer.shadowOffset = CGSizeZero;
+    }
+    if (self.sequenceButton) {
+        BOOL on = self.arrowNumberingEnabled;
+        self.sequenceButton.backgroundColor = on ? STEditorAccentColor() : [UIColor colorWithWhite:1 alpha:0.12];
+        self.sequenceButton.alpha = on ? 1.0 : 0.82;
+    }
+}
+
+- (void)thicknessButtonPressed:(UIButton *)sender {
+    NSInteger tool = (NSInteger)self.currentTool;
+    if (tool < 0 || tool > 4) return;
+    _thicknessIndexes[tool] = MAX(0, MIN(2, sender.tag));
+    [self applyCanvasStyle];
+    [self refreshStylePanelSelection];
+}
+
+- (void)colorButtonPressed:(UIButton *)sender {
+    NSInteger tool = (NSInteger)self.currentTool;
+    if (tool < 0 || tool > 4) return;
+    _colorIndexes[tool] = MAX(0, MIN(4, sender.tag - 100));
+    [self applyCanvasStyle];
+    [self refreshStylePanelSelection];
+}
+
+- (void)sequenceButtonPressed:(UIButton *)sender {
+    self.arrowNumberingEnabled = !self.arrowNumberingEnabled;
+    [self applyCanvasStyle];
+    [self refreshStylePanelSelection];
+}
+
+- (void)toolButtonPressed:(UIButton *)sender {
+    NSInteger tag = sender.tag;
+    if (tag == STToolUndo) { [self undoPressed]; return; }
+    if (tag == STToolCopy) { [self copyPressed]; return; }
+    if (tag < STToolArrow || tag > STToolHighlight) return;
+    self.currentTool = (STTool)tag;
+    self.canvas.selectedIndex = -1;
+    [self applyCanvasStyle];
+    [self rebuildStylePanel];
     [self refreshToolButtons];
-}
-
-- (void)customColorTapped:(UIButton *)sender {
-    self.pickingTextColor = [self.currentTool isEqualToString:@"text"];
-    UIColorPickerViewController *picker = [UIColorPickerViewController new];
-    picker.selectedColor = self.pickingTextColor ? self.textColor : self.strokeColor;
-    picker.supportsAlpha = NO;
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
-}
-
-- (void)colorPickerViewControllerDidSelectColor:(UIColorPickerViewController *)controller {
-    if (self.pickingTextColor) self.textColor = controller.selectedColor;
-    else self.strokeColor = controller.selectedColor;
-}
-
-- (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)controller {
-    if (self.pickingTextColor) self.textColor = controller.selectedColor;
-    else self.strokeColor = controller.selectedColor;
-    [self rebuildOptionBar];
-}
-
-- (void)strokeWidthChanged:(UISlider *)slider { self.strokeWidth = slider.value; }
-- (void)radiusChanged:(UISlider *)slider { self.cornerRadius = slider.value; }
-- (void)strengthChanged:(UISlider *)slider { self.highlightStrength = slider.value; }
-- (void)fontSizeChanged:(UISlider *)slider { self.fontSize = slider.value; }
-- (void)mosaicChanged:(UISlider *)slider { self.mosaicStrength = slider.value; }
-- (void)zoomChanged:(UISlider *)slider { self.zoomScale = slider.value; }
-- (void)lensRadiusChanged:(UISlider *)slider { self.lensRadius = slider.value; }
-- (void)textMaskChanged:(UISwitch *)sender { self.textMask = sender.isOn; }
-- (void)lensStrokeChanged:(UISwitch *)sender { self.lensStroke = sender.isOn; }
-
-- (void)rebuildOptionBar {
-    for (UIView *view in self.optionBar.subviews) [view removeFromSuperview];
-    if (self.optionBar.bounds.size.width <= 0) return;
-    self.builtOptionWidth = self.optionBar.bounds.size.width;
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisHorizontal;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 5;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.optionBar addSubview:stack];
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:self.optionBar.leadingAnchor constant:10],
-        [stack.trailingAnchor constraintLessThanOrEqualToAnchor:self.optionBar.trailingAnchor constant:-8],
-        [stack.centerYAnchor constraintEqualToAnchor:self.optionBar.centerYAnchor]
-    ]];
-    NSString *tool = self.currentTool;
-    BOOL isAction = [tool isEqualToString:@"undo"] || [tool isEqualToString:@"redo"] || [tool isEqualToString:@"copy"];
-    if (isAction) {
-        self.optionBar.hidden = YES;
-        return;
-    }
-    self.optionBar.hidden = NO;
-    if ([tool isEqualToString:@"doodle"]) {
-        [stack addArrangedSubview:[self optLabel:@"颜色"]];
-        [self addColorDotsToStack:stack];
-        [stack addArrangedSubview:[self optLabel:@"粗细"]];
-        [stack addArrangedSubview:[self optSliderMin:1 max:14 value:self.strokeWidth action:@selector(strokeWidthChanged:) width:70]];
-    } else if ([tool isEqualToString:@"highlight"]) {
-        [stack addArrangedSubview:[self optLabel:@"圆角"]];
-        [stack addArrangedSubview:[self optSliderMin:0 max:40 value:self.cornerRadius action:@selector(radiusChanged:) width:64]];
-        [stack addArrangedSubview:[self optLabel:@"高亮程度"]];
-        [stack addArrangedSubview:[self optSliderMin:0.05f max:0.9f value:self.highlightStrength action:@selector(strengthChanged:) width:84]];
-    } else if ([tool isEqualToString:@"text"]) {
-        [stack addArrangedSubview:[self optLabel:@"字号"]];
-        [stack addArrangedSubview:[self optSliderMin:10 max:48 value:self.fontSize action:@selector(fontSizeChanged:) width:56]];
-        [stack addArrangedSubview:[self optLabel:@"颜色"]];
-        [self addColorDotsToStack:stack];
-        UISwitch *mask = [UISwitch new];
-        mask.transform = CGAffineTransformMakeScale(0.6, 0.6);
-        mask.on = self.textMask;
-        [mask addTarget:self action:@selector(textMaskChanged:) forControlEvents:UIControlEventValueChanged];
-        [stack addArrangedSubview:mask];
-        [stack addArrangedSubview:[self optLabel:@"遮罩"]];
-    } else if ([tool isEqualToString:@"arrow"]) {
-        [stack addArrangedSubview:[self optLabel:@"颜色"]];
-        [self addColorDotsToStack:stack];
-        [stack addArrangedSubview:[self optLabel:@"粗细"]];
-        [stack addArrangedSubview:[self optSliderMin:1 max:16 value:self.strokeWidth action:@selector(strokeWidthChanged:) width:64]];
-    } else if ([tool isEqualToString:@"rect"]) {
-        [stack addArrangedSubview:[self optLabel:@"颜色"]];
-        [self addColorDotsToStack:stack];
-        [stack addArrangedSubview:[self optLabel:@"粗细"]];
-        [stack addArrangedSubview:[self optSliderMin:1 max:14 value:self.strokeWidth action:@selector(strokeWidthChanged:) width:44]];
-        [stack addArrangedSubview:[self optLabel:@"圆角"]];
-        [stack addArrangedSubview:[self optSliderMin:0 max:24 value:self.cornerRadius action:@selector(radiusChanged:) width:44]];
-    } else if ([tool isEqualToString:@"mosaic"]) {
-        [stack addArrangedSubview:[self optLabel:@"打码强度"]];
-        [stack addArrangedSubview:[self optSliderMin:6 max:40 value:self.mosaicStrength action:@selector(mosaicChanged:) width:100]];
-    } else if ([tool isEqualToString:@"magnifier"]) {
-        [stack addArrangedSubview:[self optLabel:@"倍数"]];
-        [stack addArrangedSubview:[self optSliderMin:1.5f max:3.5f value:self.zoomScale action:@selector(zoomChanged:) width:48]];
-        [stack addArrangedSubview:[self optLabel:@"镜框"]];
-        [stack addArrangedSubview:[self optSliderMin:24 max:80 value:self.lensRadius action:@selector(lensRadiusChanged:) width:48]];
-        UISwitch *stroke = [UISwitch new];
-        stroke.transform = CGAffineTransformMakeScale(0.6, 0.6);
-        stroke.on = self.lensStroke;
-        [stroke addTarget:self action:@selector(lensStrokeChanged:) forControlEvents:UIControlEventValueChanged];
-        [stack addArrangedSubview:stroke];
-        [stack addArrangedSubview:[self optLabel:@"描边"]];
-    } else if ([tool isEqualToString:@"crop"]) {
-        [stack addArrangedSubview:[self textOptionButton:@"旋转90°" action:@selector(rotatePressed)]];
-        [stack addArrangedSubview:[self textOptionButton:@"水平翻转" action:@selector(flipPressed)]];
-        [stack addArrangedSubview:[self textOptionButton:@"重置" action:@selector(resetCropPressed)]];
-        [stack addArrangedSubview:[self textOptionButton:@"应用裁剪" action:@selector(applyCropPressed)]];
-    }
-}
-
-- (void)toolTapped:(UIButton *)sender {
-    NSString *tool = sender.accessibilityIdentifier;
-    if ([tool isEqualToString:@"undo"]) { [self undoPressed]; return; }
-    if ([tool isEqualToString:@"redo"]) { [self redoPressed]; return; }
-    if ([tool isEqualToString:@"copy"]) { [self copyPressed]; return; }
-    if ([tool isEqualToString:@"crop"] && ![self.currentTool isEqualToString:@"crop"]) {
-        self.hasCrop = NO;
-    }
-    self.currentTool = tool;
-    [self refreshToolButtons];
-    [self rebuildOptionBar];
     [self.canvas setNeedsDisplay];
 }
 
-- (void)pushUndo {
-    if (!self.baseImage) return;
-    [self.undoStack addObject:self.baseImage];
+#pragma mark state & undo
+
+- (STEditorSnapshot *)makeSnapshot {
+    STEditorSnapshot *snapshot = [STEditorSnapshot new];
+    snapshot.image = self.baseImage;
+    snapshot.annotations = STCopyAnnotations(self.canvas.annotations);
+    snapshot.framed = self.framed;
+    snapshot.preFrameSnapshot = self.preFrameSnapshot;
+    return snapshot;
+}
+
+- (void)restoreSnapshot:(STEditorSnapshot *)snapshot {
+    if (!snapshot) return;
+    self.baseImage = snapshot.image;
+    self.framed = snapshot.framed;
+    self.preFrameSnapshot = snapshot.preFrameSnapshot;
+    self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
+    self.canvas.sampler = self.sampler;
+    [self.canvas.annotations setArray:STCopyAnnotations(snapshot.annotations)];
+    self.canvas.selectedIndex = -1;
+    self.imageView.image = self.baseImage;
+    [self.view setNeedsLayout];
+    [self.canvas setNeedsDisplay];
+    [self refreshFrameButton];
+    [self refreshToolButtons];
+}
+
+- (void)pushUndoState {
+    [self.undoStack addObject:[self makeSnapshot]];
     if (self.undoStack.count > 40) [self.undoStack removeObjectAtIndex:0];
-    [self.redoStack removeAllObjects];
+    [self refreshToolButtons];
 }
 
 - (void)undoPressed {
     if (!self.undoStack.count) return;
-    UIImage *prev = self.undoStack.lastObject;
+    STEditorSnapshot *snapshot = self.undoStack.lastObject;
     [self.undoStack removeLastObject];
-    if (self.baseImage) [self.redoStack addObject:self.baseImage];
-    [self replaceBaseImage:prev];
+    [self restoreSnapshot:snapshot];
 }
 
-- (void)redoPressed {
-    if (!self.redoStack.count) return;
-    UIImage *next = self.redoStack.lastObject;
-    [self.redoStack removeLastObject];
-    if (self.baseImage) [self.undoStack addObject:self.baseImage];
-    [self replaceBaseImage:next];
+- (void)canvasWillChange:(STCanvasView *)canvas {
+    [self pushUndoState];
+}
+
+- (void)canvasDidChange:(STCanvasView *)canvas {
+    [self refreshToolButtons];
+}
+
+#pragma mark rendering / actions
+
+- (UIImage *)renderedImage {
+    return STEditorRenderImage(self.baseImage, [self.canvas.annotations copy]) ?: self.baseImage;
 }
 
 - (void)copyPressed {
-    if (self.baseImage) UIPasteboard.generalPasteboard.image = self.baseImage;
-}
-
-- (void)replaceBaseImage:(UIImage *)image {
-    if (!image) return;
-    self.baseImage = image;
-    self.imageView.image = image;
-    self.hasCrop = NO;
-    [self.view setNeedsLayout];
-    [self refreshToolButtons];
-    [self.canvas setNeedsDisplay];
-}
-
-- (void)applyCropPressed {
-    if (!self.hasCrop) return;
-    CGFloat sx = self.baseImage.size.width / MAX(self.canvas.bounds.size.width, 1);
-    CGFloat sy = self.baseImage.size.height / MAX(self.canvas.bounds.size.height, 1);
-    CGRect r = CGRectMake(self.cropViewRect.origin.x * sx, self.cropViewRect.origin.y * sy,
-                          self.cropViewRect.size.width * sx, self.cropViewRect.size.height * sy);
-    r = CGRectIntegral(CGRectIntersection(r, CGRectMake(0, 0, self.baseImage.size.width, self.baseImage.size.height)));
-    if (r.size.width < 8 || r.size.height < 8 || !self.baseImage.CGImage) return;
-    CGImageRef cropped = CGImageCreateWithImageInRect(self.baseImage.CGImage, r);
-    if (!cropped) return;
-    UIImage *out = [UIImage imageWithCGImage:cropped];
-    CGImageRelease(cropped);
-    [self pushUndo];
-    [self replaceBaseImage:out];
-}
-
-- (void)rotatePressed {
-    CGSize old = self.baseImage.size;
-    CGSize newSize = CGSizeMake(old.height, old.width);
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1; fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:newSize format:fmt];
-    UIImage *out = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGContextRef c = ctx.CGContext;
-        CGContextTranslateCTM(c, newSize.width, 0);
-        CGContextRotateCTM(c, M_PI_2);
-        [self.baseImage drawInRect:CGRectMake(0, 0, old.width, old.height)];
-    }];
-    if (out) { self.hasCrop = NO; [self pushUndo]; [self replaceBaseImage:out]; }
-}
-
-- (void)flipPressed {
-    CGSize size = self.baseImage.size;
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1; fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
-    UIImage *out = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGContextRef c = ctx.CGContext;
-        CGContextTranslateCTM(c, size.width, 0);
-        CGContextScaleCTM(c, -1, 1);
-        [self.baseImage drawInRect:CGRectMake(0, 0, size.width, size.height)];
-    }];
-    if (out) { self.hasCrop = NO; [self pushUndo]; [self replaceBaseImage:out]; }
-}
-
-- (void)resetCropPressed {
-    self.hasCrop = NO;
-    [self.canvas setNeedsDisplay];
-}
-
-- (CGFloat)canvasScale {
-    if (self.baseImage.size.width <= 0 || self.canvas.bounds.size.width <= 0) return 1;
-    return self.canvas.bounds.size.width / self.baseImage.size.width;
-}
-
-- (CGPoint)imagePointFromCanvas:(CGPoint)p {
-    CGSize cb = self.canvas.bounds.size;
-    CGSize bs = self.baseImage.size;
-    if (cb.width <= 0 || cb.height <= 0) return p;
-    return CGPointMake(p.x / cb.width * bs.width, p.y / cb.height * bs.height);
-}
-
-#pragma mark - Canvas preview and commit
-
-- (void)canvasDrawPreview:(CGContextRef)ctx bounds:(CGRect)bounds tool:(NSString *)tool
-                    start:(CGPoint)start end:(CGPoint)end points:(NSArray<NSValue *> *)points {
-    if (tool.length == 0) return;
-    CGFloat scale = [self canvasScale];
-    if ([tool isEqualToString:@"highlight"]) {
-        CGRect r = STEditorRectBetween(start, end);
-        if (r.size.width > 2 && r.size.height > 2) {
-            UIBezierPath *outer = [UIBezierPath bezierPathWithRect:bounds];
-            UIBezierPath *inner = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:MIN(self.cornerRadius * scale, MIN(r.size.width, r.size.height) / 2.0)];
-            [outer appendPath:inner];
-            outer.usesEvenOddFillRule = YES;
-            [[UIColor colorWithWhite:0 alpha:self.highlightStrength] setFill];
-            [outer fill];
-        }
-    } else if ([tool isEqualToString:@"doodle"] && points.count > 1) {
-        UIBezierPath *path = [UIBezierPath bezierPath];
-        [path moveToPoint:points.firstObject.CGPointValue];
-        for (NSUInteger i = 1; i < points.count; i++) [path addLineToPoint:points[i].CGPointValue];
-        path.lineCapStyle = kCGLineCapRound; path.lineJoinStyle = kCGLineJoinRound;
-        path.lineWidth = MAX(1, self.strokeWidth * scale);
-        [self.strokeColor setStroke]; [path stroke];
-    } else if ([tool isEqualToString:@"arrow"]) {
-        UIBezierPath *path = [UIBezierPath bezierPath];
-        [path moveToPoint:start]; [path addLineToPoint:end];
-        CGFloat angle = atan2(end.y - start.y, end.x - start.x);
-        CGFloat head = MAX(10, self.strokeWidth * scale * 3.5);
-        [path moveToPoint:end]; [path addLineToPoint:CGPointMake(end.x - head * cos(angle - M_PI / 7), end.y - head * sin(angle - M_PI / 7))];
-        [path moveToPoint:end]; [path addLineToPoint:CGPointMake(end.x - head * cos(angle + M_PI / 7), end.y - head * sin(angle + M_PI / 7))];
-        path.lineWidth = MAX(1, self.strokeWidth * scale); path.lineCapStyle = kCGLineCapRound;
-        [self.strokeColor setStroke]; [path stroke];
-    } else if ([tool isEqualToString:@"rect"]) {
-        CGRect r = STEditorRectBetween(start, end);
-        if (r.size.width > 2 && r.size.height > 2) {
-            UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:MIN(self.cornerRadius * scale, MIN(r.size.width, r.size.height) / 2.0)];
-            path.lineWidth = MAX(1, self.strokeWidth * scale);
-            [self.strokeColor setStroke]; [path stroke];
-        }
-    } else if ([tool isEqualToString:@"mosaic"]) {
-        CGRect r = STEditorRectBetween(start, end);
-        if (r.size.width > 2 && r.size.height > 2) {
-            [[UIColor colorWithWhite:1 alpha:0.4] setFill];
-            UIRectFill(r);
-            [[UIColor colorWithWhite:0.2 alpha:0.55] setStroke];
-            UIBezierPath *p = [UIBezierPath bezierPathWithRect:r]; p.lineWidth = 1; [p stroke];
-        }
-    } else if ([tool isEqualToString:@"magnifier"]) {
-        CGFloat radius = self.lensRadius * scale;
-        CGRect circle = CGRectMake(end.x - radius, end.y - radius, radius * 2, radius * 2);
-        [[UIColor colorWithWhite:1 alpha:0.35] setFill];
-        [[UIBezierPath bezierPathWithOvalInRect:circle] fill];
-        [[UIColor colorWithWhite:1 alpha:0.9] setStroke];
-        UIBezierPath *ring = [UIBezierPath bezierPathWithOvalInRect:circle]; ring.lineWidth = 2; [ring stroke];
-        if (self.lensStroke) {
-            [[UIColor systemRedColor] setStroke];
-            UIBezierPath *red = [UIBezierPath bezierPathWithOvalInRect:circle]; red.lineWidth = 2; [red stroke];
-        }
-    } else if ([tool isEqualToString:@"crop"]) {
-        [[UIColor whiteColor] setStroke];
-        if (self.hasCrop) {
-            UIBezierPath *p = [UIBezierPath bezierPathWithRect:self.cropViewRect]; p.lineWidth = 2; [p stroke];
-        }
-        CGRect r = STEditorRectBetween(start, end);
-        if (r.size.width > 4 && r.size.height > 4) {
-            UIBezierPath *p = [UIBezierPath bezierPathWithRect:r]; p.lineWidth = 2; [p stroke];
-        }
+    UIImage *image = [self renderedImage];
+    if (image) {
+        UIPasteboard.generalPasteboard.image = image;
+        UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [feedback impactOccurred];
     }
 }
-
-- (void)canvasCommitTool:(NSString *)tool start:(CGPoint)start end:(CGPoint)end points:(NSArray<NSValue *> *)points {
-    if (![tool isEqualToString:self.currentTool]) return;
-    if ([tool isEqualToString:@"text"]) {
-        [self promptTextAt:[self imagePointFromCanvas:end]];
-        return;
-    }
-    if ([tool isEqualToString:@"crop"]) {
-        CGRect r = STEditorRectBetween(start, end);
-        if (r.size.width > 14 && r.size.height > 14) { self.cropViewRect = r; self.hasCrop = YES; [self.canvas setNeedsDisplay]; }
-        return;
-    }
-    CGPoint s = [self imagePointFromCanvas:start], e = [self imagePointFromCanvas:end];
-    NSMutableArray<NSValue *> *imagePoints = [NSMutableArray array];
-    for (NSValue *v in points) [imagePoints addObject:[NSValue valueWithCGPoint:[self imagePointFromCanvas:v.CGPointValue]]];
-    if (([tool isEqualToString:@"arrow"] || [tool isEqualToString:@"rect"] || [tool isEqualToString:@"mosaic"] || [tool isEqualToString:@"magnifier"]) &&
-        hypot(e.x - s.x, e.y - s.y) < 4) return;
-    if ([tool isEqualToString:@"highlight"]) {
-        CGRect r = STEditorRectBetween(s, e);
-        if (r.size.width < 4 || r.size.height < 4) return;
-    }
-    UIImage *rendered = [self renderTool:tool start:s end:e points:imagePoints];
-    if (rendered) { [self pushUndo]; [self replaceBaseImage:rendered]; }
-}
-
-- (UIImage *)renderWithActions:(void (^)(CGContextRef ctx, CGSize size))actions {
-    CGSize size = self.baseImage.size;
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1; fmt.opaque = YES;
-    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [self.baseImage drawInRect:CGRectMake(0, 0, size.width, size.height)];
-        actions(ctx.CGContext, size);
-    }];
-}
-
-- (UIImage *)renderTool:(NSString *)tool start:(CGPoint)start end:(CGPoint)end points:(NSArray<NSValue *> *)points {
-    if ([tool isEqualToString:@"doodle"]) {
-        return [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-            if (points.count < 2) return;
-            UIBezierPath *path = [UIBezierPath bezierPath];
-            [path moveToPoint:points.firstObject.CGPointValue];
-            for (NSUInteger i = 1; i < points.count; i++) [path addLineToPoint:points[i].CGPointValue];
-            path.lineCapStyle = kCGLineCapRound; path.lineJoinStyle = kCGLineJoinRound;
-            path.lineWidth = MAX(1, self.strokeWidth);
-            [self.strokeColor setStroke]; [path stroke];
-        }];
-    }
-    if ([tool isEqualToString:@"arrow"]) {
-        return [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-            UIBezierPath *path = [UIBezierPath bezierPath];
-            [path moveToPoint:start]; [path addLineToPoint:end];
-            CGFloat angle = atan2(end.y - start.y, end.x - start.x);
-            CGFloat head = MAX(10, self.strokeWidth * 3.5);
-            [path moveToPoint:end]; [path addLineToPoint:CGPointMake(end.x - head * cos(angle - M_PI / 7), end.y - head * sin(angle - M_PI / 7))];
-            [path moveToPoint:end]; [path addLineToPoint:CGPointMake(end.x - head * cos(angle + M_PI / 7), end.y - head * sin(angle + M_PI / 7))];
-            path.lineWidth = MAX(1, self.strokeWidth); path.lineCapStyle = kCGLineCapRound;
-            [self.strokeColor setStroke]; [path stroke];
-        }];
-    }
-    if ([tool isEqualToString:@"rect"]) {
-        return [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-            CGRect r = CGRectInset(STEditorRectBetween(start, end), self.strokeWidth / 2.0, self.strokeWidth / 2.0);
-            if (r.size.width <= 0 || r.size.height <= 0) return;
-            UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:MIN(self.cornerRadius, MIN(r.size.width, r.size.height) / 2.0)];
-            path.lineWidth = MAX(1, self.strokeWidth);
-            [self.strokeColor setStroke]; [path stroke];
-        }];
-    }
-    if ([tool isEqualToString:@"highlight"]) {
-        return [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-            CGRect r = CGRectIntegral(STEditorRectBetween(start, end));
-            r = CGRectIntersection(r, CGRectMake(0, 0, size.width, size.height));
-            if (r.size.width <= 1 || r.size.height <= 1) return;
-            CGFloat radius = MIN(self.cornerRadius, MIN(r.size.width, r.size.height) / 2.0);
-            CGMutablePathRef path = CGPathCreateMutable();
-            CGPathAddRect(path, NULL, CGRectMake(0, 0, size.width, size.height));
-            CGPathAddRoundedRect(path, NULL, r, radius, radius);
-            CGContextAddPath(ctx, path);
-            CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:self.highlightStrength].CGColor);
-            CGContextEOFillPath(ctx);
-            CGPathRelease(path);
-        }];
-    }
-    if ([tool isEqualToString:@"mosaic"]) {
-        return [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-            CGRect r = STEditorRectBetween(start, end);
-            r = CGRectIntersection(r, CGRectMake(0, 0, size.width, size.height));
-            if (r.size.width <= 2 || r.size.height <= 2) return;
-            CGRect cropRect = CGRectIntegral(r);
-            CGImageRef cropped = self.baseImage.CGImage ? CGImageCreateWithImageInRect(self.baseImage.CGImage, cropRect) : NULL;
-            if (!cropped) return;
-            CIImage *ci = [CIImage imageWithCGImage:cropped];
-            CIFilter *pix = [CIFilter filterWithName:@"CIPixellate"];
-            [pix setValue:ci forKey:kCIInputImageKey];
-            [pix setValue:@(MAX(2.0, self.mosaicStrength)) forKey:@"inputScale"];
-            CIImage *out = pix.outputImage;
-            static CIContext *ciCtx;
-            static dispatch_once_t onceT;
-            dispatch_once(&onceT, ^{ ciCtx = [CIContext contextWithOptions:nil]; });
-            CGImageRef outCG = out ? [ciCtx createCGImage:out fromRect:out.extent] : NULL;
-            if (outCG) {
-                UIImage *mosaic = [UIImage imageWithCGImage:outCG];
-                [mosaic drawInRect:cropRect];
-                CGImageRelease(outCG);
-            }
-            CGImageRelease(cropped);
-        }];
-    }
-    if ([tool isEqualToString:@"magnifier"]) {
-        return [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-            CGPoint center = end;
-            CGFloat radius = MAX(10, self.lensRadius);
-            CGRect circle = CGRectMake(center.x - radius, center.y - radius, radius * 2, radius * 2);
-            CGFloat side = MAX(4, (radius * 2) / MAX(self.zoomScale, 1.0));
-            CGRect crop = CGRectMake(center.x - side / 2.0, center.y - side / 2.0, side, side);
-            crop = CGRectIntersection(crop, CGRectMake(0, 0, size.width, size.height));
-            CGImageRef cropped = self.baseImage.CGImage && crop.size.width > 1 && crop.size.height > 1 ? CGImageCreateWithImageInRect(self.baseImage.CGImage, crop) : NULL;
-            CGContextSaveGState(ctx);
-            CGContextAddEllipseInRect(ctx, circle);
-            CGContextClip(ctx);
-            if (cropped) {
-                UIImage *zoom = [UIImage imageWithCGImage:cropped];
-                [zoom drawInRect:circle];
-                CGImageRelease(cropped);
-            }
-            CGContextRestoreGState(ctx);
-            if (self.lensStroke) {
-                [[UIColor systemRedColor] setStroke];
-                UIBezierPath *ring = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(circle, 1.5, 1.5)];
-                ring.lineWidth = 3;
-                [ring stroke];
-            }
-        }];
-    }
-    return nil;
-}
-
-- (void)promptTextAt:(CGPoint)point {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.placeholder = @"输入文字";
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *text = alert.textFields.firstObject.text;
-        if (!text.length) return;
-        [weakSelf commitText:text atPoint:point];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)commitText:(NSString *)text atPoint:(CGPoint)point {
-    UIImage *rendered = [self renderWithActions:^(CGContextRef ctx, CGSize size) {
-        UIFont *font = [UIFont systemFontOfSize:self.fontSize weight:UIFontWeightSemibold];
-        NSDictionary *attrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: self.textColor};
-        CGSize textSize = [text sizeWithAttributes:attrs];
-        if (self.textMask) {
-            CGRect maskRect = CGRectMake(point.x - 5, point.y - 3, textSize.width + 10, textSize.height + 6);
-            [[UIColor colorWithWhite:0 alpha:0.55] setFill];
-            [[UIBezierPath bezierPathWithRoundedRect:maskRect cornerRadius:5] fill];
-        }
-        [text drawAtPoint:point withAttributes:attrs];
-    }];
-    if (rendered) { [self pushUndo]; [self replaceBaseImage:rendered]; }
-}
-
-#pragma mark - Frame / actions
 
 - (void)cancelPressed {
     [self finishEditor];
 }
 
 - (void)framePressed {
-    if (!self.framed) {
-        STActiveFrame *sel = [STActiveFrame openWithError:NULL];
-        if (!sel) { [self showAlertTitle:@"套壳" message:@"请先在 设置 → 截图工具 → 套壳选择 中选用素材。"]; return; }
-        UIImage *out = nil;
-        if (sel.kind == STFrameCustom) out = [sel applyOnce:self.baseImage];
-        else if (sel.kind == STFrameBuiltin) out = STApplyBuiltinDeviceFrame(self.baseImage);
-        if (!out) { [self showAlertTitle:@"套壳失败" message:@"当前套壳素材无法合成，请重新选择。"]; return; }
-        [self pushUndo];
-        [self replaceBaseImage:out];
-        self.framed = YES;
-    } else {
+    if (self.framed) {
+        if (self.preFrameSnapshot) {
+            [self pushUndoState];
+            STEditorSnapshot *snapshot = self.preFrameSnapshot;
+            self.preFrameSnapshot = nil;
+            [self restoreSnapshot:snapshot];
+            return;
+        }
         [self undoPressed];
-        self.framed = NO;
+        return;
     }
+    STActiveFrame *selection = [STActiveFrame openWithError:NULL];
+    if (!selection) {
+        [self showAlertTitle:@"套壳" message:@"请先在 设置 → 截图工具 → 套壳选择 中选用素材。"];
+        return;
+    }
+    UIImage *current = [self renderedImage];
+    UIImage *output = nil;
+    if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
+    else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
+    if (!output) {
+        [self showAlertTitle:@"套壳失败" message:@"当前套壳素材无法合成，请重新选择。"];
+        return;
+    }
+    STEditorSnapshot *before = [self makeSnapshot];
+    [self pushUndoState];
+    self.preFrameSnapshot = before;
+    self.baseImage = output;
+    self.sampler = [[STEditorImageSampler alloc] initWithImage:output];
+    self.canvas.sampler = self.sampler;
+    [self.canvas.annotations removeAllObjects];
+    self.canvas.selectedIndex = -1;
+    self.imageView.image = output;
+    self.framed = YES;
+    [self.view setNeedsLayout];
+    [self.canvas setNeedsDisplay];
     [self refreshFrameButton];
+    [self refreshToolButtons];
 }
 
 #pragma mark - Save
 
 - (void)savePressed {
     self.saveButton.enabled = NO;
-    UIImage *img = self.baseImage;
+    UIImage *img = [self renderedImage];
     NSData *png = img ? UIImagePNGRepresentation(img) : nil;
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"STEdit_%@.png", NSUUID.UUID.UUIDString]];
@@ -938,6 +1533,14 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
         self.saveButton.enabled = YES;
         [self showAlertTitle:@"无法保存" message:@"没有照片写入权限。"];
     }
+}
+
+- (void)showAlertTitle:(NSString *)title message:(NSString *)message {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)promptDeleteOriginal {
@@ -991,6 +1594,21 @@ static CGRect STEditorRectBetween(CGPoint a, CGPoint b) {
         completion(success, success ? @"" : @"删除请求失败，原图仍保留。");
     }];
 }
+
+- (void)finishEditor {
+    if (self.finished) return;
+    self.finished = YES;
+    void (^done)(void) = ^{
+        if (self.completion) {
+            void (^callback)(void) = self.completion;
+            self.completion = nil;
+            callback();
+        }
+    };
+    if (self.presentingViewController) [self dismissViewControllerAnimated:YES completion:done];
+    else done();
+}
+
 @end
 
 #pragma mark - SpringBoard editor window

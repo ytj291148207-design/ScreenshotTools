@@ -85,7 +85,7 @@
     if (section == 1) return 6;
     if (section == 2) return 1;
     if (section == 3) return 1;
-    return 4;
+    return 5;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"插件";
@@ -103,7 +103,7 @@
         return @"调整截图预览旁按键的位置（水平/垂直位置）以及按键背景颜色与不透明度。";
     if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
-    return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。";
+    return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。进度条样式可选圆环、胶囊填充条、卡片横条、分段进度条、方块百分比。";
 }
 - (void)showMessage:(NSString *)text {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:text preferredStyle:UIAlertControllerStyleAlert];
@@ -126,7 +126,27 @@
         picker.delegate = self;
         picker.allowsMultipleSelection = NO;
         [self presentViewController:picker animated:YES completion:nil];
+    } else if (path.section == 4 && path.row == 4) {
+        [self showHUDStyleChooser];
     }
+}
+
+- (void)showHUDStyleChooser {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"录屏进度条样式" message:@"选择录屏套壳时顶部显示的进度样式。" preferredStyle:UIAlertControllerStyleAlert];
+    NSInteger current = STRecHUDStyleValue();
+    NSArray<NSNumber *> *styles = @[@(STRecHUDStyleRing), @(STRecHUDStyleCapsule), @(STRecHUDStyleCard), @(STRecHUDStyleSegments), @(STRecHUDStyleSquare)];
+    for (NSNumber *number in styles) {
+        NSInteger style = number.integerValue;
+        NSString *title = [NSString stringWithFormat:@"%@%@", style == current ? @"✓ " : @"", STRecHUDStyleTitle(style)];
+        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            CFPreferencesSetAppValue(ST_REC_HUD_STYLE_KEY, @(style), ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STPost(ST_CHANGED);
+            [self.toolsTable reloadData];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
@@ -180,6 +200,15 @@
         NSData *text = uid && !builtin ? STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"name.txt"], 1024) : nil;
         content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置深色手机壳" :
             ([[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] ?: @"自定义");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
+    if (path.section == 4 && path.row == 4) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = @"录屏进度条样式";
+        content.image = [UIImage systemImageNamed:@"chart.bar.xaxis"];
+        content.secondaryText = STRecHUDStyleTitle(STRecHUDStyleValue());
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
         return cell;
