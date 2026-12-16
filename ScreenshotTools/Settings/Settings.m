@@ -139,7 +139,7 @@
         NSInteger style = number.integerValue;
         NSString *title = [NSString stringWithFormat:@"%@%@", style == current ? @"✓ " : @"", STRecHUDStyleTitle(style)];
         [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            CFPreferencesSetAppValue(ST_REC_HUD_STYLE_KEY, @(style), ST_DOMAIN);
+            CFPreferencesSetAppValue(ST_REC_HUD_STYLE_KEY, (__bridge CFPropertyListRef)@(style), ST_DOMAIN);
             CFPreferencesAppSynchronize(ST_DOMAIN);
             STPost(ST_CHANGED);
             [self.toolsTable reloadData];
