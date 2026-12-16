@@ -1,6 +1,7 @@
 #import "STEditor.h"
 #import "STShared.h"
 #import "STFrame.h"
+#import "STIcons.h"
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
