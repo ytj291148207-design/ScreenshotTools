@@ -1,4 +1,5 @@
 #import <Preferences/PSViewController.h>
+#import "../STIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "../STShared.h"
 #import "../STFrame.h"
