@@ -1335,7 +1335,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.toolScroll.frame = CGRectMake(4, 2, toolW - 8, toolH - 4);
     NSUInteger count = self.toolButtons.count;
     CGFloat innerW = self.toolScroll.bounds.size.width;
-    CGFloat itemW = count ? MAX(44, innerW / count) : 44;
+    CGFloat minItemW = count > 7 ? 38.0 : 44.0;
+    CGFloat itemW = count ? MAX(minItemW, innerW / count) : 44;
     itemW = MIN(itemW, 54);
     self.toolScroll.contentSize = CGSizeMake(itemW * count, toolH - 4);
     [self.toolButtons enumerateObjectsUsingBlock:^(UIButton *button, NSUInteger idx, BOOL *stop) {
