@@ -338,9 +338,7 @@ static UIWindow *gFrameWindow;
         }
         CFPreferencesAppSynchronize(ST_DOMAIN);
         if (STEnabled(ST_REC_KEY) && !self.processing) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self beginFastPostProcess];
-            });
+            [self beginFastPostProcess];
         }
     }
 }
@@ -715,13 +713,18 @@ static UIWindow *gFrameWindow;
 
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeQuickTimeMovie error:&error];
     if (!writer) { [self failWithMessage:@"无法创建录屏套壳文件。"]; return; }
-    double sourceFPS = sourceVideo.nominalFrameRate > 1 ? sourceVideo.nominalFrameRate : 30.0;
+    double sourceFPS = sourceVideo.nominalFrameRate;
+    if (sourceFPS <= 1.0) {
+        double frameDur = CMTimeGetSeconds(sourceVideo.minFrameDuration);
+        sourceFPS = frameDur > 0.0001 ? 1.0 / frameDur : 30.0;
+    }
+    int expectedFPS = MAX(1, (int)lround(sourceFPS));
     NSDictionary *compression = @{
         AVVideoAverageBitRateKey: @(MAX(1500000LL, (long long)outW * (long long)outH * 4)),
         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
         AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
-        AVVideoMaxKeyFrameIntervalKey: @(MAX(30, (int)lround(sourceFPS))),
-        AVVideoExpectedSourceFrameRateKey: @(MIN(30, MAX(24, (int)lround(sourceFPS))))
+        AVVideoMaxKeyFrameIntervalKey: @(MAX(30, expectedFPS)),
+        AVVideoExpectedSourceFrameRateKey: @(expectedFPS)
     };
     NSDictionary *writerSettings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,
@@ -931,20 +934,6 @@ static UIWindow *gFrameWindow;
             }
         }
         overlaySpansData = spans;
-        NSDictionary *holeAttrs = @{
-            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-            (id)kCVPixelBufferWidthKey: @(fastHolePW),
-            (id)kCVPixelBufferHeightKey: @(fastHolePH),
-            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
-            (id)kCVPixelBufferMetalCompatibilityKey: @YES
-        };
-        CVPixelBufferRef holeBuf = NULL;
-        if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)fastHolePW, (size_t)fastHolePH, kCVPixelFormatType_32BGRA,
-                                (__bridge CFDictionaryRef)holeAttrs, &holeBuf) == kCVReturnSuccess && holeBuf) {
-            self.fastHoleBuffer = holeBuf;
-        } else {
-            useHoleRender = NO;
-        }
     }
 
     STShowHUD();
@@ -990,7 +979,6 @@ static UIWindow *gFrameWindow;
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
     __block CFTimeInterval lastHUD = 0;
-    __block double lastAppendedTime = -1;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
             if (self.cancelled) { videoFinished = YES; [videoIn markAsFinished]; return; }
@@ -1006,10 +994,6 @@ static UIWindow *gFrameWindow;
             }
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
             double ptsSeconds = CMTimeGetSeconds(pts);
-            if (lastAppendedTime >= 0 && ptsSeconds - lastAppendedTime < 0.031) {
-                CFRelease(sample);
-                continue;
-            }
             CFTimeInterval videoWorkStart = CACurrentMediaTime();
             CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sample);
             CVPixelBufferRef outputBuffer = NULL;
@@ -1017,14 +1001,16 @@ static UIWindow *gFrameWindow;
             if (pixelBuffer && adaptor.pixelBufferPool) {
                 if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outputBuffer) == kCVReturnSuccess && outputBuffer) {
                     CGRect canvas = CGRectMake(0, 0, outW, outH);
-                    CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+                    CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer options:@{kCIImageColorSpace: [NSNull null]}];
                     CGRect extent = source.extent;
                     if (extent.size.width > 0 && extent.size.height > 0) {
                         CGFloat sw = extent.size.width, sh = extent.size.height;
                         CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
-                        CIImage *normalized = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
-                        if (useHoleRender && holeShellData && overlaySpansData && self.fastHoleBuffer) {
-                            // Copy the pre-rendered shell into the output buffer (rows may have padding).
+                        CIImage *normalized = (extent.origin.x == 0 && extent.origin.y == 0)
+                            ? source
+                            : [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+                        if (useHoleRender && holeShellData && overlaySpansData) {
+                            // Copy the pre-rendered shell into the output buffer.
                             const uint8_t *shellBytes = holeShellData.bytes;
                             size_t rowBytes = (size_t)outW * 4;
                             CVPixelBufferLockBaseAddress(outputBuffer, 0);
@@ -1034,26 +1020,10 @@ static UIWindow *gFrameWindow;
                                 for (size_t y = 0; y < outH; y++) memcpy(dstBase + y * dstBpr, shellBytes + y * rowBytes, rowBytes);
                             }
                             CVPixelBufferUnlockBaseAddress(outputBuffer, 0);
-                            // Render only the scaled video frame into a reusable hole-sized buffer.
-                            CGFloat fastScaleX = (CGFloat)fastHolePW / sw, fastScaleY = (CGFloat)fastHolePH / sh;
-                            CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(fastScaleX, fastScaleY)];
-                            [ciContext render:scaled toCVPixelBuffer:self.fastHoleBuffer bounds:CGRectMake(0, 0, fastHolePW, fastHolePH) colorSpace:colorSpace];
-                            // Copy hole pixels into the precomposited canvas.
-                            CVPixelBufferLockBaseAddress(self.fastHoleBuffer, kCVPixelBufferLock_ReadOnly);
-                            const uint8_t *holeBase = CVPixelBufferGetBaseAddress(self.fastHoleBuffer);
-                            size_t holeBpr = CVPixelBufferGetBytesPerRow(self.fastHoleBuffer);
-                            CVPixelBufferLockBaseAddress(outputBuffer, 0);
-                            dstBase = CVPixelBufferGetBaseAddress(outputBuffer);
-                            dstBpr = CVPixelBufferGetBytesPerRow(outputBuffer);
-                            if (dstBase && holeBase) {
-                                uint8_t *holeDst = dstBase + (size_t)fastHolePY * dstBpr + (size_t)fastHolePX * 4;
-                                size_t copyBytes = (size_t)fastHolePW * 4;
-                                for (int y = 0; y < fastHolePH; y++) {
-                                    memcpy(holeDst + (size_t)y * dstBpr, holeBase + (size_t)y * holeBpr, copyBytes);
-                                }
-                            }
-                            CVPixelBufferUnlockBaseAddress(outputBuffer, 0);
-                            CVPixelBufferUnlockBaseAddress(self.fastHoleBuffer, kCVPixelBufferLock_ReadOnly);
+                            // Render only the scaled video frame directly into the hole area of the output buffer.
+                            CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
+                            CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
+                            [ciContext render:placed toCVPixelBuffer:outputBuffer bounds:CGRectMake(holeX, holeCIY, holeW, holeH) colorSpace:colorSpace];
                             // Restore shell pixels that overlap the hole (rounded corners, bezel).
                             if (overlaySpansData.length > 0) {
                                 CVPixelBufferLockBaseAddress(outputBuffer, 0);
@@ -1139,7 +1109,6 @@ static UIWindow *gFrameWindow;
                 });
                 break;
             }
-            lastAppendedTime = ptsSeconds;
             processedFrameCount++;
             CFTimeInterval now = CACurrentMediaTime();
             if (now - lastHUD > 0.1) {
