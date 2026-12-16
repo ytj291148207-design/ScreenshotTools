@@ -152,7 +152,7 @@
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
     if (section == 1) return 6;
-    if (section == 2) return 1;
+    if (section == 2) return 2;
     if (section == 3) return 1;
     if (section == 4) return 5;
     return 2;
@@ -171,7 +171,7 @@
     if (section == 1)
         return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
     if (section == 2)
-        return @"调整截图预览旁按键的位置（水平/垂直位置）以及按键背景颜色与不透明度。";
+        return @"调整截图预览旁按键的位置（水平/垂直位置）、按键背景颜色、不透明度与大小；「编辑器样式」可选择浅色磨砂、深色玻璃或纯黑极简。";
     if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
     if (section == 4)
@@ -191,6 +191,8 @@
     } else if (path.section == 2 && path.row == 0) {
         STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:style animated:YES];
+    } else if (path.section == 2 && path.row == 1) {
+        [self showEditorThemeChooser];
     } else if (path.section == 3 && path.row == 0) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
@@ -215,7 +217,8 @@
         CFStringRef keys[] = {
             ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
             ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY, ST_REC_HUD_STYLE_KEY,
-            ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY
+            ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
+            ST_OVERLAY_SCALE_KEY, STEditorThemeKey
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -238,6 +241,24 @@
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。", version];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showEditorThemeChooser {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"编辑器样式" message:@"选择图片编辑器的界面风格，下次打开编辑器生效。" preferredStyle:UIAlertControllerStyleAlert];
+    NSInteger current = STEditorThemeValue();
+    NSArray<NSNumber *> *themes = @[@(STEditorThemeLightGlass), @(STEditorThemeDarkGlass), @(STEditorThemeMidnight)];
+    for (NSNumber *number in themes) {
+        NSInteger theme = number.integerValue;
+        NSString *title = [NSString stringWithFormat:@"%@%@", theme == current ? @"✓ " : @"", STEditorThemeTitle(theme)];
+        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            CFPreferencesSetAppValue(STEditorThemeKey, (__bridge CFPropertyListRef)@(theme), ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STPost(ST_CHANGED);
+            [self.toolsTable reloadData];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -292,6 +313,16 @@
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 2 && path.row == 1) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = @"编辑器样式";
+        content.image = [UIImage systemImageNamed:@"paintbrush.pointed"];
+        content.imageProperties.tintColor = UIColor.systemPurpleColor;
+        content.secondaryText = STEditorThemeTitle(STEditorThemeValue());
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
     if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键位置与背景";

@@ -199,6 +199,7 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
 @property(nonatomic,strong) NSMutableArray<UIColor *> *cellColors;
 @property(nonatomic) NSInteger sequenceNumber;
 @property(nonatomic,copy) NSString *text;
+@property(nonatomic) CGFloat strength; // highlight darkness alpha
 @end
 
 @implementation STEditorAnnotation
@@ -226,6 +227,7 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
     copy.cellColors = [self.cellColors mutableCopy];
     copy.sequenceNumber = self.sequenceNumber;
     copy.text = self.text;
+    copy.strength = self.strength;
     return copy;
 }
 @end
@@ -239,7 +241,16 @@ static NSArray<STEditorAnnotation *> *STCopyAnnotations(NSArray<STEditorAnnotati
 static BOOL STAnnotationIsEditable(STEditorAnnotation *annotation) {
     return annotation.kind == STAnnotationKindArrow ||
            annotation.kind == STAnnotationKindRectangle ||
-           annotation.kind == STAnnotationKindHighlight;
+           annotation.kind == STAnnotationKindHighlight ||
+           annotation.kind == STAnnotationKindMosaic;
+}
+
+static CGFloat STHighlightAlphaForAnnotations(NSArray<STEditorAnnotation *> *annotations) {
+    CGFloat alpha = 0.0;
+    for (STEditorAnnotation *annotation in annotations) {
+        if (annotation.kind == STAnnotationKindHighlight) alpha = MAX(alpha, annotation.strength);
+    }
+    return alpha > 0.01 ? alpha : 0.55;
 }
 
 // ---------------------------------------------------------------- shape recognition
@@ -342,7 +353,7 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
       withAttributes:attrs];
 }
 
-static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size) {
+static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler) {
     if (!ctx || !annotation || size.width <= 0 || size.height <= 0) return;
     if (annotation.kind == STAnnotationKindHighlight) return; // veil handled by caller
     CGContextSaveGState(ctx);
@@ -440,13 +451,22 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     if (annotation.kind == STAnnotationKindMosaic) {
-        NSUInteger count = MIN(annotation.cellRects.count, annotation.cellColors.count);
-        for (NSUInteger i = 0; i < count; i++) {
-            CGRect rect = CGRectIntegral(STRectToCanvas(annotation.cellRects[i].CGRectValue, size));
-            if (rect.size.width <= 0 || rect.size.height <= 0) continue;
-            UIColor *color = annotation.cellColors[i];
-            CGContextSetFillColorWithColor(ctx, (color ?: UIColor.systemGrayColor).CGColor);
-            CGContextFillRect(ctx, rect);
+        CGRect rectCanvas = CGRectIntersection(STRectToCanvas(annotation.rect, size), CGRectMake(0, 0, size.width, size.height));
+        if (rectCanvas.size.width < 1 || rectCanvas.size.height < 1) { CGContextRestoreGState(ctx); return; }
+        CGFloat cell = MAX(2.0, annotation.lineWidth * MIN(size.width, size.height));
+        NSInteger cols = MAX(1, (NSInteger)ceil(rectCanvas.size.width / cell));
+        NSInteger rows = MAX(1, (NSInteger)ceil(rectCanvas.size.height / cell));
+        for (NSInteger r = 0; r < rows; r++) {
+            for (NSInteger c = 0; c < cols; c++) {
+                CGRect cellRect = CGRectIntersection(CGRectMake(CGRectGetMinX(rectCanvas) + c * cell,
+                                                                CGRectGetMinY(rectCanvas) + r * cell,
+                                                                cell, cell), rectCanvas);
+                if (cellRect.size.width < 0.5 || cellRect.size.height < 0.5) continue;
+                CGRect normalized = STRectToNormalized(cellRect, size);
+                UIColor *color = [sampler averageColorInNormalizedRect:normalized] ?: [UIColor colorWithWhite:0.5 alpha:1];
+                CGContextSetFillColorWithColor(ctx, color.CGColor);
+                CGContextFillRect(ctx, CGRectIntegral(cellRect));
+            }
         }
         CGContextRestoreGState(ctx);
         return;
@@ -495,6 +515,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 @property(nonatomic) CGFloat thicknessScale;
 @property(nonatomic) BOOL arrowNumberingEnabled;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
+@property(nonatomic) CGFloat highlightAlpha;
+@property(nonatomic) CGFloat mosaicCellSize;
 @property(nonatomic) NSInteger selectedIndex;
 - (void)commitExternalAnnotation:(STEditorAnnotation *)annotation;
 @end
@@ -523,6 +545,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         _tool = STToolArrow;
         _strokeColor = STEditorAccentColor();
         _thicknessScale = 1.0;
+        _highlightAlpha = 0.55;
+        _mosaicCellSize = 16.0;
         self.multipleTouchEnabled = NO;
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
@@ -588,7 +612,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGPoint closest = CGPointMake(s.x + dx * t, s.y + dy * t);
         return hypot(point.x - closest.x, point.y - closest.y) <= MAX(16.0, w * 1.6 + 8.0);
     }
-    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         CGRect r = STRectToCanvas(annotation.rect, size);
         if (CGRectGetWidth(r) <= 0 || CGRectGetHeight(r) <= 0) return NO;
         if (annotation.kind == STAnnotationKindHighlight) return CGRectContainsPoint(r, point);
@@ -671,6 +695,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     annotation.color = self.strokeColor ?: STEditorAccentColor();
     annotation.thicknessScale = self.thicknessScale;
     annotation.lineWidth = STNormalizedWidthForTool(self.tool, self.thicknessScale, self.bounds.size);
+    if (self.tool == STToolMosaic) {
+        CGFloat minSide = MAX(1.0, MIN(self.bounds.size.width, self.bounds.size.height));
+        annotation.lineWidth = MAX(4.0, self.mosaicCellSize) / minSide;
+    } else if (self.tool == STToolHighlight) {
+        annotation.strength = MAX(0.15, MIN(0.85, self.highlightAlpha));
+    }
     CGPoint normalized = [self normalizedPointForCanvasPoint:p];
     annotation.start = normalized;
     annotation.end = normalized;
@@ -685,10 +715,6 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
     if (self.tool == STToolDoodle) {
         [annotation.points addObject:[NSValue valueWithCGPoint:normalized]];
-    } else if (self.tool == STToolMosaic) {
-        _mosaicKeys = [NSMutableSet set];
-        _lastMosaicCanvas = p;
-        [self collectMosaicCellsInto:annotation fromCanvasPoint:p toCanvasPoint:p];
     }
     _active = annotation;
     _hasActive = YES;
@@ -701,7 +727,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGPoint normalized = [self normalizedPointForCanvasPoint:p];
     if (annotation.kind == STAnnotationKindArrow) {
         annotation.end = normalized;
-    } else if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+    } else if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         annotation.end = normalized;
         annotation.rect = CGRectStandardize(STRectToNormalized(
             CGRectMake(MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
@@ -712,9 +738,6 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         if (hypot(normalized.x - last.x, normalized.y - last.y) * MIN(self.bounds.size.width, self.bounds.size.height) >= 1.2) {
             [annotation.points addObject:[NSValue valueWithCGPoint:normalized]];
         }
-    } else if (annotation.kind == STAnnotationKindMosaic) {
-        [self collectMosaicCellsInto:annotation fromCanvasPoint:_lastMosaicCanvas toCanvasPoint:p];
-        _lastMosaicCanvas = p;
     }
 }
 
@@ -775,7 +798,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         return;
     }
 
-    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         CGRect original = CGRectStandardize(_editOriginalRect);
         if (_editHandle < 0) {
             CGFloat dx = (p.x - _gestureStartCanvas.x) / MAX(1.0, size.width);
@@ -846,14 +869,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         return annotation;
     }
 
-    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight) {
+    if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         CGRect r = STRectToCanvas(annotation.rect, size);
         if (CGRectGetWidth(r) < 9.0 || CGRectGetHeight(r) < 9.0) return nil;
         return annotation;
-    }
-
-    if (annotation.kind == STAnnotationKindMosaic) {
-        return annotation.cellRects.count > 0 ? annotation : nil;
     }
 
     if (annotation.kind == STAnnotationKindBrush) {
@@ -966,8 +985,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
     if (_hasActive && _active.kind == STAnnotationKindHighlight) [highlights addObject:_active];
     if (highlights.count) {
+        CGFloat veil = STHighlightAlphaForAnnotations(highlights);
         CGContextSaveGState(ctx);
-        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:0.55].CGColor);
+        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:veil].CGColor);
         CGContextFillRect(ctx, self.bounds);
         CGContextSetBlendMode(ctx, kCGBlendModeClear);
         for (STEditorAnnotation *highlight in highlights) {
@@ -979,10 +999,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     for (STEditorAnnotation *annotation in annotations) {
-        STDrawAnnotation(ctx, annotation, size);
+        STDrawAnnotation(ctx, annotation, size, self.sampler);
     }
     if (_hasActive && _active.kind != STAnnotationKindHighlight) {
-        STDrawAnnotation(ctx, _active, size);
+        STDrawAnnotation(ctx, _active, size, self.sampler);
     }
 
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
@@ -1001,9 +1021,13 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
     CGSize size = image.size;
     CGRect full = CGRectMake(0, 0, size.width, size.height);
     NSMutableArray<STEditorAnnotation *> *highlights = [NSMutableArray array];
+    BOOL needsSampler = NO;
     for (STEditorAnnotation *annotation in annotations) {
         if (annotation.kind == STAnnotationKindHighlight) [highlights addObject:annotation];
+        if (annotation.kind == STAnnotationKindMosaic) needsSampler = YES;
     }
+    STEditorImageSampler *renderSampler = needsSampler ? [[STEditorImageSampler alloc] initWithImage:image] : nil;
+    CGFloat highlightAlpha = STHighlightAlphaForAnnotations(highlights);
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1;
     format.opaque = YES;
@@ -1014,7 +1038,7 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
         [image drawInRect:full];
         if (highlights.count) {
             CGContextSaveGState(ctx);
-            CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:0.55].CGColor);
+            CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:highlightAlpha].CGColor);
             CGContextFillRect(ctx, full);
             for (STEditorAnnotation *highlight in highlights) {
                 CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
@@ -1027,7 +1051,7 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
             CGContextRestoreGState(ctx);
         }
         for (STEditorAnnotation *annotation in annotations) {
-            STDrawAnnotation(ctx, annotation, size);
+            STDrawAnnotation(ctx, annotation, size, renderSampler);
         }
     }];
 }
@@ -1057,7 +1081,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
-@interface STEditorViewController () <STCanvasViewDelegate>
+@interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *undoStack;
@@ -1068,6 +1092,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
 @property(nonatomic,strong) UIImageView *imageView;
 @property(nonatomic,strong) STCanvasView *canvas;
+@property(nonatomic,strong) UIView *stageClip;
+@property(nonatomic,strong) UIView *stageView;
+@property(nonatomic,strong) UILabel *zoomBadge;
+@property(nonatomic) CGFloat zoomScale;
+@property(nonatomic) CGPoint zoomOffset;
+@property(nonatomic) CGFloat pinchStartScale;
+@property(nonatomic) CGSize lastImageSize;
+@property(nonatomic) NSInteger editorTheme;
+@property(nonatomic) CGFloat highlightStrength;
+@property(nonatomic) CGFloat mosaicStrength;
+@property(nonatomic,strong) UISlider *strengthSlider;
+@property(nonatomic,strong) UILabel *strengthLabel;
 @property(nonatomic,strong) UIView *toolBar;
 @property(nonatomic,strong) UIVisualEffectView *toolBarBlur;
 @property(nonatomic,strong) UIScrollView *toolScroll;
@@ -1107,6 +1143,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
             _thicknessIndexes[i] = 1; // medium
         }
         _arrowNumberingEnabled = NO;
+        _editorTheme = STEditorThemeValue();
+        _zoomScale = 1.0;
+        _zoomOffset = CGPointZero;
+        _pinchStartScale = 1.0;
+        _highlightStrength = 0.55;
+        _mosaicStrength = 16.0;
         _toolButtons = [NSMutableArray array];
         _thicknessButtons = [NSMutableArray array];
         _colorButtons = [NSMutableArray array];
@@ -1197,6 +1239,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.canvas.strokeColor = [self currentStrokeColor];
     self.canvas.thicknessScale = [self currentThicknessScale];
     self.canvas.arrowNumberingEnabled = self.arrowNumberingEnabled;
+    self.canvas.highlightAlpha = self.highlightStrength;
+    self.canvas.mosaicCellSize = self.mosaicStrength;
 }
 
 - (UIButton *)pillButton:(NSString *)title primary:(BOOL)primary {
@@ -1204,8 +1248,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
     style.title = title;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    style.baseForegroundColor = primary ? UIColor.whiteColor : UIColor.labelColor;
-    style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.85];
+    if (self.editorTheme == STEditorThemeLightGlass) {
+        style.baseForegroundColor = primary ? UIColor.whiteColor : UIColor.labelColor;
+        style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.85];
+    } else if (self.editorTheme == STEditorThemeDarkGlass) {
+        style.baseForegroundColor = UIColor.whiteColor;
+        style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.16];
+    } else {
+        style.baseForegroundColor = primary ? UIColor.blackColor : UIColor.whiteColor;
+        style.baseBackgroundColor = primary ? [UIColor colorWithWhite:1 alpha:0.95] : [UIColor colorWithWhite:1 alpha:0.13];
+    }
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
         d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
@@ -1218,34 +1270,77 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
     self.view.clipsToBounds = YES;
-    UIBlurEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialLight];
+    UIBlurEffectStyle blurStyle = UIBlurEffectStyleSystemUltraThinMaterialLight;
+    CGFloat tintWhite = 1.0, tintAlpha = 0.16;
+    if (self.editorTheme == STEditorThemeDarkGlass) {
+        blurStyle = UIBlurEffectStyleSystemUltraThinMaterialDark;
+        tintWhite = 0.0; tintAlpha = 0.10;
+    } else if (self.editorTheme == STEditorThemeMidnight) {
+        blurStyle = UIBlurEffectStyleSystemChromeMaterialDark;
+        tintWhite = 0.0; tintAlpha = 0.55;
+    }
+    UIBlurEffect *effect = [UIBlurEffect effectWithStyle:blurStyle];
     self.blurView = [[UIVisualEffectView alloc] initWithEffect:effect];
     self.blurView.frame = self.view.bounds;
     self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.blurView];
     UIView *tint = [[UIView alloc] initWithFrame:self.view.bounds];
-    tint.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+    tint.backgroundColor = [UIColor colorWithWhite:tintWhite alpha:tintAlpha];
     tint.userInteractionEnabled = NO;
     tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:tint];
+
+    // Clipped stage that hosts the zoomable/pan-able image + canvas.
+    self.stageClip = [[UIView alloc] initWithFrame:CGRectZero];
+    self.stageClip.backgroundColor = UIColor.clearColor;
+    self.stageClip.clipsToBounds = YES;
+    [self.view addSubview:self.stageClip];
+    self.stageView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.stageView.backgroundColor = UIColor.clearColor;
+    [self.stageClip addSubview:self.stageView];
 
     self.imageView = [[UIImageView alloc] initWithImage:self.baseImage];
     self.imageView.contentMode = UIViewContentModeScaleAspectFit;
     self.imageView.backgroundColor = UIColor.clearColor;
     self.imageView.layer.cornerRadius = 14;
+    self.imageView.layer.cornerCurve = kCACornerCurveContinuous;
     self.imageView.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.imageView.layer.shadowOpacity = 0.22;
-    self.imageView.layer.shadowRadius = 16;
-    self.imageView.layer.shadowOffset = CGSizeMake(0, 6);
+    self.imageView.layer.shadowOpacity = self.editorTheme == STEditorThemeLightGlass ? 0.22 : 0.36;
+    self.imageView.layer.shadowRadius = 18;
+    self.imageView.layer.shadowOffset = CGSizeMake(0, 7);
     self.imageView.clipsToBounds = NO;
-    [self.view addSubview:self.imageView];
+    if (self.editorTheme != STEditorThemeLightGlass) {
+        self.imageView.layer.borderWidth = 0.5;
+        self.imageView.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+    }
+    [self.stageView addSubview:self.imageView];
 
     self.canvas = [[STCanvasView alloc] initWithFrame:CGRectZero];
     self.canvas.delegate = self;
     self.canvas.sampler = self.sampler;
     self.canvas.layer.cornerRadius = 14;
     self.canvas.clipsToBounds = YES;
-    [self.view addSubview:self.canvas];
+    [self.stageView addSubview:self.canvas];
+
+    self.zoomBadge = [[UILabel alloc] init];
+    self.zoomBadge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
+    self.zoomBadge.textColor = UIColor.whiteColor;
+    self.zoomBadge.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.78];
+    self.zoomBadge.textAlignment = NSTextAlignmentCenter;
+    self.zoomBadge.layer.cornerRadius = 11;
+    self.zoomBadge.clipsToBounds = YES;
+    self.zoomBadge.hidden = YES;
+    self.zoomBadge.userInteractionEnabled = NO;
+    [self.stageClip addSubview:self.zoomBadge];
+
+    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
+    pinch.delegate = self;
+    [self.stageClip addGestureRecognizer:pinch];
+    UIPanGestureRecognizer *twoFingerPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleTwoFingerPan:)];
+    twoFingerPan.minimumNumberOfTouches = 2;
+    twoFingerPan.maximumNumberOfTouches = 2;
+    twoFingerPan.delegate = self;
+    [self.stageClip addGestureRecognizer:twoFingerPan];
 
     // StayShot-style dark floating toolbar with a real glass blur backdrop.
     self.toolBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -1304,9 +1399,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.view addSubview:self.saveButton];
     for (UIButton *button in @[self.cancelButton, self.frameButton, self.saveButton]) {
         button.layer.shadowColor = UIColor.blackColor.CGColor;
-        button.layer.shadowOpacity = 0.12;
+        button.layer.shadowOpacity = 0.16;
         button.layer.shadowRadius = 8;
         button.layer.shadowOffset = CGSizeMake(0, 3);
+        if (self.editorTheme != STEditorThemeLightGlass) {
+            button.layer.borderWidth = 0.5;
+            button.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.16].CGColor;
+        }
     }
 
     [self applyCanvasStyle];
@@ -1351,17 +1450,99 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
     CGFloat imageTop = topY + topH + 8;
     CGFloat imageBottom = CGRectGetMinY(self.stylePanel.frame) - 8;
+    CGFloat clipH = MAX(0.0, imageBottom - imageTop);
+    self.stageClip.frame = CGRectMake(0, imageTop, bounds.size.width, clipH);
     CGFloat availW = bounds.size.width - 12;
-    CGFloat availH = imageBottom - imageTop;
+    CGFloat availH = clipH;
     CGSize img = self.baseImage.size;
     if (img.width > 0 && img.height > 0 && availW > 0 && availH > 0) {
+        if (!CGSizeEqualToSize(self.lastImageSize, img)) {
+            self.lastImageSize = img;
+            self.zoomScale = 1.0;
+            self.zoomOffset = CGPointZero;
+        }
         CGFloat scale = MIN(availW / img.width, availH / img.height);
-        CGFloat dw = img.width * scale, dh = img.height * scale;
-        CGRect frame = CGRectMake((bounds.size.width - dw) / 2.0, imageTop + (availH - dh) / 2.0, dw, dh);
-        self.imageView.frame = frame;
-        self.canvas.frame = frame;
+        CGFloat dw = MAX(1.0, img.width * scale), dh = MAX(1.0, img.height * scale);
+        self.stageView.transform = CGAffineTransformIdentity;
+        self.stageView.bounds = CGRectMake(0, 0, dw, dh);
+        self.imageView.frame = self.stageView.bounds;
+        self.canvas.frame = self.stageView.bounds;
         self.imageView.image = self.baseImage;
+        [self clampZoomOffset];
+        [self applyZoomTransform];
     }
+}
+
+#pragma mark zoom & pan
+
+- (void)clampZoomOffset {
+    CGSize scaled = CGSizeMake(self.stageView.bounds.size.width * self.zoomScale,
+                               self.stageView.bounds.size.height * self.zoomScale);
+    CGSize clip = self.stageClip.bounds.size;
+    CGFloat maxX = MAX(0.0, (scaled.width - clip.width) / 2.0);
+    CGFloat maxY = MAX(0.0, (scaled.height - clip.height) / 2.0);
+    self.zoomOffset = CGPointMake(MIN(MAX(self.zoomOffset.x, -maxX), maxX),
+                                  MIN(MAX(self.zoomOffset.y, -maxY), maxY));
+}
+
+- (void)applyZoomTransform {
+    CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
+    self.stageView.center = CGPointMake(clipCenter.x + self.zoomOffset.x, clipCenter.y + self.zoomOffset.y);
+    self.stageView.transform = CGAffineTransformMakeScale(self.zoomScale, self.zoomScale);
+    BOOL zoomed = self.zoomScale > 1.02;
+    self.zoomBadge.hidden = !zoomed;
+    if (zoomed) {
+        self.zoomBadge.text = [NSString stringWithFormat:@"%.1f×", self.zoomScale];
+        CGSize textSize = [self.zoomBadge.text sizeWithAttributes:@{NSFontAttributeName: self.zoomBadge.font}];
+        CGFloat width = MAX(44.0, textSize.width + 16.0);
+        self.zoomBadge.frame = CGRectMake(CGRectGetMaxX(self.stageClip.bounds) - width - 10.0, 10.0, width, 22.0);
+    }
+}
+
+- (void)resetZoomAnimated:(BOOL)animated {
+    if (animated) {
+        [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.zoomScale = 1.0;
+            self.zoomOffset = CGPointZero;
+            [self applyZoomTransform];
+        } completion:nil];
+    } else {
+        self.zoomScale = 1.0;
+        self.zoomOffset = CGPointZero;
+        [self applyZoomTransform];
+    }
+}
+
+- (void)handlePinch:(UIPinchGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        self.pinchStartScale = self.zoomScale;
+    } else if (gesture.state == UIGestureRecognizerStateChanged) {
+        CGFloat newScale = MAX(1.0, MIN(4.0, self.pinchStartScale * gesture.scale));
+        CGFloat oldScale = MAX(0.001, self.zoomScale);
+        CGPoint focal = [gesture locationInView:self.stageClip];
+        CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
+        CGFloat fx = focal.x - clipCenter.x, fy = focal.y - clipCenter.y;
+        CGFloat ratio = newScale / oldScale;
+        self.zoomOffset = CGPointMake(fx - (fx - self.zoomOffset.x) * ratio,
+                                      fy - (fy - self.zoomOffset.y) * ratio);
+        self.zoomScale = newScale;
+        [self clampZoomOffset];
+        [self applyZoomTransform];
+    }
+}
+
+- (void)handleTwoFingerPan:(UIPanGestureRecognizer *)gesture {
+    if (self.zoomScale <= 1.001) return;
+    CGPoint translation = [gesture translationInView:self.stageClip];
+    self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x, self.zoomOffset.y + translation.y);
+    [gesture setTranslation:CGPointZero inView:self.stageClip];
+    [self clampZoomOffset];
+    [self applyZoomTransform];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
 }
 
 #pragma mark toolbar UI
@@ -1407,8 +1588,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
     style.imagePadding = 4;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    style.baseForegroundColor = self.framed ? UIColor.whiteColor : UIColor.systemBlueColor;
-    style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor colorWithWhite:1 alpha:0.85];
+    if (self.editorTheme == STEditorThemeLightGlass) {
+        style.baseForegroundColor = self.framed ? UIColor.whiteColor : UIColor.systemBlueColor;
+        style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor colorWithWhite:1 alpha:0.85];
+    } else if (self.editorTheme == STEditorThemeDarkGlass) {
+        style.baseForegroundColor = UIColor.whiteColor;
+        style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor systemBlueColor];
+    } else {
+        style.baseForegroundColor = self.framed ? UIColor.whiteColor : UIColor.blackColor;
+        style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor colorWithWhite:1 alpha:0.95];
+    }
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
         d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
@@ -1424,6 +1613,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.thicknessButtons removeAllObjects];
     [self.colorButtons removeAllObjects];
     self.sequenceButton = nil;
+    self.strengthSlider = nil;
+    self.strengthLabel = nil;
 
     CGFloat x = 10.0;
     const CGFloat centerY = 22.0;
@@ -1472,6 +1663,24 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.sequenceButton = sequence;
         x += 30.0;
     }
+    if (self.currentTool == STToolMosaic || self.currentTool == STToolHighlight) {
+        x += 4.0;
+        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(x, 6.0, 64.0, 32.0)];
+        slider.minimumTrackTintColor = UIColor.systemBlueColor;
+        slider.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.24];
+        slider.accessibilityLabel = self.currentTool == STToolHighlight ? @"高亮程度" : @"打码颗粒大小";
+        [slider addTarget:self action:@selector(strengthSliderChanged:) forControlEvents:UIControlEventValueChanged];
+        [self.stylePanel addSubview:slider];
+        self.strengthSlider = slider;
+        x += 66.0;
+        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(x, 11.0, 30.0, 22.0)];
+        value.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightBold];
+        value.textColor = [UIColor colorWithWhite:1 alpha:0.9];
+        value.textAlignment = NSTextAlignmentLeft;
+        [self.stylePanel addSubview:value];
+        self.strengthLabel = value;
+        x += 30.0;
+    }
     self.stylePanelWidth = x + 6.0;
     [self refreshStylePanelSelection];
     [self.view setNeedsLayout];
@@ -1501,6 +1710,43 @@ static UIImage *STEditorNormalize(UIImage *image) {
         BOOL on = self.arrowNumberingEnabled;
         self.sequenceButton.backgroundColor = on ? STEditorAccentColor() : [UIColor colorWithWhite:1 alpha:0.12];
         self.sequenceButton.alpha = on ? 1.0 : 0.82;
+    }
+    if (self.strengthSlider) {
+        if (self.currentTool == STToolHighlight) {
+            self.strengthSlider.minimumValue = 0.15f;
+            self.strengthSlider.maximumValue = 0.85f;
+            self.strengthSlider.value = self.highlightStrength;
+            self.strengthLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(self.highlightStrength * 100.0)];
+        } else {
+            self.strengthSlider.minimumValue = 6.0f;
+            self.strengthSlider.maximumValue = 32.0f;
+            self.strengthSlider.value = self.mosaicStrength;
+            self.strengthLabel.text = [NSString stringWithFormat:@"%d", (int)round(self.mosaicStrength)];
+        }
+    }
+}
+
+- (void)strengthSliderChanged:(UISlider *)slider {
+    if (self.currentTool == STToolHighlight) {
+        self.highlightStrength = slider.value;
+        self.strengthLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(self.highlightStrength * 100.0)];
+    } else if (self.currentTool == STToolMosaic) {
+        self.mosaicStrength = slider.value;
+        self.strengthLabel.text = [NSString stringWithFormat:@"%d", (int)round(self.mosaicStrength)];
+    } else {
+        return;
+    }
+    [self applyCanvasStyle];
+    NSInteger selected = self.canvas.selectedIndex;
+    if (selected >= 0 && selected < (NSInteger)self.canvas.annotations.count) {
+        STEditorAnnotation *annotation = self.canvas.annotations[(NSUInteger)selected];
+        if (annotation.kind == STAnnotationKindHighlight && self.currentTool == STToolHighlight) {
+            annotation.strength = self.highlightStrength;
+        } else if (annotation.kind == STAnnotationKindMosaic && self.currentTool == STToolMosaic) {
+            CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width, self.canvas.bounds.size.height));
+            annotation.lineWidth = MAX(4.0, self.mosaicStrength) / minSide;
+        }
+        [self.canvas setNeedsDisplay];
     }
 }
 
@@ -1726,20 +1972,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (self.didAnimateIn) return;
     self.didAnimateIn = YES;
     [self.view layoutIfNeeded];
-    self.imageView.transform = CGAffineTransformMakeScale(0.95, 0.95);
-    self.imageView.alpha = 0.0;
-    self.canvas.transform = CGAffineTransformMakeScale(0.95, 0.95);
-    self.canvas.alpha = 0.0;
+    self.stageClip.alpha = 0.0;
+    CGFloat entrance = 0.95;
+    self.zoomScale = entrance;
+    [self applyZoomTransform];
     self.toolBar.transform = CGAffineTransformMakeTranslation(0, 24);
     self.toolBar.alpha = 0.0;
     self.stylePanel.transform = CGAffineTransformMakeTranslation(0, 16);
     self.stylePanel.alpha = 0.0;
     [UIView animateWithDuration:0.52 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.35
                         options:UIViewAnimationOptionAllowUserInteraction animations:^{
-        self.imageView.transform = CGAffineTransformIdentity;
-        self.imageView.alpha = 1.0;
-        self.canvas.transform = CGAffineTransformIdentity;
-        self.canvas.alpha = 1.0;
+        self.stageClip.alpha = 1.0;
+        self.zoomScale = 1.0;
+        [self applyZoomTransform];
         self.toolBar.transform = CGAffineTransformIdentity;
         self.toolBar.alpha = 1.0;
         self.stylePanel.transform = CGAffineTransformIdentity;

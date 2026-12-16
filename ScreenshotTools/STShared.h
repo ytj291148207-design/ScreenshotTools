@@ -13,10 +13,35 @@
 #define ST_OVERLAY_Y_KEY CFSTR("STOverlayYPosition")
 #define ST_OVERLAY_BG_KEY CFSTR("STOverlayBackgroundColor")
 #define ST_OVERLAY_ALPHA_KEY CFSTR("STOverlayBackgroundOpacity")
+#define ST_OVERLAY_SCALE_KEY CFSTR("STOverlayButtonScale")
+#define STEditorThemeKey CFSTR("STEditorTheme")
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
 #define ST_REC_HUD_STYLE_KEY CFSTR("STRecHUDStyle")
+typedef NS_ENUM(NSInteger, STEditorTheme) {
+    STEditorThemeLightGlass = 0, // 浅色磨砂
+    STEditorThemeDarkGlass = 1,  // 深色玻璃（默认）
+    STEditorThemeMidnight = 2    // 纯黑极简
+};
+static inline NSInteger STEditorThemeValue(void) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(STEditorThemeKey, ST_DOMAIN));
+    NSInteger theme = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STEditorThemeDarkGlass;
+    return MAX(STEditorThemeLightGlass, MIN(STEditorThemeMidnight, theme));
+}
+static inline NSString *STEditorThemeTitle(NSInteger theme) {
+    switch (theme) {
+        case STEditorThemeLightGlass: return @"浅色磨砂";
+        case STEditorThemeDarkGlass: return @"深色玻璃";
+        case STEditorThemeMidnight: return @"纯黑极简";
+        default: return @"深色玻璃";
+    }
+}
+static inline CGFloat STOverlayButtonScale(void) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_SCALE_KEY, ST_DOMAIN));
+    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
+    return MAX(0.75, MIN(1.40, scale));
+}
 typedef NS_ENUM(NSInteger, STRecHUDStyle) {
     STRecHUDStyleRing = 0,     // 圆环（旧样式）
     STRecHUDStyleCapsule = 1,  // 胶囊填充条

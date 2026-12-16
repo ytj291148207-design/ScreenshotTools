@@ -19,6 +19,8 @@
 @property(nonatomic) NSUInteger lifetime;
 @property(nonatomic) NSUInteger operation;
 @property(nonatomic,copy) NSString *bgSignature;
+@property(nonatomic) CFTimeInterval suppressUntil;
+@property(nonatomic) CGFloat appliedButtonScale;
 - (void)update;
 - (void)receive:(NSString *)message;
 - (void)clearStatus;
@@ -68,22 +70,26 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 }
 
 @implementation STOverlayController
-- (UIButton *)button:(NSString *)title icon:(NSString *)icon identifier:(NSString *)identifier {
+- (void)applyConfigurationToButton:(UIButton *)button title:(NSString *)title icon:(NSString *)icon scale:(CGFloat)scale {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
     style.image = [UIImage systemImageNamed:icon];
-    style.imagePadding = 5;
-    style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
+    style.imagePadding = 5 * scale;
+    style.contentInsets = NSDirectionalEdgeInsetsMake(6 * scale, 10 * scale, 6 * scale, 10 * scale);
     style.baseForegroundColor = UIColor.labelColor;
     style.baseBackgroundColor = STOverlayButtonBackgroundColor();
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold];
+    style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 * scale weight:UIImageSymbolWeightSemibold];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
         NSMutableDictionary *updated = [attributes mutableCopy];
-        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 * scale weight:UIFontWeightSemibold];
         return updated;
     };
-    UIButton *button = [UIButton buttonWithConfiguration:style primaryAction:nil];
+    button.configuration = style;
+}
+- (UIButton *)button:(NSString *)title icon:(NSString *)icon identifier:(NSString *)identifier {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self applyConfigurationToButton:button title:title icon:icon scale:STOverlayButtonScale()];
     button.accessibilityIdentifier = [@"com.netskao.screenshottools." stringByAppendingString:identifier];
     button.accessibilityLabel = [title stringByAppendingString:@"并另存到照片"];
     button.accessibilityHint = @"点击后处理当前截图";
@@ -168,27 +174,33 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id hex = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_BG_KEY, ST_DOMAIN));
     CGFloat alpha = STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84);
-    NSString *sig = [NSString stringWithFormat:@"%@|%.3f|%ld", [hex isKindOfClass:NSString.class] ? hex : @"auto", alpha,
-                     (long)self.traitCollection.userInterfaceStyle];
+    CGFloat scale = STOverlayButtonScale();
+    NSString *sig = [NSString stringWithFormat:@"%@|%.3f|%ld|%.2f", [hex isKindOfClass:NSString.class] ? hex : @"auto", alpha,
+                     (long)self.traitCollection.userInterfaceStyle, scale];
     if ([sig isEqualToString:self.bgSignature]) return;
+    BOOL scaleChanged = fabs(scale - self.appliedButtonScale) > 0.001;
     self.bgSignature = sig;
-    UIColor *bg = STOverlayButtonBackgroundColor();
-    for (UIButton *button in @[self.frameButton, self.editButton, self.longButton, self.pairButton]) {
-        UIButtonConfiguration *cfg = button.configuration;
-        if (!cfg) continue;
-        cfg.baseBackgroundColor = bg;
-        button.configuration = cfg;
+    self.appliedButtonScale = scale;
+    NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图", @"左右拼图"];
+    NSArray<NSString *> *icons = @[@"iphone", @"slider.horizontal.3", @"square.stack", @"rectangle.split.2x1"];
+    NSArray<UIButton *> *buttons = @[self.frameButton, self.editButton, self.longButton, self.pairButton];
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        UIButton *button = buttons[i];
+        if (scaleChanged) [self applyConfigurationToButton:button title:titles[i] icon:icons[i] scale:scale];
         UIColor *border = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
             return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.16]
                                                                          : [UIColor colorWithWhite:0 alpha:0.08];
         }];
         button.layer.borderColor = border.CGColor;
     }
+    if (scaleChanged) [self.view setNeedsLayout];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
-    CGFloat width = MIN(108, CGRectGetWidth(area)-16);
+    CGFloat scale = STOverlayButtonScale();
+    CGFloat height = 38.0 * scale;
+    CGFloat width = MIN(108.0 * scale, CGRectGetWidth(area) - 16);
     NSArray<UIButton *> *ordered = [self orderedButtons];
     NSUInteger visibleCount = 0;
     for (UIButton *button in ordered) if (!button.hidden) visibleCount++;
@@ -196,8 +208,9 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     CGFloat yFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_Y_KEY, 0.0)));
     CGFloat availW = MAX(0.0, CGRectGetWidth(area) - width - 16);
     CGFloat x = CGRectGetMinX(area) + 8 + xFrac * availW;
-    CGFloat stackSpan = visibleCount > 1 ? 44.0 * (visibleCount - 1) : 0;
-    CGFloat yMax = CGRectGetMaxY(area) - 50;
+    CGFloat step = height + 6.0;
+    CGFloat stackSpan = visibleCount > 1 ? step * (visibleCount - 1) : 0;
+    CGFloat yMax = CGRectGetMaxY(area) - height - 12;
     CGFloat yMin = CGRectGetMinY(area) + 8 + stackSpan;
     CGFloat y = yMax;
     if (visibleCount > 0) {
@@ -207,8 +220,8 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
     for (UIButton *button in ordered.reverseObjectEnumerator) {
         if (button.hidden) continue;
-        button.frame = CGRectMake(x,y,width,38);
-        y -= 44;
+        button.frame = CGRectMake(x, y, width, height);
+        y -= step;
     }
     CGFloat pillWidth = self.statusPillWidth > 0 ? self.statusPillWidth : 132;
     pillWidth = MIN(pillWidth, CGRectGetWidth(area) - 24);
@@ -314,11 +327,21 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     [feedback impactOccurred];
     self.busy = YES;
     NSUInteger op = ++self.operation;
-    [self showStatusText:@"处理中…" icon:nil tint:nil busy:YES];
-    BOOL isEdit = (button == self.editButton);
+    self.suppressUntil = CACurrentMediaTime() + 1.5;
     self.active = NO;
-    [self update];
-    if (!isEdit) STDismissSystemScreenshotPreviewWindow();
+    self.statusPill.hidden = YES;
+    self.statusPill.alpha = 0.0;
+    [self.view setNeedsLayout];
+    // Buttons vanish immediately on tap; no 7s linger and no waiting for auto-hide.
+    for (UIButton *b in @[self.frameButton, self.editButton, self.longButton, self.pairButton]) {
+        b.hidden = YES;
+        b.transform = CGAffineTransformIdentity;
+        b.alpha = 1.0;
+    }
+    window.alpha = 0.0;
+    window.hidden = YES;
+    // Always dismiss the system screenshot preview right away (also for edit).
+    STDismissSystemScreenshotPreviewWindow();
     STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : button == self.longButton ? ST_LONG : ST_EDIT);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];
@@ -336,7 +359,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
     [feedback notificationOccurred:success ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
     [self update];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (self.operation == op && !self.busy) {
             self.statusPill.hidden = YES;
             self.statusPill.alpha = 0;
@@ -346,7 +369,34 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 }
 @end
 
-static void STShow(void) {
+static BOOL STVisibleScreenshotPreviewWindow(void) {
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)candidate).windows) {
+            if (w.hidden || w.alpha < 0.05) continue;
+            NSString *vcCls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
+            NSString *winCls = NSStringFromClass(w.class);
+            if ([vcCls containsString:@"Screenshot"] || [winCls containsString:@"Screenshot"]) return YES;
+        }
+    }
+    return NO;
+}
+static void STShowStatePresent(void);
+static NSInteger gShowAttemptsLeft = 0;
+static void STShowAttempt(void) {
+    if (controller && CACurrentMediaTime() < controller.suppressUntil) return;
+    if (!STVisibleScreenshotPreviewWindow()) {
+        if (gShowAttemptsLeft-- > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                STShowAttempt();
+            });
+        }
+        return;
+    }
+    STShowStatePresent();
+}
+static void STShow(void);
+static void STShowStatePresent(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     if (!STEnabled(ST_PAIR_KEY) && !STEnabled(ST_FRAME_KEY) && !STEnabled(ST_LONG_KEY) && !STEnabled(ST_EDIT_KEY)) return;
     if (!window || (window.windowScene && window.windowScene.activationState == UISceneActivationStateUnattached)) {
@@ -375,6 +425,11 @@ static void STShow(void) {
         if (controller.lifetime == life) { controller.active = NO; [controller update]; }
     });
 }
+static void STShow(void) {
+    gShowAttemptsLeft = 6;
+    STShowAttempt();
+}
+
 static void STOpenEditorFromPasteboard(NSInteger attempts) {
     UIImage *image = UIPasteboard.generalPasteboard.image;
     if (!image) {
@@ -402,10 +457,15 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     dispatch_async(dispatch_get_main_queue(), ^{
         CFStringRef key = (__bridge CFStringRef)event;
         if (CFEqual(key, ST_SHOW)) STShow();
-        else if (CFEqual(key, ST_HIDE)) { controller.active = NO; controller.busy = NO; [controller clearStatus]; [controller update]; }
+        else if (CFEqual(key, ST_HIDE)) {
+            controller.active = NO;
+            if (!controller.busy) [controller clearStatus];
+            [controller update];
+        }
         else if (CFEqual(key, ST_CHANGED)) { CFPreferencesAppSynchronize(ST_DOMAIN); [controller update]; }
         else if (CFEqual(key, ST_EDIT_SHOW)) {
-            controller.active = NO; controller.busy = NO; [controller clearStatus];
+            controller.active = NO; controller.busy = NO; controller.suppressUntil = 0;
+            [controller clearStatus];
             [controller update];
             STOpenEditorFromPasteboard(8);
         }
