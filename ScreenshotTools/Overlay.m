@@ -74,7 +74,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 - (void)applyConfigurationToButton:(UIButton *)button title:(NSString *)title icon:(NSString *)icon scale:(CGFloat)scale {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
-    style.image = STIconNamed(icon) ?: [UIImage systemImageNamed:@"circle"];
+    style.image = STIconNamedSized(icon, 15.0 * scale) ?: [UIImage systemImageNamed:@"circle"];
     style.imagePadding = 5 * scale;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6 * scale, 10 * scale, 6 * scale, 10 * scale);
     style.baseForegroundColor = UIColor.labelColor;
@@ -100,8 +100,6 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     button.layer.shadowOpacity = 0.18;
     button.layer.shadowRadius = 8;
     button.layer.shadowOffset = CGSizeMake(0, 3);
-    button.layer.borderWidth = 0.5;
-    button.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.22].CGColor;
     [button addTarget:self action:@selector(pressed:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:button];
     return button;
@@ -188,11 +186,6 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     for (NSUInteger i = 0; i < buttons.count; i++) {
         UIButton *button = buttons[i];
         if (scaleChanged) [self applyConfigurationToButton:button title:titles[i] icon:icons[i] scale:scale];
-        UIColor *border = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-            return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.16]
-                                                                         : [UIColor colorWithWhite:0 alpha:0.08];
-        }];
-        button.layer.borderColor = border.CGColor;
     }
     if (scaleChanged) [self.view setNeedsLayout];
 }
@@ -263,7 +256,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         [self.statusSpinner startAnimating];
     } else {
         [self.statusSpinner stopAnimating];
-        self.statusIcon.image = STIconNamed(symbol) ?: [UIImage systemImageNamed:symbol];
+        self.statusIcon.image = STIconNamedSized(symbol, 18.0) ?: [UIImage systemImageNamed:symbol];
         self.statusIcon.tintColor = tint ?: UIColor.whiteColor;
     }
     self.statusPill.hidden = NO;

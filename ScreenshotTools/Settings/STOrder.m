@@ -53,7 +53,7 @@
     NSString *key = self.order[path.row];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = [self nameFor:key];
-    content.image = STIconNamed([self iconFor:key]);
+    content.image = STIconNamedSized([self iconFor:key], 26.0);
     cell.contentConfiguration = content;
     cell.showsReorderControl = YES;
     return cell;

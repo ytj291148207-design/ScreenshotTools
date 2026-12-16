@@ -681,7 +681,7 @@ static NSString *const kSTIconData[] = {
     @"cCFvfp9SeursJwiCIAi2yr/rO3UzW/XWugAAAABJRU5ErkJggg==",
 };
 
-UIImage *STIconNamed(NSString *name) {
+static UIImage *STIconBaseImage(NSString *name) {
     static NSDictionary<NSString *, NSString *> *map;
     static NSMutableDictionary<NSString *, UIImage *> *cache;
     static dispatch_once_t once;
@@ -698,10 +698,33 @@ UIImage *STIconNamed(NSString *name) {
     NSString *b64 = map[name];
     if (!b64) return nil;
     NSData *data = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
-    UIImage *image = data ? [UIImage imageWithData:data scale:2.0] : nil;
-    if (image) {
-        image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        cache[name] = image;
-    }
+    UIImage *image = data ? [UIImage imageWithData:data scale:1.0] : nil;
+    if (image) cache[name] = image;
     return image;
+}
+
+UIImage *STIconNamedSized(NSString *name, CGFloat pointSize) {
+    if (pointSize <= 0) pointSize = 24.0;
+    static NSMutableDictionary<NSString *, UIImage *> *sizedCache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sizedCache = [NSMutableDictionary dictionary]; });
+    NSString *cacheKey = [NSString stringWithFormat:@"%@|%.1f", name, pointSize];
+    UIImage *cached = sizedCache[cacheKey];
+    if (cached) return cached;
+    UIImage *base = STIconBaseImage(name);
+    if (!base) return nil;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = UIScreen.mainScreen.scale;
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(pointSize, pointSize) format:format];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [base drawInRect:CGRectMake(0, 0, pointSize, pointSize)];
+    }];
+    image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    if (image) sizedCache[cacheKey] = image;
+    return image;
+}
+
+UIImage *STIconNamed(NSString *name) {
+    return STIconNamedSized(name, 24.0);
 }

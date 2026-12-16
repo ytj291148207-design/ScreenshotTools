@@ -66,7 +66,7 @@
         UISlider *slider = nil;
         if (isPosition && path.row < 2) {
             content.text = path.row == 0 ? @"水平位置" : @"垂直位置";
-            content.image = STIconNamed(path.row == 0 ? @"moveh" : @"movev");
+            content.image = STIconNamedSized(path.row == 0 ? @"moveh" : @"movev", 26.0);
             content.imageProperties.tintColor = path.row == 0 ? UIColor.systemBlueColor : UIColor.systemIndigoColor;
             content.secondaryText = path.row == 0 ? @"从左到右" : @"从底部到顶部";
             slider = [self sliderMin:0 max:1 value:STFloatValue(path.row == 0 ? ST_OVERLAY_X_KEY : ST_OVERLAY_Y_KEY, path.row == 0 ? 0.42 : 0.0)
@@ -74,14 +74,14 @@
             slider.tag = path.row;
         } else if (isPosition) {
             content.text = @"按键大小";
-            content.image = STIconNamed(@"tuning");
+            content.image = STIconNamedSized(@"tuning", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"75% – 140%";
             slider = [self sliderMin:0.75 max:1.40 value:STOverlayButtonScale() action:@selector(sliderChanged:)];
             slider.tag = 2;
         } else {
             content.text = @"背景不透明度";
-            content.image = STIconNamed(@"circle");
+            content.image = STIconNamedSized(@"circle", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
             content.secondaryText = @"对自定义颜色和默认背景都生效";
             slider = [self sliderMin:0.05 max:1.0 value:STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84) action:@selector(sliderChanged:)];
@@ -104,7 +104,7 @@
     }
     if (path.row == 1) {
         content.text = @"背景颜色";
-        content.image = STIconNamed(@"palette");
+        content.image = STIconNamedSized(@"palette", 26.0);
         content.imageProperties.tintColor = UIColor.systemPinkColor;
         content.secondaryText = [self colorDescription];
         cell.contentConfiguration = content;
@@ -112,7 +112,7 @@
         return cell;
     }
     content.text = @"恢复默认外观";
-    content.image = STIconNamed(@"reset");
+    content.image = STIconNamedSized(@"reset", 26.0);
     content.imageProperties.tintColor = UIColor.systemRedColor;
     content.textProperties.color = UIColor.systemRedColor;
     cell.contentConfiguration = content;

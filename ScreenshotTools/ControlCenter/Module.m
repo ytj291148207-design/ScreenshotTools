@@ -44,7 +44,7 @@ static void STWriteEnabled(BOOL enabled) {
 }
 
 static UIImage *STTileGlyph(void) {
-    UIImage *solar = STIconNamed(@"pair");
+    UIImage *solar = STIconNamedSized(@"pair", 38.0);
     if (solar) return [solar imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     UIImage *symbol = [UIImage systemImageNamed:@"rectangle.split.2x1"];
     if (symbol) return [symbol imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];

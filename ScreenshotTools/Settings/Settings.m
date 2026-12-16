@@ -50,7 +50,7 @@
     NSBundle *bundle = [NSBundle bundleForClass:self.class];
     UIImage *image = [UIImage imageNamed:@"icon@3x.png" inBundle:bundle compatibleWithTraitCollection:nil];
     if (!image) image = [UIImage imageNamed:@"icon@2x.png" inBundle:bundle compatibleWithTraitCollection:nil];
-    if (!image) image = STIconNamed(@"frame");
+    if (!image) image = STIconNamedSized(@"frame", 26.0);
     return image;
 }
 
@@ -297,7 +297,7 @@
     if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键位置与背景";
-        content.image = STIconNamed(@"tuning");
+        content.image = STIconNamedSized(@"tuning", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"位置 · 背景";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -307,7 +307,7 @@
     if (path.section == 3 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"套壳选择";
-        content.image = STIconNamed(@"gallery");
+        content.image = STIconNamedSized(@"gallery", 26.0);
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
         NSString *uid = STSelectedFrame();
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
@@ -322,12 +322,12 @@
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         if (path.row == 0) {
             content.text = @"恢复默认设置";
-            content.image = STIconNamed(@"reset");
+            content.image = STIconNamedSized(@"reset", 26.0);
             content.imageProperties.tintColor = UIColor.systemRedColor;
             content.textProperties.color = UIColor.systemRedColor;
         } else {
             content.text = @"关于截图工具";
-            content.image = STIconNamed(@"info");
+            content.image = STIconNamedSized(@"info", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
             content.secondaryText = [@"v" stringByAppendingString:version];
@@ -339,7 +339,7 @@
     if (path.section == 4 && path.row == 4) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"录屏进度条样式";
-        content.image = STIconNamed(@"chart");
+        content.image = STIconNamedSized(@"chart", 26.0);
         content.imageProperties.tintColor = UIColor.systemTealColor;
         content.secondaryText = STRecHUDStyleTitle(STRecHUDStyleValue());
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -349,7 +349,7 @@
     if (path.section == 4 && path.row == 3) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"导入 BGM";
-        content.image = STIconNamed(@"music");
+        content.image = STIconNamedSized(@"music", 26.0);
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         NSURL *bgm = STBGMFileURL();
         content.secondaryText = bgm ? bgm.lastPathComponent : @"未导入";
@@ -360,7 +360,7 @@
     if (path.section == 1 && path.row == 5) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键排序";
-        content.image = STIconNamed(@"sort");
+        content.image = STIconNamedSized(@"sort", 26.0);
         content.imageProperties.tintColor = UIColor.systemGrayColor;
         content.secondaryText = [self orderSummary];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -371,42 +371,42 @@
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (path.section == 0) {
         content.text = @"插件开启功能";
-        content.image = STIconNamed(@"power");
+        content.image = STIconNamedSized(@"power", 26.0);
         cell.accessoryView = self.masterSwitch;
     } else if (path.section == 1) {
         if (path.row == 0) {
             content.text = @"显示套壳按键";
-            content.image = STIconNamed(@"frame");
+            content.image = STIconNamedSized(@"frame", 26.0);
             cell.accessoryView = self.frameSwitch;
         } else if (path.row == 1) {
             content.text = @"显示左右拼图按键";
-            content.image = STIconNamed(@"pair");
+            content.image = STIconNamedSized(@"pair", 26.0);
             cell.accessoryView = self.pairSwitch;
         } else if (path.row == 2) {
             content.text = @"显示长截图按键";
-            content.image = STIconNamed(@"long");
+            content.image = STIconNamedSized(@"long", 26.0);
             cell.accessoryView = self.longSwitch;
         } else if (path.row == 3) {
             content.text = @"显示图片编辑按键";
-            content.image = STIconNamed(@"edit");
+            content.image = STIconNamedSized(@"edit", 26.0);
             cell.accessoryView = self.editSwitch;
         } else {
             content.text = @"拼图套壳";
-            content.image = STIconNamed(@"pairframe");
+            content.image = STIconNamedSized(@"pairframe", 26.0);
             cell.accessoryView = self.pairFrameSwitch;
         }
     } else {
         if (path.row == 0) {
             content.text = @"启用录屏套壳";
-            content.image = STIconNamed(@"record");
+            content.image = STIconNamedSized(@"record", 26.0);
             cell.accessoryView = self.recSwitch;
         } else if (path.row == 1) {
             content.text = @"套壳时询问 BGM";
-            content.image = STIconNamed(@"question");
+            content.image = STIconNamedSized(@"question", 26.0);
             cell.accessoryView = self.askSwitch;
         } else {
             content.text = @"导入 BGM 不保留原视频音频";
-            content.image = STIconNamed(@"volumeoff");
+            content.image = STIconNamedSized(@"volumeoff", 26.0);
             cell.accessoryView = self.bgmMuteSwitch;
         }
     }
