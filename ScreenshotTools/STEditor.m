@@ -376,25 +376,29 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGFloat length = hypot(e.x - s.x, e.y - s.y);
         if (length < 1.0) return;
         CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
-        CGFloat head = MAX(w * 3.2, minSide * 0.014);
-        head = MIN(head, length * 0.6);
+        CGFloat tailHalf = MAX(0.7, w * 0.28);
+        CGFloat neckHalf = MAX(1.3, w * 0.92);
+        CGFloat headHalf = MAX(4.0, w * 2.30);
+        CGFloat headLen = MIN(length * 0.62, MAX(9.0, headHalf * 1.55));
         CGFloat ux = (e.x - s.x) / length, uy = (e.y - s.y) / length;
-        CGPoint base = CGPointMake(e.x - ux * head, e.y - uy * head);
+        CGPoint base = CGPointMake(e.x - ux * headLen, e.y - uy * headLen);
         CGPoint perp = CGPointMake(-uy, ux);
 
+        // Tapered shaft (thin tail -> thicker neck) with a solid triangular head.
         CGContextSaveGState(ctx);
-        CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
         CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
-        CGContextSetLineWidth(ctx, w);
-        CGContextSetLineCap(ctx, kCGLineCapRound);
-        CGContextMoveToPoint(ctx, s.x, s.y);
-        CGContextAddLineToPoint(ctx, base.x, base.y);
-        CGContextStrokePath(ctx);
-        CGContextMoveToPoint(ctx, e.x, e.y);
-        CGContextAddLineToPoint(ctx, base.x + perp.x * head * 0.46, base.y + perp.y * head * 0.46);
-        CGContextAddLineToPoint(ctx, base.x - perp.x * head * 0.46, base.y - perp.y * head * 0.46);
+        CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextSetLineWidth(ctx, MAX(1.0, w * 0.30));
+        CGContextMoveToPoint(ctx, s.x + perp.x * tailHalf, s.y + perp.y * tailHalf);
+        CGContextAddLineToPoint(ctx, base.x + perp.x * neckHalf, base.y + perp.y * neckHalf);
+        CGContextAddLineToPoint(ctx, base.x + perp.x * headHalf, base.y + perp.y * headHalf);
+        CGContextAddLineToPoint(ctx, e.x, e.y);
+        CGContextAddLineToPoint(ctx, base.x - perp.x * headHalf, base.y - perp.y * headHalf);
+        CGContextAddLineToPoint(ctx, base.x - perp.x * neckHalf, base.y - perp.y * neckHalf);
+        CGContextAddLineToPoint(ctx, s.x - perp.x * tailHalf, s.y - perp.y * tailHalf);
         CGContextClosePath(ctx);
-        CGContextFillPath(ctx);
+        CGContextDrawPath(ctx, kCGPathFillStroke);
         CGContextRestoreGState(ctx);
         STDrawArrowNumber(ctx, annotation, size);
         return;
@@ -1210,6 +1214,108 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
+// CATiledLayer asks Core Animation to render only visible tiles at the current
+// scale. This prevents huge intermediate UIImage/Metal surfaces when zooming >10x.
+@interface STZoomImageView : UIView
+@property(nonatomic,strong) UIImage *image;
+@end
+@implementation STZoomImageView
++ (Class)layerClass { return CATiledLayer.class; }
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        CATiledLayer *tile = (CATiledLayer *)self.layer;
+        tile.tileSize = CGSizeMake(512, 512);
+        tile.levelsOfDetail = 1;
+        tile.levelsOfDetailBias = 12;
+        tile.contentsScale = 1.0;
+        self.contentScaleFactor = 1.0;
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+    }
+    return self;
+}
+- (void)setImage:(UIImage *)image {
+    _image = image;
+    [self.layer setNeedsDisplay];
+}
+- (void)drawRect:(CGRect)rect {
+    if (!_image.CGImage || self.bounds.size.width <= 0 || self.bounds.size.height <= 0) return;
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    if (!context) return;
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextSetShouldAntialias(context, YES);
+    CGRect tileBounds = CGRectIntersection(rect, self.bounds);
+    if (CGRectIsNull(tileBounds) || CGRectIsEmpty(tileBounds)) tileBounds = CGContextGetClipBoundingBox(context);
+    CGImageRef source = _image.CGImage;
+    size_t pixelW = CGImageGetWidth(source), pixelH = CGImageGetHeight(source);
+    if (!pixelW || !pixelH) return;
+    CGFloat scaleX = (CGFloat)pixelW / self.bounds.size.width;
+    CGFloat scaleY = (CGFloat)pixelH / self.bounds.size.height;
+    CGRect pixelRect = CGRectMake(floor(tileBounds.origin.x * scaleX), floor(tileBounds.origin.y * scaleY),
+                                  ceil(tileBounds.size.width * scaleX) + 2.0, ceil(tileBounds.size.height * scaleY) + 2.0);
+    pixelRect = CGRectIntersection(CGRectIntegral(pixelRect), CGRectMake(0, 0, pixelW, pixelH));
+    if (CGRectIsEmpty(pixelRect)) return;
+    CGImageRef tile = CGImageCreateWithImageInRect(source, pixelRect);
+    if (!tile) return;
+    CGRect dest = CGRectMake(pixelRect.origin.x / scaleX, pixelRect.origin.y / scaleY,
+                             pixelRect.size.width / scaleX, pixelRect.size.height / scaleY);
+    UIImage *tileImage = [UIImage imageWithCGImage:tile scale:1.0 orientation:UIImageOrientationUp];
+    CGContextSaveGState(context);
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    [tileImage drawInRect:dest];
+    CGContextRestoreGState(context);
+    CGImageRelease(tile);
+}
+@end
+
+@interface STToolButton : UIButton
+@property(nonatomic,strong) UIImageView *iconView;
+@property(nonatomic,strong) UILabel *captionLabel;
+@end
+@implementation STToolButton
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _iconView = [[UIImageView alloc] init];
+        _iconView.contentMode = UIViewContentModeScaleAspectFit;
+        _iconView.userInteractionEnabled = NO;
+        [self addSubview:_iconView];
+        _captionLabel = [[UILabel alloc] init];
+        _captionLabel.textAlignment = NSTextAlignmentCenter;
+        _captionLabel.font = [UIFont systemFontOfSize:8.0 weight:UIFontWeightSemibold];
+        _captionLabel.adjustsFontSizeToFitWidth = YES;
+        _captionLabel.minimumScaleFactor = 0.62;
+        _captionLabel.userInteractionEnabled = NO;
+        [self addSubview:_captionLabel];
+        self.clipsToBounds = YES;
+        self.layer.cornerRadius = 12.0;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    CGFloat iconSize = 19.0;
+    CGFloat labelHeight = 11.0;
+    CGFloat total = iconSize + 1.0 + labelHeight;
+    CGFloat top = floor((h - total) / 2.0);
+    self.iconView.frame = CGRectMake(floor((w - iconSize) / 2.0), top, iconSize, iconSize);
+    self.captionLabel.frame = CGRectMake(0, top + iconSize + 1.0, w, labelHeight);
+}
+- (void)setIcon:(UIImage *)icon title:(NSString *)title selected:(BOOL)selected enabled:(BOOL)enabled {
+    UIColor *fg = selected ? UIColor.whiteColor : UIColor.labelColor;
+    self.iconView.image = icon;
+    self.iconView.tintColor = fg;
+    self.captionLabel.text = title;
+    self.captionLabel.textColor = fg;
+    self.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.clearColor;
+    self.enabled = enabled;
+    self.alpha = enabled ? 1.0 : 0.32;
+    [self setNeedsLayout];
+}
+@end
+
 @interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate>
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
@@ -1218,9 +1324,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
 @property(nonatomic,copy) void (^completion)(void);
 @property(nonatomic,strong) UIImageView *backdropImageView;
+@property(nonatomic,strong) UIView *tintOverlay;
 @property(nonatomic,strong) UIVisualEffectView *blurView;
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
-@property(nonatomic,strong) UIImageView *imageView;
+@property(nonatomic,strong) STZoomImageView *imageView;
 @property(nonatomic,strong) STCanvasView *canvas;
 @property(nonatomic,strong) UIView *stageClip;
 @property(nonatomic,strong) UIView *stageView;
@@ -1383,19 +1490,26 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.canvas.magnifierZoom = self.magnifierZoom;
 }
 
-- (UIButton *)pillButton:(NSString *)title primary:(BOOL)primary {
+- (void)applyPillStyleToButton:(UIButton *)button title:(NSString *)title primary:(BOOL)primary {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.baseForegroundColor = primary ? UIColor.whiteColor : UIColor.labelColor;
-    style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.72];
+    style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor colorWithWhite:1 alpha:0.72];
+    }];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
         d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
         return d;
     };
-    return [UIButton buttonWithConfiguration:style primaryAction:nil];
+    button.configuration = style;
+}
+- (UIButton *)pillButton:(NSString *)title primary:(BOOL)primary {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self applyPillStyleToButton:button title:title primary:primary];
+    return button;
 }
 
 - (void)viewDidLoad {
@@ -1409,15 +1523,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.backdropImageView.frame = self.view.bounds;
     self.backdropImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.backdropImageView];
-    self.blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialLight]];
+    self.blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
     self.blurView.frame = self.view.bounds;
     self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.blurView];
     UIView *tint = [[UIView alloc] initWithFrame:self.view.bounds];
-    tint.backgroundColor = [UIColor colorWithWhite:1 alpha:0.32];
+    tint.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
+    }];
     tint.userInteractionEnabled = NO;
     tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:tint];
+    self.tintOverlay = tint;
 
     // Clipped stage that hosts the zoomable/pan-able image + canvas.
     self.stageClip = [[UIView alloc] initWithFrame:CGRectZero];
@@ -1428,8 +1545,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.stageView.backgroundColor = UIColor.clearColor;
     [self.stageClip addSubview:self.stageView];
 
-    self.imageView = [[UIImageView alloc] initWithImage:self.baseImage];
-    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    self.imageView = [[STZoomImageView alloc] initWithFrame:CGRectZero];
+    self.imageView.image = self.baseImage;
     self.imageView.backgroundColor = UIColor.clearColor;
     self.imageView.layer.cornerRadius = 14;
     self.imageView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -1472,17 +1589,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
     // Compact merged dock: style row on top, tools row below, in one glass card.
     self.toolBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.toolBar.backgroundColor = [UIColor colorWithWhite:1 alpha:0.46];
+    self.toolBar.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
+    }];
     self.toolBar.layer.cornerRadius = 26;
     self.toolBar.layer.cornerCurve = kCACornerCurveContinuous;
     self.toolBar.layer.borderWidth = 0.5;
     self.toolBar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.75].CGColor;
     self.toolBar.clipsToBounds = YES;
     self.toolBar.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.toolBar.layer.shadowOpacity = 0.14;
+    self.toolBar.layer.shadowOpacity = 0.16;
     self.toolBar.layer.shadowRadius = 18;
     self.toolBar.layer.shadowOffset = CGSizeMake(0, 8);
-    self.toolBarBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
+    self.toolBarBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
     self.toolBarBlur.userInteractionEnabled = NO;
     [self.toolBar addSubview:self.toolBarBlur];
     [self.view addSubview:self.toolBar];
@@ -1498,7 +1617,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
     NSArray<NSArray<NSString *> *> *items = [self toolItems];
     for (NSUInteger i = 0; i < items.count; i++) {
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        STToolButton *button = [STToolButton buttonWithType:UIButtonTypeCustom];
         button.tag = (NSInteger)i;
         button.accessibilityLabel = items[i][0];
         [button addTarget:self action:@selector(toolButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
@@ -1526,6 +1645,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self rebuildStylePanel];
     [self refreshToolButtons];
     [self refreshFrameButton];
+    [self applyEditorAppearance];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -1631,7 +1751,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         self.pinchStartScale = self.zoomScale;
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
-        CGFloat newScale = MAX(1.0, self.pinchStartScale * gesture.scale);
+        CGFloat rawScale = self.pinchStartScale * gesture.scale;
+        CGFloat newScale = MAX(1.0, isfinite(rawScale) ? rawScale : self.zoomScale);
         CGFloat oldScale = MAX(0.001, self.zoomScale);
         CGPoint focal = [gesture locationInView:self.stageClip];
         CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
@@ -1664,47 +1785,40 @@ static UIImage *STEditorNormalize(UIImage *image) {
     NSArray<NSArray<NSString *> *> *items = [self toolItems];
     for (NSUInteger i = 0; i < self.toolButtons.count && i < items.count; i++) {
         UIButton *button = self.toolButtons[i];
+        STToolButton *toolButton = [button isKindOfClass:STToolButton.class] ? (STToolButton *)button : nil;
         BOOL drawing = STToolIsStyleTool((STTool)i);
         BOOL selected = drawing && ((NSInteger)i == (NSInteger)self.currentTool);
-        UIButtonConfiguration *style = [UIButtonConfiguration plainButtonConfiguration];
-        UIImage *icon = STIconNamedSized(items[i][1], 19.0);
-        style.image = icon ?: [UIImage systemImageNamed:@"circle"];
-        style.title = items[i][0];
-        style.imagePlacement = NSDirectionalRectEdgeTop;
-        style.imagePadding = 0;
-        style.contentInsets = NSDirectionalEdgeInsetsMake(3, 0, 2, 0);
-        style.baseForegroundColor = UIColor.labelColor;
-        style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
-        style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
-            NSMutableDictionary *d = [attrs mutableCopy];
-            d[NSFontAttributeName] = [UIFont systemFontOfSize:7.5 weight:UIFontWeightMedium];
-            return d;
-        };
-        button.configuration = style;
-        button.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.clearColor;
-        if (selected) button.configuration.baseForegroundColor = UIColor.whiteColor;
-        button.layer.cornerRadius = 12;
-        button.clipsToBounds = YES;
-        if ((NSInteger)i == STToolUndo) {
-            button.enabled = self.undoStack.count > 0;
-        } else if ((NSInteger)i == STToolRedo) {
-            button.enabled = self.redoStack.count > 0;
+        BOOL enabled = YES;
+        if ((NSInteger)i == STToolUndo) enabled = self.undoStack.count > 0;
+        else if ((NSInteger)i == STToolRedo) enabled = self.redoStack.count > 0;
+        UIImage *icon = STIconNamedSized(items[i][1], 19.0) ?: [UIImage systemImageNamed:@"circle"];
+        if (toolButton) {
+            [toolButton setIcon:icon title:items[i][0] selected:selected enabled:enabled];
         } else {
-            button.enabled = YES;
+            UIButtonConfiguration *style = [UIButtonConfiguration plainButtonConfiguration];
+            style.image = icon;
+            style.title = items[i][0];
+            style.imagePlacement = NSDirectionalRectEdgeTop;
+            style.baseForegroundColor = selected ? UIColor.whiteColor : UIColor.labelColor;
+            button.configuration = style;
+            button.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.clearColor;
+            button.enabled = enabled;
+            button.alpha = enabled ? 1.0 : 0.32;
         }
-        button.alpha = button.enabled ? 1.0 : 0.32;
     }
 }
 
 - (void)refreshFrameButton {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
-    style.image = STIconNamedSized(self.framed ? @"check" : @"frame", 15.0) ?: [UIImage systemImageNamed:self.framed ? @"checkmark" : @"iphone"];
+    style.image = STIconNamedSized(self.framed ? @"editorCheck" : @"editorFrame", 15.0) ?: [UIImage systemImageNamed:self.framed ? @"checkmark" : @"iphone"];
     style.title = self.framed ? @"已套壳" : @"套壳";
     style.imagePadding = 4;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.baseForegroundColor = self.framed ? UIColor.whiteColor : UIColor.systemBlueColor;
-    style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor colorWithWhite:1 alpha:0.72];
+    style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor colorWithWhite:1 alpha:0.72];
+    }];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
         d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
@@ -2225,6 +2339,24 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self refreshFrameButton];
     [self refreshToolButtons];
     [self showToast:selection.kind == STFrameBuiltin ? @"已应用内置套壳" : @"已应用自定义套壳"];
+}
+
+- (void)applyEditorAppearance {
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    self.tintOverlay.backgroundColor = dark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
+    self.toolBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
+    self.toolBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
+    [self applyPillStyleToButton:self.cancelButton title:@"取消" primary:NO];
+    [self applyPillStyleToButton:self.saveButton title:@"保存" primary:YES];
+    [self refreshFrameButton];
+    [self refreshToolButtons];
+    if (self.stylePanel) [self rebuildStylePanel];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection && previousTraitCollection.userInterfaceStyle == self.traitCollection.userInterfaceStyle) return;
+    if (self.isViewLoaded) [self applyEditorAppearance];
 }
 
 - (void)viewDidAppear:(BOOL)animated {

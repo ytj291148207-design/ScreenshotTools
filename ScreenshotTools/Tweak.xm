@@ -37,6 +37,11 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 @property (nonatomic) STFrameKind frameKind;
 @property (nonatomic) NSInteger action; // 0 frame, 1 side-by-side, 2 long screenshot
 @property (nonatomic) NSUInteger longShotCount;
+@property (nonatomic) CFTimeInterval lastScreenshotBindTime;
+@property (nonatomic, weak) SSSScreenshot *latestBoundScreenshot;
+@property (nonatomic, weak) SSSScreenshot *previousCurrentScreenshot;
+@property (nonatomic, copy) NSArray<SSSScreenshot *> *knownVisibleScreenshots;
+- (void)refreshScreenshotBinding:(SSSScreenshotsViewController *)editor;
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
 - (void)presentEditorWithImage:(UIImage *)image;
@@ -51,19 +56,26 @@ static UIImage *STOriginal(id value) {
 }
 
 static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
-    UIImage *backing = [shot respondsToSelector:@selector(backingImage)] ? STOriginal(shot.backingImage) : nil;
-    if (backing || ![shot respondsToSelector:@selector(requestImageInTransition:withBlock:)]) {
-        finish(backing);
+    if (![shot respondsToSelector:@selector(requestImageInTransition:withBlock:)]) {
+        finish([shot respondsToSelector:@selector(backingImage)] ? STOriginal(shot.backingImage) : nil);
         return;
     }
-    // OS versions can return either the image or encoded data. Never assume NSData.
+    // Always ask the screenshot service for this model's current image first.
+    // Its backingImage may briefly lag one frame while the new preview is inserted.
+    UIImage *fallback = [shot respondsToSelector:@selector(backingImage)] ? STOriginal(shot.backingImage) : nil;
     __block BOOL delivered = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (delivered) return;
+        delivered = YES;
+        finish(fallback);
+    });
     [shot requestImageInTransition:NO withBlock:^(id value) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (delivered) return;
-            delivered = YES;
             UIImage *image = STOriginal(value);
             if (!image && [shot respondsToSelector:@selector(backingImage)]) image = STOriginal(shot.backingImage);
+            if (!image) return; // allow the watchdog fallback if the callback is transiently empty
+            delivered = YES;
             finish(image);
         });
     }];
@@ -81,6 +93,28 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     self.busy = NO;
     STPost(result);
 }
+- (void)refreshScreenshotBinding:(SSSScreenshotsViewController *)editor {
+    if (!editor) return;
+    self.editor = editor;
+    NSArray<SSSScreenshot *> *visible = [editor respondsToSelector:@selector(visibleScreenshots)] ? editor.visibleScreenshots : nil;
+    if (![visible isKindOfClass:NSArray.class]) visible = @[];
+    SSSScreenshot *current = [editor respondsToSelector:@selector(currentScreenshot)] ? editor.currentScreenshot : nil;
+    SSSScreenshot *newlyAdded = nil;
+    for (SSSScreenshot *shot in visible) {
+        if (![self.knownVisibleScreenshots containsObject:shot]) newlyAdded = shot;
+    }
+    BOOL recentBind = self.lastScreenshotBindTime > 0 && (CACurrentMediaTime() - self.lastScreenshotBindTime) < 2.0;
+    if (newlyAdded) self.latestBoundScreenshot = newlyAdded;
+    else if (current && [visible containsObject:current]) {
+        BOOL latestStillVisible = self.latestBoundScreenshot && [visible containsObject:self.latestBoundScreenshot];
+        if (!recentBind || !latestStillVisible || current == self.latestBoundScreenshot) self.latestBoundScreenshot = current;
+    } else if (!self.latestBoundScreenshot || ![visible containsObject:self.latestBoundScreenshot]) {
+        self.latestBoundScreenshot = visible.lastObject;
+    }
+    if (current && [visible containsObject:current]) self.previousCurrentScreenshot = current;
+    self.knownVisibleScreenshots = [visible copy];
+    self.lastScreenshotBindTime = CACurrentMediaTime();
+}
 - (void)performAction:(NSInteger)action {
     if (self.busy) { STPost(ST_BUSY); return; }
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -90,11 +124,19 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     if (!STEnabled(key)) return;
     SSSScreenshotsViewController *editor = self.editor;
     if (!editor || !editor.viewIfLoaded.window) { STPost(ST_NO_IMAGE); return; }
+    [self refreshScreenshotBinding:editor];
     NSArray *shots = [editor respondsToSelector:@selector(visibleScreenshots)] ? [editor.visibleScreenshots copy] : nil;
     if (![shots isKindOfClass:NSArray.class]) shots = nil;
     if (frame || edit) {
         id current = [editor respondsToSelector:@selector(currentScreenshot)] ? editor.currentScreenshot : nil;
-        if (!current) current = shots.lastObject;
+        // The system updates currentScreenshot a beat after the preview is inserted.
+        // Immediately after capture, prefer the newest visible model we bound to.
+        SSSScreenshot *latest = self.latestBoundScreenshot;
+        BOOL justCaptured = self.lastScreenshotBindTime > 0 && (CACurrentMediaTime() - self.lastScreenshotBindTime) < 2.0;
+        SSSScreenshot *mostRecentVisible = shots.lastObject;
+        if (justCaptured && latest && [shots containsObject:latest]) current = latest;
+        else if (!current || ![shots containsObject:current]) current = mostRecentVisible;
+        if (!current) current = mostRecentVisible;
         if (!current) { STPost(ST_NO_IMAGE); return; }
         shots = @[current];
     } else {
@@ -203,15 +245,22 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 - (void)presentEditorWithImage:(UIImage *)image {
     SSSScreenshotsViewController *presenter = self.editor;
     if (!image) return;
-    UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
     NSData *png = UIImagePNGRepresentation(image);
-    BOOL saved = NO;
+    NSString *transferPath = STEditorTransferPaths().firstObject;
+    NSString *transferDir = transferPath.stringByDeletingLastPathComponent;
+    [[NSFileManager defaultManager] createDirectoryAtPath:transferDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:transferPath error:nil];
+    BOOL saved = png.length && [png writeToFile:transferPath atomically:YES];
+    if (saved) {
+        // A file handoff is deterministic; UIPasteboard may still serve the prior screenshot.
+        STPost(ST_HIDE);
+        STPost(ST_EDIT_SHOW);
+        return;
+    }
+    UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
     if (png.length) {
         gSTSavedPasteboardItems = [pasteboard.items copy];
         [pasteboard setData:png forPasteboardType:@"public.png"];
-        saved = YES;
-    }
-    if (saved) {
         STPost(ST_HIDE);
         STPost(ST_EDIT_SHOW);
         return;
@@ -382,13 +431,25 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : CFEqual(name, ST_LONG) ? 2 : 3;
-    dispatch_async(dispatch_get_main_queue(), ^{ [[STScreenshotManager shared] performAction:action]; });
+    // Let the screenshot preview finish its insertion transaction before reading currentScreenshot.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[STScreenshotManager shared] performAction:action];
+    });
 }
 
+static void STRefreshBindingLater(SSSScreenshotsViewController *editor, NSUInteger generation) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!editor || !editor.viewIfLoaded.window) return;
+        [[STScreenshotManager shared] refreshScreenshotBinding:editor];
+        if (generation < 3) STRefreshBindingLater(editor, generation + 1);
+    });
+}
 static void STBind(SSSScreenshotsViewController *editor) {
-    [STScreenshotManager shared].editor = editor;
+    STScreenshotManager *manager = [STScreenshotManager shared];
+    [manager refreshScreenshotBinding:editor];
     STPost(ST_CAPTURE);
     STPost(ST_SHOW);
+    STRefreshBindingLater(editor, 1);
 }
 
 %group ScreenshotEditorHooks
@@ -427,7 +488,7 @@ static void STBind(SSSScreenshotsViewController *editor) {
 
 %group CaptureHooks
 %hook SSScreenCapturer
-- (void)screenshotWindowWillBeDisplayed { %orig; STPost(ST_CAPTURE); STPost(ST_SHOW); }
+- (void)screenshotWindowWillBeDisplayed { %orig; STPost(ST_CAPTURE); }
 - (void)screenshotWindowWasDismissed { %orig; STPost(ST_HIDE); }
 %end
 %end

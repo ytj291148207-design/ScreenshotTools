@@ -234,10 +234,11 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     NSUInteger index = 0;
     for (UIButton *button in ordered) {
         if (button.hidden) continue;
-        button.transform = CGAffineTransformMakeTranslation(14, 6);
-        button.transform = CGAffineTransformScale(button.transform, 0.92, 0.92);
+        // Toolbar order is top-to-bottom; each button slides in from the right,
+        // one-by-one with a short spring, matching the screenshot preview settle.
+        button.transform = CGAffineTransformMakeTranslation(34, 0);
         button.alpha = 0.0;
-        [UIView animateWithDuration:0.48 delay:0.035 * index usingSpringWithDamping:0.74 initialSpringVelocity:0.7
+        [UIView animateWithDuration:0.42 delay:0.30 * index usingSpringWithDamping:0.68 initialSpringVelocity:0.72
                             options:UIViewAnimationOptionAllowUserInteraction animations:^{
             button.transform = CGAffineTransformIdentity;
             button.alpha = 1.0;
@@ -334,8 +335,8 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     }
     window.alpha = 0.0;
     window.hidden = YES;
-    // Always dismiss the system screenshot preview right away (also for edit).
-    STDismissSystemScreenshotPreviewWindow();
+    // Keep the screenshot model attached while the screenshot-service action
+    // reads its backing image. The preview is dismissed after save completion.
     STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : button == self.longButton ? ST_LONG : ST_EDIT);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];
@@ -363,34 +364,67 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 }
 @end
 
-static BOOL STVisibleScreenshotPreviewWindow(void) {
+static UIWindow *STFindScreenshotPreviewWindow(void) {
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)candidate).windows) {
             if (w.hidden || w.alpha < 0.05) continue;
             NSString *vcCls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
             NSString *winCls = NSStringFromClass(w.class);
-            if ([vcCls containsString:@"Screenshot"] || [winCls containsString:@"Screenshot"]) return YES;
+            if ([vcCls containsString:@"Screenshot"] || [winCls containsString:@"Screenshot"]) return w;
         }
     }
-    return NO;
+    return nil;
+}
+static uint64_t STHashLayerTree(CALayer *layer, uint64_t hash) {
+    if (!layer) return hash;
+    CALayer *presentation = (CALayer *)layer.presentationLayer;
+    CALayer *sample = presentation ?: layer;
+    CGRect b = sample.bounds;
+    CGPoint p = sample.position;
+    CATransform3D t = sample.transform;
+    CGFloat values[] = {b.origin.x,b.origin.y,b.size.width,b.size.height,p.x,p.y,t.m11,t.m22,t.m41,t.m42,sample.opacity};
+    for (NSUInteger i=0;i<sizeof(values)/sizeof(values[0]);i++) {
+        int64_t q = (int64_t)llround(values[i]*2.0);
+        hash ^= (uint64_t)q + 0x9e3779b97f4a7c15ULL + (hash<<6) + (hash>>2);
+    }
+    for (CALayer *child in layer.sublayers) hash = STHashLayerTree(child,hash);
+    return hash;
+}
+static uint64_t STPreviewAnimationSignature(UIWindow *preview) {
+    if (!preview) return 0;
+    uint64_t hash = 1469598103934665603ULL;
+    hash = STHashLayerTree(preview.layer,hash);
+    hash ^= preview.subviews.count + 0x9e3779b97f4a7c15ULL + (hash<<6) + (hash>>2);
+    return hash;
 }
 static void STShowStatePresent(void);
 static NSInteger gShowAttemptsLeft = 0;
 static CFTimeInterval gCaptureArmedUntil = 0;
-static void STShowAttempt(void) {
+static NSUInteger gShowGeneration = 0;
+static CFTimeInterval gLastScheduledShow = 0;
+static void STWaitForPreviewSettle(uint64_t previousSignature, NSInteger stableSamples, NSInteger attempts) {
+    NSUInteger generation = gShowGeneration;
     if (controller && CACurrentMediaTime() < controller.suppressUntil) return;
     if (CACurrentMediaTime() > gCaptureArmedUntil) return;
-    if (!STVisibleScreenshotPreviewWindow()) {
-        if (gShowAttemptsLeft-- > 0) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                STShowAttempt();
-            });
-        }
+    UIWindow *preview = STFindScreenshotPreviewWindow();
+    if (!preview) {
+        if (attempts > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.06*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            if (generation==gShowGeneration) STWaitForPreviewSettle(0,0,attempts-1);
+        });
         return;
     }
-    STShowStatePresent();
+    uint64_t signature = STPreviewAnimationSignature(preview);
+    NSInteger stable = signature == previousSignature ? stableSamples+1 : 0;
+    if (stable >= 4 || attempts <= 0) {
+        if (generation==gShowGeneration && STFindScreenshotPreviewWindow()) STShowStatePresent();
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.06*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        if (generation==gShowGeneration) STWaitForPreviewSettle(signature,stable,attempts-1);
+    });
 }
+static void STShowAttempt(void) { STWaitForPreviewSettle(0,0,60); }
 static void STShow(void);
 static void STShowStatePresent(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -422,12 +456,22 @@ static void STShowStatePresent(void) {
     });
 }
 static void STShow(void) {
-    gShowAttemptsLeft = 6;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - gLastScheduledShow < 0.22) return;
+    gLastScheduledShow = now;
+    gShowGeneration++;
+    gShowAttemptsLeft = 20;
     STShowAttempt();
 }
 
 static void STOpenEditorFromPasteboard(NSInteger attempts) {
-    UIImage *image = UIPasteboard.generalPasteboard.image;
+    UIImage *image = nil;
+    NSString *transferPath = STEditorTransferPaths().firstObject;
+    if (transferPath.length) {
+        image = [UIImage imageWithContentsOfFile:transferPath];
+        if (image) [[NSFileManager defaultManager] removeItemAtPath:transferPath error:nil];
+    }
+    if (!image) image = UIPasteboard.generalPasteboard.image;
     if (!image) {
         NSData *data = [UIPasteboard.generalPasteboard dataForPasteboardType:@"public.png"];
         if (data.length) image = [UIImage imageWithData:data];
@@ -440,6 +484,7 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
     }
     if (!image) {
         for (NSString *path in STEditorTransferPaths()) {
+            if ([path isEqualToString:transferPath]) continue;
             image = [UIImage imageWithContentsOfFile:path];
             if (image) break;
         }
@@ -452,10 +497,20 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     NSString *event = [(__bridge NSString *)name copy];
     dispatch_async(dispatch_get_main_queue(), ^{
         CFStringRef key = (__bridge CFStringRef)event;
-        if (CFEqual(key, ST_CAPTURE)) { gCaptureArmedUntil = CACurrentMediaTime() + 10.0; }
-        else if (CFEqual(key, ST_SHOW)) STShow();
+        if (CFEqual(key, ST_CAPTURE)) {
+            CFTimeInterval now = CACurrentMediaTime();
+            BOOL newCapture = now > gCaptureArmedUntil || now - gLastScheduledShow > 1.0;
+            gCaptureArmedUntil = now + 10.0;
+            if (newCapture) STShow();
+        }
+        else if (CFEqual(key, ST_SHOW)) {
+            CFTimeInterval now = CACurrentMediaTime();
+            if (gCaptureArmedUntil > now && (now - gLastScheduledShow) < 0.5) return;
+            STShow();
+        }
         else if (CFEqual(key, ST_HIDE)) {
             gCaptureArmedUntil = 0;
+            gShowGeneration++;
             controller.active = NO;
             if (!controller.busy) [controller clearStatus];
             [controller update];
@@ -465,10 +520,12 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             controller.active = NO; controller.busy = NO; controller.suppressUntil = 0;
             [controller clearStatus];
             [controller update];
+            STDismissSystemScreenshotPreviewWindow();
             STOpenEditorFromPasteboard(8);
         }
-        else if (CFEqual(key, ST_SAVED)) [controller receive:@"已另存到照片"];
+        else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
         else if (CFEqual(key, ST_LONG_SAVED)) {
+            STDismissSystemScreenshotPreviewWindow();
             [controller receive:@"长截图已另存到照片"];
             CFPreferencesAppSynchronize(ST_DOMAIN);
             NSNumber *count = CFBridgingRelease(CFPreferencesCopyAppValue(ST_LONG_COUNT_KEY, ST_DOMAIN));
@@ -489,8 +546,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];
         else if (CFEqual(key, ST_NO_ACCESS)) [controller receive:@"截图服务没有照片写入权限"];
         else if (CFEqual(key, ST_BUSY)) [controller receive:@"上一张仍在处理中"];
-        else if (CFEqual(key, ST_CUSTOM_SAVED)) [controller receive:@"自定义套壳已保存"];
-        else if (CFEqual(key, ST_BUILTIN_SAVED)) [controller receive:@"内置套壳已保存"];
+        else if (CFEqual(key, ST_CUSTOM_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"自定义套壳已保存"]; }
+        else if (CFEqual(key, ST_BUILTIN_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"内置套壳已保存"]; }
         else if (CFEqual(key, ST_NO_FRAME)) [controller receive:@"请到设置中重新点选套壳素材"];
         else if (CFEqual(key, ST_FRAME_DENIED)) [controller receive:@"截图服务无法打开共享素材"];
         else if (CFEqual(key, ST_BAD_FRAME)) [controller receive:@"套壳素材无法读取或合成，请重新选择"];

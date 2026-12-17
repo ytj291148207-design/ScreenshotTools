@@ -88,8 +88,8 @@
     title.textColor = UIColor.labelColor;
     [text addArrangedSubview:title];
     UILabel *subtitle = [[UILabel alloc] init];
-    subtitle.text = @"套壳 · 拼图 · 长截图 · 录屏套壳 · 图片编辑";
-    subtitle.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    subtitle.text = @"作者：Ntonia";
+    subtitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     subtitle.textColor = UIColor.secondaryLabelColor;
     subtitle.numberOfLines = 1;
     subtitle.adjustsFontSizeToFitWidth = YES;
@@ -176,7 +176,7 @@
     if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
     if (section == 4)
-        return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。开启「套壳时询问 BGM」后会在处理前询问。进度条样式可选圆环、胶囊填充条、卡片横条、分段进度条、方块百分比。";
+        return @"录屏结束后才会处理视频：按当前套壳素材的 PNG + CFG 四点给录屏套壳并保存到照片。默认保留原视频音频并与 BGM 混合，打开「导入 BGM 不保留原视频音频」则只用 BGM。「导入 BGM」可一次多选、重复导入会一直保留全部曲目；开启「套壳时询问 BGM」后会在处理前列出所有已导入 BGM 供选择。";
     return @"所有开关与外观设置即时生效。重置设置不会删除已导入的套壳素材与 BGM 文件。";
 }
 - (void)showMessage:(NSString *)text {
@@ -198,10 +198,8 @@
     } else if (path.section == 4 && path.row == 3) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeAudio] asCopy:NO];
         picker.delegate = self;
-        picker.allowsMultipleSelection = NO;
+        picker.allowsMultipleSelection = YES;
         [self presentViewController:picker animated:YES completion:nil];
-    } else if (path.section == 4 && path.row == 4) {
-        [self showHUDStyleChooser];
     } else if (path.section == 5 && path.row == 0) {
         [self confirmResetSettings];
     } else if (path.section == 5 && path.row == 1) {
@@ -210,12 +208,12 @@
 }
 
 - (void)confirmResetSettings {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认设置" message:@"将重置所有开关、按键外观、按键顺序、录屏进度条样式等设置；已导入的套壳素材和 BGM 不会被删除。" preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认设置" message:@"将重置所有开关、按键外观与按键顺序等设置；已导入的套壳素材和 BGM 不会被删除。" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         CFStringRef keys[] = {
             ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
-            ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY, ST_REC_HUD_STYLE_KEY,
+            ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY,
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
             ST_OVERLAY_SCALE_KEY
         };
@@ -236,49 +234,40 @@
         @"版本 %@ · 精修版\n\n"
         @"截图预览旁快捷按键：套壳、编辑、长截图、左右拼图。\n"
         @"图片编辑器：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、撤销/重做、复制、一键套壳。\n"
-        @"录屏套壳：GPU 加速合成，支持自定义进度条样式。\n\n"
+        @"录屏套壳：GPU 加速合成，显示紧凑液态流光进度提示。\n\n"
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。", version];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)showHUDStyleChooser {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"录屏进度条样式" message:@"选择录屏套壳时顶部显示的进度样式。" preferredStyle:UIAlertControllerStyleAlert];
-    NSInteger current = STRecHUDStyleValue();
-    NSArray<NSNumber *> *styles = @[@(STRecHUDStyleRing), @(STRecHUDStyleCapsule), @(STRecHUDStyleCard), @(STRecHUDStyleSegments), @(STRecHUDStyleSquare)];
-    for (NSNumber *number in styles) {
-        NSInteger style = number.integerValue;
-        NSString *title = [NSString stringWithFormat:@"%@%@", style == current ? @"✓ " : @"", STRecHUDStyleTitle(style)];
-        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            CFPreferencesSetAppValue(ST_REC_HUD_STYLE_KEY, (__bridge CFPropertyListRef)@(style), ST_DOMAIN);
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            STPost(ST_CHANGED);
-            [self.toolsTable reloadData];
-        }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSURL *url = urls.firstObject;
-    if (!url) return;
-    BOOL scoped = [url startAccessingSecurityScopedResource];
+    if (!urls.count) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *folder = STBGMFolder();
     NSError *error = nil;
     [fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil];
-    for (NSURL *old in [fm contentsOfDirectoryAtURL:folder includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil])
-        [fm removeItemAtURL:old error:nil];
-    NSString *name = url.lastPathComponent.length ? url.lastPathComponent : @"bgm.m4a";
-    NSURL *destination = [folder URLByAppendingPathComponent:name];
-    BOOL ok = [fm copyItemAtURL:url toURL:destination error:&error];
-    if (!ok) {
-        NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&error];
-        if (data.length && data.length <= 64 * 1024 * 1024) ok = [data writeToURL:destination options:NSDataWritingAtomic error:&error];
+    NSUInteger imported = 0;
+    for (NSURL *url in urls) {
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSString *name = url.lastPathComponent.length ? url.lastPathComponent : [NSString stringWithFormat:@"bgm_%@.m4a", NSUUID.UUID.UUIDString];
+        NSURL *destination = [folder URLByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:destination.path]) {
+            NSString *base = name.stringByDeletingPathExtension;
+            NSString *ext = name.pathExtension;
+            NSString *unique = [NSString stringWithFormat:@"%@_%@%@", base, NSUUID.UUID.UUIDString, ext.length ? [@"." stringByAppendingString:ext] : @""];
+            destination = [folder URLByAppendingPathComponent:unique];
+        }
+        BOOL ok = [fm copyItemAtURL:url toURL:destination error:&error];
+        if (!ok) {
+            NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&error];
+            if (data.length && data.length <= 128 * 1024 * 1024) ok = [data writeToURL:destination options:NSDataWritingAtomic error:&error];
+        }
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (ok) imported++;
     }
-    if (scoped) [url stopAccessingSecurityScopedResource];
-    if (!ok) [self showMessage:@"导入 BGM 失败，请确认是本地音频文件。"];
+    if (!imported) [self showMessage:@"导入 BGM 失败，请确认是本地音频文件。"];
+    else STPost(ST_CHANGED);
     [self.toolsTable reloadData];
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
@@ -336,23 +325,13 @@
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.section == 4 && path.row == 4) {
-        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
-        content.text = @"录屏进度条样式";
-        content.image = STIconNamedSized(@"chart", 26.0);
-        content.imageProperties.tintColor = UIColor.systemTealColor;
-        content.secondaryText = STRecHUDStyleTitle(STRecHUDStyleValue());
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.contentConfiguration = content;
-        return cell;
-    }
     if (path.section == 4 && path.row == 3) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"导入 BGM";
         content.image = STIconNamedSized(@"music", 26.0);
         content.imageProperties.tintColor = UIColor.systemGreenColor;
-        NSURL *bgm = STBGMFileURL();
-        content.secondaryText = bgm ? bgm.lastPathComponent : @"未导入";
+        NSArray<NSURL *> *bgms = STBGMURLs();
+        content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
         return cell;

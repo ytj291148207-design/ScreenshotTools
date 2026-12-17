@@ -17,29 +17,6 @@
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
-#define ST_REC_HUD_STYLE_KEY CFSTR("STRecHUDStyle")
-typedef NS_ENUM(NSInteger, STRecHUDStyle) {
-    STRecHUDStyleRing = 0,     // 圆环（旧样式）
-    STRecHUDStyleCapsule = 1,  // 胶囊填充条
-    STRecHUDStyleCard = 2,     // 卡片横条
-    STRecHUDStyleSegments = 3, // 分段进度条
-    STRecHUDStyleSquare = 4    // 方块百分比
-};
-static inline NSInteger STRecHUDStyleValue(void) {
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_REC_HUD_STYLE_KEY, ST_DOMAIN));
-    NSInteger style = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STRecHUDStyleCapsule;
-    return MAX(STRecHUDStyleRing, MIN(STRecHUDStyleSquare, style));
-}
-static inline NSString *STRecHUDStyleTitle(NSInteger style) {
-    switch (style) {
-        case STRecHUDStyleRing: return @"圆环";
-        case STRecHUDStyleCapsule: return @"胶囊填充条";
-        case STRecHUDStyleCard: return @"卡片横条";
-        case STRecHUDStyleSegments: return @"分段进度条";
-        case STRecHUDStyleSquare: return @"方块百分比";
-        default: return @"胶囊填充条";
-    }
-}
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_PREFIX "com.netskao.screenshottools."
 #define ST_SHOW CFSTR(ST_PREFIX "overlay.show")
@@ -127,13 +104,23 @@ static inline NSArray<NSString *> *STEditorTransferPaths(void) {
 static inline NSURL *STBGMFolder(void) {
     return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];
 }
-static inline NSURL *STBGMFileURL(void) {
+static inline NSArray<NSURL *> *STBGMURLs(void) {
     NSArray<NSURL *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:STBGMFolder()
         includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    NSMutableArray<NSURL *> *result = [NSMutableArray array];
+    NSSet<NSString *> *audioExt = [NSSet setWithObjects:@"m4a", @"mp3", @"wav", @"aac", @"caf", @"flac", @"aiff", @"aif", @"ogg", @"opus", nil];
     for (NSURL *url in items) {
-        if (![url.lastPathComponent hasPrefix:@"."]) return url;
+        if ([url.lastPathComponent hasPrefix:@"."]) continue;
+        if (![audioExt containsObject:url.pathExtension.lowercaseString]) continue;
+        [result addObject:url];
     }
-    return nil;
+    [result sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];
+    }];
+    return [result copy];
+}
+static inline NSURL *STBGMFileURL(void) {
+    return STBGMURLs().firstObject;
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);

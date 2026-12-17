@@ -1,6 +1,7 @@
 #import "STRecord.h"
 #import "STShared.h"
 #import "STFrame.h"
+#import "STIcons.h"
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -49,6 +50,80 @@ void STPresentSystemAlert(UIAlertController *alert) {
     gAlertWindow.rootViewController = gAlertRoot;
     [gAlertWindow makeKeyAndVisible];
     [gAlertRoot presentViewController:alert animated:YES completion:nil];
+}
+
+typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
+@interface STBGMChooserController : UITableViewController
+@property(nonatomic,copy) NSArray<NSURL *> *bgms;
+@property(nonatomic,copy) STBGMChoiceHandler choice;
+@end
+@implementation STBGMChooserController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"选择录屏 BGM";
+    self.tableView.rowHeight = 60;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
+    UILabel *footer = [[UILabel alloc] initWithFrame:CGRectMake(0,0,self.tableView.bounds.size.width,52)];
+    footer.text = @"点击曲目即可使用；原视频音频将按设置参与混合。";
+    footer.textColor = UIColor.secondaryLabelColor;
+    footer.font = [UIFont systemFontOfSize:12];
+    footer.textAlignment = NSTextAlignmentCenter;
+    footer.numberOfLines = 2;
+    self.tableView.tableFooterView = footer;
+}
+- (void)cancel {
+    self.choice = nil;
+    STDismissSystemAlert();
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? self.bgms.count : 1; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)self.bgms.count] : @"其他选择";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *reuse = @"ScreenshotToolsBGMChoice";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuse];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuse];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    if (indexPath.section == 0) {
+        NSURL *url = self.bgms[indexPath.row];
+        cell.textLabel.text = url.lastPathComponent;
+        cell.detailTextLabel.text = @"使用这首音乐";
+        cell.imageView.image = STIconNamedSized(@"music", 24.0);
+        cell.imageView.tintColor = UIColor.systemBlueColor;
+    } else {
+        cell.textLabel.text = @"保留原视频音频";
+        cell.detailTextLabel.text = @"不叠加背景音乐";
+        cell.imageView.image = STIconNamedSized(@"volumeoff", 24.0);
+        cell.imageView.tintColor = UIColor.secondaryLabelColor;
+    }
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    STBGMChoiceHandler handler = self.choice;
+    NSURL *url = indexPath.section == 0 ? self.bgms[indexPath.row] : nil;
+    BOOL useBGM = indexPath.section == 0;
+    self.choice = nil;
+    STDismissSystemAlert();
+    if (handler) handler(useBGM,url);
+}
+@end
+
+static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handler) {
+    STDismissSystemAlert();
+    STBGMChooserController *list = [[STBGMChooserController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    list.bgms = bgms ?: @[];
+    list.choice = handler;
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:list];
+    UIWindowScene *scene = STActiveScene();
+    gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    if (scene) gAlertWindow.frame = scene.coordinateSpace.bounds;
+    gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
+    gAlertWindow.backgroundColor = UIColor.clearColor;
+    gAlertRoot = navigation;
+    gAlertWindow.rootViewController = navigation;
+    [gAlertWindow makeKeyAndVisible];
 }
 
 static void STShowResultAlert(NSString *title, NSString *message) {
@@ -146,6 +221,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) NSURL *tempFinalURL;
 @property (nonatomic) CVPixelBufferRef fastHoleBuffer;
 @property (nonatomic, strong) UIImage *rasterizedTemplate;
+@property (nonatomic, copy) NSURL *chosenBGMURL;
 @property (nonatomic) BOOL cancelled;
 + (instancetype)shared;
 - (void)captureChanged;
@@ -156,217 +232,137 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)releaseFastHoleBuffer;
 @end
 // ---------------------------------------------------------------- progress HUD
+// Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
 @interface STHUDProgressView : UIView
-@property(nonatomic) STRecHUDStyle style;
 @property(nonatomic) float progress;
-@property(nonatomic,strong) CAShapeLayer *ringFill;
-@property(nonatomic,strong) CAGradientLayer *capsuleFill;
-@property(nonatomic,strong) UILabel *percentLabel;
-@property(nonatomic,strong) UILabel *mainLabel;
-@property(nonatomic,strong) UIView *barFill;
-@property(nonatomic,strong) NSMutableArray<UIView *> *segments;
-@property(nonatomic) CGFloat barTrackWidth;
-+ (CGSize)sizeForStyle:(STRecHUDStyle)style;
-- (instancetype)initWithStyle:(STRecHUDStyle)style;
 @end
-
-@implementation STHUDProgressView
-
-+ (CGSize)sizeForStyle:(STRecHUDStyle)style {
-    switch (style) {
-        case STRecHUDStyleRing: return CGSizeMake(84, 84);
-        case STRecHUDStyleCapsule: return CGSizeMake(236, 46);
-        case STRecHUDStyleCard: return CGSizeMake(188, 58);
-        case STRecHUDStyleSegments: return CGSizeMake(224, 44);
-        case STRecHUDStyleSquare: return CGSizeMake(88, 88);
-    }
-    return CGSizeMake(236, 46);
+@implementation STHUDProgressView {
+    UIView *_fillClip;
+    CAGradientLayer *_liquid;
+    CAGradientLayer *_edgeGlow;
+    CAShapeLayer *_edgeMask;
+    CAShapeLayer *_fillMask;
+    UILabel *_titleLabel;
+    UILabel *_percentLabel;
 }
-
-- (instancetype)initWithStyle:(STRecHUDStyle)style {
-    CGSize size = [STHUDProgressView sizeForStyle:style];
-    if ((self = [super initWithFrame:CGRectMake(0, 0, size.width, size.height)])) {
-        _style = style;
-        _segments = [NSMutableArray array];
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
         self.userInteractionEnabled = YES;
-        [self buildStyle];
+        self.backgroundColor = [UIColor colorWithWhite:0.055 alpha:0.90];
+        self.layer.cornerRadius = frame.size.height / 2.0;
+        self.layer.masksToBounds = YES;
+        self.layer.borderWidth = 0;
+        _fillClip = [[UIView alloc] initWithFrame:self.bounds];
+        _fillClip.clipsToBounds = NO;
+        _fillClip.backgroundColor = UIColor.clearColor;
+        _fillMask = [CAShapeLayer layer];
+        _fillMask.frame = self.bounds;
+        _fillClip.layer.mask = _fillMask;
+        [self addSubview:_fillClip];
+        _liquid = [CAGradientLayer layer];
+        _liquid.frame = CGRectMake(-frame.size.width, 0, frame.size.width * 2.0, frame.size.height);
+        _liquid.colors = @[(id)[UIColor colorWithRed:0.025 green:0.10 blue:0.30 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.03 green:0.28 blue:0.78 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.02 green:0.62 blue:0.92 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.18 green:0.90 blue:1.0 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.38 green:0.96 blue:1.0 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.02 green:0.48 blue:0.88 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.025 green:0.10 blue:0.30 alpha:1].CGColor];
+        _liquid.locations = @[@0, @0.16, @0.34, @0.48, @0.58, @0.78, @1.0];
+        _liquid.startPoint = CGPointMake(0, 0.5);
+        _liquid.endPoint = CGPointMake(1, 0.5);
+        [_fillClip.layer addSublayer:_liquid];
+        CABasicAnimation *flow = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+        flow.fromValue = @(0);
+        flow.toValue = @(frame.size.width);
+        flow.duration = 3.2;
+        flow.repeatCount = HUGE_VALF;
+        flow.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+        [_liquid addAnimation:flow forKey:@"liquidFlow"];
+
+        _edgeGlow = [CAGradientLayer layer];
+        _edgeGlow.colors = @[(id)[UIColor colorWithWhite:1 alpha:0].CGColor,
+                             (id)[UIColor colorWithWhite:1 alpha:0.62].CGColor,
+                             (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+        _edgeGlow.startPoint = CGPointMake(0, 0.5);
+        _edgeGlow.endPoint = CGPointMake(1, 0.5);
+        _edgeGlow.frame = CGRectMake(0, 0, 18, frame.size.height);
+        _edgeMask = [CAShapeLayer layer];
+        _edgeMask.frame = CGRectMake(0, 0, 18, frame.size.height);
+        CGFloat eh = frame.size.height;
+        UIBezierPath *wave = [UIBezierPath bezierPath];
+        [wave moveToPoint:CGPointMake(11, 0)];
+        [wave addCurveToPoint:CGPointMake(10, eh * 0.32) controlPoint1:CGPointMake(2, eh * 0.10) controlPoint2:CGPointMake(15, eh * 0.19)];
+        [wave addCurveToPoint:CGPointMake(8, eh * 0.68) controlPoint1:CGPointMake(1, eh * 0.43) controlPoint2:CGPointMake(15, eh * 0.53)];
+        [wave addCurveToPoint:CGPointMake(10, eh) controlPoint1:CGPointMake(2, eh * 0.83) controlPoint2:CGPointMake(14, eh * 0.92)];
+        [wave addLineToPoint:CGPointMake(0, eh)];
+        [wave addLineToPoint:CGPointMake(0, 0)];
+        [wave closePath];
+        _edgeMask.path = wave.CGPath;
+        _edgeGlow.mask = _edgeMask;
+        [self.layer addSublayer:_edgeGlow];
+        CABasicAnimation *wobble = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+        wobble.fromValue = @(-2.5); wobble.toValue = @(2.5); wobble.duration = 0.8;
+        wobble.autoreverses = YES; wobble.repeatCount = HUGE_VALF;
+        wobble.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [_edgeGlow addAnimation:wobble forKey:@"edgeWobble"];
+        CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        pulse.fromValue = @(0.55); pulse.toValue = @(1.0); pulse.duration = 0.9;
+        pulse.autoreverses = YES; pulse.repeatCount = HUGE_VALF;
+        [_edgeGlow addAnimation:pulse forKey:@"edgePulse"];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 120, frame.size.height)];
+        _titleLabel.text = @"套壳中 · 点按取消";
+        _titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+        _titleLabel.textColor = [UIColor colorWithWhite:1 alpha:0.94];
+        _titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [self addSubview:_titleLabel];
+        _percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width - 64, 0, 52, frame.size.height)];
+        _percentLabel.text = @"0%";
+        _percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightBold];
+        _percentLabel.textColor = UIColor.whiteColor;
+        _percentLabel.textAlignment = NSTextAlignmentRight;
+        _percentLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [self addSubview:_percentLabel];
         [self setProgress:0.0f];
     }
     return self;
 }
-
-- (void)buildStyle {
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    self.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.layer.shadowOpacity = 0.16;
-    self.layer.shadowRadius = 8;
-    self.layer.shadowOffset = CGSizeMake(0, 3);
-
-    if (self.style == STRecHUDStyleRing) {
-        self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.88];
-        self.layer.cornerRadius = 42;
-        UIBezierPath *ringPath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(42, 42) radius:36 startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
-        CAShapeLayer *track = [CAShapeLayer layer];
-        track.frame = self.bounds;
-        track.path = ringPath.CGPath;
-        track.fillColor = UIColor.clearColor.CGColor;
-        track.strokeColor = [UIColor colorWithWhite:0 alpha:0.10].CGColor;
-        track.lineWidth = 5;
-        track.lineCap = kCALineCapRound;
-        [self.layer addSublayer:track];
-        self.ringFill = [CAShapeLayer layer];
-        self.ringFill.frame = self.bounds;
-        self.ringFill.path = ringPath.CGPath;
-        self.ringFill.fillColor = UIColor.clearColor.CGColor;
-        self.ringFill.strokeColor = UIColor.systemBlueColor.CGColor;
-        self.ringFill.lineWidth = 5;
-        self.ringFill.lineCap = kCALineCapRound;
-        self.ringFill.strokeEnd = 0;
-        [self.layer addSublayer:self.ringFill];
-        self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 24, w, 24)];
-        self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
-        self.percentLabel.textColor = UIColor.labelColor;
-        self.percentLabel.textAlignment = NSTextAlignmentCenter;
-        [self addSubview:self.percentLabel];
-        UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 47, w, 12)];
-        caption.text = @"套壳中 · 点按取消";
-        caption.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
-        caption.textColor = UIColor.secondaryLabelColor;
-        caption.textAlignment = NSTextAlignmentCenter;
-        [self addSubview:caption];
-        return;
-    }
-
-    if (self.style == STRecHUDStyleCapsule) {
-        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
-        self.layer.cornerRadius = h / 2.0;
-        self.layer.borderWidth = 0.5;
-        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
-        self.clipsToBounds = YES;
-        self.capsuleFill = [CAGradientLayer layer];
-        self.capsuleFill.frame = CGRectZero;
-        self.capsuleFill.colors = @[(id)UIColor.systemBlueColor.CGColor,
-                                    (id)[UIColor colorWithRed:0.20 green:0.78 blue:1.0 alpha:1].CGColor];
-        self.capsuleFill.startPoint = CGPointMake(0, 0.5);
-        self.capsuleFill.endPoint = CGPointMake(1, 0.5);
-        [self.layer addSublayer:self.capsuleFill];
-        self.mainLabel = [[UILabel alloc] initWithFrame:self.bounds];
-        self.mainLabel.textAlignment = NSTextAlignmentCenter;
-        self.mainLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
-        self.mainLabel.textColor = UIColor.whiteColor;
-        [self addSubview:self.mainLabel];
-        return;
-    }
-
-    if (self.style == STRecHUDStyleCard) {
-        self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.93];
-        self.layer.cornerRadius = 18;
-        self.mainLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 108, 20)];
-        self.mainLabel.text = @"套壳中 · 点按取消";
-        self.mainLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
-        self.mainLabel.textColor = UIColor.secondaryLabelColor;
-        [self addSubview:self.mainLabel];
-        self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(w - 66, 5, 54, 26)];
-        self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
-        self.percentLabel.textColor = UIColor.labelColor;
-        self.percentLabel.textAlignment = NSTextAlignmentRight;
-        [self addSubview:self.percentLabel];
-        self.barTrackWidth = w - 28;
-        UIView *track = [[UIView alloc] initWithFrame:CGRectMake(14, 38, self.barTrackWidth, 6)];
-        track.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
-        track.layer.cornerRadius = 3;
-        [self addSubview:track];
-        self.barFill = [[UIView alloc] initWithFrame:CGRectMake(14, 38, 0, 6)];
-        self.barFill.backgroundColor = UIColor.systemBlueColor;
-        self.barFill.layer.cornerRadius = 3;
-        [self addSubview:self.barFill];
-        return;
-    }
-
-    if (self.style == STRecHUDStyleSegments) {
-        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
-        self.layer.cornerRadius = h / 2.0;
-        self.layer.borderWidth = 0.5;
-        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
-        self.clipsToBounds = YES;
-        self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 44, h)];
-        self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightBold];
-        self.percentLabel.textColor = UIColor.whiteColor;
-        [self addSubview:self.percentLabel];
-        NSInteger count = 16;
-        CGFloat gap = 2.5;
-        CGFloat startX = 62;
-        CGFloat segW = (w - startX - 12 - gap * (count - 1)) / count;
-        for (NSInteger i = 0; i < count; i++) {
-            UIView *segment = [[UIView alloc] initWithFrame:CGRectMake(startX + i * (segW + gap), (h - 10) / 2.0, segW, 10)];
-            segment.layer.cornerRadius = 3.5;
-            segment.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
-            [self addSubview:segment];
-            [self.segments addObject:segment];
-        }
-        return;
-    }
-
-    // STRecHUDStyleSquare
-    self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
-    self.layer.cornerRadius = 24;
-    self.percentLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 14, w, 34)];
-    self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:24 weight:UIFontWeightBold];
-    self.percentLabel.textColor = UIColor.labelColor;
-    self.percentLabel.textAlignment = NSTextAlignmentCenter;
-    [self addSubview:self.percentLabel];
-    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(0, 50, w, 12)];
-    caption.text = @"套壳中 · 点按取消";
-    caption.font = [UIFont systemFontOfSize:8 weight:UIFontWeightMedium];
-    caption.textColor = UIColor.secondaryLabelColor;
-    caption.textAlignment = NSTextAlignmentCenter;
-    [self addSubview:caption];
-    self.barTrackWidth = 44;
-    UIView *track = [[UIView alloc] initWithFrame:CGRectMake((w - 44) / 2.0, 70, 44, 4)];
-    track.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
-    track.layer.cornerRadius = 2;
-    [self addSubview:track];
-    self.barFill = [[UIView alloc] initWithFrame:CGRectMake((w - 44) / 2.0, 70, 0, 4)];
-    self.barFill.backgroundColor = UIColor.systemBlueColor;
-    self.barFill.layer.cornerRadius = 2;
-    [self addSubview:self.barFill];
-}
-
 - (void)setProgress:(float)progress {
     progress = MIN(1.0f, MAX(0.0f, progress));
     _progress = progress;
-    NSInteger percent = (NSInteger)lroundf(progress * 100.0f);
+    CGFloat width = self.bounds.size.width;
+    CGFloat height = self.bounds.size.height;
+    CGFloat fillWidth = MAX(0.0, width * progress);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    switch (self.style) {
-        case STRecHUDStyleRing:
-            self.ringFill.strokeEnd = progress;
-            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
-            break;
-        case STRecHUDStyleCapsule:
-            self.capsuleFill.frame = CGRectMake(0, 0, self.bounds.size.width * progress, self.bounds.size.height);
-            self.mainLabel.text = [NSString stringWithFormat:@"套壳中 %ld%% · 点按取消", (long)percent];
-            break;
-        case STRecHUDStyleCard:
-            self.barFill.frame = CGRectMake(14, 38, self.barTrackWidth * progress, 6);
-            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
-            break;
-        case STRecHUDStyleSegments: {
-            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
-            NSInteger filled = (NSInteger)llround((double)progress * (double)self.segments.count);
-            [self.segments enumerateObjectsUsingBlock:^(UIView *segment, NSUInteger idx, BOOL *stop) {
-                segment.backgroundColor = ((NSInteger)idx < filled) ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.22];
-            }];
-            break;
+    _fillClip.frame = self.bounds;
+    _fillMask.frame = self.bounds;
+    UIBezierPath *maskPath = [UIBezierPath bezierPath];
+    CGFloat radius = MIN(height / 2.0, MAX(0.0, fillWidth / 2.0));
+    if (fillWidth <= radius + 0.5) {
+        [maskPath appendPath:[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, fillWidth, height) cornerRadius:radius]];
+    } else {
+        [maskPath moveToPoint:CGPointMake(radius, 0)];
+        [maskPath addLineToPoint:CGPointMake(fillWidth, 0)];
+        for (NSInteger i = 1; i <= 16; i++) {
+            CGFloat t = (CGFloat)i / 16.0;
+            CGFloat y = height * t;
+            CGFloat x = fillWidth + 3.2 * sin(t * M_PI * 2.6) + 1.4 * sin(t * M_PI * 5.2);
+            [maskPath addLineToPoint:CGPointMake(MAX(radius, x), y)];
         }
-        case STRecHUDStyleSquare:
-            self.barFill.frame = CGRectMake((self.bounds.size.width - 44) / 2.0, 70, self.barTrackWidth * progress, 4);
-            self.percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
-            break;
+        [maskPath addLineToPoint:CGPointMake(radius, height)];
+        [maskPath addArcWithCenter:CGPointMake(radius, height-radius) radius:radius startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
+        [maskPath addLineToPoint:CGPointMake(0, radius)];
+        [maskPath addArcWithCenter:CGPointMake(radius, radius) radius:radius startAngle:M_PI endAngle:M_PI*1.5 clockwise:YES];
+        [maskPath closePath];
     }
+    _fillMask.path = maskPath.CGPath;
+    _edgeGlow.frame = CGRectMake(fillWidth - 9.0, 0, 18.0, height);
+    _edgeGlow.hidden = progress < 0.025f || progress > 0.995f;
+    _percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)lroundf(progress * 100.0f)];
     [CATransaction commit];
 }
-
 @end
 
 static STHUDWindow *gHUDWindow;
@@ -396,12 +392,8 @@ static void STShowHUD(void) {
     root.view.backgroundColor = UIColor.clearColor;
     CGFloat statusTop = 54;
     if (scene && scene.statusBarManager) statusTop = MAX(scene.statusBarManager.statusBarFrame.size.height, 24);
-
-    STRecHUDStyle style = (STRecHUDStyle)STRecHUDStyleValue();
-    STHUDProgressView *hud = [[STHUDProgressView alloc] initWithStyle:style];
-    CGSize size = [STHUDProgressView sizeForStyle:style];
-    CGFloat topExtra = style == STRecHUDStyleRing ? 12 : 8;
-    hud.frame = CGRectMake((screen.size.width - size.width) / 2.0, statusTop + topExtra, size.width, size.height);
+    CGSize size = CGSizeMake(200, 32);
+    STHUDProgressView *hud = [[STHUDProgressView alloc] initWithFrame:CGRectMake((screen.size.width - size.width) / 2.0, statusTop + 8, size.width, size.height)];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[STRecordManager shared] action:@selector(hudTapped)];
     [hud addGestureRecognizer:tap];
     [root.view addSubview:hud];
@@ -669,30 +661,22 @@ static UIWindow *gFrameWindow;
     }
 }
 
+- (void)presentAudioChooser:(void (^)(BOOL useBGM, NSURL *bgmURL))choice {
+    STPresentBGMChooser(STBGMURLs(),choice);
+}
 - (void)promptAudioForURL:(NSURL *)fileURL {
-    NSURL *bgmURL = STBGMFileURL();
-    if (STEnabled(ST_REC_ASK_KEY) && bgmURL) {
-        NSString *name = bgmURL.lastPathComponent;
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"录屏套壳"
-            message:@"请选择音频：使用 BGM 还是保留原视频音频？"
-            preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"使用 BGM（%@）", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            STDismissSystemAlert();
-            [self processAssetURL:fileURL useBGM:YES];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"使用原视频音频" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            STDismissSystemAlert();
-            [self processAssetURL:fileURL useBGM:NO];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
-            STDismissSystemAlert();
-        }]];
-        STPresentSystemAlert(alert);
+    NSArray<NSURL *> *bgms = STBGMURLs();
+    if (STEnabled(ST_REC_ASK_KEY) && bgms.count) {
+        __weak typeof(self) weakSelf = self;
+        [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
+            weakSelf.chosenBGMURL = useBGM ? bgmURL : nil;
+            [weakSelf processAssetURL:fileURL useBGM:useBGM];
+        }];
     } else {
+        self.chosenBGMURL = nil;
         [self processAssetURL:fileURL useBGM:NO];
     }
 }
-
 - (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM {
     NSLog(@"[ScreenshotTools][Perf] userAudioChoice useBGM=%@", useBGM ? @"YES" : @"NO");
     if (self.processing) return;
@@ -737,29 +721,18 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)promptAudioForAsset:(PHAsset *)asset {
-    NSURL *bgmURL = STBGMFileURL();
-    if (STEnabled(ST_REC_ASK_KEY) && bgmURL) {
-        NSString *name = bgmURL.lastPathComponent;
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"录屏套壳"
-            message:@"请选择音频：使用 BGM 还是保留原视频音频？"
-            preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"使用 BGM（%@）", name] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            STDismissSystemAlert();
-            [self processAsset:asset useBGM:YES];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"使用原视频音频" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            STDismissSystemAlert();
-            [self processAsset:asset useBGM:NO];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
-            STDismissSystemAlert();
-        }]];
-        STPresentSystemAlert(alert);
+    NSArray<NSURL *> *bgms = STBGMURLs();
+    if (STEnabled(ST_REC_ASK_KEY) && bgms.count) {
+        __weak typeof(self) weakSelf = self;
+        [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
+            weakSelf.chosenBGMURL = useBGM ? bgmURL : nil;
+            [weakSelf processAsset:asset useBGM:useBGM];
+        }];
     } else {
+        self.chosenBGMURL = nil;
         [self processAsset:asset useBGM:NO];
     }
 }
-
 - (void)processAsset:(PHAsset *)asset useBGM:(BOOL)useBGM {
     if (self.processing) return;
     self.processing = YES;
@@ -936,7 +909,7 @@ static UIWindow *gFrameWindow;
 
     // Fast path: when using the original audio only, pass compressed audio samples
     // directly through AVAssetReader -> AVAssetWriter (no PCM decode/AAC re-encode).
-    NSURL *audioBgmURL = STBGMFileURL();
+    NSURL *audioBgmURL = useBGM ? (self.chosenBGMURL ?: STBGMFileURL()) : nil;
     AVURLAsset *audioBgmAsset = (useBGM && audioBgmURL) ? [AVURLAsset URLAssetWithURL:audioBgmURL options:nil] : nil;
     AVAssetTrack *audioBgmTrack = [[audioBgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
     BOOL audioBgmActive = (useBGM && audioBgmTrack && CMTimeGetSeconds(audioBgmAsset.duration) > 0.05);
