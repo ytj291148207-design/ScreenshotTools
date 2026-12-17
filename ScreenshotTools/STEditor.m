@@ -1726,7 +1726,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.pinchStartScale = self.zoomScale;
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         CGFloat rawScale = self.pinchStartScale * gesture.scale;
-        CGFloat newScale = isfinite(rawScale) ? MAX(1.0, MIN(6.0, rawScale)) : self.zoomScale;
+        CGFloat newScale = isfinite(rawScale) ? MAX(1.0, MIN(8.0, rawScale)) : self.zoomScale;
         CGFloat oldScale = MAX(0.001, self.zoomScale);
         CGPoint focal = [gesture locationInView:self.stageClip];
         CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));

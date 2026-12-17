@@ -63,6 +63,7 @@ typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
     self.title = @"选择录屏 BGM";
     self.tableView.rowHeight = 60;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
+    self.navigationItem.prompt = @"请选择一首背景音乐";
     UILabel *footer = [[UILabel alloc] initWithFrame:CGRectMake(0,0,self.tableView.bounds.size.width,52)];
     footer.text = @"点击曲目即可使用；原视频音频将按设置参与混合。";
     footer.textColor = UIColor.secondaryLabelColor;
@@ -111,18 +112,40 @@ typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
 @end
 
 static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handler) {
+    // Compact action-sheet style dialog: all tracks remain vertically scrollable.
     STDismissSystemAlert();
     STBGMChooserController *list = [[STBGMChooserController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.bgms = bgms ?: @[];
     list.choice = handler;
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:list];
     UIWindowScene *scene = STActiveScene();
-    gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    if (scene) gAlertWindow.frame = scene.coordinateSpace.bounds;
+    CGRect screen = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
+    gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:screen];
+    gAlertWindow.frame = screen;
     gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
     gAlertWindow.backgroundColor = UIColor.clearColor;
-    gAlertRoot = navigation;
-    gAlertWindow.rootViewController = navigation;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
+    root.view.frame = screen;
+    gAlertRoot = root;
+    gAlertWindow.rootViewController = root;
+    UIControl *dimmer = [[UIControl alloc] initWithFrame:root.view.bounds];
+    dimmer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
+    [dimmer addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+    [root.view addSubview:dimmer];
+    CGFloat width = MIN(540.0, screen.size.width - 32.0);
+    CGFloat maxHeight = screen.size.height * 0.68;
+    CGFloat rowCount = MIN(bgms.count + 1, 6);
+    CGFloat height = MIN(maxHeight, 104.0 + rowCount * 60.0);
+    navigation.view.frame = CGRectMake((screen.size.width - width) / 2.0,
+                                       screen.size.height - height - 12.0,
+                                       width, height);
+    navigation.view.layer.cornerRadius = 18.0;
+    navigation.view.layer.cornerCurve = kCACornerCurveContinuous;
+    navigation.view.clipsToBounds = YES;
+    [root.view addSubview:navigation.view];
+    [root addChildViewController:navigation];
+    [navigation didMoveToParentViewController:root];
     [gAlertWindow makeKeyAndVisible];
 }
 
@@ -265,10 +288,10 @@ void STAskDeleteScreenshots(NSUInteger count) {
         _liquid.frame = CGRectMake(-frame.size.width, 0, frame.size.width * 2.0, frame.size.height);
         _liquid.colors = @[(id)[UIColor colorWithRed:0.025 green:0.10 blue:0.30 alpha:1].CGColor,
                            (id)[UIColor colorWithRed:0.03 green:0.28 blue:0.78 alpha:1].CGColor,
-                           (id)[UIColor colorWithRed:0.02 green:0.62 blue:0.92 alpha:1].CGColor,
-                           (id)[UIColor colorWithRed:0.18 green:0.90 blue:1.0 alpha:1].CGColor,
-                           (id)[UIColor colorWithRed:0.38 green:0.96 blue:1.0 alpha:1].CGColor,
-                           (id)[UIColor colorWithRed:0.02 green:0.48 blue:0.88 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.00 green:0.53 blue:0.79 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.00 green:0.72 blue:0.72 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.26 green:0.90 blue:0.83 alpha:1].CGColor,
+                           (id)[UIColor colorWithRed:0.02 green:0.42 blue:0.73 alpha:1].CGColor,
                            (id)[UIColor colorWithRed:0.025 green:0.10 blue:0.30 alpha:1].CGColor];
         _liquid.locations = @[@0, @0.16, @0.34, @0.48, @0.58, @0.78, @1.0];
         _liquid.startPoint = CGPointMake(0, 0.5);
@@ -353,7 +376,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
     [fillPath addLineToPoint:CGPointMake(fillWidth,0)];
     for(NSInteger i=1;i<=40;i++){
         CGFloat t=(CGFloat)i/40.0, y=height*t;
-        CGFloat x=fillWidth+3.4*sin(t*M_PI*2.2-phase)+1.3*sin(t*M_PI*4.4-phase*0.72);
+        CGFloat x=fillWidth+6.2*sin(t*M_PI*2.0-phase)+2.6*sin(t*M_PI*3.6-phase*0.62)+1.1*sin(t*M_PI*6.2+phase*0.4);
         [fillPath addLineToPoint:CGPointMake(MAX(radius,x),y)];
     }
     [fillPath addLineToPoint:CGPointMake(radius,height)];
@@ -366,7 +389,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
     [edgePath moveToPoint:CGPointMake(9+1.6*sin(phase),0)];
     for(NSInteger i=1;i<=40;i++){
         CGFloat t=(CGFloat)i/40.0, y=height*t;
-        CGFloat x=9+3.4*sin(t*M_PI*2.2-phase)+1.3*sin(t*M_PI*4.4-phase*0.72);
+        CGFloat x=9+6.2*sin(t*M_PI*2.0-phase)+2.6*sin(t*M_PI*3.6-phase*0.62)+1.1*sin(t*M_PI*6.2+phase*0.4);
         [edgePath addLineToPoint:CGPointMake(x,y)];
     }
     [edgePath addLineToPoint:CGPointMake(0,height)];
