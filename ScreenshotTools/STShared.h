@@ -152,7 +152,7 @@ static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
 }
 static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
     if(a.length!=b.length || a.length==0) return NO;
-    const uint8_t *x=a.bytes,*y=b.bytes; unsigned long long total=0;
+    const uint8_t *x=(const uint8_t *)a.bytes,*y=(const uint8_t *)b.bytes; unsigned long long total=0;
     for(NSUInteger i=0;i<a.length;i++) total+=(unsigned long long)abs((int)x[i]-(int)y[i]);
     return (double)total/(double)a.length < 10.0;
 }
