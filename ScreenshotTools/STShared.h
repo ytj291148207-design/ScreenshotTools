@@ -23,7 +23,7 @@ typedef NS_ENUM(NSInteger, STOverlayAnimationStyle) {
 };
 static inline NSInteger STOverlayAnimationStyleValue(void) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_ANIM_KEY, ST_DOMAIN));
-    NSInteger style = [value isKindOfClass:NSNumber.class] ? value.integerValue : STOverlayAnimationSpringRight;
+    NSInteger style = [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value integerValue] : STOverlayAnimationSpringRight;
     return MAX(STOverlayAnimationSpringRight, MIN(STOverlayAnimationWave, style));
 }
 static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
