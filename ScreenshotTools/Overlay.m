@@ -238,7 +238,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         // one-by-one with a short spring, matching the screenshot preview settle.
         button.transform = CGAffineTransformMakeTranslation(34, 0);
         button.alpha = 0.0;
-        [UIView animateWithDuration:0.42 delay:0.30 * index usingSpringWithDamping:0.68 initialSpringVelocity:0.72
+        [UIView animateWithDuration:0.34 delay:0.10 * index usingSpringWithDamping:0.62 initialSpringVelocity:0.90
                             options:UIViewAnimationOptionAllowUserInteraction animations:^{
             button.transform = CGAffineTransformIdentity;
             button.alpha = 1.0;
@@ -416,7 +416,7 @@ static void STWaitForPreviewSettle(uint64_t previousSignature, NSInteger stableS
     }
     uint64_t signature = STPreviewAnimationSignature(preview);
     NSInteger stable = signature == previousSignature ? stableSamples+1 : 0;
-    if (stable >= 4 || attempts <= 0) {
+    if (stable >= 2 || attempts <= 0) {
         if (generation==gShowGeneration && STFindScreenshotPreviewWindow()) STShowStatePresent();
         return;
     }

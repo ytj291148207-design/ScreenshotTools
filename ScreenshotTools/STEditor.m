@@ -1214,61 +1214,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
-// CATiledLayer asks Core Animation to render only visible tiles at the current
-// scale. This prevents huge intermediate UIImage/Metal surfaces when zooming >10x.
-@interface STZoomImageView : UIView
-@property(nonatomic,strong) UIImage *image;
-@end
-@implementation STZoomImageView
-+ (Class)layerClass { return CATiledLayer.class; }
-- (instancetype)initWithFrame:(CGRect)frame {
-    if ((self = [super initWithFrame:frame])) {
-        CATiledLayer *tile = (CATiledLayer *)self.layer;
-        tile.tileSize = CGSizeMake(512, 512);
-        tile.levelsOfDetail = 1;
-        tile.levelsOfDetailBias = 12;
-        tile.contentsScale = 1.0;
-        self.contentScaleFactor = 1.0;
-        self.backgroundColor = UIColor.clearColor;
-        self.opaque = NO;
-        self.userInteractionEnabled = NO;
-    }
-    return self;
-}
-- (void)setImage:(UIImage *)image {
-    _image = image;
-    [self.layer setNeedsDisplay];
-}
-- (void)drawRect:(CGRect)rect {
-    if (!_image.CGImage || self.bounds.size.width <= 0 || self.bounds.size.height <= 0) return;
-    CGContextRef context = UIGraphicsGetCurrentContext();
-    if (!context) return;
-    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-    CGContextSetShouldAntialias(context, YES);
-    CGRect tileBounds = CGRectIntersection(rect, self.bounds);
-    if (CGRectIsNull(tileBounds) || CGRectIsEmpty(tileBounds)) tileBounds = CGContextGetClipBoundingBox(context);
-    CGImageRef source = _image.CGImage;
-    size_t pixelW = CGImageGetWidth(source), pixelH = CGImageGetHeight(source);
-    if (!pixelW || !pixelH) return;
-    CGFloat scaleX = (CGFloat)pixelW / self.bounds.size.width;
-    CGFloat scaleY = (CGFloat)pixelH / self.bounds.size.height;
-    CGRect pixelRect = CGRectMake(floor(tileBounds.origin.x * scaleX), floor(tileBounds.origin.y * scaleY),
-                                  ceil(tileBounds.size.width * scaleX) + 2.0, ceil(tileBounds.size.height * scaleY) + 2.0);
-    pixelRect = CGRectIntersection(CGRectIntegral(pixelRect), CGRectMake(0, 0, pixelW, pixelH));
-    if (CGRectIsEmpty(pixelRect)) return;
-    CGImageRef tile = CGImageCreateWithImageInRect(source, pixelRect);
-    if (!tile) return;
-    CGRect dest = CGRectMake(pixelRect.origin.x / scaleX, pixelRect.origin.y / scaleY,
-                             pixelRect.size.width / scaleX, pixelRect.size.height / scaleY);
-    UIImage *tileImage = [UIImage imageWithCGImage:tile scale:1.0 orientation:UIImageOrientationUp];
-    CGContextSaveGState(context);
-    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-    [tileImage drawInRect:dest];
-    CGContextRestoreGState(context);
-    CGImageRelease(tile);
-}
-@end
-
+// Core Animation scales the source image directly during pinch zoom.
 @interface STToolButton : UIButton
 @property(nonatomic,strong) UIImageView *iconView;
 @property(nonatomic,strong) UILabel *captionLabel;
@@ -1327,7 +1273,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIView *tintOverlay;
 @property(nonatomic,strong) UIVisualEffectView *blurView;
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
-@property(nonatomic,strong) STZoomImageView *imageView;
+@property(nonatomic,strong) UIImageView *imageView;
 @property(nonatomic,strong) STCanvasView *canvas;
 @property(nonatomic,strong) UIView *stageClip;
 @property(nonatomic,strong) UIView *stageView;
@@ -1545,8 +1491,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.stageView.backgroundColor = UIColor.clearColor;
     [self.stageClip addSubview:self.stageView];
 
-    self.imageView = [[STZoomImageView alloc] initWithFrame:CGRectZero];
-    self.imageView.image = self.baseImage;
+    self.imageView = [[UIImageView alloc] initWithImage:self.baseImage];
+    self.imageView.contentMode = UIViewContentModeScaleToFill;
     self.imageView.backgroundColor = UIColor.clearColor;
     self.imageView.layer.cornerRadius = 14;
     self.imageView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -1699,6 +1645,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.stageView.transform = CGAffineTransformIdentity;
         self.stageView.bounds = CGRectMake(0, 0, dw, dh);
         self.imageView.frame = self.stageView.bounds;
+        self.imageView.image = self.baseImage;
         self.canvas.frame = self.stageView.bounds;
         self.imageView.image = self.baseImage;
         [self clampZoomOffset];
@@ -1752,7 +1699,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.pinchStartScale = self.zoomScale;
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         CGFloat rawScale = self.pinchStartScale * gesture.scale;
-        CGFloat newScale = MAX(1.0, isfinite(rawScale) ? rawScale : self.zoomScale);
+        CGFloat newScale = isfinite(rawScale) ? MAX(1.0, MIN(10.0, rawScale)) : self.zoomScale;
         CGFloat oldScale = MAX(0.001, self.zoomScale);
         CGPoint focal = [gesture locationInView:self.stageClip];
         CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));

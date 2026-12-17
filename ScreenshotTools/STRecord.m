@@ -242,6 +242,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
     CAGradientLayer *_edgeGlow;
     CAShapeLayer *_edgeMask;
     CAShapeLayer *_fillMask;
+    CADisplayLink *_waveDisplayLink;
+    CFTimeInterval _waveStartTime;
     UILabel *_titleLabel;
     UILabel *_percentLabel;
 }
@@ -301,6 +303,11 @@ void STAskDeleteScreenshots(NSUInteger count) {
         _edgeMask.path = wave.CGPath;
         _edgeGlow.mask = _edgeMask;
         [self.layer addSublayer:_edgeGlow];
+        _waveStartTime = CACurrentMediaTime();
+        _waveDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateWave:)];
+        if (@available(iOS 15.0, *)) _waveDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(24, 30, 30);
+        else _waveDisplayLink.preferredFramesPerSecond = 30;
+        [_waveDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         CABasicAnimation *wobble = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
         wobble.fromValue = @(-2.5); wobble.toValue = @(2.5); wobble.duration = 0.8;
         wobble.autoreverses = YES; wobble.repeatCount = HUGE_VALF;
@@ -327,6 +334,28 @@ void STAskDeleteScreenshots(NSUInteger count) {
         [self setProgress:0.0f];
     }
     return self;
+}
+- (void)dealloc {
+    [_waveDisplayLink invalidate];
+    _waveDisplayLink = nil;
+}
+- (void)updateWave:(CADisplayLink *)displayLink {
+    if (self.hidden || _progress <= 0.01f || _progress >= 0.995f || self.window == nil) return;
+    CGFloat height = self.bounds.size.height;
+    CGFloat width = _edgeMask.bounds.size.width;
+    CGFloat phase = (CACurrentMediaTime() - _waveStartTime) * 3.8;
+    UIBezierPath *wave = [UIBezierPath bezierPath];
+    [wave moveToPoint:CGPointMake(9 + 2.5 * sin(phase), 0)];
+    for (NSInteger i = 1; i <= 32; i++) {
+        CGFloat t = (CGFloat)i / 32.0;
+        CGFloat y = height * t;
+        CGFloat x = width * 0.50 + 3.2 * sin(t * M_PI * 3.2 - phase) + 1.5 * sin(t * M_PI * 6.0 + phase * 0.55);
+        [wave addLineToPoint:CGPointMake(x,y)];
+    }
+    [wave addLineToPoint:CGPointMake(0,height)];
+    [wave addLineToPoint:CGPointMake(0,0)];
+    [wave closePath];
+    _edgeMask.path = wave.CGPath;
 }
 - (void)setProgress:(float)progress {
     progress = MIN(1.0f, MAX(0.0f, progress));
