@@ -40,6 +40,13 @@
     table.delegate = self;
     table.rowHeight = UITableViewAutomaticDimension;
     table.estimatedRowHeight = 52;
+    table.scrollEnabled = YES;
+    table.alwaysBounceVertical = YES;
+    table.canCancelContentTouches = YES;
+    table.delaysContentTouches = NO;
+    table.contentInset = UIEdgeInsetsMake(0, 0, 36, 0);
+    table.scrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 36, 0);
+    if (@available(iOS 11.0, *)) table.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
     self.toolsTable = table;
     [self.view addSubview:table];
     table.tableHeaderView = [self makeBrandHeader];
@@ -112,6 +119,15 @@
     ]];
     return header;
 }
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat targetWidth = self.toolsTable.bounds.size.width;
+    UIView *header = self.toolsTable.tableHeaderView;
+    if (header && fabs(header.frame.size.width - targetWidth) > 0.5) {
+        CGRect frame = header.frame; frame.size.width = targetWidth; header.frame = frame;
+        self.toolsTable.tableHeaderView = header;
+    }
+}
 - (UISwitch *)makeSwitch:(NSString *)label {
     UISwitch *toggle = [UISwitch new];
     toggle.accessibilityLabel = label;
@@ -153,9 +169,9 @@
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
     if (section == 1) return 6;
-    if (section == 2) return 1;
+    if (section == 2) return 2;
     if (section == 3) return 1;
-    if (section == 4) return 5;
+    if (section == 4) return 4;
     return 2;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
@@ -172,7 +188,7 @@
     if (section == 1)
         return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
     if (section == 2)
-        return @"调整截图预览旁按键的位置（水平/垂直位置）、按键背景颜色、不透明度与大小。";
+        return @"调整截图预览旁按键的位置（水平/垂直位置）、按键背景颜色、不透明度、大小与弹出动画。";
     if (section == 3)
         return @"点「套壳选择」进入素材库：选择/导入套壳素材，导入 PNG + CFG，从相册或文件选 PNG 手动定位并生成/导出 CFG。";
     if (section == 4)
@@ -192,6 +208,8 @@
     } else if (path.section == 2 && path.row == 0) {
         STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:style animated:YES];
+    } else if (path.section == 2 && path.row == 1) {
+        [self showOverlayAnimationChooser];
     } else if (path.section == 3 && path.row == 0) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
@@ -207,6 +225,22 @@
     }
 }
 
+- (void)showOverlayAnimationChooser {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"按键弹出动画" message:@"截图预览稳定后，按排序依次显示悬浮按键。" preferredStyle:UIAlertControllerStyleActionSheet];
+    NSInteger current = STOverlayAnimationStyleValue();
+    for (NSInteger style = STOverlayAnimationSpringRight; style <= STOverlayAnimationWave; style++) {
+        NSString *title = [NSString stringWithFormat:@"%@%@", style == current ? @"✓ " : @"", STOverlayAnimationStyleTitle(style)];
+        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            CFPreferencesSetAppValue(ST_OVERLAY_ANIM_KEY, (__bridge CFPropertyListRef)@(style), ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STPost(ST_CHANGED);
+            [self.toolsTable reloadData];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)confirmResetSettings {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认设置" message:@"将重置所有开关、按键外观与按键顺序等设置；已导入的套壳素材和 BGM 不会被删除。" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -215,7 +249,7 @@
             ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
             ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY,
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
-            ST_OVERLAY_SCALE_KEY
+            ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -289,6 +323,16 @@
         content.image = STIconNamedSized(@"tuning", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"位置 · 背景";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
+    if (path.section == 2 && path.row == 1) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = @"按键动画";
+        content.image = STIconNamedSized(@"progress", 26.0);
+        content.imageProperties.tintColor = UIColor.systemPurpleColor;
+        content.secondaryText = STOverlayAnimationStyleTitle(STOverlayAnimationStyleValue());
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
         return cell;

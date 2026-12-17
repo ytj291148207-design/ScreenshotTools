@@ -431,10 +431,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : CFEqual(name, ST_LONG) ? 2 : 3;
-    // Let the screenshot preview finish its insertion transaction before reading currentScreenshot.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[STScreenshotManager shared] performAction:action];
-    });
+    // Resolve the tap immediately; STBind keeps the newest model refreshed asynchronously.
+    dispatch_async(dispatch_get_main_queue(), ^{ [[STScreenshotManager shared] performAction:action]; });
 }
 
 static void STRefreshBindingLater(SSSScreenshotsViewController *editor, NSUInteger generation) {

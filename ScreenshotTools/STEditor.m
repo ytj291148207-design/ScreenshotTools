@@ -1214,7 +1214,25 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
-// Core Animation scales the source image directly during pinch zoom.
+// Source-backed image view: keep an ordinary Core Animation image layer and scale
+// it as a layer during gestures, avoiding per-frame CGImage crop/copy allocations.
+@interface STZoomImageView : UIImageView
+@end
+@implementation STZoomImageView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        self.contentMode=UIViewContentModeScaleToFill;
+        self.backgroundColor=UIColor.clearColor;
+        self.opaque=NO;
+        self.userInteractionEnabled=NO;
+        self.layer.drawsAsynchronously=YES;
+        self.layer.minificationFilter=kCAFilterTrilinear;
+        self.layer.magnificationFilter=kCAFilterLinear;
+    }
+    return self;
+}
+@end
+
 @interface STToolButton : UIButton
 @property(nonatomic,strong) UIImageView *iconView;
 @property(nonatomic,strong) UILabel *captionLabel;
@@ -1273,7 +1291,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIView *tintOverlay;
 @property(nonatomic,strong) UIVisualEffectView *blurView;
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
-@property(nonatomic,strong) UIImageView *imageView;
+@property(nonatomic,strong) STZoomImageView *imageView;
 @property(nonatomic,strong) STCanvasView *canvas;
 @property(nonatomic,strong) UIView *stageClip;
 @property(nonatomic,strong) UIView *stageView;
@@ -1643,11 +1661,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
         CGFloat scale = MIN(availW / img.width, availH / img.height);
         CGFloat dw = MAX(1.0, img.width * scale), dh = MAX(1.0, img.height * scale);
         self.stageView.transform = CGAffineTransformIdentity;
-        self.stageView.bounds = CGRectMake(0, 0, dw, dh);
+        self.stageView.bounds = CGRectMake(0, 0, bounds.size.width, clipH);
+        self.stageView.center = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
         self.imageView.frame = self.stageView.bounds;
         self.imageView.image = self.baseImage;
-        self.canvas.frame = self.stageView.bounds;
-        self.imageView.image = self.baseImage;
+        CGRect imageRect = CGRectMake((bounds.size.width-dw)/2.0,(clipH-dh)/2.0,dw,dh);
+        self.imageView.frame = imageRect;
+        self.imageView.layer.cornerRadius = 14.0;
+        self.imageView.layer.masksToBounds = YES;
+        self.canvas.frame = imageRect;
         [self clampZoomOffset];
         [self applyZoomTransform];
     }
@@ -1656,8 +1678,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 #pragma mark zoom & pan
 
 - (void)clampZoomOffset {
-    CGSize scaled = CGSizeMake(self.stageView.bounds.size.width * self.zoomScale,
-                               self.stageView.bounds.size.height * self.zoomScale);
+    CGSize sourceSize = self.imageView.bounds.size;
+    CGSize scaled = CGSizeMake(sourceSize.width * self.zoomScale, sourceSize.height * self.zoomScale);
     CGSize clip = self.stageClip.bounds.size;
     CGFloat maxX = MAX(0.0, (scaled.width - clip.width) / 2.0);
     CGFloat maxY = MAX(0.0, (scaled.height - clip.height) / 2.0);
@@ -1667,8 +1689,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (void)applyZoomTransform {
     CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
-    self.stageView.center = CGPointMake(clipCenter.x + self.zoomOffset.x, clipCenter.y + self.zoomOffset.y);
-    self.stageView.transform = CGAffineTransformMakeScale(self.zoomScale, self.zoomScale);
+    self.stageView.center = clipCenter;
+    self.stageView.transform = CGAffineTransformIdentity;
+    self.imageView.center = CGPointMake(CGRectGetMidX(self.stageView.bounds)+self.zoomOffset.x,
+                                        CGRectGetMidY(self.stageView.bounds)+self.zoomOffset.y);
+    self.imageView.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
+    self.canvas.center = self.imageView.center;
+    self.canvas.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
     BOOL zoomed = self.zoomScale > 1.02;
     self.zoomBadge.hidden = !zoomed;
     if (zoomed) {
@@ -1699,7 +1726,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.pinchStartScale = self.zoomScale;
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         CGFloat rawScale = self.pinchStartScale * gesture.scale;
-        CGFloat newScale = isfinite(rawScale) ? MAX(1.0, MIN(10.0, rawScale)) : self.zoomScale;
+        CGFloat newScale = isfinite(rawScale) ? MAX(1.0, MIN(6.0, rawScale)) : self.zoomScale;
         CGFloat oldScale = MAX(0.001, self.zoomScale);
         CGPoint focal = [gesture locationInView:self.stageClip];
         CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));

@@ -14,6 +14,26 @@
 #define ST_OVERLAY_BG_KEY CFSTR("STOverlayBackgroundColor")
 #define ST_OVERLAY_ALPHA_KEY CFSTR("STOverlayBackgroundOpacity")
 #define ST_OVERLAY_SCALE_KEY CFSTR("STOverlayButtonScale")
+#define ST_OVERLAY_ANIM_KEY CFSTR("STOverlayAnimationStyle")
+typedef NS_ENUM(NSInteger, STOverlayAnimationStyle) {
+    STOverlayAnimationSpringRight = 0,
+    STOverlayAnimationFadeUp = 1,
+    STOverlayAnimationScalePop = 2,
+    STOverlayAnimationWave = 3
+};
+static inline NSInteger STOverlayAnimationStyleValue(void) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_ANIM_KEY, ST_DOMAIN));
+    NSInteger style = [value isKindOfClass:NSNumber.class] ? value.integerValue : STOverlayAnimationSpringRight;
+    return MAX(STOverlayAnimationSpringRight, MIN(STOverlayAnimationWave, style));
+}
+static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
+    switch (style) {
+        case STOverlayAnimationFadeUp: return @"淡入上浮";
+        case STOverlayAnimationScalePop: return @"缩放弹出";
+        case STOverlayAnimationWave: return @"波浪依次";
+        default: return @"右侧 Q 弹";
+    }
+}
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")

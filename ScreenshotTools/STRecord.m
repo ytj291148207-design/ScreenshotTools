@@ -342,20 +342,41 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)updateWave:(CADisplayLink *)displayLink {
     if (self.hidden || _progress <= 0.01f || _progress >= 0.995f || self.window == nil) return;
     CGFloat height = self.bounds.size.height;
-    CGFloat width = _edgeMask.bounds.size.width;
-    CGFloat phase = (CACurrentMediaTime() - _waveStartTime) * 3.8;
-    UIBezierPath *wave = [UIBezierPath bezierPath];
-    [wave moveToPoint:CGPointMake(9 + 2.5 * sin(phase), 0)];
-    for (NSInteger i = 1; i <= 32; i++) {
-        CGFloat t = (CGFloat)i / 32.0;
-        CGFloat y = height * t;
-        CGFloat x = width * 0.50 + 3.2 * sin(t * M_PI * 3.2 - phase) + 1.5 * sin(t * M_PI * 6.0 + phase * 0.55);
-        [wave addLineToPoint:CGPointMake(x,y)];
+    CGFloat width = self.bounds.size.width;
+    CGFloat fillWidth = width * _progress;
+    CGFloat phase = (CACurrentMediaTime() - _waveStartTime) * 4.4;
+    CGFloat radius = MIN(height/2.0,MAX(0.0,fillWidth/2.0));
+    if (fillWidth <= radius + 0.5) return;
+
+    UIBezierPath *fillPath=[UIBezierPath bezierPath];
+    [fillPath moveToPoint:CGPointMake(radius,0)];
+    [fillPath addLineToPoint:CGPointMake(fillWidth,0)];
+    for(NSInteger i=1;i<=40;i++){
+        CGFloat t=(CGFloat)i/40.0, y=height*t;
+        CGFloat x=fillWidth+3.4*sin(t*M_PI*2.2-phase)+1.3*sin(t*M_PI*4.4-phase*0.72);
+        [fillPath addLineToPoint:CGPointMake(MAX(radius,x),y)];
     }
-    [wave addLineToPoint:CGPointMake(0,height)];
-    [wave addLineToPoint:CGPointMake(0,0)];
-    [wave closePath];
-    _edgeMask.path = wave.CGPath;
+    [fillPath addLineToPoint:CGPointMake(radius,height)];
+    [fillPath addArcWithCenter:CGPointMake(radius,height-radius) radius:radius startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
+    [fillPath addLineToPoint:CGPointMake(0,radius)];
+    [fillPath addArcWithCenter:CGPointMake(radius,radius) radius:radius startAngle:M_PI endAngle:M_PI*1.5 clockwise:YES];
+    [fillPath closePath];
+
+    UIBezierPath *edgePath=[UIBezierPath bezierPath];
+    [edgePath moveToPoint:CGPointMake(9+1.6*sin(phase),0)];
+    for(NSInteger i=1;i<=40;i++){
+        CGFloat t=(CGFloat)i/40.0, y=height*t;
+        CGFloat x=9+3.4*sin(t*M_PI*2.2-phase)+1.3*sin(t*M_PI*4.4-phase*0.72);
+        [edgePath addLineToPoint:CGPointMake(x,y)];
+    }
+    [edgePath addLineToPoint:CGPointMake(0,height)];
+    [edgePath addLineToPoint:CGPointMake(0,0)];
+    [edgePath closePath];
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    _fillMask.path=fillPath.CGPath;
+    _edgeMask.path=edgePath.CGPath;
+    _edgeGlow.frame=CGRectMake(fillWidth-9,0,18,height);
+    [CATransaction commit];
 }
 - (void)setProgress:(float)progress {
     progress = MIN(1.0f, MAX(0.0f, progress));
@@ -387,6 +408,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
         [maskPath closePath];
     }
     _fillMask.path = maskPath.CGPath;
+    if(self.window && progress>0.01f && progress<0.995f) [self updateWave:nil];
     _edgeGlow.frame = CGRectMake(fillWidth - 9.0, 0, 18.0, height);
     _edgeGlow.hidden = progress < 0.025f || progress > 0.995f;
     _percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)lroundf(progress * 100.0f)];

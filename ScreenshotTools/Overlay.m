@@ -231,21 +231,47 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 - (void)animateButtonsIn {
     [self.view layoutIfNeeded];
     NSArray<UIButton *> *ordered = [self orderedButtons];
+    NSInteger style = STOverlayAnimationStyleValue();
     NSUInteger index = 0;
     for (UIButton *button in ordered) {
         if (button.hidden) continue;
-        // Toolbar order is top-to-bottom; each button slides in from the right,
-        // one-by-one with a short spring, matching the screenshot preview settle.
-        button.transform = CGAffineTransformMakeTranslation(34, 0);
-        button.alpha = 0.0;
-        [UIView animateWithDuration:0.34 delay:0.10 * index usingSpringWithDamping:0.62 initialSpringVelocity:0.90
-                            options:UIViewAnimationOptionAllowUserInteraction animations:^{
-            button.transform = CGAffineTransformIdentity;
-            button.alpha = 1.0;
-        } completion:nil];
+        NSTimeInterval delay = 0.10 * index;
+        NSTimeInterval duration = 0.34;
+        UIViewAnimationOptions options = UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState;
+        CGFloat damping = 0.62;
+        CGFloat velocity = 0.90;
+        if (style == STOverlayAnimationFadeUp) {
+            button.transform = CGAffineTransformMakeTranslation(0, 16);
+            button.alpha = 0.0;
+            duration = 0.24; delay = 0.07 * index;
+            [UIView animateWithDuration:duration delay:delay options:options animations:^{
+                button.transform = CGAffineTransformIdentity; button.alpha = 1.0;
+            } completion:nil];
+        } else if (style == STOverlayAnimationScalePop) {
+            button.transform = CGAffineTransformMakeScale(0.55, 0.55);
+            button.alpha = 0.0;
+            duration = 0.42; delay = 0.10 * index;
+            [UIView animateWithDuration:duration delay:delay usingSpringWithDamping:0.58 initialSpringVelocity:0.82 options:options animations:^{
+                button.transform = CGAffineTransformIdentity; button.alpha = 1.0;
+            } completion:nil];
+        } else if (style == STOverlayAnimationWave) {
+            button.transform = CGAffineTransformMakeTranslation(42, 0);
+            button.alpha = 0.0;
+            duration = 0.38; delay = 0.14 * index;
+            [UIView animateWithDuration:duration delay:delay usingSpringWithDamping:0.72 initialSpringVelocity:1.0 options:options animations:^{
+                button.transform = CGAffineTransformIdentity; button.alpha = 1.0;
+            } completion:nil];
+        } else {
+            button.transform = CGAffineTransformMakeTranslation(34, 0);
+            button.alpha = 0.0;
+            [UIView animateWithDuration:duration delay:delay usingSpringWithDamping:damping initialSpringVelocity:velocity options:options animations:^{
+                button.transform = CGAffineTransformIdentity; button.alpha = 1.0;
+            } completion:nil];
+        }
         index++;
     }
 }
+
 - (void)showStatusText:(NSString *)text icon:(NSString *)symbol tint:(UIColor *)tint busy:(BOOL)busy {
     self.statusLabel.text = text;
     CGSize textSize = [text sizeWithAttributes:@{NSFontAttributeName: self.statusLabel.font}];
@@ -307,8 +333,8 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     } else {
         BOOL wasHidden = window.hidden;
         window.hidden = NO;
-        if (wasHidden) window.alpha = 0;
-        if (window.alpha < 0.99) {
+        if (wasHidden) window.alpha = 1.0;
+        if (!wasHidden && window.alpha < 0.99) {
             [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
                                 options:UIViewAnimationOptionAllowUserInteraction animations:^{
                 window.alpha = 1;
