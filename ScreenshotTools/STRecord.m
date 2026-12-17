@@ -125,7 +125,7 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
     gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
     gAlertWindow.backgroundColor = UIColor.clearColor;
     UIViewController *root = [UIViewController new];
-    root.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
+    root.view.backgroundColor = UIColor.clearColor;
     root.view.frame = screen;
     gAlertRoot = root;
     gAlertWindow.rootViewController = root;
@@ -138,7 +138,7 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
     CGFloat rowCount = MIN(bgms.count + 1, 6);
     CGFloat height = MIN(maxHeight, 104.0 + rowCount * 60.0);
     navigation.view.frame = CGRectMake((screen.size.width - width) / 2.0,
-                                       screen.size.height - height - 12.0,
+                                       (screen.size.height - height) / 2.0,
                                        width, height);
     navigation.view.layer.cornerRadius = 18.0;
     navigation.view.layer.cornerCurve = kCACornerCurveContinuous;
@@ -158,56 +158,43 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 }
 
 // ---------------------------------------------------------------- delete originals
-static void STDeleteRecentScreenshots(NSUInteger count) {
-    PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
-    if (status == PHAuthorizationStatusNotDetermined &&
-        [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"] length]) {
-        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (chosen == PHAuthorizationStatusAuthorized || chosen == PHAuthorizationStatusLimited) STDeleteRecentScreenshots(count);
-                else STShowResultAlert(@"无法删除原图", @"需要相册读写权限，当前未授权，原图仍保留。");
-            });
-        }];
-        return;
+void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message)) {
+    if (!fingerprints.count) { if(completion) completion(NO,@"没有记录到本次截图的来源图片。"); return; }
+    PHAuthorizationStatus status=[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
+    if(status==PHAuthorizationStatusNotDetermined && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"] length]){
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen){
+            dispatch_async(dispatch_get_main_queue(),^{ if(chosen==PHAuthorizationStatusAuthorized||chosen==PHAuthorizationStatusLimited) STDeleteSourceFingerprints(fingerprints,completion); else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); });
+        }]; return;
     }
-    if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
-        STShowResultAlert(@"无法删除原图", @"需要相册读写权限，当前未授权，原图仍保留。");
-        return;
+    if(status!=PHAuthorizationStatusAuthorized && status!=PHAuthorizationStatusLimited){ if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); return; }
+    PHFetchOptions *options=[PHFetchOptions new]; options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    NSMutableArray<PHAsset *> *targets=[NSMutableArray array]; NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
+    for(PHAsset *asset in result){
+        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if(!(asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot)) continue;
+        PHImageRequestOptions *req=[PHImageRequestOptions new]; req.networkAccessAllowed=NO; req.synchronous=YES; req.deliveryMode=PHImageRequestOptionsDeliveryModeHighQualityFormat;
+        __block UIImage *image=nil;
+        [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:CGSizeMake(asset.pixelWidth,asset.pixelHeight) contentMode:PHImageContentModeDefault options:req resultHandler:^(UIImage *result,NSDictionary *info){ image=result; }];
+        NSData *fingerprint=STSourceFingerprint(image);
+        BOOL matched=NO;
+        for(NSData *expected in fingerprints) if(STFingerprintsMatch(fingerprint,expected)){ matched=YES; break; }
+        if(matched) [targets addObject:asset];
+        if(targets.count>=fingerprints.count) break;
     }
-    PHFetchOptions *options = [PHFetchOptions new];
-    options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    NSMutableArray<PHAsset *> *targets = [NSMutableArray array];
-    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-600];
-    for (PHAsset *asset in result) {
-        if (targets.count >= count) break;
-        if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
-        if (asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) [targets addObject:asset];
-    }
-    if (targets.count < count) {
-        STShowResultAlert(@"无法删除原图", [NSString stringWithFormat:@"最近只找到 %lu 张截图，已取消删除。", (unsigned long)targets.count]);
-        return;
-    }
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest deleteAssets:targets];
-    } completionHandler:^(BOOL success, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!success) STShowResultAlert(@"无法删除原图", @"删除请求失败，原图仍保留。");
-        });
+    if(targets.count<fingerprints.count){ if(completion)completion(NO,[NSString stringWithFormat:@"只匹配到 %lu/%lu 张本次原截图，未删除任何照片。",(unsigned long)targets.count,(unsigned long)fingerprints.count]); return; }
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:targets]; } completionHandler:^(BOOL success,NSError *error){
+        dispatch_async(dispatch_get_main_queue(),^{ if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); } else if(completion)completion(NO,@"删除请求失败，原图仍保留。"); });
     }];
 }
 
 void STAskDeleteScreenshots(NSUInteger count) {
-    if (count < 2) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"长截图已保存"
-        message:[NSString stringWithFormat:@"是否删除用到的 %lu 张原截图？", (unsigned long)count]
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
-        STDismissSystemAlert();
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        STDismissSystemAlert();
-        STDeleteRecentScreenshots(count);
+    NSArray<NSData *> *fingerprints=STReadSourceFingerprints();
+    if(fingerprints.count<2) return;
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"截图已保存" message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？",(unsigned long)fingerprints.count] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ STDismissSystemAlert(); STClearSourceFingerprints(); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
+        STDismissSystemAlert(); STDeleteSourceFingerprints(fingerprints,^(BOOL ok,NSString *message){ if(!ok) STShowResultAlert(@"无法删除原图",message); });
     }]];
     STPresentSystemAlert(alert);
 }
@@ -585,6 +572,7 @@ static UIWindow *gFrameWindow;
 - (void)cancelProcessing {
     if (!self.processing && !self.waitingVideo && !self.exportSession) { STHideHUD(); return; }
     self.cancelled = YES;
+    [self releaseFastHoleBuffer];
     self.processing = NO;
     self.waitingVideo = NO;
     [self.progressTimer invalidate];
@@ -717,7 +705,8 @@ static UIWindow *gFrameWindow;
 - (void)scanDCIMWithAttempts:(NSInteger)attempts previousSize:(long long)previousSize {
     long long size = 0;
     NSURL *url = [self newestDCIMRecordingWithSize:&size];
-    BOOL stable = url && size > 20000 && (previousSize < 0 || size == previousSize);
+    // A single equal-size poll is not enough; file writes can pause mid-recording.
+    BOOL stable = url && size > 20000 && previousSize == size && attempts <= 4;
     if (stable) {
         NSLog(@"[ScreenshotTools][Perf] dcimStable size=%lld wait=%.2fs", size,
               self.recordStartDate ? -[self.recordStartDate timeIntervalSinceNow] : -1);
@@ -882,7 +871,7 @@ static UIWindow *gFrameWindow;
     self.cancelled = NO;
     [self releaseFastHoleBuffer];
     self.exportStartTime = CACurrentMediaTime();
-    self.readerStartTime = 0; self.videoDoneTime = 0; self.audioDoneTime = 0;
+    self.readerStartTime = CACurrentMediaTime(); self.videoDoneTime = 0; self.audioDoneTime = 0;
     self.failDetail = nil;
     STActiveFrame *active = [STActiveFrame openWithError:NULL];
     UIImage *shell = nil;
@@ -940,11 +929,16 @@ static UIWindow *gFrameWindow;
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeQuickTimeMovie error:&error];
     if (!writer) { [self failWithMessage:@"无法创建录屏套壳文件。"]; return; }
     double sourceFPS = sourceVideo.nominalFrameRate;
-    if (sourceFPS <= 1.0) {
-        double frameDur = CMTimeGetSeconds(sourceVideo.minFrameDuration);
-        sourceFPS = frameDur > 0.0001 ? 1.0 / frameDur : 30.0;
-    }
-    int expectedFPS = MAX(1, (int)lround(sourceFPS));
+    double minFrameFPS = 0.0;
+    double frameDur = CMTimeGetSeconds(sourceVideo.minFrameDuration);
+    if (frameDur > 0.0001) minFrameFPS = 1.0 / frameDur;
+    if (sourceFPS < 15.0 && minFrameFPS >= 15.0 && minFrameFPS <= 120.0) sourceFPS=minFrameFPS;
+    if (sourceFPS < 15.0 || sourceFPS > 120.0) sourceFPS=30.0;
+    int expectedFPS=MAX(15,MIN(120,(int)lround(sourceFPS)));
+    // Normalize to fixed 30/60fps to prevent VFR/phone editor timestamps from
+    // advertising a very low average rate in Photos. Preserve every decoded frame
+    // by sampling onto a deterministic output timeline.
+    int outputFPS=expectedFPS>=50?60:30;
     // SnapFrame-Lite style bitrate: ~source rate * 1.05, capped by resolution tier.
     double estimatedRate = sourceVideo.estimatedDataRate;
     double bitrateCap = (MIN(outW, outH) >= 1080) ? 12000000.0 : 4000000.0;
@@ -954,7 +948,7 @@ static UIWindow *gFrameWindow;
         AVVideoAverageBitRateKey: @(averageBitRate),
         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
         AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
-        AVVideoMaxKeyFrameIntervalKey: @(MAX(30, expectedFPS)),
+        AVVideoMaxKeyFrameIntervalKey: @(MAX(30, expectedFPS * 2)),
         AVVideoExpectedSourceFrameRateKey: @(expectedFPS)
     };
     NSDictionary *writerSettings = @{
@@ -970,7 +964,8 @@ static UIWindow *gFrameWindow;
         (id)kCVPixelBufferWidthKey: @(outW),
         (id)kCVPixelBufferHeightKey: @(outH),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
-        (id)kCVPixelBufferMetalCompatibilityKey: @YES
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (id)kCVPixelBufferPoolMinimumBufferCountKey: @4
     };
     AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor
         assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoIn sourcePixelBufferAttributes:bufferAttrs];
@@ -1138,6 +1133,9 @@ static UIWindow *gFrameWindow;
     STUpdateHUD(0);
     dispatch_queue_t finishQueue = dispatch_queue_create("com.netskao.screenshottools.recfinish", DISPATCH_QUEUE_SERIAL);
     __block NSUInteger processedFrameCount = 0;
+    __block NSUInteger encodedFrameCount = 0;
+    __block int64_t lastOutputFrameIndex = -1;
+    __block CVPixelBufferRef heldOutputBuffer = NULL;
     __block double videoReadSeconds = 0;
     __block double videoWorkSeconds = 0;
     __block double audioReadSeconds = 0;
@@ -1155,14 +1153,14 @@ static UIWindow *gFrameWindow;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self.cancelled || attemptAborted) return;
                     CFTimeInterval completedAt = CACurrentMediaTime();
-                    NSLog(@"[ScreenshotTools][Perf] total=%.2fs video=%.2fs audio=%.2fs readV=%.2fs workV=%.2fs readA=%.2fs workA=%.2fs frames=%lu fps=%.1f audioPass=%@ output=%zux%zu",
+                    NSLog(@"[ScreenshotTools][Perf] total=%.2fs video=%.2fs audio=%.2fs readV=%.2fs workV=%.2fs readA=%.2fs workA=%.2fs inputFrames=%lu outputFrames=%lu processFPS=%.1f outputFPS=%.2f sourceFPS=%.2f audioPass=%@ output=%zux%zu",
                           completedAt - self.exportStartTime,
                           self.videoDoneTime > 0 && self.readerStartTime > 0 ? self.videoDoneTime - self.readerStartTime : -1,
                           self.audioDoneTime > 0 && self.readerStartTime > 0 ? self.audioDoneTime - self.readerStartTime : -1,
                           videoReadSeconds, videoWorkSeconds, audioReadSeconds, audioWorkSeconds,
-                          (unsigned long)processedFrameCount,
+                          (unsigned long)processedFrameCount, (unsigned long)encodedFrameCount,
                           (self.videoDoneTime > self.readerStartTime) ? processedFrameCount / (self.videoDoneTime-self.readerStartTime) : 0,
-                          audioPassthrough ? @"YES" : @"NO", outW, outH);
+                          outputFPS, sourceFPS, audioPassthrough ? @"YES" : @"NO", outW, outH);
                     if (writer.status != AVAssetWriterStatusCompleted) {
                         [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
                         [self failWithMessage:@"录屏套壳视频渲染失败。"];
@@ -1177,6 +1175,8 @@ static UIWindow *gFrameWindow;
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
     __block CFTimeInterval lastHUD = 0;
+    __block CMTime firstVideoPTS = kCMTimeInvalid;
+    __block CMTime lastVideoPTS = kCMTimeInvalid;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
             if (self.cancelled) { videoFinished = YES; [videoIn markAsFinished]; return; }
@@ -1185,12 +1185,33 @@ static UIWindow *gFrameWindow;
             videoReadSeconds += CACurrentMediaTime() - videoReadStart;
             if (!sample) {
                 videoFinished = YES;
+                if (heldOutputBuffer) {
+                    CMTime assetDuration = sourceAsset.duration;
+                    double seconds = CMTimeGetSeconds(assetDuration);
+                    int64_t endIndex = isfinite(seconds) && seconds > 0 ? (int64_t)ceil(seconds * outputFPS) - 1 : lastOutputFrameIndex;
+                    NSUInteger guardCount = 0;
+                    while (lastOutputFrameIndex < endIndex && guardCount++ < (NSUInteger)(outputFPS * 2)) {
+                        int64_t nextIndex = lastOutputFrameIndex + 1;
+                        if (![adaptor appendPixelBuffer:heldOutputBuffer withPresentationTime:CMTimeMake(nextIndex, outputFPS)]) break;
+                        lastOutputFrameIndex = nextIndex; encodedFrameCount++;
+                    }
+                    CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL;
+                }
                 self.videoDoneTime = CACurrentMediaTime();
                 [videoIn markAsFinished];
                 finishWriterIfReady();
                 break;
             }
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+            if (!CMTIME_IS_VALID(pts)) pts = processedFrameCount == 0 ? kCMTimeZero : CMTimeAdd(lastVideoPTS, sourceVideo.minFrameDuration);
+            if (!CMTIME_IS_VALID(firstVideoPTS)) firstVideoPTS = pts;
+            pts = CMTimeSubtract(pts, firstVideoPTS);
+            if (CMTIME_IS_VALID(lastVideoPTS) && CMTimeCompare(pts,lastVideoPTS) <= 0) {
+                CMTime step = sourceVideo.minFrameDuration;
+                if (!CMTIME_IS_VALID(step) || CMTimeGetSeconds(step) <= 0) step = CMTimeMake(1, expectedFPS);
+                pts = CMTimeAdd(lastVideoPTS, step);
+            }
+            lastVideoPTS = pts;
             double ptsSeconds = CMTimeGetSeconds(pts);
             CFTimeInterval videoWorkStart = CACurrentMediaTime();
             CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sample);
@@ -1228,7 +1249,40 @@ static UIWindow *gFrameWindow;
                         }
                         if (render) {
                             [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
-                            wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:pts];
+                            double sec = CMTimeGetSeconds(pts);
+                            int64_t targetIndex = isfinite(sec) && sec > 0 ? (int64_t)llround(sec * outputFPS) : 0;
+                            if (targetIndex < 0) targetIndex = 0;
+                            if (!heldOutputBuffer) {
+                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:CMTimeMake(targetIndex, outputFPS)];
+                                if (wrote) {
+                                    CVPixelBufferRetain(outputBuffer); heldOutputBuffer = outputBuffer;
+                                    lastOutputFrameIndex = targetIndex; encodedFrameCount++;
+                                }
+                            } else if (targetIndex > lastOutputFrameIndex) {
+                                // Fill ordinary VFR gaps; if an editor pause created a
+                                // large discontinuity, jump to the current PTS rather than
+                                // synthesizing seconds of frozen frames.
+                                if (targetIndex - lastOutputFrameIndex > outputFPS * 2) {
+                                    // Rebase after a very long gap, keeping the timestamps monotonic.
+                                    targetIndex = lastOutputFrameIndex + 1;
+                                }
+                                while (lastOutputFrameIndex + 1 < targetIndex) {
+                                    int64_t nextIndex = lastOutputFrameIndex + 1;
+                                    if (![adaptor appendPixelBuffer:heldOutputBuffer withPresentationTime:CMTimeMake(nextIndex, outputFPS)]) { wrote = NO; break; }
+                                    lastOutputFrameIndex = nextIndex; encodedFrameCount++; wrote = YES;
+                                }
+                                if (lastOutputFrameIndex + 1 == targetIndex) {
+                                    if ([adaptor appendPixelBuffer:outputBuffer withPresentationTime:CMTimeMake(targetIndex, outputFPS)]) {
+                                        CVPixelBufferRetain(outputBuffer);
+                                        CVPixelBufferRelease(heldOutputBuffer);
+                                        heldOutputBuffer = outputBuffer;
+                                        lastOutputFrameIndex = targetIndex; encodedFrameCount++; wrote = YES;
+                                    } else wrote = NO;
+                                }
+                            } else {
+                                // Source frame lands inside an already-covered CFR tick.
+                                wrote = YES;
+                            }
                             if (!wrote) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
                         }
                     }
@@ -1240,6 +1294,7 @@ static UIWindow *gFrameWindow;
             if (!wrote) {
                 videoFinished = YES;
                 attemptAborted = YES;
+                if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
                 [reader cancelReading];
                 [writer cancelWriting];
                 self.videoReader = nil;

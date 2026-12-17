@@ -37,10 +37,12 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 @property (nonatomic) STFrameKind frameKind;
 @property (nonatomic) NSInteger action; // 0 frame, 1 side-by-side, 2 long screenshot
 @property (nonatomic) NSUInteger longShotCount;
+@property (nonatomic, copy) NSArray<UIImage *> *sourceImagesForDelete;
 @property (nonatomic) CFTimeInterval lastScreenshotBindTime;
 @property (nonatomic, weak) SSSScreenshot *latestBoundScreenshot;
 @property (nonatomic, weak) SSSScreenshot *previousCurrentScreenshot;
 @property (nonatomic, copy) NSArray<SSSScreenshot *> *knownVisibleScreenshots;
+@property (nonatomic, copy) NSArray<SSSScreenshot *> *actionScreenshots;
 - (void)refreshScreenshotBinding:(SSSScreenshotsViewController *)editor;
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
@@ -141,8 +143,10 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         shots = @[current];
     } else {
         if (shots.count < 2) { STPost(ST_NEED_TWO); return; }
-        // Use every screenshot currently in the preview queue, in order.
+        // Pin this exact preview queue; later PhotoKit changes cannot affect the action.
+        self.actionScreenshots = [shots copy];
     }
+    if (frame || edit) self.actionScreenshots = [shots copy];
     // Pin one complete snapshot at tap time. Never infer a built-in request
     // from a missing preference, an unreadable library, or failed decoding.
     STActiveFrame *selection = nil;
@@ -156,6 +160,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         }
     }
     self.busy = YES;
+    STClearSourceFingerprints();
+    self.sourceImagesForDelete = nil;
     self.frameKind = selection.kind;
     self.action = action;
     NSUInteger job = ++self.job;
@@ -165,15 +171,19 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (remaining) [self finish:job result:ST_NO_IMAGE];
     });
-    for (NSUInteger i = 0; i < shots.count; i++) {
-        STRequest(shots[i], ^(UIImage *image) {
+    NSArray<SSSScreenshot *> *pinnedShots = self.actionScreenshots ?: shots;
+    for (NSUInteger i = 0; i < pinnedShots.count; i++) {
+        STRequest(pinnedShots[i], ^(UIImage *image) {
             if (job != self.job || !self.busy) return;
             if (!image) { [self finish:job result:ST_NO_IMAGE]; return; }
             images[i] = image;
             if (--remaining) return;
+            // Keep the captured preview images in memory; do not consult the photo library.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
                     if (action == 3) {
+                        STWriteSourceFingerprints(@[images[0]]);
+                        self.sourceImagesForDelete = nil;
                         dispatch_async(dispatch_get_main_queue(), ^{
                             self.busy = NO;
                             [self presentEditorWithImage:images[0]];
@@ -182,6 +192,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                     }
                     UIImage *output = nil;
                     NSUInteger usedShots = 0;
+                    NSUInteger usedStart = 0;
                     if (action == 1) {
                         NSArray<UIImage *> *pairImages = images;
                         if (STEnabled(ST_PAIR_FRAME_KEY)) {
@@ -209,23 +220,11 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                     else if (action == 2) {
                         STResetLongStitchState();
                         NSUInteger count = images.count;
-                        NSUInteger bestStart = 0, bestEnd = 0;
-                        for (NSUInteger start = 0; start + 1 < count; start++) {
-                            UIImage *acc = images[start];
-                            NSUInteger end = start;
-                            for (NSUInteger i = start + 1; i < count; i++) {
-                                UIImage *next = STStitchLongScreenshot(acc, images[i]);
-                                if (!next) break;
-                                acc = next;
-                                end = i;
-                            }
-                            if (end < start + 1) continue;
-                            if (end == count - 1) { output = acc; usedShots = end - start + 1; break; }
-                            if (!output || end - start > bestEnd - bestStart) {
-                                output = acc; bestStart = start; bestEnd = end;
-                                usedShots = end - start + 1;
-                            }
+                        UIImage *acc = images.firstObject;
+                        for (NSUInteger i = 1; i < count && acc; i++) {
+                            acc = STStitchLongScreenshot(acc, images[i]);
                         }
+                        if (acc && count >= 2) { output=acc; usedShots=count; usedStart=0; }
                     }
                     else if (selection.kind == STFrameCustom) output = [selection applyOnce:images[0]];
                     else if (selection.kind == STFrameBuiltin) output = [self deviceFrame:images[0]];
@@ -234,7 +233,16 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                             if (action == 2) [self finish:job result:ST_NO_OVERLAP];
                             else [self finish:job result:selection ? ST_BAD_FRAME : ST_FAILED];
                         } else {
-                            self.longShotCount = usedShots;
+                            self.longShotCount = action == 2 ? usedShots : 0;
+                            if(action==2 && usedShots>=2 && usedStart+usedShots<=images.count){
+                                NSRange usedRange=NSMakeRange(usedStart,usedShots);
+                                self.sourceImagesForDelete=[images subarrayWithRange:usedRange];
+                            } else if(action==1) {
+                                self.sourceImagesForDelete=[images copy];
+                            } else {
+                                self.sourceImagesForDelete=nil;
+                                STClearSourceFingerprints();
+                            }
                             [self save:output job:job];
                         }
                     });
@@ -396,16 +404,10 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            if (success && self.action == 2 && self.longShotCount >= 2) {
-                NSNumber *longCount = @(self.longShotCount);
-                CFPreferencesSetAppValue(ST_LONG_COUNT_KEY, (__bridge CFPropertyListRef)longCount, ST_DOMAIN);
-                CFPreferencesAppSynchronize(ST_DOMAIN);
-                NSString *dirPath = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
-                [[NSFileManager defaultManager] createDirectoryAtPath:dirPath withIntermediateDirectories:YES attributes:nil error:nil];
-                NSString *countText = [NSString stringWithFormat:@"%lu", (unsigned long)self.longShotCount];
-                [countText writeToFile:[dirPath stringByAppendingPathComponent:@"lastlong.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            }
+            if(success && self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2)) STWriteSourceFingerprints(self.sourceImagesForDelete);
+            self.sourceImagesForDelete=nil;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
+                                self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
             [self finish:job result:success ? saved : ST_FAILED];
@@ -521,54 +523,10 @@ static void STSetupHooks(void) {
     }
 }
 
-%group STLiveCaptureHooks
-%hook RPScreenCaptureManagerIOS
-- (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)sampleBuffer transformFlags:(unsigned long long)flags {
-    CMSampleBufferRef out = STLiveTransformVideoSample(sampleBuffer);
-    %orig(controller, out ? out : sampleBuffer, flags);
-    if (out) CFRelease(out);
-}
-%end
-%end
-
-%group STLiveWriterHooks
-%hook RPMovieWriter
-- (BOOL)appendVideoSampleBuffer:(CMSampleBufferRef)sampleBuffer withWindowTransform:(CGAffineTransform)transform {
-    CMSampleBufferRef out = STLiveTransformVideoSample(sampleBuffer);
-    BOOL result = %orig(out ? out : sampleBuffer, transform);
-    if (out) CFRelease(out);
-    return result;
-}
-%end
-%end
-
-%group STLiveSessionHooks
-%hook RPSystemRecordSession
-- (void)didCaptureSampleWithType:(int)type withSampleBuffer:(CMSampleBufferRef)sampleBuffer withTransformFlags:(unsigned long long)flags {
-    CMSampleBufferRef out = NULL;
-    if (sampleBuffer && CMSampleBufferGetImageBuffer(sampleBuffer)) out = STLiveTransformVideoSample(sampleBuffer);
-    %orig(type, out ? out : sampleBuffer, flags);
-    if (out) CFRelease(out);
-}
-%end
-%end
-
 static void STSetupLiveRecordingHooks(void) {
-    Class capture = NSClassFromString(@"RPScreenCaptureManagerIOS");
-    if (capture && [capture instancesRespondToSelector:@selector(screenCaptureController:didReceiveSampleBuffer:transformFlags:)]) {
-        %init(STLiveCaptureHooks);
-        return;
-    }
-    Class writer = NSClassFromString(@"RPMovieWriter");
-    if (writer && [writer instancesRespondToSelector:@selector(appendVideoSampleBuffer:withWindowTransform:)]) {
-        %init(STLiveWriterHooks);
-        return;
-    }
-    Class session = NSClassFromString(@"RPSystemRecordSession");
-    if (session && [session instancesRespondToSelector:@selector(didCaptureSampleWithType:withSampleBuffer:withTransformFlags:)]) {
-        %init(STLiveSessionHooks);
-        return;
-    }
+    // Realtime sample interception re-rendered every captured frame on replayd,
+    // causing low-FPS source recordings. Post-process after capture using the
+    // offline AVAssetReader/Metal/AVAssetWriter path instead.
 }
 
 %ctor {

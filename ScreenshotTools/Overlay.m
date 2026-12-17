@@ -550,23 +550,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
-        else if (CFEqual(key, ST_LONG_SAVED)) {
-            STDismissSystemScreenshotPreviewWindow();
-            [controller receive:@"长截图已另存到照片"];
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            NSNumber *count = CFBridgingRelease(CFPreferencesCopyAppValue(ST_LONG_COUNT_KEY, ST_DOMAIN));
-            NSUInteger n = [count isKindOfClass:NSNumber.class] ? count.unsignedIntegerValue : 0;
-            if (n < 2) {
-                NSData *data = [NSData dataWithContentsOfFile:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/lastlong.txt"];
-                NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-                NSInteger parsed = text.integerValue;
-                if (parsed >= 2) n = (NSUInteger)parsed;
-            }
-            if (n < 2) n = 2;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                STAskDeleteScreenshots(n);
-            });
-        }
+        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
+        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];
@@ -581,6 +566,6 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED};
+    CFStringRef names[] = {ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
 }

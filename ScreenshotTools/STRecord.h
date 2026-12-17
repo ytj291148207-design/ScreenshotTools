@@ -5,8 +5,10 @@ NS_ASSUME_NONNULL_BEGIN
 // Recording frame monitor (SpringBoard only).
 FOUNDATION_EXPORT void STStartRecordingFrameMonitor(void);
 
-// After a long screenshot is saved, ask whether to delete its source screenshots.
+// After a multi-screenshot result is saved, offer exact-source deletion.
 FOUNDATION_EXPORT void STAskDeleteScreenshots(NSUInteger count);
+FOUNDATION_EXPORT void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message));
+FOUNDATION_EXPORT void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message));
 
 // Shared top-level alert presenter for SpringBoard tweak UI.
 FOUNDATION_EXPORT void STPresentSystemAlert(UIAlertController *alert);

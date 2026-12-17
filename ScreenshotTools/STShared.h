@@ -1,4 +1,6 @@
 #import <UIKit/UIKit.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <string.h>
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
@@ -49,6 +51,7 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_EDIT_SHOW CFSTR(ST_PREFIX "overlay.editshow")
 #define ST_EDIT_CLOSED CFSTR(ST_PREFIX "overlay.editclosed")
 #define ST_SAVED CFSTR(ST_PREFIX "result.saved")
+#define ST_PAIR_SAVED CFSTR(ST_PREFIX "result.pairsaved")
 #define ST_NEED_TWO CFSTR(ST_PREFIX "result.needtwo")
 #define ST_NO_IMAGE CFSTR(ST_PREFIX "result.noimage")
 #define ST_NO_ACCESS CFSTR(ST_PREFIX "result.noaccess")
@@ -121,6 +124,45 @@ static inline NSArray<NSString *> *STEditorTransferPaths(void) {
              @"/private/var/tmp/STEdit_input.png",
              @"/var/tmp/STEdit_input.png"];
 }
+static inline NSString *STSourceFingerprintPath(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/source_fingerprints.plist";
+}
+static inline NSData *STSourceFingerprint(UIImage *image) {
+    CGImageRef source=image.CGImage; if(!source) return nil;
+    // Make a small perceptual grayscale thumbnail; store raw pixels (not a cryptographic
+    // hash) so Photos' harmless recoding/resizing does not prevent source matching.
+    const size_t W=32,H=32; uint8_t pixels[W*H]; memset(pixels,0,sizeof(pixels));
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray(); CGContextRef ctx=CGBitmapContextCreate(pixels,W,H,8,W,cs,kCGImageAlphaNone); CGColorSpaceRelease(cs);
+    if(!ctx)return nil;
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationMedium);
+    // Aspect-fit into a centered thumbnail so Photos renditions with slight padding
+    // differences do not scramble every fingerprint byte.
+    CGFloat sw=CGImageGetWidth(source), sh=CGImageGetHeight(source);
+    CGFloat scale=MIN((CGFloat)W/MAX(sw,1),(CGFloat)H/MAX(sh,1));
+    CGFloat dw=sw*scale, dh=sh*scale, ox=(W-dw)/2.0, oy=(H-dh)/2.0;
+    CGContextTranslateCTM(ctx,0,H); CGContextScaleCTM(ctx,1,-1);
+    CGContextDrawImage(ctx,CGRectMake(ox,oy,dw,dh),source); CGContextRelease(ctx);
+    return [NSData dataWithBytes:pixels length:sizeof(pixels)];
+}
+static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
+    NSArray *encoded=[NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
+    NSMutableArray *result=[NSMutableArray array];
+    for(id value in encoded) if([value isKindOfClass:NSString.class]) { NSData *d=[[NSData alloc] initWithBase64EncodedString:value options:0]; if(d.length) [result addObject:d]; }
+    return result;
+}
+static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
+    if(a.length!=b.length || a.length==0) return NO;
+    const uint8_t *x=a.bytes,*y=b.bytes; unsigned long long total=0;
+    for(NSUInteger i=0;i<a.length;i++) total+=(unsigned long long)abs((int)x[i]-(int)y[i]);
+    return (double)total/(double)a.length < 10.0;
+}
+static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
+    NSMutableArray *encoded=[NSMutableArray array];
+    for(UIImage *image in images) { NSData *d=STSourceFingerprint(image); if(d) [encoded addObject:[d base64EncodedStringWithOptions:0]]; }
+    NSString *path=STSourceFingerprintPath(); [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    [encoded writeToFile:path atomically:YES];
+}
+static inline void STClearSourceFingerprints(void) { [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil]; }
 static inline NSURL *STBGMFolder(void) {
     return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];
 }

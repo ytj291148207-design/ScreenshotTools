@@ -1,6 +1,7 @@
 #import "STEditor.h"
 #import "STShared.h"
 #import "STFrame.h"
+#import "STRecord.h"
 #import "STIcons.h"
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
@@ -2430,36 +2431,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)deleteOriginalScreenshotWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
-    PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
-    if (status == PHAuthorizationStatusNotDetermined &&
-        [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"] length]) {
-        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (chosen == PHAuthorizationStatusAuthorized || chosen == PHAuthorizationStatusLimited) [self deleteOriginalScreenshotWithCompletion:completion];
-                else completion(NO, @"需要相册读写权限，当前未授权，原图仍保留。");
-            });
-        }];
+    NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
+    if (fingerprints.count == 0) {
+        completion(NO, @"没有记录到本次截图预览的原图，未删除任何照片。");
         return;
     }
-    if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
-        completion(NO, @"需要相册读写权限，当前未授权，原图仍保留。");
-        return;
-    }
-    PHFetchOptions *options = [PHFetchOptions new];
-    options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    PHAsset *target = nil;
-    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-600];
-    for (PHAsset *asset in result) {
-        if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
-        if (asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) { target = asset; break; }
-    }
-    if (!target) { completion(NO, @"没有找到最近的系统截图。"); return; }
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest deleteAssets:@[target]];
-    } completionHandler:^(BOOL success, NSError *error) {
-        completion(success, success ? @"" : @"删除请求失败，原图仍保留。");
-    }];
+    // Match the exact screenshot models used to enter the editor; no generic
+    // "latest screenshot" scan and no deletion of unrelated album items.
+    STDeleteSourceFingerprints(fingerprints, completion);
 }
 
 - (void)finishEditor {
