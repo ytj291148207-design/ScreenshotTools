@@ -226,7 +226,7 @@
 }
 
 - (void)showOverlayAnimationChooser {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"按键弹出动画" message:@"截图预览稳定后，按排序依次显示悬浮按键。" preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"按键弹出动画" message:@"截图预览稳定后，按排序依次显示悬浮按键。" preferredStyle:UIAlertControllerStyleAlert];
     NSInteger current = STOverlayAnimationStyleValue();
     for (NSInteger style = STOverlayAnimationSpringRight; style <= STOverlayAnimationWave; style++) {
         NSString *title = [NSString stringWithFormat:@"%@%@", style == current ? @"✓ " : @"", STOverlayAnimationStyleTitle(style)];

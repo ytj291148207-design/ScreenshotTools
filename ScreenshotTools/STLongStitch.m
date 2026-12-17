@@ -111,6 +111,32 @@ static double STCoarseScore(const int16_t *ea, const int16_t *eb, size_t w, size
     return (double)sum / (double)count;
 }
 
+static size_t STFixedBottomOverlayCrop(const STGrayImage *current, const STGrayImage *next, size_t matchedScroll) {
+    if(!current||!next||!current->gray||!next->gray||current->width!=next->width||!matchedScroll) return 0;
+    size_t w=current->width,h=current->height;
+    size_t maxCrop=(size_t)(h*0.22);
+    size_t minCrop=(size_t)(h*0.03);
+    if(maxCrop>=h) maxCrop=h-1;
+    size_t start=h-maxCrop;
+    double best=1e9; size_t bestCrop=0;
+    // Compare rows that are at the same screen coordinate after accounting for scroll.
+    // Rows that match (static composer/home bar) should be removed from both captures.
+    for(size_t crop=minCrop;crop<=maxCrop;crop+=2){
+        size_t y=h-crop;
+        if(y<matchedScroll || y>=h) continue;
+        size_t refY=y-matchedScroll;
+        long long sum=0; size_t n=0;
+        for(size_t x=w/12;x<w-w/12;x+=4){
+            sum+=abs((int)current->gray[y*w+x]-(int)next->gray[refY*w+x]); n++;
+        }
+        if(!n) continue;
+        double score=(double)sum/n;
+        if(score<best){best=score;bestCrop=crop;}
+    }
+    if(best<=8.0) return bestCrop;
+    return 0;
+}
+
 static inline int STFullGradient(const STGrayImage *img, size_t x, size_t y) {
     size_t w = img->width, h = img->height;
     const uint8_t *row = img->gray + y * w;
@@ -144,20 +170,31 @@ static double STFullScore(const STGrayImage *a, const STGrayImage *b, int d,
     return (double)sum / (double)count;
 }
 
-static UIImage *STCompositeLongScreenshot(UIImage *upper, UIImage *lower, size_t cutTop) {
+static size_t gLongStitchFixedBottomCrop = 0;
+static size_t gLongStitchReferenceWidth = 0;
+static size_t gLongStitchReferenceHeight = 0;
+void STResetLongStitchState(void) { gLongStitchFixedBottomCrop=0; gLongStitchReferenceWidth=0; gLongStitchReferenceHeight=0; }
+
+static UIImage *STCompositeLongScreenshot(UIImage *upper, UIImage *lower, size_t cutTop, size_t cropUpperBottom, size_t cropLowerBottom) {
     CGImageRef cgA = upper.CGImage, cgB = lower.CGImage;
     if (!cgA || !cgB) return nil;
     size_t w = CGImageGetWidth(cgA);
     size_t hA = CGImageGetHeight(cgA), hB = CGImageGetHeight(cgB);
     if (CGImageGetWidth(cgB) != w || cutTop == 0 || cutTop >= hB) return nil;
-    size_t appendH = hB - cutTop;
-    size_t outH = hA + appendH;
+    if (cropUpperBottom > hA) cropUpperBottom = hA;
+    if (cropLowerBottom > hB) cropLowerBottom = hB;
+    if (cropLowerBottom + cutTop >= hB) return nil;
+    size_t upperH = hA - cropUpperBottom;
+    size_t appendH = hB - cutTop - cropLowerBottom;
+    size_t outH = upperH + appendH;
     if (outH > 16000 || (uint64_t)w * outH > 24000000ull) return nil;
+    CGImageRef upperCropped = CGImageCreateWithImageInRect(cgA, CGRectMake(0, 0, (CGFloat)w, (CGFloat)upperH));
+    if (!upperCropped) return nil;
     CGImageRef cropped = CGImageCreateWithImageInRect(cgB, CGRectMake(0, (CGFloat)cutTop, (CGFloat)w, (CGFloat)appendH));
-    if (!cropped) return nil;
+    if (!cropped) { CGImageRelease(upperCropped); return nil; }
     // Use UIImage drawing inside UIGraphicsImageRenderer's UIKit-flipped context.
     // Raw CGContextDrawImage would render both halves upside down here.
-    UIImage *upperImage = [UIImage imageWithCGImage:cgA scale:1 orientation:UIImageOrientationUp];
+    UIImage *upperImage = [UIImage imageWithCGImage:upperCropped scale:1 orientation:UIImageOrientationUp];
     UIImage *lowerImage = [UIImage imageWithCGImage:cropped scale:1 orientation:UIImageOrientationUp];
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1;
@@ -166,10 +203,11 @@ static UIImage *STCompositeLongScreenshot(UIImage *upper, UIImage *lower, size_t
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake((CGFloat)w, (CGFloat)outH) format:format];
     UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         CGContextSetInterpolationQuality(context.CGContext, kCGInterpolationNone);
-        [upperImage drawInRect:CGRectMake(0, 0, (CGFloat)w, (CGFloat)hA)];
-        [lowerImage drawInRect:CGRectMake(0, (CGFloat)hA, (CGFloat)w, (CGFloat)appendH)];
+        [upperImage drawInRect:CGRectMake(0, 0, (CGFloat)w, (CGFloat)upperH)];
+        [lowerImage drawInRect:CGRectMake(0, (CGFloat)upperH, (CGFloat)w, (CGFloat)appendH)];
     }];
     CGImageRelease(cropped);
+    CGImageRelease(upperCropped);
     return result;
 }
 
@@ -248,7 +286,13 @@ UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
         if (s < bestFull) { bestFull = s; bestFullD = d; }
     }
     if (bestFullD >= 1 && isfinite(bestFull) && bestFull <= 60.0) {
-        result = STCompositeLongScreenshot(upper, lower, H - (size_t)bestFullD);
+        BOOL firstPair = (a.height == b.height);
+        size_t cutTop = H - (size_t)bestFullD;
+        size_t cropUpper = firstPair ? STFixedBottomOverlayCrop(&a,&b,(size_t)bestFullD) : 0;
+        size_t cropLower = cropUpper;
+        if (firstPair) { gLongStitchFixedBottomCrop=cropLower; gLongStitchReferenceWidth=W; gLongStitchReferenceHeight=H; }
+        if (cropUpper < cutTop) cutTop -= cropUpper;
+        result = STCompositeLongScreenshot(upper, lower, cutTop, cropUpper, cropLower);
         goto done;
     }
 
@@ -275,7 +319,12 @@ fallback:
             }
             if (bestScore <= 3.0 && bestRow > 0 && bestRow < Hf) cut = bestRow;
         }
-        result = STCompositeLongScreenshot(upper, lower, cut);
+        BOOL firstPair = (a.height == b.height);
+        size_t cropUpper = firstPair ? STFixedBottomOverlayCrop(&a,&b, Hf-cut) : 0;
+        size_t cropLower = cropUpper;
+        if (firstPair) { gLongStitchFixedBottomCrop=cropLower; gLongStitchReferenceWidth=Wf; gLongStitchReferenceHeight=Hf; }
+        if (cropUpper < cut) cut -= cropUpper;
+        result = STCompositeLongScreenshot(upper, lower, cut, cropUpper, cropLower);
     }
 
 done:

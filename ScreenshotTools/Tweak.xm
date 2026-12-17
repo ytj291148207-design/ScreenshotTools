@@ -207,6 +207,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                         output = [self composeAll:pairImages];
                     }
                     else if (action == 2) {
+                        STResetLongStitchState();
                         NSUInteger count = images.count;
                         NSUInteger bestStart = 0, bestEnd = 0;
                         for (NSUInteger start = 0; start + 1 < count; start++) {
