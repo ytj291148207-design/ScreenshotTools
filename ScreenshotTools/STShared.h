@@ -41,6 +41,10 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_SOURCE_COUNT_KEY CFSTR("STSourceScreenshotCount")
+#define ST_SOURCE_FINGERPRINTS_KEY CFSTR("STSourceFingerprints")
+// Stamped into every persisted fingerprint; readers ignore entries without the
+// tag so a stale or foreign dump can never trigger the delete-original prompt.
+static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_PREFIX "com.netskao.screenshottools."
 #define ST_SHOW CFSTR(ST_PREFIX "overlay.show")
 #define ST_HIDE CFSTR(ST_PREFIX "overlay.hide")
@@ -65,6 +69,9 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_LONG_SAVED CFSTR(ST_PREFIX "result.longsaved")
 #define ST_NO_OVERLAP CFSTR(ST_PREFIX "result.nooverlap")
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
+#define ST_ASK_DELETE CFSTR(ST_PREFIX "ask.deleteoriginals")
+#define ST_REC_STATUS CFSTR(ST_PREFIX "rec.status")
+#define ST_REC_BGM_CHOICE_KEY CFSTR("STRecBGMChoiceMade")
 
 static inline CGFloat STOverlayButtonScale(void) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_SCALE_KEY, ST_DOMAIN));
@@ -129,47 +136,127 @@ static inline NSArray<NSString *> *STEditorTransferPaths(void) {
              @"/private/var/tmp/STEdit_input.png",
              @"/var/tmp/STEdit_input.png"];
 }
+static inline NSData *STTaggedFingerprint(NSData *raw) {
+    if (raw.length != 4096) return nil;
+    NSMutableData *data = [NSMutableData dataWithBytes:kSTSourceFingerprintTag length:4];
+    [data appendData:raw];
+    return data;
+}
+static inline BOOL STUntagFingerprint(NSData *data, NSData **rawOut) {
+    // Accept both the current 64x64 set (4096 bytes) and the older 32x32 set
+    // (1024 bytes) so an install upgraded mid-session still matches exact photos.
+    if (data.length >= 4) {
+        static const char tag3[4] = "STF3";
+        static const char tag2[4] = "STF2";
+        if (memcmp(data.bytes, tag3, 4) == 0 && data.length == 4 + 4096) {
+            if (rawOut) *rawOut = [data subdataWithRange:NSMakeRange(4, 4096)];
+            return YES;
+        }
+        if (memcmp(data.bytes, tag2, 4) == 0 && data.length == 4 + 1024) {
+            if (rawOut) *rawOut = [data subdataWithRange:NSMakeRange(4, 1024)];
+            return YES;
+        }
+    }
+    return NO;
+}
 static inline NSString *STSourceFingerprintPath(void) {
     return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/source_fingerprints.plist";
 }
-static inline NSData *STSourceFingerprint(UIImage *image) {
-    CGImageRef source=image.CGImage; if(!source) return nil;
-    // Make a small perceptual grayscale thumbnail; store raw pixels (not a cryptographic
-    // hash) so Photos' harmless recoding/resizing does not prevent source matching.
-    const size_t W=32,H=32; uint8_t pixels[W*H]; memset(pixels,0,sizeof(pixels));
-    CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray(); CGContextRef ctx=CGBitmapContextCreate(pixels,W,H,8,W,cs,kCGImageAlphaNone); CGColorSpaceRelease(cs);
-    if(!ctx)return nil;
-    CGContextSetInterpolationQuality(ctx,kCGInterpolationMedium);
-    // Aspect-fit into a centered thumbnail so Photos renditions with slight padding
-    // differences do not scramble every fingerprint byte.
+static inline NSData *STFingerprintPixels(UIImage *image, size_t side) {
+    CGImageRef source=image.CGImage; if(!source || side==0 || side>128) return nil;
+    size_t count=side*side; NSMutableData *buffer=[NSMutableData dataWithLength:count];
+    if(!buffer) return nil;
+    uint8_t *pixels=(uint8_t *)buffer.mutableBytes; memset(pixels,0,count);
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray();
+    CGContextRef ctx=CGBitmapContextCreate(pixels,side,side,8,side,cs,kCGImageAlphaNone);
+    CGColorSpaceRelease(cs);
+    if(!ctx) return nil;
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
+    // Aspect-fit into the square so Photos' harmless recoding/padding does not
+    // scramble every byte of the fingerprint.
     CGFloat sw=CGImageGetWidth(source), sh=CGImageGetHeight(source);
-    CGFloat scale=MIN((CGFloat)W/MAX(sw,1),(CGFloat)H/MAX(sh,1));
-    CGFloat dw=sw*scale, dh=sh*scale, ox=(W-dw)/2.0, oy=(H-dh)/2.0;
-    CGContextTranslateCTM(ctx,0,H); CGContextScaleCTM(ctx,1,-1);
+    CGFloat scale=MIN((CGFloat)side/MAX(sw,1),(CGFloat)side/MAX(sh,1));
+    CGFloat dw=sw*scale, dh=sh*scale, ox=(side-dw)/2.0, oy=(side-dh)/2.0;
+    CGContextTranslateCTM(ctx,0,(CGFloat)side); CGContextScaleCTM(ctx,1,-1);
     CGContextDrawImage(ctx,CGRectMake(ox,oy,dw,dh),source); CGContextRelease(ctx);
-    return [NSData dataWithBytes:pixels length:sizeof(pixels)];
+    return buffer;
+}
+static inline NSData *STSourceFingerprint(UIImage *image) {
+    // 64x64 keeps enough detail to tell two neighbouring screenshots apart while
+    // staying tolerant of Photos rendition differences.
+    return STFingerprintPixels(image, 64);
 }
 static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value=CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STSourceFingerprints"), ST_DOMAIN));
+    id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_FINGERPRINTS_KEY, ST_DOMAIN));
     NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : nil;
     if(!encoded.count) encoded=[NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
     NSMutableArray *result=[NSMutableArray array];
-    for(id item in encoded) if([item isKindOfClass:NSString.class]) { NSData *d=[[NSData alloc] initWithBase64EncodedString:item options:0]; if(d.length) [result addObject:d]; }
+    for(id item in encoded) if([item isKindOfClass:NSString.class]) {
+        NSData *d=[[NSData alloc] initWithBase64EncodedString:item options:0];
+        NSData *raw=nil;
+        if(d && STUntagFingerprint(d, &raw)) [result addObject:raw];
+    }
     return [result copy];
 }
+static inline double STFingerprintDistance(const uint8_t *x, const uint8_t *y, size_t count) {
+    unsigned long long total = 0;
+    for (size_t i = 0; i < count; i++) total += (unsigned long long)abs((int)x[i] - (int)y[i]);
+    return count ? (double)total / (double)count : 999.0;
+}
 static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
-    if(a.length!=b.length || a.length==0) return NO;
-    const uint8_t *x=(const uint8_t *)a.bytes,*y=(const uint8_t *)b.bytes; unsigned long long total=0;
-    for(NSUInteger i=0;i<a.length;i++) total+=(unsigned long long)abs((int)x[i]-(int)y[i]);
-    return (double)total/(double)a.length < 24.0;
+    if (!a.length || !b.length) return NO;
+    const uint8_t *x = (const uint8_t *)a.bytes, *y = (const uint8_t *)b.bytes;
+    if (a.length == b.length) {
+        size_t side = (size_t)llround(sqrt((double)a.length));
+        if (side * side == a.length) {
+            // Compare with a small shift tolerance: Photos may crop a pixel or two.
+            double best = STFingerprintDistance(x, y, a.length);
+            for (NSInteger dy = -1; dy <= 1; dy++) {
+                for (NSInteger dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dy) continue;
+                    unsigned long long total = 0; size_t used = 0;
+                    for (size_t yy = 0; yy < side; yy++) {
+                        for (size_t xx = 0; xx < side; xx++) {
+                            NSInteger sy = (NSInteger)yy + dy, sx = (NSInteger)xx + dx;
+                            if (sy < 0 || sx < 0 || sy >= (NSInteger)side || sx >= (NSInteger)side) continue;
+                            total += (unsigned long long)abs((int)x[yy * side + xx] - (int)y[(size_t)sy * side + (size_t)sx]);
+                            used++;
+                        }
+                    }
+                    if (used) { double d = (double)total / (double)used; if (d < best) best = d; }
+                }
+            }
+            return best < 26.0;
+        }
+        return STFingerprintDistance(x, y, a.length) < 26.0;
+    }
+    // Mixed 32x32 / 64x64: downsample the larger to the smaller grid.
+    NSData *small = a.length < b.length ? a : b;
+    NSData *large = a.length < b.length ? b : a;
+    size_t sideSmall = (size_t)llround(sqrt((double)small.length));
+    size_t sideLarge = (size_t)llround(sqrt((double)large.length));
+    if (sideSmall * sideSmall != small.length || sideLarge * sideLarge != large.length) return NO;
+    const uint8_t *ls = (const uint8_t *)small.bytes, *ll = (const uint8_t *)large.bytes;
+    unsigned long long total = 0;
+    for (size_t y = 0; y < sideSmall; y++) {
+        size_t ly = y * sideLarge / sideSmall;
+        for (size_t x = 0; x < sideSmall; x++) {
+            size_t lx = x * sideLarge / sideSmall;
+            total += (unsigned long long)abs((int)ls[y * sideSmall + x] - (int)ll[ly * sideLarge + lx]);
+        }
+    }
+    return (double)total / (double)(sideSmall * sideSmall) < 26.0;
 }
 static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     NSMutableArray *encoded=[NSMutableArray array];
-    for(UIImage *image in images) { NSData *d=STSourceFingerprint(image); if(d) [encoded addObject:[d base64EncodedStringWithOptions:0]]; }
+    for(UIImage *image in images) {
+        NSData *tagged=STTaggedFingerprint(STSourceFingerprint(image));
+        if(tagged) [encoded addObject:[tagged base64EncodedStringWithOptions:0]];
+    }
     // cfprefsd is shared between SpringBoard and ScreenshotServicesService and is
     // not blocked by the service sandbox; also keep the old file as a fallback.
-    CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), (__bridge CFPropertyListRef)[encoded copy], ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_SOURCE_FINGERPRINTS_KEY, (__bridge CFPropertyListRef)[encoded copy], ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, (__bridge CFPropertyListRef)@(images.count), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSString *path=STSourceFingerprintPath(); [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
@@ -178,7 +265,7 @@ static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     [[NSString stringWithFormat:@"%lu",(unsigned long)images.count] writeToFile:countPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 static inline void STClearSourceFingerprints(void) {
-    CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), NULL, ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_SOURCE_FINGERPRINTS_KEY, NULL, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];

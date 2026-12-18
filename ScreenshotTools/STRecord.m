@@ -54,58 +54,43 @@ void STPresentSystemAlert(UIAlertController *alert) {
 
 static void STShowResultAlert(NSString *title, NSString *message);
 typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
-@interface STBGMChooserController : UITableViewController
+
+// BGM card: plain views laid out by hand instead of a table view. Every track is
+// a fixed-height row, so the card height is exactly rows*rowHeight + chrome and
+// nothing ever scrolls, jumps, or clips a row.
+static const CGFloat kSTBGMRowHeight = 52.0;
+static const CGFloat kSTBGMCardPadding = 16.0;
+
+@interface STBGMChooserController : UIViewController
 @property(nonatomic,copy) NSArray<NSURL *> *bgms;
 @property(nonatomic,copy) STBGMChoiceHandler choice;
+- (void)cancel;
+- (void)rowTapped:(UIControl *)sender;
+- (void)keepOriginalTapped;
 @end
 @implementation STBGMChooserController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"选择录屏 BGM";
-    self.tableView.rowHeight = 54;
-    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
-    self.tableView.alwaysBounceVertical = NO;
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
-}
 - (void)cancel {
     self.choice = nil;
     dispatch_async(dispatch_get_main_queue(), ^{ STDismissSystemAlert(); });
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? self.bgms.count : 1; }
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)self.bgms.count] : @"其他选择";
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    static NSString *reuse = @"ScreenshotToolsBGMChoice";
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuse];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuse];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    if (indexPath.section == 0) {
-        NSURL *url = self.bgms[indexPath.row];
-        cell.textLabel.text = url.lastPathComponent;
-        cell.detailTextLabel.text = @"使用这首音乐";
-        cell.imageView.image = STIconNamedSized(@"music", 24.0);
-        cell.imageView.tintColor = UIColor.systemBlueColor;
-    } else {
-        cell.textLabel.text = @"保留原视频音频";
-        cell.detailTextLabel.text = @"不叠加背景音乐";
-        cell.imageView.image = STIconNamedSized(@"volumeoff", 24.0);
-        cell.imageView.tintColor = UIColor.secondaryLabelColor;
-    }
-    return cell;
-}
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+- (void)keepOriginalTapped {
     STBGMChoiceHandler handler = self.choice;
-    NSURL *url = indexPath.section == 0 ? self.bgms[indexPath.row] : nil;
-    BOOL useBGM = indexPath.section == 0;
     self.choice = nil;
-    // Dismiss on the next runloop so this controller remains alive for the
-    // remainder of UIKit's didSelectRow callback (avoids use-after-free crash).
     dispatch_async(dispatch_get_main_queue(), ^{
         STDismissSystemAlert();
-        @try { if (handler) handler(useBGM,url); }
+        @try { if (handler) handler(NO, nil); }
+        @catch (__unused NSException *e) {}
+    });
+}
+- (void)rowTapped:(UIControl *)sender {
+    NSInteger row = sender.tag;
+    if (row < 0 || row >= (NSInteger)self.bgms.count) return;
+    STBGMChoiceHandler handler = self.choice;
+    NSURL *url = self.bgms[(NSUInteger)row];
+    self.choice = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STDismissSystemAlert();
+        @try { if (handler) handler(YES, url); }
         @catch (__unused NSException *e) { STShowResultAlert(@"录屏套壳", @"读取 BGM 失败，请换一首音乐。"); }
     });
 }
@@ -114,55 +99,175 @@ typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
 static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handler) {
     STDismissSystemAlert();
     @try {
-    STBGMChooserController *list = [[STBGMChooserController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    list.bgms = bgms ?: @[];
-    list.choice = handler;
-    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:list];
-    UIWindowScene *scene = STActiveScene();
-    CGRect screen = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-    gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:screen];
-    gAlertWindow.frame = screen;
-    gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
-    gAlertWindow.backgroundColor = UIColor.clearColor;
-    UIViewController *root = [UIViewController new];
-    root.view.backgroundColor = UIColor.clearColor;
-    root.view.frame = screen;
-    gAlertRoot = root;
-    gAlertWindow.rootViewController = root;
-    UIControl *dimmer = [[UIControl alloc] initWithFrame:root.view.bounds];
-    dimmer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    dimmer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
-    [dimmer addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
-    [root.view addSubview:dimmer];
+        STBGMChooserController *list = [[STBGMChooserController alloc] initWithNibName:nil bundle:nil];
+        list.bgms = bgms ?: @[];
+        list.choice = handler;
+        UIWindowScene *scene = STActiveScene();
+        CGRect screen = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
+        BOOL landscape = screen.size.width > screen.size.height;
 
-    CGFloat width = MIN(520.0, screen.size.width - 28.0);
-    CGFloat maxHeight = screen.size.height - 120.0;
-    CGFloat navigationBarHeight = 44.0;
-    // Compute table height from the exact row/header counts instead of relying
-    // on a possibly-zero contentSize before the table has entered the hierarchy.
-    CGFloat headerH = 30.0;
-    CGFloat rowsH = 54.0 * (CGFloat)(list.bgms.count + 1);
-    CGFloat sectionsH = headerH * 2.0 + 12.0;
-    CGFloat contentH = rowsH + sectionsH;
-    CGFloat height = MIN(maxHeight, navigationBarHeight + contentH);
-    height = MAX(height, 170.0);
-    list.tableView.frame = CGRectMake(0, 0, width, MAX(120.0, height - navigationBarHeight));
-    list.tableView.alwaysBounceVertical = (navigationBarHeight + contentH > maxHeight + 0.5);
+        UIFont *titleFont = [UIFont systemFontOfSize:16.5 weight:UIFontWeightBold];
+        UIFont *nameFont = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+        UIFont *subFont = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+        UIFont *actionFont = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        CGFloat actionHeight = MAX(44.0, ceil(actionFont.lineHeight) + 18.0);
+        CGFloat titleHeight = ceil(titleFont.lineHeight);
+        CGFloat chrome = kSTBGMCardPadding              // top padding
+                       + titleHeight + 10.0             // title
+                       + 24.0                           // section label
+                       + kSTBGMRowHeight * (CGFloat)list.bgms.count
+                       + 12.0 + actionHeight            // action row
+                       + kSTBGMCardPadding;             // bottom padding
 
-    navigation.view.frame = CGRectMake((screen.size.width - width) / 2.0,
-                                       (screen.size.height - height) / 2.0,
-                                       width, height);
-    navigation.view.layer.cornerRadius = 18.0;
-    navigation.view.layer.cornerCurve = kCACornerCurveContinuous;
-    navigation.view.clipsToBounds = YES;
-    navigation.view.layer.shadowColor = UIColor.blackColor.CGColor;
-    navigation.view.layer.shadowOpacity = 0.25;
-    navigation.view.layer.shadowRadius = 24.0;
-    navigation.view.layer.shadowOffset = CGSizeMake(0, 8);
-    [root.view addSubview:navigation.view];
-    [root addChildViewController:navigation];
-    [navigation didMoveToParentViewController:root];
-    [gAlertWindow makeKeyAndVisible];
+        CGFloat usable = screen.size.height - (landscape ? 40.0 : 120.0);
+        CGFloat rowHeight = kSTBGMRowHeight;
+        BOOL tooMany = chrome > usable;
+        if (tooMany) {
+            // Only this absurd case compresses rows; nothing is hidden but each row
+            // gets tighter rather than the card outgrowing the screen.
+            CGFloat fixed = chrome - kSTBGMRowHeight * (CGFloat)list.bgms.count;
+            rowHeight = MAX(34.0, (usable - fixed) / (CGFloat)MAX((NSInteger)list.bgms.count, 1));
+            chrome = fixed + rowHeight * (CGFloat)list.bgms.count;
+        }
+        CGFloat cardHeight = MIN(chrome, usable);
+        CGFloat cardWidth = MIN(landscape ? 500.0 : 460.0, screen.size.width - 36.0);
+        CGFloat innerWidth = cardWidth - kSTBGMCardPadding * 2.0;
+
+        gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:screen];
+        gAlertWindow.frame = screen;
+        gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
+        gAlertWindow.backgroundColor = UIColor.clearColor;
+        UIViewController *root = [UIViewController new];
+        root.view.backgroundColor = UIColor.clearColor;
+        root.view.frame = screen;
+        gAlertRoot = root;
+        gAlertWindow.rootViewController = root;
+        UIControl *dimmer = [[UIControl alloc] initWithFrame:root.view.bounds];
+        dimmer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        dimmer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
+        [dimmer addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+        [root.view addSubview:dimmer];
+
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(round((screen.size.width - cardWidth) / 2.0),
+                                                                round((screen.size.height - cardHeight) / 2.0),
+                                                                cardWidth, cardHeight)];
+        card.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin |
+                                UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+        card.layer.cornerRadius = 20.0;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.clipsToBounds = YES;
+        card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, kSTBGMCardPadding, innerWidth - 34.0, titleHeight)];
+        title.text = @"选择录屏 BGM";
+        title.font = titleFont;
+        title.textAlignment = NSTextAlignmentCenter;
+        title.textColor = UIColor.labelColor;
+        [card addSubview:title];
+
+        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+        close.frame = CGRectMake(cardWidth - 42.0, kSTBGMCardPadding - 6.0, 34.0, 34.0);
+        close.tintColor = UIColor.secondaryLabelColor;
+        UIImage *closeImage = nil;
+        if (@available(iOS 13.0, *)) closeImage = [UIImage systemImageNamed:@"xmark.circle.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]];
+        if (closeImage) [close setImage:closeImage forState:UIControlStateNormal];
+        else [close setTitle:@"✕" forState:UIControlStateNormal];
+        [close addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:close];
+
+        CGFloat y = kSTBGMCardPadding + titleHeight + 10.0;
+        UILabel *section = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, 20.0)];
+        section.text = [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)list.bgms.count];
+        section.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        section.textColor = UIColor.secondaryLabelColor;
+        [card addSubview:section];
+        y += 24.0;
+
+        for (NSUInteger i = 0; i < list.bgms.count; i++) {
+            UIControl *row = [[UIControl alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, rowHeight)];
+            row.tag = (NSInteger)i;
+            row.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.06];
+            row.layer.cornerRadius = 11.0;
+            row.layer.cornerCurve = kCACornerCurveContinuous;
+            [row addTarget:list action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
+            NSURL *url = list.bgms[i];
+            NSString *name = url.lastPathComponent.stringByDeletingPathExtension;
+            if (!name.length) name = url.lastPathComponent;
+
+            UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12.0, (rowHeight - 24.0) / 2.0, 24.0, 24.0)];
+            icon.image = STIconNamedSized(@"music", 24.0);
+            icon.tintColor = UIColor.systemBlueColor;
+            icon.contentMode = UIViewContentModeScaleAspectFit;
+            [row addSubview:icon];
+
+            CGFloat textX = 44.0;
+            CGFloat textW = innerWidth - textX - 34.0;
+            UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(textX, (rowHeight - (nameFont.lineHeight + subFont.lineHeight)) / 2.0 - 1.0, textW, nameFont.lineHeight)];
+            nameLabel.text = name;
+            nameLabel.font = nameFont;
+            nameLabel.textColor = UIColor.labelColor;
+            nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            [row addSubview:nameLabel];
+
+            UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(textX, CGRectGetMaxY(nameLabel.frame) + 1.0, textW, subFont.lineHeight)];
+            sub.text = @"使用这首音乐";
+            sub.font = subFont;
+            sub.textColor = UIColor.secondaryLabelColor;
+            [row addSubview:sub];
+
+            UIImageView *chevron = [[UIImageView alloc] initWithFrame:CGRectMake(innerWidth - 26.0, (rowHeight - 16.0) / 2.0, 16.0, 16.0)];
+            if (@available(iOS 13.0, *)) chevron.image = [UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
+            chevron.tintColor = UIColor.tertiaryLabelColor;
+            chevron.contentMode = UIViewContentModeScaleAspectFit;
+            [row addSubview:chevron];
+
+            [card addSubview:row];
+            y += rowHeight + 6.0;
+        }
+        if (!list.bgms.count) {
+            UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, 24.0)];
+            empty.text = @"还没有导入 BGM，可到设置里添加。";
+            empty.font = subFont;
+            empty.textColor = UIColor.secondaryLabelColor;
+            [card addSubview:empty];
+            y += 28.0;
+        }
+
+        y += 2.0;
+        CGFloat half = (innerWidth - 10.0) / 2.0;
+        UIButton *mute = [UIButton buttonWithType:UIButtonTypeSystem];
+        mute.frame = CGRectMake(kSTBGMCardPadding, y, half, actionHeight);
+        [mute setTitle:@"保留原视频音频" forState:UIControlStateNormal];
+        mute.titleLabel.font = actionFont;
+        mute.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.12];
+        mute.layer.cornerRadius = 12.0;
+        mute.tintColor = UIColor.labelColor;
+        [mute addTarget:list action:@selector(keepOriginalTapped) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:mute];
+
+        UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+        cancel.frame = CGRectMake(kSTBGMCardPadding + half + 10.0, y, half, actionHeight);
+        [cancel setTitle:@"取消" forState:UIControlStateNormal];
+        cancel.titleLabel.font = actionFont;
+        cancel.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.12];
+        cancel.layer.cornerRadius = 12.0;
+        cancel.tintColor = UIColor.secondaryLabelColor;
+        [cancel addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:cancel];
+
+        [root addChildViewController:list];
+        list.view.frame = card.bounds;
+        list.view.backgroundColor = UIColor.clearColor;
+        [root.view addSubview:card];
+        [list didMoveToParentViewController:root];
+
+        card.alpha = 0.0;
+        card.transform = CGAffineTransformMakeScale(0.95, 0.95);
+        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            card.alpha = 1.0;
+            card.transform = CGAffineTransformIdentity;
+        } completion:nil];
+        [gAlertWindow makeKeyAndVisible];
     } @catch (__unused NSException *e) {
         STDismissSystemAlert();
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择录屏 BGM" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
@@ -176,7 +281,6 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         STPresentSystemAlert(sheet);
     }
 }
-
 static void STShowResultAlert(NSString *title, NSString *message) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -186,52 +290,9 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 }
 
 // ---------------------------------------------------------------- delete originals
-static NSUInteger STStoredSourceCount(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_COUNT_KEY, ST_DOMAIN));
-    NSUInteger n=[value isKindOfClass:NSNumber.class]?[value unsignedIntegerValue]:0;
-    if(n==0){
-        NSString *countPath=[[STSourceFingerprintPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
-        NSString *text=[NSString stringWithContentsOfFile:countPath encoding:NSUTF8StringEncoding error:nil];
-        n=(NSUInteger)text.integerValue;
-    }
-    return n;
-}
-
-static void STDeleteRecentScreenshotAssets(NSUInteger count, void (^completion)(BOOL ok, NSString *message)) {
-    if(count==0){ if(completion)completion(NO,@"没有可删除的截图。"); return; }
-    PHAuthorizationStatus status=[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
-    if(status!=PHAuthorizationStatusAuthorized&&status!=PHAuthorizationStatusLimited){
-        if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); return;
-    }
-    PHFetchOptions *options=[PHFetchOptions new];
-    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit=(NSUInteger)MAX((NSInteger)count*4,(NSInteger)12);
-    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    NSMutableArray<PHAsset *> *targets=[NSMutableArray array];
-    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
-    for(PHAsset *asset in result){
-        if(targets.count>=count) break;
-        if(!(asset.mediaSubtypes&PHAssetMediaSubtypePhotoScreenshot)) continue;
-        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        [targets addObject:asset];
-    }
-    if(targets.count<count){ if(completion)completion(NO,[NSString stringWithFormat:@"只找到 %lu 张最近截图，未删除。",(unsigned long)targets.count]); return; }
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest deleteAssets:targets];
-    } completionHandler:^(BOOL success,NSError *error){
-        dispatch_async(dispatch_get_main_queue(),^{
-            if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); }
-            else if(completion)completion(NO,@"删除请求失败，原图仍保留。");
-        });
-    }];
-}
-
 void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message)) {
     if (!fingerprints.count) {
-        NSUInteger fallback=STStoredSourceCount();
-        if(fallback>=1) STDeleteRecentScreenshotAssets(fallback,completion);
-        else if(completion) completion(NO,@"没有记录到本次截图的来源图片。");
+        if(completion) completion(NO,@"没有记录到本次截图的来源图片。");
         return;
     }
     PHAuthorizationStatus status=[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
@@ -241,32 +302,45 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
         }]; return;
     }
     if(status!=PHAuthorizationStatusAuthorized&&status!=PHAuthorizationStatusLimited){
-        NSUInteger fallback=STStoredSourceCount();
-        if(fallback>=1) STDeleteRecentScreenshotAssets(fallback,completion);
-        else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。");
+        if(completion)completion(NO,@"需要相册读写权限，原图仍保留。");
         return;
     }
+    // Photos hands back renditions that differ from the screenshot-service image
+    // (resize, colour profile, fast-format approximation), so match several sizes
+    // and keep the best candidate per expected fingerprint instead of requiring a
+    // byte-close hit once.
+    NSArray<NSValue *> *probeSizes = @[[NSValue valueWithCGSize:CGSizeMake(96, 96)],
+                                       [NSValue valueWithCGSize:CGSizeMake(160, 160)],
+                                       [NSValue valueWithCGSize:CGSizeMake(256, 256)]];
     PHFetchOptions *options=[PHFetchOptions new]; options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    NSMutableArray<PHAsset *> *targets=[NSMutableArray array]; NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
+    NSMutableArray<PHAsset *> *targets=[NSMutableArray array];
+    NSMutableArray<NSData *> *unmatched=[NSMutableArray arrayWithArray:fingerprints];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
     for(PHAsset *asset in result){
+        if(!unmatched.count) break;
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
         if(!(asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot)) continue;
-        PHImageRequestOptions *req=[PHImageRequestOptions new]; req.networkAccessAllowed=NO; req.synchronous=YES;
-        req.deliveryMode=PHImageRequestOptionsDeliveryModeFastFormat;
-        __block UIImage *image=nil;
-        [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:CGSizeMake(160,160) contentMode:PHImageContentModeAspectFit options:req resultHandler:^(UIImage *r,NSDictionary *info){ image=r; }];
-        NSData *fingerprint=STSourceFingerprint(image);
         BOOL matched=NO;
-        for(NSData *expected in fingerprints) if(STFingerprintsMatch(fingerprint,expected)){ matched=YES; break; }
+        for(NSValue *sizeValue in probeSizes){
+            PHImageRequestOptions *req=[PHImageRequestOptions new];
+            req.networkAccessAllowed=NO; req.synchronous=YES; req.resizeMode=PHImageRequestOptionsResizeModeExact;
+            req.deliveryMode=PHImageRequestOptionsDeliveryModeFastFormat;
+            __block UIImage *image=nil;
+            [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:sizeValue.CGSizeValue contentMode:PHImageContentModeAspectFit options:req resultHandler:^(UIImage *r,NSDictionary *info){ image=r; }];
+            if(!image.CGImage) continue;
+            NSData *fingerprint=STSourceFingerprint(image);
+            if(!fingerprint) continue;
+            for(NSUInteger i=0;i<unmatched.count;i++){
+                if(STFingerprintsMatch(fingerprint, unmatched[i])){ matched=YES; [unmatched removeObjectAtIndex:i]; break; }
+            }
+            if(matched) break;
+        }
         if(matched) [targets addObject:asset];
-        if(targets.count>=fingerprints.count) break;
     }
     if(targets.count<fingerprints.count){
-        // Photos may hand back a different rendition; fall back to the exact
-        // number of recent screenshot assets rather than leaving the user stuck.
-        NSUInteger fallback=STStoredSourceCount();
-        if(fallback>=1){ STDeleteRecentScreenshotAssets(fallback,completion); return; }
+        // Never delete "the latest N screenshots": that can hit album items the
+        // user chose to keep. Exact match only, otherwise delete nothing.
         if(completion)completion(NO,[NSString stringWithFormat:@"只匹配到 %lu/%lu 张本次原截图，未删除任何照片。",(unsigned long)targets.count,(unsigned long)fingerprints.count]);
         return;
     }
@@ -275,18 +349,50 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     }];
 }
 
+// Reuse whichever alert presenter already exists: retaining a previous alert
+// that has not fully torn down presents onto a dead window and UIKit throws,
+// which is what turned skip-able errors into safe mode.
+void STPresentDeletePromptAlert(NSString *title, NSString *message,
+                                void (^retainBlock)(UIAlertAction *),
+                                void (^deleteBlock)(UIAlertAction *)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:retainBlock]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:deleteBlock]];
+        UIWindowScene *scene = STActiveScene();
+        if (!scene) { STClearSourceFingerprints(); return; }
+        // A fresh window per prompt beats reusing a possibly-empty one; UIKit only
+        // throws when a view controller is already presenting onto itself.
+        STDismissSystemAlert();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            STPresentSystemAlert(alert);
+        });
+        } @catch (__unused NSException *e) {
+            NSLog(@"[ScreenshotTools] delete prompt skipped: %@", e.reason);
+        }
+    });
+}
+
 void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
-    NSUInteger sourceCount=MAX(count,fingerprints.count);
-    if(sourceCount<2) return;
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"截图已保存" message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？",(unsigned long)sourceCount] preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ STDismissSystemAlert(); STClearSourceFingerprints(); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
+    // Trust whatever set is complete: the notification payload can arrive half
+    // decoded, but ScreenshotServicesService already persisted the exact set.
+    NSArray<NSData *> *stored = STReadSourceFingerprints();
+    if (!fingerprints.count) fingerprints = stored;
+    NSUInteger sourceCount = fingerprints.count;
+    if (sourceCount < 2) return;
+    NSString *message = [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)sourceCount];
+    void (^retainBlock)(UIAlertAction *) = ^(UIAlertAction *a) {
+        STDismissSystemAlert();
+        STClearSourceFingerprints();
+    };
+    void (^deleteBlock)(UIAlertAction *) = ^(UIAlertAction *a) {
         STDismissSystemAlert();
         STDeleteSourceFingerprints(fingerprints ?: @[], ^(BOOL ok, NSString *message) {
-            if(!ok) STShowResultAlert(@"无法删除原图", message);
+            if (!ok) STShowResultAlert(@"无法删除原图", message);
         });
-    }]];
-    STPresentSystemAlert(alert);
+    };
+    STPresentDeletePromptAlert(@"截图已保存", message, retainBlock, deleteBlock);
 }
 void STAskDeleteScreenshots(NSUInteger count) {
     STAskDeleteScreenshotsWithInfo(count, STReadSourceFingerprints());
@@ -326,6 +432,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) UIImage *rasterizedTemplate;
 @property (nonatomic, copy) NSURL *chosenBGMURL;
 @property (nonatomic) BOOL cancelled;
+@property (nonatomic) BOOL recordPromptShown;
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -345,6 +452,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
     CAGradientLayer *_edgeGlow;
     CAShapeLayer *_edgeMask;
     CAShapeLayer *_fillMask;
+    CAShapeLayer *_crestFoam;
     CADisplayLink *_waveDisplayLink;
     CFTimeInterval _waveStartTime;
     UILabel *_titleLabel;
@@ -391,9 +499,9 @@ void STAskDeleteScreenshots(NSUInteger count) {
                              (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
         _edgeGlow.startPoint = CGPointMake(0, 0.5);
         _edgeGlow.endPoint = CGPointMake(1, 0.5);
-        _edgeGlow.frame = CGRectMake(0, 0, 18, frame.size.height);
+        _edgeGlow.frame = CGRectMake(0, 0, frame.size.width, frame.size.height);
         _edgeMask = [CAShapeLayer layer];
-        _edgeMask.frame = CGRectMake(0, 0, 18, frame.size.height);
+        _edgeMask.frame = CGRectMake(0, 0, frame.size.width, frame.size.height);
         CGFloat eh = frame.size.height;
         UIBezierPath *wave = [UIBezierPath bezierPath];
         [wave moveToPoint:CGPointMake(11, 0)];
@@ -406,16 +514,19 @@ void STAskDeleteScreenshots(NSUInteger count) {
         _edgeMask.path = wave.CGPath;
         _edgeGlow.mask = _edgeMask;
         [self.layer addSublayer:_edgeGlow];
+
+        _crestFoam = [CAShapeLayer layer];
+        _crestFoam.frame = self.bounds;
+        _crestFoam.strokeColor = [UIColor colorWithWhite:1 alpha:0.95].CGColor;
+        _crestFoam.fillColor = UIColor.clearColor.CGColor;
+        _crestFoam.lineWidth = 1.6;
+        _crestFoam.lineCap = kCALineCapRound;
+        [self.layer addSublayer:_crestFoam];
         _waveStartTime = CACurrentMediaTime();
         _waveDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateWave:)];
         if (@available(iOS 15.0, *)) _waveDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(24, 30, 30);
         else _waveDisplayLink.preferredFramesPerSecond = 30;
         [_waveDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-        CABasicAnimation *wobble = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
-        wobble.fromValue = @(-2.5); wobble.toValue = @(2.5); wobble.duration = 0.8;
-        wobble.autoreverses = YES; wobble.repeatCount = HUGE_VALF;
-        wobble.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [_edgeGlow addAnimation:wobble forKey:@"edgeWobble"];
         CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
         pulse.fromValue = @(0.55); pulse.toValue = @(1.0); pulse.duration = 0.9;
         pulse.autoreverses = YES; pulse.repeatCount = HUGE_VALF;
@@ -442,22 +553,43 @@ void STAskDeleteScreenshots(NSUInteger count) {
     [_waveDisplayLink invalidate];
     _waveDisplayLink = nil;
 }
+// Liquid "sea surface" geometry: the crest line stands up on its side, so a
+// travelling sine wave reads as a rolling water surface crossing the bar.
+// Amplitude tapers to 0 at both ends so the fill edge never clips the pill caps,
+// and the surface drifts vertically slowly (tide) instead of a rigid wobble.
+static CGFloat STLiquidSurfaceX(CGFloat y, CGFloat height, CGFloat amp, CGFloat phase) {
+    if (height <= 0.5) return 0.0;
+    CGFloat u = MAX(0.0, MIN(1.0, y / height));
+    CGFloat taper = sin(u * M_PI);
+    taper = taper * taper;
+    CGFloat wave = 1.00 * sin(u * M_PI * 2.0 - phase)
+                 + 0.34 * sin(u * M_PI * 4.0 - phase * 1.9 + 0.8)
+                 + 0.11 * sin(u * M_PI * 7.0 - phase * 3.1 + 1.9);
+    return amp * taper * wave / 1.45;
+}
+
 - (void)updateWave:(CADisplayLink *)displayLink {
     if (self.hidden || _progress <= 0.01f || _progress >= 0.995f || self.window == nil) return;
     CGFloat height = self.bounds.size.height;
     CGFloat width = self.bounds.size.width;
     CGFloat fillWidth = width * _progress;
-    CGFloat phase = (CACurrentMediaTime() - _waveStartTime) * 4.4;
-    CGFloat radius = MIN(height/2.0,MAX(0.0,fillWidth/2.0));
+    CGFloat radius = MIN(height/2.0, MAX(0.0, fillWidth/2.0));
     if (fillWidth <= radius + 0.5) return;
+    CFTimeInterval t = CACurrentMediaTime() - _waveStartTime;
+    CGFloat phase = t * 3.4;
+    CGFloat amp = MIN(4.8, height * 0.20);
+    CGFloat tide = 1.1 * sin(t * 0.85);
 
+    const NSInteger steps = 40;
     UIBezierPath *fillPath=[UIBezierPath bezierPath];
+    CGFloat lastX = fillWidth;
     [fillPath moveToPoint:CGPointMake(radius,0)];
-    [fillPath addLineToPoint:CGPointMake(fillWidth,0)];
-    for(NSInteger i=1;i<=40;i++){
-        CGFloat t=(CGFloat)i/40.0, y=height*t;
-        CGFloat x=fillWidth+6.2*sin(t*M_PI*2.0-phase)+2.6*sin(t*M_PI*3.6-phase*0.62)+1.1*sin(t*M_PI*6.2+phase*0.4);
-        [fillPath addLineToPoint:CGPointMake(MAX(radius,x),y)];
+    for(NSInteger i=0;i<=steps;i++){
+        CGFloat y = height * (CGFloat)i / (CGFloat)steps;
+        CGFloat x = fillWidth + STLiquidSurfaceX(y, height, amp, phase) + tide;
+        x = MAX(radius, x);
+        [fillPath addLineToPoint:CGPointMake(x, y)];
+        lastX = x;
     }
     [fillPath addLineToPoint:CGPointMake(radius,height)];
     [fillPath addArcWithCenter:CGPointMake(radius,height-radius) radius:radius startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
@@ -465,22 +597,48 @@ void STAskDeleteScreenshots(NSUInteger count) {
     [fillPath addArcWithCenter:CGPointMake(radius,radius) radius:radius startAngle:M_PI endAngle:M_PI*1.5 clockwise:YES];
     [fillPath closePath];
 
+    // Crest highlight: same surface offset by a thin band, so the glow rides on
+    // the wave instead of hanging as a straight bar at the fill edge.
+    CGFloat band = 5.0;
     UIBezierPath *edgePath=[UIBezierPath bezierPath];
-    [edgePath moveToPoint:CGPointMake(9+1.6*sin(phase),0)];
-    for(NSInteger i=1;i<=40;i++){
-        CGFloat t=(CGFloat)i/40.0, y=height*t;
-        CGFloat x=9+6.2*sin(t*M_PI*2.0-phase)+2.6*sin(t*M_PI*3.6-phase*0.62)+1.1*sin(t*M_PI*6.2+phase*0.4);
-        [edgePath addLineToPoint:CGPointMake(x,y)];
+    for(NSInteger i=0;i<=steps;i++){
+        CGFloat y = height * (CGFloat)i / (CGFloat)steps;
+        CGFloat x = fillWidth + STLiquidSurfaceX(y, height, amp, phase) + tide;
+        x = MAX(0.5, x);
+        if (i == 0) [edgePath moveToPoint:CGPointMake(x, y)];
+        else [edgePath addLineToPoint:CGPointMake(x, y)];
     }
-    [edgePath addLineToPoint:CGPointMake(0,height)];
-    [edgePath addLineToPoint:CGPointMake(0,0)];
+    for(NSInteger i=steps;i>=0;i--){
+        CGFloat y = height * (CGFloat)i / (CGFloat)steps;
+        CGFloat x = fillWidth + STLiquidSurfaceX(y, height, amp, phase) + tide - band * 2.0;
+        [edgePath addLineToPoint:CGPointMake(MAX(0.0, x), y)];
+    }
     [edgePath closePath];
+
+    // Foam specks breaking on the crest, following the same wave.
+    UIBezierPath *foamPath=[UIBezierPath bezierPath];
+    for (NSInteger k = 0; k < 3; k++) {
+        CGFloat y0 = height * (0.24 + 0.24 * (CGFloat)k) + 2.6 * sin(t * 1.7 + (CGFloat)k * 1.3);
+        CGFloat y1 = MIN(height - 2.0, y0 + 3.4);
+        CGFloat x0 = fillWidth + STLiquidSurfaceX(y0, height, amp, phase) + tide - 5.2;
+        CGFloat x1 = fillWidth + STLiquidSurfaceX(y1, height, amp, phase) + tide - 5.2;
+        [foamPath moveToPoint:CGPointMake(MAX(1.0,x0), y0)];
+        [foamPath addLineToPoint:CGPointMake(MAX(1.0,x1), y1)];
+    }
+
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     _fillMask.path=fillPath.CGPath;
     _edgeMask.path=edgePath.CGPath;
-    _edgeGlow.frame=CGRectMake(fillWidth-9,0,18,height);
+    _edgeGlow.frame=CGRectMake(0, 0, width, height);
+    CGFloat head = MAX(lastX, 12.0) / MAX(width, 1.0);
+    _edgeGlow.startPoint = CGPointMake(MAX(0.0, head - 0.10), 0.5);
+    _edgeGlow.endPoint = CGPointMake(MIN(1.0, head + 0.02), 0.5);
+    [_edgeGlow setLocations:@[@0.0, @0.80, @1.0]];
+    _crestFoam.path = foamPath.CGPath;
+    _crestFoam.opacity = 0.26 + 0.16 * (0.5 + 0.5 * sin(t * 2.3));
     [CATransaction commit];
 }
+
 - (void)setProgress:(float)progress {
     progress = MIN(1.0f, MAX(0.0f, progress));
     _progress = progress;
@@ -496,12 +654,13 @@ void STAskDeleteScreenshots(NSUInteger count) {
     if (fillWidth <= radius + 0.5) {
         [maskPath appendPath:[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, fillWidth, height) cornerRadius:radius]];
     } else {
+        CGFloat phase = (CACurrentMediaTime() - _waveStartTime) * 3.4;
+        CGFloat amp = MIN(4.8, height * 0.20);
+        const NSInteger steps = 24;
         [maskPath moveToPoint:CGPointMake(radius, 0)];
-        [maskPath addLineToPoint:CGPointMake(fillWidth, 0)];
-        for (NSInteger i = 1; i <= 16; i++) {
-            CGFloat t = (CGFloat)i / 16.0;
-            CGFloat y = height * t;
-            CGFloat x = fillWidth + 3.2 * sin(t * M_PI * 2.6) + 1.4 * sin(t * M_PI * 5.2);
+        for (NSInteger i = 0; i <= steps; i++) {
+            CGFloat y = height * (CGFloat)i / (CGFloat)steps;
+            CGFloat x = fillWidth + STLiquidSurfaceX(y, height, amp, phase);
             [maskPath addLineToPoint:CGPointMake(MAX(radius, x), y)];
         }
         [maskPath addLineToPoint:CGPointMake(radius, height)];
@@ -512,8 +671,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
     }
     _fillMask.path = maskPath.CGPath;
     if(self.window && progress>0.01f && progress<0.995f) [self updateWave:nil];
-    _edgeGlow.frame = CGRectMake(fillWidth - 9.0, 0, 18.0, height);
     _edgeGlow.hidden = progress < 0.025f || progress > 0.995f;
+    _crestFoam.hidden = _edgeGlow.hidden;
     _percentLabel.text = [NSString stringWithFormat:@"%ld%%", (long)lroundf(progress * 100.0f)];
     [CATransaction commit];
 }
@@ -571,7 +730,23 @@ static UIWindow *gFrameWindow;
 // ---------------------------------------------------------------- manager
 
 
+// Recorder-side method declarations (implemented inside the class below).
+@interface STRecordManager (STRecordPipeline)
+- (void)setRecordStatus:(NSString *)text;
+- (void)scanDCIMWithAttempts:(NSInteger)attempts previousSize:(long long)previousSize sameCount:(NSInteger)sameCount;
+- (void)findRecentVideoWithAttempts:(NSInteger)attempts;
+- (void)startExportWithURL:(NSURL *)url;
+- (void)startExportWithAsset:(PHAsset *)asset;
+- (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM;
+- (void)processAsset:(AVAsset *)asset useBGM:(BOOL)useBGM;
+- (BOOL)hasUsableFrame:(NSString **)message;
+- (BOOL)bgmChoiceMade;
+- (void)promptAudioBeforeScan;
+@end
+
 @implementation STRecordManager
+
+
 + (instancetype)shared {
     static STRecordManager *manager;
     static dispatch_once_t once;
@@ -618,25 +793,30 @@ static UIWindow *gFrameWindow;
     gFrameWindow = window;
 }
 
+// ---------------------------------------------------------------- record pipeline
+// Flow: recording stops -> status pill "正在处理" -> poll DCIM (cheap, one stat per
+// folder) until the file is stable -> BGM card (opens immediately) -> export.
+// The user picks BGM while the file is still being written, so the choice never
+// waits for the photo library; the picked track is applied to every snapshot.
+
+- (void)setRecordStatus:(NSString *)text {
+    STPostInfo(ST_REC_STATUS, @{@"text": text ?: @""});
+}
+
 - (void)captureChanged {
     BOOL captured = UIScreen.mainScreen.isCaptured;
     if (captured && !self.recording) {
-        // Post-processing only: remember when recording starts and the newest
-        // existing video so we can detect the new recording arriving in Photos.
         self.recording = YES;
         self.recordStartDate = [NSDate date];
         self.baselineVideoID = nil;
+        self.cancelled = NO;
+        self.waitingVideo = NO;
         for (NSString *marker in STLiveMarkerPaths()) {
             [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
         }
-        PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
-        if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
-            PHFetchOptions *options = [PHFetchOptions new];
-            options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-            options.fetchLimit = 1;
-            PHAsset *latest = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeVideo options:options].firstObject;
-            self.baselineVideoID = latest.localIdentifier;
-        }
+        // A record-time BGM decision must never leak into the next session.
+        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, NULL, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
     } else if (!captured && self.recording) {
         self.recording = NO;
         [self hideFrameWindow];
@@ -663,7 +843,6 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)cancelProcessing {
-    if (!self.processing && !self.waitingVideo && !self.exportSession) { STHideHUD(); return; }
     self.cancelled = YES;
     [self releaseFastHoleBuffer];
     self.processing = NO;
@@ -681,32 +860,27 @@ static UIWindow *gFrameWindow;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (self.tempVideoURL) { [fm removeItemAtURL:self.tempVideoURL error:nil]; self.tempVideoURL = nil; }
     if (self.tempFinalURL) { [fm removeItemAtURL:self.tempFinalURL error:nil]; self.tempFinalURL = nil; }
+    STDismissSystemAlert();
     STHideHUD();
-    STShowResultAlert(@"录屏套壳", @"已取消套壳。");
+    [self notifyMessage:@"已取消套壳。"];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!self.processing && !self.waitingVideo) [self releaseFastHoleBuffer];
     });
 }
 
-- (void)failWithMessage:(NSString *)message {
-    if (self.cancelled) return;
-    self.rasterizedTemplate = nil;
-    [self releaseFastHoleBuffer];
-    self.processing = NO;
-    self.exportSession = nil;
-    STHideHUD();
-    STShowResultAlert(@"录屏套壳", message);
+- (BOOL)hasUsableFrame:(NSString **)message {
+    STActiveFrame *active = [STActiveFrame openWithError:NULL];
+    UIImage *shell = nil;
+    STQuad quad;
+    if (active && [active readOverlayImage:&shell quad:&quad]) return YES;
+    if (message) *message = @"请先在「套壳选择」中选用一套自定义素材。";
+    return NO;
 }
 
 - (void)beginPostProcess {
     if (self.processing || self.waitingVideo) return;
-    STActiveFrame *active = [STActiveFrame openWithError:NULL];
-    UIImage *checkShell = nil;
-    STQuad checkQuad;
-    if (!active || ![active readOverlayImage:&checkShell quad:&checkQuad]) {
-        STShowResultAlert(@"录屏套壳", @"请先在「套壳选择」中选用一套自定义素材。");
-        return;
-    }
+    NSString *problem = nil;
+    if (![self hasUsableFrame:&problem]) { STShowResultAlert(@"录屏套壳", problem); return; }
     PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
     if (status == PHAuthorizationStatusNotDetermined) {
         NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
@@ -729,24 +903,40 @@ static UIWindow *gFrameWindow;
     self.waitingVideo = YES;
     STShowHUD();
     STUpdateHUD(0.02f);
-    [self findRecentVideoWithAttempts:90];
+    [self findRecentVideoWithAttempts:60];
 }
 
 - (void)beginFastPostProcess {
     if (self.processing || self.waitingVideo) return;
-    STActiveFrame *active = [STActiveFrame openWithError:NULL];
-    UIImage *checkShell = nil;
-    STQuad checkQuad;
-    if (!active || ![active readOverlayImage:&checkShell quad:&checkQuad]) {
-        STShowResultAlert(@"录屏套壳", @"请先在「套壳选择」中选用一套自定义素材。");
-        return;
-    }
+    NSString *problem = nil;
+    if (![self hasUsableFrame:&problem]) { STShowResultAlert(@"录屏套壳", problem); return; }
     self.waitingVideo = YES;
+    self.processing = NO;
+    [self setRecordStatus:@"准备处理录屏"];
     STShowHUD();
     STUpdateHUD(0.02f);
-    // Long recordings can take tens of seconds to be written into Photos.
-    // Poll DCIM first, then fall back to the Photos library.
-    [self scanDCIMWithAttempts:120 previousSize:-1];
+    if (!STEnabled(ST_REC_ASK_KEY) || STBGMURLs().count == 0) {
+        self.chosenBGMURL = nil;
+        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+    }
+    // Prompt right away: the card is independent from the DCIM scan, so the
+    // user can choose a track while the system is still finalising the file.
+    [self promptAudioBeforeScan];
+    [self scanDCIMWithAttempts:400 previousSize:-1 sameCount:0];
+}
+
+- (void)promptAudioBeforeScan {
+    if (!STEnabled(ST_REC_ASK_KEY)) return;
+    NSArray<NSURL *> *bgms = STBGMURLs();
+    if (!bgms.count) return;
+    __weak typeof(self) weakSelf = self;
+    [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
+        weakSelf.chosenBGMURL = useBGM ? bgmURL : nil;
+        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        [weakSelf setRecordStatus:useBGM ? @"已选好背景音乐，等待录屏写入" : @"保留原声，等待录屏写入"];
+    }];
 }
 
 - (NSURL *)newestDCIMRecordingWithSize:(long long *)outSize {
@@ -801,55 +991,81 @@ static UIWindow *gFrameWindow;
     return best;
 }
 
-- (void)scanDCIMWithAttempts:(NSInteger)attempts previousSize:(long long)previousSize {
+- (void)scanDCIMWithAttempts:(NSInteger)attempts previousSize:(long long)previousSize sameCount:(NSInteger)sameCount {
+    if (self.cancelled) return;
     long long size = 0;
     NSURL *url = [self newestDCIMRecordingWithSize:&size];
-    // A single equal-size poll is not enough; file writes can pause mid-recording.
-    BOOL stable = url && size > 20000 && previousSize == size && attempts <= 4;
-    if (stable) {
-        NSLog(@"[ScreenshotTools][Perf] dcimStable size=%lld wait=%.2fs", size,
-              self.recordStartDate ? -[self.recordStartDate timeIntervalSinceNow] : -1);
-        self.waitingVideo = NO;
-        [self promptAudioForURL:url];
+    if (url && size > 20000) {
+        // Wait for the size to stop growing for three consecutive polls; a
+        // single equal-size sample is not enough because writes can pause.
+        NSInteger streak = (size == previousSize) ? sameCount + 1 : 0;
+        if (streak >= 2) {
+            NSLog(@"[ScreenshotTools][Perf] dcimStable size=%lld wait=%.2fs", size,
+                  self.recordStartDate ? -[self.recordStartDate timeIntervalSinceNow] : -1);
+            [self startExportWithURL:url];
+            return;
+        }
+        if (attempts > 0) {
+            [self setRecordStatus:@"正在写入录屏文件"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self scanDCIMWithAttempts:attempts - 1 previousSize:size sameCount:streak];
+            });
+            return;
+        }
+    } else if (attempts > 0) {
+        if (attempts % 40 == 0) [self setRecordStatus:@"等待录屏保存"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self scanDCIMWithAttempts:attempts - 1 previousSize:-1 sameCount:0];
+        });
         return;
     }
-    if (attempts > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self scanDCIMWithAttempts:attempts - 1 previousSize:(url ? size : previousSize)];
-        });
-    } else {
-        self.waitingVideo = NO;
-        [self beginPostProcess];
+    // DCIM gave nothing: fall back to the Photos library once, then fail.
+    [self findRecentVideoWithAttempts:40];
+}
+
+- (BOOL)bgmChoiceMade {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_REC_BGM_CHOICE_KEY, ST_DOMAIN));
+    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : NO;
+}
+
+- (void)startExportWithURL:(NSURL *)url {
+    if (self.cancelled) return;
+    self.waitingVideo = NO;
+    if (![self bgmChoiceMade] && STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count) {
+        // Card was dismissed by the user: treat it as "keep original audio".
+        self.chosenBGMURL = nil;
+        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
     }
+    [self setRecordStatus:@"开始套壳"];
+    [self processAssetURL:url useBGM:(self.chosenBGMURL != nil)];
 }
 
 - (void)presentAudioChooser:(void (^)(BOOL useBGM, NSURL *bgmURL))choice {
     STPresentBGMChooser(STBGMURLs(),choice);
 }
-- (void)promptAudioForURL:(NSURL *)fileURL {
-    NSArray<NSURL *> *bgms = STBGMURLs();
-    if (STEnabled(ST_REC_ASK_KEY) && bgms.count) {
-        __weak typeof(self) weakSelf = self;
-        [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
-            weakSelf.chosenBGMURL = useBGM ? bgmURL : nil;
-            [weakSelf processAssetURL:fileURL useBGM:useBGM];
-        }];
-    } else {
-        self.chosenBGMURL = nil;
-        [self processAssetURL:fileURL useBGM:NO];
-    }
-}
+
 - (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM {
     NSLog(@"[ScreenshotTools][Perf] userAudioChoice useBGM=%@", useBGM ? @"YES" : @"NO");
     if (self.processing) return;
     self.processing = YES;
-    CFTimeInterval assetStart = CACurrentMediaTime();
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
-    NSLog(@"[ScreenshotTools][Perf] createURLAsset=%.3fs file=%@", CACurrentMediaTime()-assetStart, fileURL.lastPathComponent);
-    [self exportAsset:asset useBGM:useBGM];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.processing || self.cancelled) return;
+        @try {
+            CFTimeInterval assetStart = CACurrentMediaTime();
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+            NSLog(@"[ScreenshotTools][Perf] createURLAsset=%.3fs file=%@", CACurrentMediaTime()-assetStart, fileURL.lastPathComponent);
+            [self exportAsset:asset useBGM:useBGM];
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] processAssetURL exception: %@", e.reason);
+            [self failWithMessage:@"录屏套壳处理失败，请重试。"];
+        }
+    });
 }
 
 - (void)findRecentVideoWithAttempts:(NSInteger)attempts {
+    if (self.cancelled) return;
     PHFetchOptions *options = [PHFetchOptions new];
     options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     options.fetchLimit = 1;
@@ -857,22 +1073,19 @@ static UIWindow *gFrameWindow;
     PHAsset *asset = result.firstObject;
     BOOL fresh = NO;
     if (asset && asset.creationDate) {
-        if (self.baselineVideoID && [asset.localIdentifier isEqualToString:self.baselineVideoID]) {
-            fresh = NO;
-        } else if (self.recordStartDate) {
-            fresh = [asset.creationDate compare:[self.recordStartDate dateByAddingTimeInterval:-3]] != NSOrderedAscending;
-        } else {
-            fresh = (-[asset.creationDate timeIntervalSinceNow] <= 600);
-        }
+        if (self.baselineVideoID && [asset.localIdentifier isEqualToString:self.baselineVideoID]) fresh = NO;
+        else if (self.recordStartDate) fresh = [asset.creationDate compare:[self.recordStartDate dateByAddingTimeInterval:-3]] != NSOrderedAscending;
+        else fresh = (-[asset.creationDate timeIntervalSinceNow] <= 600);
     }
     if (fresh) {
         self.waitingVideo = NO;
         self.recordStartDate = nil;
         self.baselineVideoID = nil;
-        [self promptAudioForAsset:asset];
+        [self startExportWithAsset:asset];
         return;
     }
     if (attempts > 0) {
+        [self setRecordStatus:@"等待系统保存录屏"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self findRecentVideoWithAttempts:attempts - 1];
         });
@@ -882,36 +1095,44 @@ static UIWindow *gFrameWindow;
     }
 }
 
-- (void)promptAudioForAsset:(PHAsset *)asset {
-    NSArray<NSURL *> *bgms = STBGMURLs();
-    if (STEnabled(ST_REC_ASK_KEY) && bgms.count) {
-        __weak typeof(self) weakSelf = self;
-        [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
-            weakSelf.chosenBGMURL = useBGM ? bgmURL : nil;
-            [weakSelf processAsset:asset useBGM:useBGM];
-        }];
-    } else {
+- (void)startExportWithAsset:(PHAsset *)asset {
+    if (self.cancelled) return;
+    if (![self bgmChoiceMade] && STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count) {
         self.chosenBGMURL = nil;
-        [self processAsset:asset useBGM:NO];
+        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
     }
-}
-- (void)processAsset:(PHAsset *)asset useBGM:(BOOL)useBGM {
-    if (self.processing) return;
-    self.processing = YES;
     PHVideoRequestOptions *options = [PHVideoRequestOptions new];
     options.networkAccessAllowed = NO;
     options.version = PHVideoRequestOptionsVersionCurrent;
     options.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
-    [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:options resultHandler:^(AVAsset *asset, AVAudioMix *audioMix, NSDictionary *info) {
+    __weak typeof(self) weakSelf = self;
+    [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:options resultHandler:^(AVAsset *video, AVAudioMix *audioMix, NSDictionary *info) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!asset) { [self failWithMessage:@"无法读取录屏视频。"]; return; }
-            [self exportAsset:asset useBGM:useBGM];
+            if (!video) { [weakSelf failWithMessage:@"无法读取录屏视频。"]; return; }
+            [weakSelf processAsset:video useBGM:(weakSelf.chosenBGMURL != nil)];
         });
     }];
 }
 
+- (void)processAsset:(AVAsset *)asset useBGM:(BOOL)useBGM {
+    if (self.processing) return;
+    self.processing = YES;
+    @try { [self exportAsset:asset useBGM:useBGM]; }
+    @catch (NSException *e) {
+        NSLog(@"[ScreenshotTools] processAsset exception: %@", e.reason);
+        [self failWithMessage:@"录屏套壳处理失败，请重试。"];
+    }
+}
+
 - (void)notifyMessage:(NSString *)message {
-    STShowResultAlert(@"录屏套壳", message);
+    // Plain UIAlertController while the record HUD/overlay windows are still
+    // around crashed into safe mode after a BGM export; present from a clean
+    // turn of the runloop and never let it take the process down.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { STShowResultAlert(@"录屏套壳", message); }
+        @catch (__unused NSException *e) { NSLog(@"[ScreenshotTools] notify failed: %@", message); }
+    });
 }
 
 - (void)saveVideoAtURL:(NSURL *)url {

@@ -24,9 +24,62 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 @property (nonatomic, readonly) UIImage *backingImage;
 - (void)requestImageInTransition:(BOOL)transition withBlock:(void (^)(id value))block;
 @end
+// ---- delete-original prompt helper -------------------------------------------
+// The presenter (preview controller) keeps a hidden child VC holding the alert.
+// If the preview window never shows up, the report shim posts ST_ASK_DELETE so
+// SpringBoard can fall back to its own presenter.
+static BOOL gDeletePromptShown = NO;
+static UIAlertController *gDeletePromptAlert = nil;
+static UIViewController *gDeletePromptHost = nil;
+static UIAlertController *gDeletePromptPending = nil;
+static UIViewController *gDeletePromptPendingHost = nil;
+
+static BOOL STDeleteHelperHandled(void) { return gDeletePromptShown; }
+
+static void STDismissDeletePromptShim(void) {
+    UIAlertController *alert = gDeletePromptAlert;
+    UIViewController *host = gDeletePromptHost;
+    gDeletePromptAlert = nil;
+    gDeletePromptHost = nil;
+    if (!alert) return;
+    gDeletePromptShown = NO;
+    @try {
+        if (alert.presentingViewController || host.presentedViewController == alert) {
+            [alert dismissViewControllerAnimated:YES completion:nil];
+        }
+        (void)host;
+    } @catch (__unused NSException *e) {}
+}
+
+// Attach the pending prompt as a hidden child of the preview controller's root
+// view (no window, no visible layout), so it shows up right after the preview
+// controller stops presenting itself.
+static void STShowPendingDeletePrompt(void) {
+    if (gDeletePromptAlert || !gDeletePromptPending) return;
+    UIAlertController *alert = gDeletePromptPending;
+    UIViewController *host = gDeletePromptPendingHost;
+    gDeletePromptPending = nil;
+    gDeletePromptPendingHost = nil;
+    if (!host || !host.isViewLoaded || !host.view.window) return;
+    @try {
+        [host addChildViewController:alert];
+        alert.view.frame = CGRectMake(0, 0, 1, 1);
+        alert.view.alpha = 0.001;
+        [host.view addSubview:alert.view];
+        [alert didMoveToParentViewController:host];
+        gDeletePromptAlert = alert;
+        gDeletePromptHost = host;
+        gDeletePromptShown = YES;
+    } @catch (__unused NSException *e) {
+        NSLog(@"[ScreenshotTools] delete prompt attach failed: %@", e.reason);
+    }
+}
+
 @interface SSSScreenshotsViewController : UIViewController
 @property (nonatomic, readonly) NSArray<SSSScreenshot *> *visibleScreenshots;
 @property (nonatomic, readonly) SSSScreenshot *currentScreenshot;
+- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion;
+- (void)viewDidDisappear:(BOOL)animated;
 @end
 
 // UIKit properties and operation state are confined to the main queue.
@@ -44,6 +97,8 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 @property (nonatomic, weak) SSSScreenshot *previousCurrentScreenshot;
 @property (nonatomic, copy) NSArray<SSSScreenshot *> *knownVisibleScreenshots;
 @property (nonatomic, copy) NSArray<SSSScreenshot *> *actionScreenshots;
+// Set when a long/pair result is waiting on the user's "delete originals?" answer.
+@property (nonatomic, copy) void (^deletePromptHandler)(void);
 - (void)refreshScreenshotBinding:(SSSScreenshotsViewController *)editor;
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
@@ -305,6 +360,57 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         });
     }
 }
+- (void)promptDeleteOriginals:(NSUInteger)job savedKey:(CFStringRef)savedKey {
+    NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
+    SSSScreenshotsViewController *presenter = self.editor;
+    NSString *doneText = (savedKey && CFEqual(savedKey, ST_LONG_SAVED)) ? @"长截图已另存到照片" : @"左右拼图已另存到照片";
+    if (fingerprints.count < 2) {
+        STPost(doneText);
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
+                                                                   message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)fingerprints.count]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        STClearSourceFingerprints();
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
+            if (!ok) NSLog(@"[ScreenshotTools] delete originals failed: %@", message);
+        });
+    }]];
+    STPost(doneText);
+    // Two routes, whichever the preview lets us use:
+    //  1) present on the preview controller if it is still on screen;
+    //  2) otherwise park it and let the dismiss hook / SpringBoard show it.
+    gDeletePromptShown = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @try {
+            UIViewController *host = presenter;
+            if (host && host.viewIfLoaded.window && !host.presentedViewController && !STDeleteHelperHandled()) {
+                [host presentViewController:alert animated:YES completion:nil];
+                gDeletePromptAlert = alert;
+                gDeletePromptHost = host;
+                gDeletePromptShown = YES;
+                return;
+            }
+        } @catch (__unused NSException *e) {}
+        if (STDeleteHelperHandled()) return;
+        @try {
+            UIViewController *host = presenter;
+            if (host && host.viewIfLoaded.window) {
+                gDeletePromptPending = alert;
+                gDeletePromptPendingHost = host;
+                STShowPendingDeletePrompt();
+                if (STDeleteHelperHandled()) return;
+            }
+        } @catch (__unused NSException *e) {}
+        gDeletePromptPending = nil;
+        gDeletePromptPendingHost = nil;
+        STPost(ST_ASK_DELETE);
+    });
+}
+
 - (void)presentEditorWithImage:(UIImage *)image {
     SSSScreenshotsViewController *presenter = self.editor;
     if (!image) return;
@@ -455,29 +561,28 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     } else [self finish:job result:ST_NO_ACCESS];
 }
 - (void)writeAsset:(UIImage *)image job:(NSUInteger)job {
+    // Persist the exact source set (64x64 fingerprints) BEFORE the save starts,
+    // so SpringBoard never has to wait on a cross-process hand-off; the payload
+    // below is only a hint for older builds.
+    BOOL needsDeleteInfo = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
+    if (needsDeleteInfo) STWriteSourceFingerprints(self.sourceImagesForDelete);
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            BOOL deletePrompt = success && self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
-            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-            if(deletePrompt){
-                payload[@"count"] = @(self.sourceImagesForDelete.count);
-                NSMutableArray<NSString *> *encoded = [NSMutableArray array];
-                for(UIImage *sourceImage in self.sourceImagesForDelete){
-                    NSData *fp = STSourceFingerprint(sourceImage);
-                    if(fp) [encoded addObject:[fp base64EncodedStringWithOptions:0]];
-                }
-                if(encoded.count) payload[@"fingerprints"] = encoded;
-                STWriteSourceFingerprints(self.sourceImagesForDelete);
-            }
+            BOOL deletePrompt = success && needsDeleteInfo;
             self.sourceImagesForDelete=nil;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
-            if(deletePrompt && success){
+            if(deletePrompt){
+                // Stay inside this (screenshot-service) process and put the alert on
+                // our own preview controller: no extra window, no cross-process hop,
+                // so SpringBoard cannot end up in safe mode.
                 self.busy = NO;
-                STPostInfo(saved, payload);
+                STPost(ST_HIDE);
+                STPost(saved);   // clear the overlay's "busy" pill first
+                [self promptDeleteOriginals:job savedKey:saved];
                 return;
             }
             [self finish:job result:success ? saved : ST_FAILED];
@@ -507,6 +612,22 @@ static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef
     // Resolve the tap immediately; STBind keeps the newest model refreshed asynchronously.
     dispatch_async(dispatch_get_main_queue(), ^{ [[STScreenshotManager shared] performAction:action]; });
 }
+
+%hook SSSScreenshotsViewController
+- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion {
+    // The preview controller is being torn down; a prompt attached as its child
+    // has to be shown afterwards instead of riding the dismissal animation.
+    if (gDeletePromptAlert) {
+        STDismissDeletePromptShim();
+        STPost(ST_ASK_DELETE);
+    }
+    %orig;
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    STShowPendingDeletePrompt();
+}
+%end
 
 static void STRefreshBindingLater(SSSScreenshotsViewController *editor, NSUInteger generation) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

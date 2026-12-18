@@ -519,6 +519,19 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
     else STPost(ST_SHOW);
 }
 
+// The screenshot service asks on its own preview controller. If that window is
+// already gone, the service posts ST_ASK_DELETE and we present here instead.
+// Nothing is fired blindly a second later: a stale popup after every long
+// screenshot was worse than only asking when the sources are really known.
+static void STRequestDeletePrompt(NSUInteger count, NSArray<NSData *> *fingerprints) {
+    (void)count; (void)fingerprints;
+    // Give the preview controller a beat to show its own alert before we do.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (STReadSourceFingerprints().count < 2) return;  // already answered
+        STAskDeleteScreenshotsWithInfo(0, nil);
+    });
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -557,8 +570,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
-        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshotsWithInfo(sourceCount, sourceFingerprints); }); }
-        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshotsWithInfo(sourceCount, sourceFingerprints); }); }
+        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; STRequestDeletePrompt(sourceCount, sourceFingerprints); }
+        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; STRequestDeletePrompt(sourceCount, sourceFingerprints); }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];
@@ -570,9 +583,19 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_FRAME_DENIED)) [controller receive:@"截图服务无法打开共享素材"];
         else if (CFEqual(key, ST_BAD_FRAME)) [controller receive:@"套壳素材无法读取或合成，请重新选择"];
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
+        else if (CFEqual(key, ST_ASK_DELETE)) STAskDeleteScreenshotsWithInfo(0, nil);
+        else if (CFEqual(key, ST_REC_STATUS)) {
+            NSString *text = [payload[@"text"] isKindOfClass:NSString.class] ? payload[@"text"] : nil;
+            if (text.length) {
+                controller.active = NO;
+                controller.busy = YES;
+                [controller showStatusText:text icon:@"record" tint:nil busy:YES];
+                [controller update];
+            }
+        }
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
+    CFStringRef names[] = {ST_REC_STATUS, ST_ASK_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
 }
