@@ -742,6 +742,9 @@ static UIWindow *gFrameWindow;
 - (BOOL)hasUsableFrame:(NSString **)message;
 - (BOOL)bgmChoiceMade;
 - (void)promptAudioBeforeScan;
+- (void)failWithMessage:(NSString *)message;
+- (void)notifyMessage:(NSString *)message;
+- (void)presentAudioChooser:(void (^)(BOOL useBGM, NSURL *bgmURL))choice;
 @end
 
 @implementation STRecordManager
