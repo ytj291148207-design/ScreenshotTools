@@ -1638,33 +1638,149 @@ static UIWindow *gFrameWindow;
 
     dispatch_queue_t videoQueue = dispatch_queue_create("com.netskao.screenshottools.recvideo", DISPATCH_QUEUE_SERIAL);
     __block BOOL videoFinished = NO;
+    __block BOOL videoDraining = NO;
+    __block int64_t tailEndIndex = -1;
+    __block CVPixelBufferRef pendingOutputBuffer = NULL;
+    __block int64_t pendingOutputIndex = -1;
     __block CFTimeInterval lastHUD = 0;
     __block CMTime firstVideoPTS = kCMTimeInvalid;
     __block CMTime lastVideoPTS = kCMTimeInvalid;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
-            if (self.cancelled || writerAborted) { videoFinished = YES; safeMarkFinished(videoIn); return; }
+            if (self.cancelled || writerAborted) {
+                videoFinished = YES;
+                if (pendingOutputBuffer) { CVPixelBufferRelease(pendingOutputBuffer); pendingOutputBuffer = NULL; }
+                if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
+                safeMarkFinished(videoIn);
+                return;
+            }
+            BOOL hardFail = NO;
+
+            // A rendered frame may still be waiting for the encoder to become ready
+            // again. appendPixelBuffer: must only be called while the input reports
+            // isReadyForMoreMediaData == YES; calling it while the encoder queue is
+            // full returns NO with writer.status still Writing (which is exactly the
+            // "writer=1 err=-" failure seen on-device).
+            if (pendingOutputBuffer && pendingOutputIndex <= lastOutputFrameIndex) {
+                // Frame lands inside an already-covered CFR tick: drop it.
+                CVPixelBufferRelease(pendingOutputBuffer);
+                pendingOutputBuffer = NULL;
+            }
+            if (pendingOutputBuffer) {
+                if (heldOutputBuffer && pendingOutputIndex - lastOutputFrameIndex > (int64_t)(outputFPS * 2.0)) {
+                    pendingOutputIndex = lastOutputFrameIndex + 1;
+                }
+                while (heldOutputBuffer && lastOutputFrameIndex + 1 < pendingOutputIndex) {
+                    if (!videoIn.isReadyForMoreMediaData) break;
+                    int64_t nextIndex = lastOutputFrameIndex + 1;
+                    if (!appendLoupeFrame(heldOutputBuffer, nextIndex)) {
+                        if (!videoIn.isReadyForMoreMediaData) break;
+                        hardFail = YES; break;
+                    }
+                    lastOutputFrameIndex = nextIndex; encodedFrameCount++;
+                }
+                if (!hardFail && pendingOutputBuffer && (!heldOutputBuffer || lastOutputFrameIndex + 1 == pendingOutputIndex) && videoIn.isReadyForMoreMediaData) {
+                    if (appendLoupeFrame(pendingOutputBuffer, pendingOutputIndex)) {
+                        CVPixelBufferRetain(pendingOutputBuffer);
+                        if (heldOutputBuffer) CVPixelBufferRelease(heldOutputBuffer);
+                        heldOutputBuffer = pendingOutputBuffer;
+                        lastOutputFrameIndex = pendingOutputIndex; encodedFrameCount++;
+                        CVPixelBufferRelease(pendingOutputBuffer);
+                        pendingOutputBuffer = NULL;
+                    } else if (videoIn.isReadyForMoreMediaData) {
+                        hardFail = YES;
+                    }
+                }
+                if (!hardFail && pendingOutputBuffer) {
+                    if (!videoIn.isReadyForMoreMediaData) break;   // encoder busy: wait for the next callback
+                    continue;                                        // ready again: retry the pending frame first
+                }
+            }
+            if (hardFail) {
+                if (self.failDetail.length == 0) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
+                if (pendingOutputBuffer) { CVPixelBufferRelease(pendingOutputBuffer); pendingOutputBuffer = NULL; }
+                if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
+                videoFinished = YES;
+                attemptAborted = YES;
+                writerAborted = YES;
+                safeCancelReader(reader);
+                safeCancelWriting();
+                self.videoReader = nil;
+                self.videoWriter = nil;
+                self.audioReader = nil;
+                NSString *detail = self.failDetail ?: @"";
+                BOOL retryWithBGRA = !forceBGRA && !self.cancelled;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.cancelled) return;
+                    if (retryWithBGRA) {
+                        NSLog(@"[ScreenshotTools][Perf] GPU BGRA render failed (%@), retry plain BGRA", detail);
+                        [self releaseFastHoleBuffer];
+                        [self exportAsset:sourceAsset useBGM:useBGM forceBGRA:YES];
+                    } else {
+                        [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                        [self failWithMessage:detail.length ? [NSString stringWithFormat:@"录屏套壳渲染失败（%@）", detail] : @"录屏套壳渲染失败。"];
+                    }
+                });
+                break;
+            }
+
+            // The reader gave us no more samples; pad the held frame to the end
+            // duration, but only in slices while the encoder is ready.
+            if (videoDraining) {
+                NSUInteger guardCount = 0;
+                NSUInteger guardLimit = (NSUInteger)(outputFPS * 2);
+                while (lastOutputFrameIndex < tailEndIndex && guardCount++ < guardLimit) {
+                    if (!videoIn.isReadyForMoreMediaData) break;
+                    int64_t nextIndex = lastOutputFrameIndex + 1;
+                    if (!appendLoupeFrame(heldOutputBuffer, nextIndex)) {
+                        if (!videoIn.isReadyForMoreMediaData) break;
+                        hardFail = YES; break;
+                    }
+                    lastOutputFrameIndex = nextIndex; encodedFrameCount++;
+                }
+                if (hardFail) {
+                    if (self.failDetail.length == 0) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
+                    if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
+                    videoFinished = YES;
+                    attemptAborted = YES;
+                    writerAborted = YES;
+                    safeCancelReader(reader);
+                    safeCancelWriting();
+                    self.videoReader = nil; self.videoWriter = nil; self.audioReader = nil;
+                    NSString *detail = self.failDetail ?: @"";
+                    BOOL retryWithBGRA = !forceBGRA && !self.cancelled;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self.cancelled) return;
+                        if (retryWithBGRA) {
+                            [self releaseFastHoleBuffer];
+                            [self exportAsset:sourceAsset useBGM:useBGM forceBGRA:YES];
+                        } else {
+                            [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                            [self failWithMessage:detail.length ? [NSString stringWithFormat:@"录屏套壳渲染失败（%@）", detail] : @"录屏套壳渲染失败。"];
+                        }
+                    });
+                    break;
+                }
+                if (lastOutputFrameIndex < tailEndIndex && guardCount < guardLimit) break; // encoder busy: resume on next callback
+                if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
+                self.videoDoneTime = CACurrentMediaTime();
+                videoFinished = YES;
+                safeMarkFinished(videoIn);
+                finishWriterIfReady();
+                break;
+            }
+
             CFTimeInterval videoReadStart = CACurrentMediaTime();
             CMSampleBufferRef sample = safeCopyVideoSample();
             videoReadSeconds += CACurrentMediaTime() - videoReadStart;
             if (!sample) {
-                videoFinished = YES;
-                if (heldOutputBuffer) {
-                    CMTime assetDuration = sourceAsset.duration;
-                    double seconds = CMTimeGetSeconds(assetDuration);
-                    int64_t endIndex = isfinite(seconds) && seconds > 0 ? (int64_t)ceil(seconds * outputFPS) - 1 : lastOutputFrameIndex;
-                    NSUInteger guardCount = 0;
-                    while (lastOutputFrameIndex < endIndex && guardCount++ < (NSUInteger)(outputFPS * 2)) {
-                        int64_t nextIndex = lastOutputFrameIndex + 1;
-                        if (!appendLoupeFrame(heldOutputBuffer, nextIndex)) break;
-                        lastOutputFrameIndex = nextIndex; encodedFrameCount++;
-                    }
-                    CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL;
-                }
-                self.videoDoneTime = CACurrentMediaTime();
-                safeMarkFinished(videoIn);
-                finishWriterIfReady();
-                break;
+                CMTime assetDuration = sourceAsset.duration;
+                double seconds = CMTimeGetSeconds(assetDuration);
+                int64_t endIndex = isfinite(seconds) && seconds > 0 ? (int64_t)ceil(seconds * outputFPS) - 1 : lastOutputFrameIndex;
+                if (endIndex < lastOutputFrameIndex) endIndex = lastOutputFrameIndex;
+                tailEndIndex = endIndex;
+                videoDraining = YES;
+                continue;
             }
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
             if (!CMTIME_IS_VALID(pts)) pts = processedFrameCount == 0 ? kCMTimeZero : CMTimeAdd(lastVideoPTS, sourceVideo.minFrameDuration);
@@ -1680,7 +1796,8 @@ static UIWindow *gFrameWindow;
             CFTimeInterval videoWorkStart = CACurrentMediaTime();
             CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sample);
             CVPixelBufferRef outputBuffer = NULL;
-            BOOL wrote = NO;
+            BOOL rendered = NO;
+            int64_t targetIndex = 0;
             if (pixelBuffer && adaptor.pixelBufferPool) {
                 if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outputBuffer) == kCVReturnSuccess && outputBuffer) {
                     CGRect canvas = CGRectMake(0, 0, outW, outH);
@@ -1714,65 +1831,29 @@ static UIWindow *gFrameWindow;
                         if (render) {
                             [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];
                             double sec = CMTimeGetSeconds(pts);
-                            int64_t targetIndex = isfinite(sec) && sec > 0 ? (int64_t)llround(sec * outputFPS) : 0;
+                            targetIndex = isfinite(sec) && sec > 0 ? (int64_t)llround(sec * outputFPS) : 0;
                             if (targetIndex < 0) targetIndex = 0;
-                            if (!heldOutputBuffer) {
-                                wrote = appendLoupeFrame(outputBuffer, targetIndex);
-                                if (wrote) {
-                                    CVPixelBufferRetain(outputBuffer); heldOutputBuffer = outputBuffer;
-                                    lastOutputFrameIndex = targetIndex; encodedFrameCount++;
-                                }
-                            } else if (targetIndex > lastOutputFrameIndex) {
-                                // Fill ordinary VFR gaps; if an editor pause created a
-                                // large discontinuity, jump to the current PTS rather than
-                                // synthesizing seconds of frozen frames.
-                                if (targetIndex - lastOutputFrameIndex > outputFPS * 2) {
-                                    // Rebase after a very long gap, keeping the timestamps monotonic.
-                                    targetIndex = lastOutputFrameIndex + 1;
-                                }
-                                while (lastOutputFrameIndex + 1 < targetIndex) {
-                                    int64_t nextIndex = lastOutputFrameIndex + 1;
-                                    if (!appendLoupeFrame(heldOutputBuffer, nextIndex)) { wrote = NO; break; }
-                                    lastOutputFrameIndex = nextIndex; encodedFrameCount++; wrote = YES;
-                                }
-                                if (lastOutputFrameIndex + 1 == targetIndex) {
-                                    if (appendLoupeFrame(outputBuffer, targetIndex)) {
-                                        CVPixelBufferRetain(outputBuffer);
-                                        CVPixelBufferRelease(heldOutputBuffer);
-                                        heldOutputBuffer = outputBuffer;
-                                        lastOutputFrameIndex = targetIndex; encodedFrameCount++; wrote = YES;
-                                    } else wrote = NO;
-                                }
-                            } else {
-                                // Source frame lands inside an already-covered CFR tick.
-                                wrote = YES;
-                            }
-                            if (!wrote) self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
+                            rendered = YES;
                         }
                     }
-                    CVPixelBufferRelease(outputBuffer);
                 }
             }
             CFRelease(sample);
             videoWorkSeconds += CACurrentMediaTime() - videoWorkStart;
-            if (!wrote) {
+            if (!rendered) {
+                if (outputBuffer) CVPixelBufferRelease(outputBuffer);
+                self.failDetail = [NSString stringWithFormat:@"writer=%@ err=%@", @(writer.status), writer.error.localizedDescription ?: @"-"];
                 videoFinished = YES;
                 attemptAborted = YES;
                 writerAborted = YES;
-                if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
-                // Flip the shared abort flag first so neither input block appends
-                // again; then cancel the reader/writer through the guarded helpers.
                 safeCancelReader(reader);
                 safeCancelWriting();
-                self.videoReader = nil;
-                self.videoWriter = nil;
-                self.audioReader = nil;
+                self.videoReader = nil; self.videoWriter = nil; self.audioReader = nil;
                 NSString *detail = self.failDetail ?: @"";
                 BOOL retryWithBGRA = !forceBGRA && !self.cancelled;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self.cancelled) return;
                     if (retryWithBGRA) {
-                        NSLog(@"[ScreenshotTools][Perf] GPU BGRA render failed (%@), retry plain BGRA", detail);
                         [self releaseFastHoleBuffer];
                         [self exportAsset:sourceAsset useBGM:useBGM forceBGRA:YES];
                     } else {
@@ -1782,6 +1863,10 @@ static UIWindow *gFrameWindow;
                 });
                 break;
             }
+            // Hand the buffer to the state machine at the top of the loop; it will
+            // be appended once videoIn reports ready again.
+            pendingOutputBuffer = outputBuffer;
+            pendingOutputIndex = targetIndex;
             processedFrameCount++;
             CFTimeInterval now = CACurrentMediaTime();
             if (now - lastHUD > 0.1) {
