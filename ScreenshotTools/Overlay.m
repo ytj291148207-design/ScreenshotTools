@@ -524,12 +524,14 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
 // Nothing is fired blindly a second later: a stale popup after every long
 // screenshot was worse than only asking when the sources are really known.
 static void STRequestDeletePrompt(NSUInteger count, NSArray<NSData *> *fingerprints) {
-    (void)count; (void)fingerprints;
-    // The service shows the prompt in its own window; only fall back here when
-    // nobody answers within a beat and the set is still unanswered.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (STReadSourceFingerprints().count < 2) return;  // already answered
-        STAskDeleteScreenshotsWithInfo(0, nil);
+    // Prefer the set posted with the save event; fall back to the persisted copy.
+    NSArray<NSData *> *fps = fingerprints.count >= 2 ? [fingerprints copy] : STReadSourceFingerprints();
+    if (fps.count < 2 && count >= 2) fps = STReadSourceFingerprints();
+    if (fps.count < 2) return;
+    NSUInteger n = MAX(fps.count, count);
+    NSLog(@"[ScreenshotTools] delete prompt armed count=%lu fps=%lu", (unsigned long)n, (unsigned long)fps.count);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        STAskDeleteScreenshotsWithInfo(n, fps);
     });
 }
 
@@ -589,8 +591,12 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             NSString *text = [payload[@"text"] isKindOfClass:NSString.class] ? payload[@"text"] : nil;
             if (text.length) {
                 controller.active = NO;
-                controller.busy = YES;
                 [controller showStatusText:text icon:@"record" tint:nil busy:YES];
+                [controller update];
+            } else {
+                // Recording flow finished: drop the processing pill without
+                // touching the overlay's busy flag used by the screenshot actions.
+                [controller clearStatus];
                 [controller update];
             }
         }

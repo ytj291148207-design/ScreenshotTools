@@ -162,6 +162,15 @@ static inline BOOL STUntagFingerprint(NSData *data, NSData **rawOut) {
 static inline NSString *STSourceFingerprintPath(void) {
     return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/source_fingerprints.plist";
 }
+// Shared world-readable exchange locations. /var/tmp and /tmp are writable by
+// both SpringBoard and ScreenshotServicesService, unlike the Preferences folder
+// which the service sandbox may deny; cfprefsd remains the first choice.
+static inline NSArray<NSString *> *STSourceExchangePaths(void) {
+    return @[@"/var/tmp/com.netskao.screenshottools.source.plist",
+             @"/private/var/tmp/com.netskao.screenshottools.source.plist",
+             @"/tmp/com.netskao.screenshottools.source.plist",
+             @"/private/tmp/com.netskao.screenshottools.source.plist"];
+}
 static inline NSData *STFingerprintPixels(UIImage *image, size_t side) {
     CGImageRef source=image.CGImage; if(!source || side==0 || side>128) return nil;
     size_t count=side*side; NSMutableData *buffer=[NSMutableData dataWithLength:count];
@@ -186,11 +195,22 @@ static inline NSData *STSourceFingerprint(UIImage *image) {
     // staying tolerant of Photos rendition differences.
     return STFingerprintPixels(image, 64);
 }
+static inline NSArray *STReadSourcePlistArray(NSString *path) {
+    NSData *data=[NSData dataWithContentsOfFile:path]; if(!data.length) return nil;
+    id plist=nil;
+    @try { plist=[NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil]; }
+    @catch (__unused NSException *e) { plist=nil; }
+    if([plist isKindOfClass:NSArray.class]) return plist;
+    return [NSArray arrayWithContentsOfFile:path];
+}
 static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_FINGERPRINTS_KEY, ST_DOMAIN));
     NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : nil;
-    if(!encoded.count) encoded=[NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
+    if(!encoded.count) {
+        for(NSString *candidate in STSourceExchangePaths()){ encoded=STReadSourcePlistArray(candidate); if(encoded.count) break; }
+    }
+    if(!encoded.count) encoded=STReadSourcePlistArray(STSourceFingerprintPath());
     NSMutableArray *result=[NSMutableArray array];
     for(id item in encoded) if([item isKindOfClass:NSString.class]) {
         NSData *d=[[NSData alloc] initWithBase64EncodedString:item options:0];
@@ -203,6 +223,28 @@ static inline double STFingerprintDistance(const uint8_t *x, const uint8_t *y, s
     unsigned long long total = 0;
     for (size_t i = 0; i < count; i++) total += (unsigned long long)abs((int)x[i] - (int)y[i]);
     return count ? (double)total / (double)count : 999.0;
+}
+// Coarse 16x16 comparison: averages 4x4 blocks of a square fingerprint so
+// Photos' rendition/resampling differences do not flip a match into a miss.
+static inline BOOL STFingerprintsCoarseMatch(const uint8_t *x, size_t sideX, const uint8_t *y, size_t sideY) {
+    if (!sideX || !sideY) return NO;
+    const size_t grid = 16;
+    unsigned long long total = 0;
+    for (size_t gy = 0; gy < grid; gy++) {
+        for (size_t gx = 0; gx < grid; gx++) {
+            unsigned long long ax = 0, ay = 0, nx = 0, ny = 0;
+            size_t x0 = gx * sideX / grid, x1 = MAX(x0 + 1, (gx + 1) * sideX / grid);
+            size_t y0 = gy * sideX / grid, y1 = MAX(y0 + 1, (gy + 1) * sideX / grid);
+            for (size_t yy = y0; yy < y1 && yy < sideX; yy++) for (size_t xx = x0; xx < x1 && xx < sideX; xx++) { ax += x[yy * sideX + xx]; nx++; }
+            size_t u0 = gx * sideY / grid, u1 = MAX(u0 + 1, (gx + 1) * sideY / grid);
+            size_t v0 = gy * sideY / grid, v1 = MAX(v0 + 1, (gy + 1) * sideY / grid);
+            for (size_t yy = v0; yy < v1 && yy < sideY; yy++) for (size_t xx = u0; xx < u1 && xx < sideY; xx++) { ay += y[yy * sideY + xx]; ny++; }
+            if (!nx || !ny) continue;
+            ax /= nx; ay /= ny;
+            total += (unsigned long long)llabs((long long)ax - (long long)ay);
+        }
+    }
+    return (double)total / (double)(grid * grid) < 11.0;
 }
 static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
     if (!a.length || !b.length) return NO;
@@ -227,7 +269,8 @@ static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
                     if (used) { double d = (double)total / (double)used; if (d < best) best = d; }
                 }
             }
-            return best < 26.0;
+            if (best < 26.0) return YES;
+            return STFingerprintsCoarseMatch(x, side, y, side);
         }
         return STFingerprintDistance(x, y, a.length) < 26.0;
     }
@@ -246,7 +289,8 @@ static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
             total += (unsigned long long)abs((int)ls[y * sideSmall + x] - (int)ll[ly * sideLarge + lx]);
         }
     }
-    return (double)total / (double)(sideSmall * sideSmall) < 26.0;
+    if ((double)total / (double)(sideSmall * sideSmall) < 26.0) return YES;
+    return STFingerprintsCoarseMatch(ls, sideSmall, ll, sideLarge);
 }
 static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     NSMutableArray *encoded=[NSMutableArray array];
@@ -259,6 +303,11 @@ static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     CFPreferencesSetAppValue(ST_SOURCE_FINGERPRINTS_KEY, (__bridge CFPropertyListRef)[encoded copy], ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, (__bridge CFPropertyListRef)@(images.count), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSData *plist=[NSPropertyListSerialization dataWithPropertyList:encoded format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    for(NSString *candidate in STSourceExchangePaths()){
+        if(plist.length) { @try { [plist writeToFile:candidate atomically:YES]; } @catch (__unused NSException *e) {} }
+        else [encoded writeToFile:candidate atomically:YES];
+    }
     NSString *path=STSourceFingerprintPath(); [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     [encoded writeToFile:path atomically:YES];
     NSString *countPath=[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
@@ -268,6 +317,7 @@ static inline void STClearSourceFingerprints(void) {
     CFPreferencesSetAppValue(ST_SOURCE_FINGERPRINTS_KEY, NULL, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
+    for(NSString *candidate in STSourceExchangePaths()) [[NSFileManager defaultManager] removeItemAtPath:candidate error:nil];
     [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];
     NSString *countPath=[[STSourceFingerprintPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
     [[NSFileManager defaultManager] removeItemAtPath:countPath error:nil];

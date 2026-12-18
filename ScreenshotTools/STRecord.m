@@ -346,50 +346,36 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     }];
 }
 
-// Reuse whichever alert presenter already exists: retaining a previous alert
-// that has not fully torn down presents onto a dead window and UIKit throws,
-// which is what turned skip-able errors into safe mode.
-void STPresentDeletePromptAlert(NSString *title, NSString *message,
-                                void (^retainBlock)(UIAlertAction *),
-                                void (^deleteBlock)(UIAlertAction *)) {
+void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
+    // Prefer the set we were given; otherwise read the shared exchange file the
+    // screenshot service wrote before saving.
+    NSArray<NSData *> *fps = fingerprints.count ? [fingerprints copy] : STReadSourceFingerprints();
+    NSUInteger sourceCount = fps.count;
+    if (sourceCount < 2) {
+        NSLog(@"[ScreenshotTools] delete prompt skipped: no fingerprints (count=%lu)", (unsigned long)count);
+        return;
+    }
+    NSString *message = [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)sourceCount];
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:retainBlock]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:deleteBlock]];
-        UIWindowScene *scene = STActiveScene();
-        if (!scene) { STClearSourceFingerprints(); return; }
-        // A fresh window per prompt beats reusing a possibly-empty one; UIKit only
-        // throws when a view controller is already presenting onto itself.
-        STDismissSystemAlert();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
+                                                                           message:message
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+                STDismissSystemAlert();
+                STClearSourceFingerprints();
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+                STDismissSystemAlert();
+                STDeleteSourceFingerprints(fps, ^(BOOL ok, NSString *msg) {
+                    if (!ok) STShowResultAlert(@"无法删除原图", msg);
+                });
+            }]];
             STPresentSystemAlert(alert);
-        });
         } @catch (__unused NSException *e) {
-            NSLog(@"[ScreenshotTools] delete prompt skipped: %@", e.reason);
+            NSLog(@"[ScreenshotTools] delete prompt failed: %@", e.reason);
         }
     });
-}
-
-void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
-    // Trust whatever set is complete: the notification payload can arrive half
-    // decoded, but ScreenshotServicesService already persisted the exact set.
-    NSArray<NSData *> *stored = STReadSourceFingerprints();
-    if (!fingerprints.count) fingerprints = stored;
-    NSUInteger sourceCount = fingerprints.count;
-    if (sourceCount < 2) return;
-    NSString *message = [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)sourceCount];
-    void (^retainBlock)(UIAlertAction *) = ^(UIAlertAction *a) {
-        STDismissSystemAlert();
-        STClearSourceFingerprints();
-    };
-    void (^deleteBlock)(UIAlertAction *) = ^(UIAlertAction *a) {
-        STDismissSystemAlert();
-        STDeleteSourceFingerprints(fingerprints ?: @[], ^(BOOL ok, NSString *message) {
-            if (!ok) STShowResultAlert(@"无法删除原图", message);
-        });
-    };
-    STPresentDeletePromptAlert(@"截图已保存", message, retainBlock, deleteBlock);
 }
 void STAskDeleteScreenshots(NSUInteger count) {
     STAskDeleteScreenshotsWithInfo(count, STReadSourceFingerprints());
@@ -430,6 +416,9 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, copy) NSURL *chosenBGMURL;
 @property (nonatomic) BOOL cancelled;
 @property (nonatomic) BOOL recordPromptShown;
+@property (nonatomic, strong) NSURL *pendingDCIMURL;
+@property (nonatomic, strong) PHAsset *pendingPhotoAsset;
+@property (nonatomic) BOOL bgmChoiceDone;
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -437,6 +426,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM;
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA;
 - (void)releaseFastHoleBuffer;
+- (void)st_runExportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA;
+- (void)st_finishAudioAndExport:(NSURL *)videoOnlyURL sourceAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM;
 @end
 // ---------------------------------------------------------------- progress HUD
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
@@ -739,6 +730,7 @@ static UIWindow *gFrameWindow;
 - (BOOL)hasUsableFrame:(NSString **)message;
 - (BOOL)bgmChoiceMade;
 - (void)promptAudioBeforeScan;
+- (void)resumeAfterBGMChoice;
 - (void)failWithMessage:(NSString *)message;
 - (void)notifyMessage:(NSString *)message;
 - (void)presentAudioChooser:(void (^)(BOOL useBGM, NSURL *bgmURL))choice;
@@ -847,13 +839,15 @@ static UIWindow *gFrameWindow;
     [self releaseFastHoleBuffer];
     self.processing = NO;
     self.waitingVideo = NO;
+    self.pendingDCIMURL = nil;
+    self.pendingPhotoAsset = nil;
     [self.progressTimer invalidate];
     self.progressTimer = nil;
     [self.exportSession cancelExport];
     self.exportSession = nil;
-    [self.videoReader cancelReading];
+    @try { [self.videoReader cancelReading]; } @catch (__unused NSException *e) {}
     self.videoReader = nil;
-    [self.audioReader cancelReading];
+    @try { [self.audioReader cancelReading]; } @catch (__unused NSException *e) {}
     self.audioReader = nil;
     if (self.videoWriter && self.videoWriter.status == AVAssetWriterStatusWriting) {
         @try { [self.videoWriter cancelWriting]; } @catch (__unused NSException *e) {}
@@ -914,17 +908,19 @@ static UIWindow *gFrameWindow;
     if (![self hasUsableFrame:&problem]) { STShowResultAlert(@"录屏套壳", problem); return; }
     self.waitingVideo = YES;
     self.processing = NO;
+    self.pendingDCIMURL = nil;
+    self.pendingPhotoAsset = nil;
+    BOOL needAsk = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
+    self.bgmChoiceDone = !needAsk;
+    if (!needAsk) self.chosenBGMURL = nil;
     [self setRecordStatus:@"准备处理录屏"];
     STShowHUD();
     STUpdateHUD(0.02f);
-    if (!STEnabled(ST_REC_ASK_KEY) || STBGMURLs().count == 0) {
-        self.chosenBGMURL = nil;
-        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-    }
     // Prompt right away: the card is independent from the DCIM scan, so the
     // user can choose a track while the system is still finalising the file.
-    [self promptAudioBeforeScan];
+    // Export waits for the answer (bgmChoiceDone) so a slow choice can never
+    // race the export with the previous "no BGM" default.
+    if (needAsk) [self promptAudioBeforeScan];
     [self scanDCIMWithAttempts:400 previousSize:-1 sameCount:0];
 }
 
@@ -934,11 +930,32 @@ static UIWindow *gFrameWindow;
     if (!bgms.count) return;
     __weak typeof(self) weakSelf = self;
     [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
-        weakSelf.chosenBGMURL = useBGM ? bgmURL : nil;
+        STRecordManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.chosenBGMURL = useBGM ? bgmURL : nil;
+        strongSelf.bgmChoiceDone = YES;
         CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
-        [weakSelf setRecordStatus:useBGM ? @"已选好背景音乐，等待录屏写入" : @"保留原声，等待录屏写入"];
+        [strongSelf resumeAfterBGMChoice];
     }];
+}
+
+- (void)resumeAfterBGMChoice {
+    if (self.cancelled) return;
+    if (self.pendingDCIMURL) {
+        NSURL *url = self.pendingDCIMURL;
+        self.pendingDCIMURL = nil;
+        [self startExportWithURL:url];
+        return;
+    }
+    if (self.pendingPhotoAsset) {
+        PHAsset *asset = self.pendingPhotoAsset;
+        self.pendingPhotoAsset = nil;
+        [self startExportWithAsset:asset];
+        return;
+    }
+    // The scan is still running; it will see bgmChoiceDone when the file settles.
+    [self setRecordStatus:self.chosenBGMURL ? @"已选好背景音乐，等待录屏写入" : @"保留原声，等待录屏写入"];
 }
 
 - (NSURL *)newestDCIMRecordingWithSize:(long long *)outSize {
@@ -1004,6 +1021,13 @@ static UIWindow *gFrameWindow;
         if (streak >= 2) {
             NSLog(@"[ScreenshotTools][Perf] dcimStable size=%lld wait=%.2fs", size,
                   self.recordStartDate ? -[self.recordStartDate timeIntervalSinceNow] : -1);
+            if (!self.bgmChoiceDone) {
+                // File is ready but the BGM card is still up: hold the URL and
+                // export as soon as the user answers.
+                self.pendingDCIMURL = url;
+                [self setRecordStatus:@"等待选择 BGM"];
+                return;
+            }
             [self startExportWithURL:url];
             return;
         }
@@ -1033,13 +1057,8 @@ static UIWindow *gFrameWindow;
 
 - (void)startExportWithURL:(NSURL *)url {
     if (self.cancelled) return;
+    if (!self.bgmChoiceDone) { self.pendingDCIMURL = url; return; }
     self.waitingVideo = NO;
-    if (![self bgmChoiceMade] && STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count) {
-        // Card was dismissed by the user: treat it as "keep original audio".
-        self.chosenBGMURL = nil;
-        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-    }
     [self setRecordStatus:@"开始套壳"];
     [self processAssetURL:url useBGM:(self.chosenBGMURL != nil)];
 }
@@ -1080,9 +1099,14 @@ static UIWindow *gFrameWindow;
         else fresh = (-[asset.creationDate timeIntervalSinceNow] <= 600);
     }
     if (fresh) {
-        self.waitingVideo = NO;
         self.recordStartDate = nil;
         self.baselineVideoID = nil;
+        if (!self.bgmChoiceDone) {
+            self.pendingPhotoAsset = asset;
+            [self setRecordStatus:@"等待选择 BGM"];
+            return;
+        }
+        self.waitingVideo = NO;
         [self startExportWithAsset:asset];
         return;
     }
@@ -1099,11 +1123,7 @@ static UIWindow *gFrameWindow;
 
 - (void)startExportWithAsset:(PHAsset *)asset {
     if (self.cancelled) return;
-    if (![self bgmChoiceMade] && STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count) {
-        self.chosenBGMURL = nil;
-        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-    }
+    if (!self.bgmChoiceDone) { self.pendingPhotoAsset = asset; return; }
     PHVideoRequestOptions *options = [PHVideoRequestOptions new];
     options.networkAccessAllowed = NO;
     options.version = PHVideoRequestOptionsVersionCurrent;
@@ -1128,6 +1148,7 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)notifyMessage:(NSString *)message {
+    [self setRecordStatus:@""];
     // Plain UIAlertController while the record HUD/overlay windows are still
     // around crashed into safe mode after a BGM export; present from a clean
     // turn of the runloop and never let it take the process down.
@@ -1190,6 +1211,15 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA {
+    @try {
+        [self st_runExportAsset:sourceAsset useBGM:useBGM forceBGRA:forceBGRA];
+    } @catch (NSException *e) {
+        NSLog(@"[ScreenshotTools] export exception: %@ %@", e.name, e.reason);
+        [self failWithMessage:@"录屏套壳处理失败，请重试。"];
+    }
+}
+
+- (void)st_runExportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA {
     self.cancelled = NO;
     [self releaseFastHoleBuffer];
     self.exportStartTime = CACurrentMediaTime();
@@ -1313,6 +1343,12 @@ static UIWindow *gFrameWindow;
     BOOL bgmFileValid = audioBgmURL && [[NSFileManager defaultManager] isReadableFileAtPath:audioBgmURL.path];
     BOOL audioBgmActive = (useBGM && bgmFileValid && audioBgmTrack && bgmDurationValid);
     BOOL audioKeepOriginal = !audioBgmActive || !STFlag(ST_REC_BGM_MUTE_KEY, NO);
+    // BGM mixing is deferred to a separate AVAssetExportSession stage after the
+    // video render finishes. Mixing inside the AVAssetWriter pass meant two
+    // requestMediaData blocks touching a writer that can fail mid-way; any
+    // exception there aborted SpringBoard. This keeps the proven video-only
+    // writer path untouched for BGM recordings.
+    BOOL deferAudioToExportSession = audioBgmActive;
     AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
     AVAssetReader *audioReader = nil;
     AVAssetReaderAudioMixOutput *audioOut = nil;
@@ -1321,7 +1357,7 @@ static UIWindow *gFrameWindow;
     BOOL hasAudio = NO;
     BOOL audioPassthrough = NO;
 
-    if (!audioBgmActive && audioKeepOriginal && sourceAudio) {
+    if (!deferAudioToExportSession && !audioBgmActive && audioKeepOriginal && sourceAudio) {
         NSArray *descriptions = sourceAudio.formatDescriptions;
         CMFormatDescriptionRef formatHint = descriptions.count ? (__bridge CMFormatDescriptionRef)descriptions.firstObject : NULL;
         AVAssetReaderTrackOutput *passOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:sourceAudio outputSettings:nil];
@@ -1341,7 +1377,7 @@ static UIWindow *gFrameWindow;
     }
 
     // BGM needs mixing, so decode only this branch to PCM and encode AAC once in the same writer.
-    if (!audioPassthrough && ((audioKeepOriginal && sourceAudio) || audioBgmActive)) {
+    if (!deferAudioToExportSession && !audioPassthrough && ((audioKeepOriginal && sourceAudio) || audioBgmActive)) {
         @try {
         AVMutableComposition *audioComp = [AVMutableComposition composition];
         NSMutableArray<AVAudioMixInputParameters *> *mixParams = [NSMutableArray array];
@@ -1406,16 +1442,22 @@ static UIWindow *gFrameWindow;
             else { audioIn = nil; hasAudio = NO; audioReader = nil; audioOut = nil; }
         }
             } @catch (__unused NSException *audioException) {
-            if (audioIn) { [audioIn markAsFinished]; audioIn = nil; }
+            if (audioIn) { @try { [audioIn markAsFinished]; } @catch (__unused NSException *e2) {} audioIn = nil; }
             audioReader = nil; audioOut = nil; hasAudio = NO;
         }
 }
     self.audioReader = audioReader;
     self.audioPassthroughUsed = audioPassthrough;
 
-    if (![reader startReading]) { [self failWithMessage:@"无法开始读取录屏视频。"]; return; }
-    if (![writer startWriting]) { [reader cancelReading]; [self failWithMessage:@"无法开始写入录屏套壳视频。"]; return; }
-    [writer startSessionAtSourceTime:kCMTimeZero];
+    @try {
+        if (![reader startReading]) { [self failWithMessage:@"无法开始读取录屏视频。"]; return; }
+        if (![writer startWriting]) { @try { [reader cancelReading]; } @catch (__unused NSException *e1) {} [self failWithMessage:@"无法开始写入录屏套壳视频。"]; return; }
+        [writer startSessionAtSourceTime:kCMTimeZero];
+    } @catch (NSException *startException) {
+        NSLog(@"[ScreenshotTools] start exception: %@", startException.reason);
+        [self failWithMessage:@"无法开始写入录屏套壳视频。"];
+        return;
+    }
 
     static CIContext *ciContext;
     static CGColorSpaceRef srgbSpace;
@@ -1514,12 +1556,40 @@ static UIWindow *gFrameWindow;
             return NO;
         }
     };
+    void (^safeMarkFinished)(AVAssetWriterInput *) = ^(AVAssetWriterInput *input) {
+        if (!input) return;
+        @try { [input markAsFinished]; } @catch (NSException *e) { NSLog(@"[ScreenshotTools] markAsFinished exception: %@", e.reason); }
+    };
+    void (^safeCancelWriting)(void) = ^{
+        @try { [writer cancelWriting]; } @catch (NSException *e) { NSLog(@"[ScreenshotTools] cancelWriting exception: %@", e.reason); }
+    };
+    void (^safeCancelReader)(AVAssetReader *target) = ^(AVAssetReader *target) {
+        if (!target) return;
+        @try { [target cancelReading]; } @catch (NSException *e) { NSLog(@"[ScreenshotTools] cancelReading exception: %@", e.reason); }
+    };
+    CMSampleBufferRef (^safeCopyVideoSample)(void) = ^CMSampleBufferRef(void) {
+        @try { return [videoOut copyNextSampleBuffer]; }
+        @catch (NSException *e) { NSLog(@"[ScreenshotTools] video copyNextSampleBuffer exception: %@", e.reason); return NULL; }
+    };
+    CMSampleBufferRef (^safeCopyAudioSample)(void) = ^CMSampleBufferRef(void) {
+        @try {
+            return audioPassthrough ? [audioPassthroughOut copyNextSampleBuffer] : [audioOut copyNextSampleBuffer];
+        } @catch (NSException *e) { NSLog(@"[ScreenshotTools] audio copyNextSampleBuffer exception: %@", e.reason); return NULL; }
+    };
     void (^finishWriterIfReady)(void) = ^{
         dispatch_async(finishQueue, ^{
             if (attemptAborted) return;
             pendingInputs -= 1;
             if (pendingInputs > 0 || finishStarted) return;
             finishStarted = YES;
+            if (writer.status != AVAssetWriterStatusWriting) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.cancelled || attemptAborted) return;
+                    [self failWithMessage:@"录屏套壳视频渲染失败。"];
+                });
+                return;
+            }
+            @try {
             [writer finishWritingWithCompletionHandler:^{
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self.cancelled || attemptAborted) return;
@@ -1537,9 +1607,20 @@ static UIWindow *gFrameWindow;
                         [self failWithMessage:@"录屏套壳视频渲染失败。"];
                         return;
                     }
-                    [self saveVideoAtURL:videoOnlyURL];
+                    if (deferAudioToExportSession) {
+                        [self finishAudioAndExport:videoOnlyURL sourceAsset:sourceAsset useBGM:useBGM];
+                    } else {
+                        [self saveVideoAtURL:videoOnlyURL];
+                    }
                 });
             }];
+            } @catch (NSException *finishException) {
+                NSLog(@"[ScreenshotTools] finishWriting exception: %@", finishException.reason);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.cancelled || attemptAborted) return;
+                    [self failWithMessage:@"录屏套壳视频渲染失败。"];
+                });
+            }
         });
     };
 
@@ -1550,9 +1631,9 @@ static UIWindow *gFrameWindow;
     __block CMTime lastVideoPTS = kCMTimeInvalid;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
-            if (self.cancelled) { videoFinished = YES; [videoIn markAsFinished]; return; }
+            if (self.cancelled || writerAborted) { videoFinished = YES; safeMarkFinished(videoIn); return; }
             CFTimeInterval videoReadStart = CACurrentMediaTime();
-            CMSampleBufferRef sample = [videoOut copyNextSampleBuffer];
+            CMSampleBufferRef sample = safeCopyVideoSample();
             videoReadSeconds += CACurrentMediaTime() - videoReadStart;
             if (!sample) {
                 videoFinished = YES;
@@ -1569,7 +1650,7 @@ static UIWindow *gFrameWindow;
                     CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL;
                 }
                 self.videoDoneTime = CACurrentMediaTime();
-                [videoIn markAsFinished];
+                safeMarkFinished(videoIn);
                 finishWriterIfReady();
                 break;
             }
@@ -1667,13 +1748,10 @@ static UIWindow *gFrameWindow;
                 attemptAborted = YES;
                 writerAborted = YES;
                 if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
-                // Stop the audio input first: its block may otherwise keep
-                // appending samples into the writer we are about to cancel.
-                if (hasAudio && audioIn) {
-                    @try { [audioIn markAsFinished]; } @catch (__unused NSException *e) {}
-                }
-                [reader cancelReading];
-                @try { [writer cancelWriting]; } @catch (__unused NSException *e) {}
+                // Flip the shared abort flag first so neither input block appends
+                // again; then cancel the reader/writer through the guarded helpers.
+                safeCancelReader(reader);
+                safeCancelWriting();
                 self.videoReader = nil;
                 self.videoWriter = nil;
                 self.audioReader = nil;
@@ -1706,14 +1784,14 @@ static UIWindow *gFrameWindow;
         __block BOOL audioFinished = NO;
         [audioIn requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
             while (audioIn.isReadyForMoreMediaData && !audioFinished) {
-                if (self.cancelled || attemptAborted) { audioFinished = YES; [audioIn markAsFinished]; return; }
+                if (self.cancelled || attemptAborted || writerAborted) { audioFinished = YES; safeMarkFinished(audioIn); return; }
                 CFTimeInterval audioReadStart = CACurrentMediaTime();
-                CMSampleBufferRef sample = audioPassthrough ? [audioPassthroughOut copyNextSampleBuffer] : [audioOut copyNextSampleBuffer];
+                CMSampleBufferRef sample = safeCopyAudioSample();
                 audioReadSeconds += CACurrentMediaTime() - audioReadStart;
                 if (!sample) {
                     audioFinished = YES;
                     self.audioDoneTime = CACurrentMediaTime();
-                    [audioIn markAsFinished];
+                    safeMarkFinished(audioIn);
                     finishWriterIfReady();
                     break;
                 }
@@ -1723,7 +1801,7 @@ static UIWindow *gFrameWindow;
                 audioWorkSeconds += CACurrentMediaTime() - audioWorkStart;
                 if (!ok) {
                     audioFinished = YES;
-                    [audioIn markAsFinished];
+                    safeMarkFinished(audioIn);
                     finishWriterIfReady();
                     break;
                 }
@@ -1735,11 +1813,21 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)finishAudioAndExport:(NSURL *)videoOnlyURL sourceAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
+    @try {
+        [self st_finishAudioAndExport:videoOnlyURL sourceAsset:sourceAsset useBGM:useBGM];
+    } @catch (NSException *e) {
+        NSLog(@"[ScreenshotTools] audio export exception: %@ %@", e.name, e.reason);
+        [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+        [self failWithMessage:@"录屏套壳音频合成失败，请重试。"];
+    }
+}
+
+- (void)st_finishAudioAndExport:(NSURL *)videoOnlyURL sourceAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
     if (self.cancelled) return;
     AVURLAsset *videoAsset = [AVURLAsset URLAssetWithURL:videoOnlyURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
     AVAssetTrack *videoTrackSrc = [[videoAsset tracksWithMediaType:AVMediaTypeVideo] firstObject];
     if (!videoTrackSrc) { [self failWithMessage:@"录屏套壳视频生成失败。"]; return; }
-    NSURL *bgmURL = STBGMFileURL();
+    NSURL *bgmURL = self.chosenBGMURL ?: STBGMFileURL();
     AVURLAsset *bgmAsset = (useBGM && bgmURL) ? [AVURLAsset URLAssetWithURL:bgmURL options:nil] : nil;
     AVAssetTrack *bgmAudio = [[bgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
     BOOL bgmActive = (useBGM && bgmAudio && CMTimeGetSeconds(bgmAsset.duration) > 0.05);
@@ -1790,7 +1878,7 @@ static UIWindow *gFrameWindow;
     NSURL *finalURL = [NSURL fileURLWithPath:finalPath];
     [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
     self.tempFinalURL = finalURL;
-    NSString *preset = (audioMix || audioTracks > 1) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
+    NSString *preset = (audioMix || audioTracks > 1 || bgmActive) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
     AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:preset];
     if (!exportSession) { [self failWithMessage:@"无法创建录屏套壳导出任务。"]; return; }
     exportSession.outputURL = finalURL;
@@ -1803,16 +1891,21 @@ static UIWindow *gFrameWindow;
     }];
     [exportSession exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.cancelled) return;
-            [self.progressTimer invalidate];
-            self.progressTimer = nil;
-            [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
-            if (exportSession.status == AVAssetExportSessionStatusCompleted) {
-                STUpdateHUD(1.0f);
-                [self saveVideoAtURL:finalURL];
-            } else {
-                [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
-                [self failWithMessage:[NSString stringWithFormat:@"录屏套壳导出失败（%ld）。", (long)exportSession.status]];
+            @try {
+                if (self.cancelled) return;
+                [self.progressTimer invalidate];
+                self.progressTimer = nil;
+                [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                if (exportSession.status == AVAssetExportSessionStatusCompleted) {
+                    STUpdateHUD(1.0f);
+                    [self saveVideoAtURL:finalURL];
+                } else {
+                    [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
+                    [self failWithMessage:[NSString stringWithFormat:@"录屏套壳导出失败（%ld）。", (long)exportSession.status]];
+                }
+            } @catch (NSException *e) {
+                NSLog(@"[ScreenshotTools] export completion exception: %@", e.reason);
+                [self failWithMessage:@"录屏套壳导出失败，请重试。"];
             }
         });
     }];
