@@ -80,6 +80,7 @@ static void STShowPendingDeletePrompt(void) {
 // It avoids every fragile path (preview-controller presentation timing, SpringBoard
 // alert windows, cross-process hops), which is why the prompt kept going missing.
 static UIWindow *gDeletePromptWindow = nil;
+static void STCloseDeletePromptWindow(void);
 
 @interface STDeletePromptRootController : UIViewController
 @end
@@ -140,8 +141,6 @@ static void STPresentDeleteWindowPrompt(NSUInteger job, CFStringRef savedKey, NS
     }
     (void)job; (void)savedKey;
 }
-
-static void STCloseDeletePromptWindow(void);
 
 static void STCloseDeletePromptWindow(void) {
     UIWindow *window = gDeletePromptWindow;
