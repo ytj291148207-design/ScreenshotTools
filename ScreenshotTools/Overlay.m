@@ -550,8 +550,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
-        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
-        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
+        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
+        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];

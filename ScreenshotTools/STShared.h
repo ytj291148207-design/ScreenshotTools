@@ -40,6 +40,7 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
+#define ST_SOURCE_COUNT_KEY CFSTR("STSourceScreenshotCount")
 #define ST_PREFIX "com.netskao.screenshottools."
 #define ST_SHOW CFSTR(ST_PREFIX "overlay.show")
 #define ST_HIDE CFSTR(ST_PREFIX "overlay.hide")
@@ -145,6 +146,7 @@ static inline NSData *STSourceFingerprint(UIImage *image) {
     return [NSData dataWithBytes:pixels length:sizeof(pixels)];
 }
 static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
     id value=CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STSourceFingerprints"), ST_DOMAIN));
     NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : [NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
     NSMutableArray *result=[NSMutableArray array];
@@ -163,12 +165,14 @@ static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     // cfprefsd is shared between SpringBoard and ScreenshotServicesService and is
     // not blocked by the service sandbox; also keep the old file as a fallback.
     CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), (__bridge CFPropertyListRef)[encoded copy], ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, (__bridge CFPropertyListRef)@(images.count), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSString *path=STSourceFingerprintPath(); [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     [encoded writeToFile:path atomically:YES];
 }
 static inline void STClearSourceFingerprints(void) {
     CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), NULL, ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];
 }

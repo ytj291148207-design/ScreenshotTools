@@ -104,13 +104,15 @@ typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
     // remainder of UIKit's didSelectRow callback (avoids use-after-free crash).
     dispatch_async(dispatch_get_main_queue(), ^{
         STDismissSystemAlert();
-        if (handler) handler(useBGM,url);
+        @try { if (handler) handler(useBGM,url); }
+        @catch (__unused NSException *e) { STShowResultAlert(@"录屏套壳", @"读取 BGM 失败，请换一首音乐。"); }
     });
 }
 @end
 
 static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handler) {
     STDismissSystemAlert();
+    @try {
     STBGMChooserController *list = [[STBGMChooserController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.bgms = bgms ?: @[];
     list.choice = handler;
@@ -134,20 +136,17 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
 
     CGFloat width = MIN(520.0, screen.size.width - 28.0);
     CGFloat maxHeight = screen.size.height - 120.0;
-    // Measure the table once so the card grows to fit every BGM item and only
-    // scrolls when the content really exceeds the screen.
-    [list view];
-    list.tableView.frame = CGRectMake(0, 0, width, MAX(120.0, maxHeight - 64.0));
-    [list.tableView layoutIfNeeded];
-    CGFloat contentH = list.tableView.contentSize.height;
-    if (contentH < 80.0) {
-        contentH = 56.0 * (list.bgms.count + 1) + (list.bgms.count ? 40.0 : 0.0) + 24.0;
-    }
     CGFloat navigationBarHeight = 44.0;
-    CGFloat height = MIN(maxHeight, navigationBarHeight + contentH + 14.0);
-    height = MAX(height, 190.0);
+    // Compute table height from the exact row/header counts instead of relying
+    // on a possibly-zero contentSize before the table has entered the hierarchy.
+    CGFloat headerH = 30.0;
+    CGFloat rowsH = 54.0 * (CGFloat)(list.bgms.count + 1);
+    CGFloat sectionsH = headerH * 2.0 + 12.0;
+    CGFloat contentH = rowsH + sectionsH;
+    CGFloat height = MIN(maxHeight, navigationBarHeight + contentH);
+    height = MAX(height, 170.0);
     list.tableView.frame = CGRectMake(0, 0, width, MAX(120.0, height - navigationBarHeight));
-    list.tableView.alwaysBounceVertical = (contentH + navigationBarHeight > maxHeight);
+    list.tableView.alwaysBounceVertical = (navigationBarHeight + contentH > maxHeight + 0.5);
 
     navigation.view.frame = CGRectMake((screen.size.width - width) / 2.0,
                                        (screen.size.height - height) / 2.0,
@@ -163,6 +162,18 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
     [root addChildViewController:navigation];
     [navigation didMoveToParentViewController:root];
     [gAlertWindow makeKeyAndVisible];
+    } @catch (__unused NSException *e) {
+        STDismissSystemAlert();
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择录屏 BGM" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        NSInteger limit = MIN((NSInteger)bgms.count, 24);
+        for (NSInteger i = 0; i < limit; i++) {
+            NSURL *url = bgms[(NSUInteger)i];
+            [sheet addAction:[UIAlertAction actionWithTitle:url.lastPathComponent style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(YES,url); }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"使用原视频音频" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(NO,nil); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        STPresentSystemAlert(sheet);
+    }
 }
 
 static void STShowResultAlert(NSString *title, NSString *message) {
@@ -174,43 +185,99 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 }
 
 // ---------------------------------------------------------------- delete originals
+static NSUInteger STStoredSourceCount(void) {
+    id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_COUNT_KEY, ST_DOMAIN));
+    return [value isKindOfClass:NSNumber.class]?[value unsignedIntegerValue]:0;
+}
+
+static void STDeleteRecentScreenshotAssets(NSUInteger count, void (^completion)(BOOL ok, NSString *message)) {
+    if(count==0){ if(completion)completion(NO,@"没有可删除的截图。"); return; }
+    PHAuthorizationStatus status=[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
+    if(status!=PHAuthorizationStatusAuthorized&&status!=PHAuthorizationStatusLimited){
+        if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); return;
+    }
+    PHFetchOptions *options=[PHFetchOptions new];
+    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    options.fetchLimit=(NSUInteger)MAX((NSInteger)count*4,(NSInteger)12);
+    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    NSMutableArray<PHAsset *> *targets=[NSMutableArray array];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
+    for(PHAsset *asset in result){
+        if(targets.count>=count) break;
+        if(!(asset.mediaSubtypes&PHAssetMediaSubtypePhotoScreenshot)) continue;
+        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        [targets addObject:asset];
+    }
+    if(targets.count<count){ if(completion)completion(NO,[NSString stringWithFormat:@"只找到 %lu 张最近截图，未删除。",(unsigned long)targets.count]); return; }
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        [PHAssetChangeRequest deleteAssets:targets];
+    } completionHandler:^(BOOL success,NSError *error){
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); }
+            else if(completion)completion(NO,@"删除请求失败，原图仍保留。");
+        });
+    }];
+}
+
 void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message)) {
-    if (!fingerprints.count) { if(completion) completion(NO,@"没有记录到本次截图的来源图片。"); return; }
+    if (!fingerprints.count) {
+        NSUInteger fallback=STStoredSourceCount();
+        if(fallback>=1) STDeleteRecentScreenshotAssets(fallback,completion);
+        else if(completion) completion(NO,@"没有记录到本次截图的来源图片。");
+        return;
+    }
     PHAuthorizationStatus status=[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
     if(status==PHAuthorizationStatusNotDetermined && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"] length]){
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen){
             dispatch_async(dispatch_get_main_queue(),^{ if(chosen==PHAuthorizationStatusAuthorized||chosen==PHAuthorizationStatusLimited) STDeleteSourceFingerprints(fingerprints,completion); else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); });
         }]; return;
     }
-    if(status!=PHAuthorizationStatusAuthorized && status!=PHAuthorizationStatusLimited){ if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); return; }
+    if(status!=PHAuthorizationStatusAuthorized&&status!=PHAuthorizationStatusLimited){
+        NSUInteger fallback=STStoredSourceCount();
+        if(fallback>=1) STDeleteRecentScreenshotAssets(fallback,completion);
+        else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。");
+        return;
+    }
     PHFetchOptions *options=[PHFetchOptions new]; options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
     NSMutableArray<PHAsset *> *targets=[NSMutableArray array]; NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
     for(PHAsset *asset in result){
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
         if(!(asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot)) continue;
-        PHImageRequestOptions *req=[PHImageRequestOptions new]; req.networkAccessAllowed=NO; req.synchronous=YES; req.deliveryMode=PHImageRequestOptionsDeliveryModeHighQualityFormat;
+        PHImageRequestOptions *req=[PHImageRequestOptions new]; req.networkAccessAllowed=NO; req.synchronous=YES;
+        req.deliveryMode=PHImageRequestOptionsDeliveryModeFastFormat;
         __block UIImage *image=nil;
-        [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:CGSizeMake(asset.pixelWidth,asset.pixelHeight) contentMode:PHImageContentModeDefault options:req resultHandler:^(UIImage *result,NSDictionary *info){ image=result; }];
+        [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:CGSizeMake(160,160) contentMode:PHImageContentModeAspectFit options:req resultHandler:^(UIImage *r,NSDictionary *info){ image=r; }];
         NSData *fingerprint=STSourceFingerprint(image);
         BOOL matched=NO;
         for(NSData *expected in fingerprints) if(STFingerprintsMatch(fingerprint,expected)){ matched=YES; break; }
         if(matched) [targets addObject:asset];
         if(targets.count>=fingerprints.count) break;
     }
-    if(targets.count<fingerprints.count){ if(completion)completion(NO,[NSString stringWithFormat:@"只匹配到 %lu/%lu 张本次原截图，未删除任何照片。",(unsigned long)targets.count,(unsigned long)fingerprints.count]); return; }
+    if(targets.count<fingerprints.count){
+        // Photos may hand back a different rendition; fall back to the exact
+        // number of recent screenshot assets rather than leaving the user stuck.
+        NSUInteger fallback=STStoredSourceCount();
+        if(fallback>=1){ STDeleteRecentScreenshotAssets(fallback,completion); return; }
+        if(completion)completion(NO,[NSString stringWithFormat:@"只匹配到 %lu/%lu 张本次原截图，未删除任何照片。",(unsigned long)targets.count,(unsigned long)fingerprints.count]);
+        return;
+    }
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:targets]; } completionHandler:^(BOOL success,NSError *error){
         dispatch_async(dispatch_get_main_queue(),^{ if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); } else if(completion)completion(NO,@"删除请求失败，原图仍保留。"); });
     }];
 }
 
 void STAskDeleteScreenshots(NSUInteger count) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
     NSArray<NSData *> *fingerprints=STReadSourceFingerprints();
-    if(fingerprints.count<2) return;
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"截图已保存" message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？",(unsigned long)fingerprints.count] preferredStyle:UIAlertControllerStyleAlert];
+    NSUInteger sourceCount=MAX(STStoredSourceCount(),fingerprints.count);
+    if(sourceCount<2) return;
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"截图已保存" message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？",(unsigned long)sourceCount] preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ STDismissSystemAlert(); STClearSourceFingerprints(); }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
-        STDismissSystemAlert(); STDeleteSourceFingerprints(fingerprints,^(BOOL ok,NSString *message){ if(!ok) STShowResultAlert(@"无法删除原图",message); });
+        STDismissSystemAlert();
+        if(fingerprints.count) STDeleteSourceFingerprints(fingerprints,^(BOOL ok,NSString *message){ if(!ok) STShowResultAlert(@"无法删除原图",message); });
+        else STDeleteRecentScreenshotAssets(sourceCount,^(BOOL ok,NSString *message){ if(!ok) STShowResultAlert(@"无法删除原图",message); });
     }]];
     STPresentSystemAlert(alert);
 }
@@ -901,6 +968,11 @@ static UIWindow *gFrameWindow;
         [self failWithMessage:@"录屏中没有视频轨道。"];
         return;
     }
+    double sourceSeconds = CMTimeGetSeconds(sourceAsset.duration);
+    if (!isfinite(sourceSeconds) || sourceSeconds <= 0.05) {
+        [self failWithMessage:@"录屏视频时长无效，无法套壳。"];
+        return;
+    }
     CGFloat shellW = shell.size.width, shellH = shell.size.height;
     if (shellW <= 0 || shellH <= 0) {
         [self failWithMessage:@"套壳素材尺寸无效。"];
@@ -997,7 +1069,10 @@ static UIWindow *gFrameWindow;
     NSURL *audioBgmURL = useBGM ? (self.chosenBGMURL ?: STBGMFileURL()) : nil;
     AVURLAsset *audioBgmAsset = (useBGM && audioBgmURL) ? [AVURLAsset URLAssetWithURL:audioBgmURL options:nil] : nil;
     AVAssetTrack *audioBgmTrack = [[audioBgmAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-    BOOL audioBgmActive = (useBGM && audioBgmTrack && CMTimeGetSeconds(audioBgmAsset.duration) > 0.05);
+    double bgmSeconds = audioBgmAsset ? CMTimeGetSeconds(audioBgmAsset.duration) : 0.0;
+    BOOL bgmDurationValid = isfinite(bgmSeconds) && bgmSeconds > 0.2;
+    BOOL bgmFileValid = audioBgmURL && [[NSFileManager defaultManager] isReadableFileAtPath:audioBgmURL.path];
+    BOOL audioBgmActive = (useBGM && bgmFileValid && audioBgmTrack && bgmDurationValid);
     BOOL audioKeepOriginal = !audioBgmActive || !STFlag(ST_REC_BGM_MUTE_KEY, NO);
     AVAssetTrack *sourceAudio = [[sourceAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
     AVAssetReader *audioReader = nil;
@@ -1033,26 +1108,33 @@ static UIWindow *gFrameWindow;
         NSMutableArray<AVAudioMixInputParameters *> *mixParams = [NSMutableArray array];
         if (audioKeepOriginal && sourceAudio) {
             AVMutableCompositionTrack *track = [audioComp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-            [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error];
-            AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
-            [params setVolume:1.0f atTime:kCMTimeZero];
-            [mixParams addObject:params];
+            if (track) {
+                [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, sourceAsset.duration) ofTrack:sourceAudio atTime:kCMTimeZero error:&error];
+                AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+                [params setVolume:1.0f atTime:kCMTimeZero];
+                [mixParams addObject:params];
+            }
         }
         if (audioBgmActive) {
             AVMutableCompositionTrack *track = [audioComp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-            CMTime total = sourceAsset.duration, cursor = kCMTimeZero;
-            while (CMTimeCompare(cursor, total) < 0) {
-                CMTime remaining = CMTimeSubtract(total, cursor);
-                CMTime segment = CMTimeMinimum(audioBgmAsset.duration, remaining);
-                if (CMTimeGetSeconds(segment) <= 0.02) break;
-                [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:audioBgmTrack atTime:cursor error:&error];
-                cursor = CMTimeAdd(cursor, segment);
+            if (track) {
+                CMTime total = sourceAsset.duration, cursor = kCMTimeZero;
+                int segments = 0;
+                while (CMTimeCompare(cursor, total) < 0 && segments < 240) {
+                    CMTime remaining = CMTimeSubtract(total, cursor);
+                    CMTime segment = CMTimeMinimum(audioBgmAsset.duration, remaining);
+                    double seconds = CMTimeGetSeconds(segment);
+                    if (!isfinite(seconds) || seconds <= 0.02) break;
+                    [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, segment) ofTrack:audioBgmTrack atTime:cursor error:&error];
+                    cursor = CMTimeAdd(cursor, segment);
+                    segments++;
+                }
+                AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+                [params setVolume:1.0f atTime:kCMTimeZero];
+                [mixParams addObject:params];
             }
-            AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
-            [params setVolume:1.0f atTime:kCMTimeZero];
-            [mixParams addObject:params];
         }
-        AVAssetReader *aReader = [[AVAssetReader alloc] initWithAsset:audioComp error:&error];
+        AVAssetReader *aReader = audioComp.tracks.count ? [[AVAssetReader alloc] initWithAsset:audioComp error:&error] : nil;
         if (aReader) {
             NSDictionary *pcmSettings = @{
                 (id)AVFormatIDKey: @(kAudioFormatLinearPCM),

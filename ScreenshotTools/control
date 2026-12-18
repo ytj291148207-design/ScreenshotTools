@@ -7,4 +7,4 @@ Section: Tweaks
 Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0), firmware (<< 17.4)
 Recommends: com.opa334.ccsupport
 Architecture: iphoneos-arm64
-Version: 0.9.0-polish14
+Version: 0.9.0-polish15
