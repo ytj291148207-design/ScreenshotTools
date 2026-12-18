@@ -588,21 +588,19 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
         else if (CFEqual(key, ST_ASK_DELETE)) STAskDeleteScreenshotsWithInfo(0, nil);
         else if (CFEqual(key, ST_REC_STATUS)) {
-            NSString *text = [payload[@"text"] isKindOfClass:NSString.class] ? payload[@"text"] : nil;
-            if (text.length) {
-                controller.active = NO;
-                [controller showStatusText:text icon:@"record" tint:nil busy:YES];
-                [controller update];
-            } else {
-                // Recording flow finished: drop the processing pill without
-                // touching the overlay's busy flag used by the screenshot actions.
-                [controller clearStatus];
-                [controller update];
-            }
+            controller.active = NO;
+            [controller showStatusText:@"录屏套壳处理中…" icon:@"record" tint:nil busy:YES];
+            [controller update];
+        }
+        else if (CFEqual(key, ST_REC_STATUS_CLEAR)) {
+            // Recording flow finished: drop the processing pill without
+            // touching the overlay's busy flag used by the screenshot actions.
+            [controller clearStatus];
+            [controller update];
         }
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_REC_STATUS, ST_ASK_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
+    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
 }

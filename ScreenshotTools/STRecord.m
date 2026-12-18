@@ -792,7 +792,9 @@ static UIWindow *gFrameWindow;
 // waits for the photo library; the picked track is applied to every snapshot.
 
 - (void)setRecordStatus:(NSString *)text {
-    STPostInfo(ST_REC_STATUS, @{@"text": text ?: @""});
+    // Darwin notifications carry only the name (no userInfo across processes),
+    // so show/clear are separate notifications.
+    if (text.length) STPost(ST_REC_STATUS); else STPost(ST_REC_STATUS_CLEAR);
 }
 
 - (void)captureChanged {

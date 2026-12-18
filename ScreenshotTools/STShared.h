@@ -71,6 +71,7 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
 #define ST_ASK_DELETE CFSTR(ST_PREFIX "ask.deleteoriginals")
 #define ST_REC_STATUS CFSTR(ST_PREFIX "rec.status")
+#define ST_REC_STATUS_CLEAR CFSTR(ST_PREFIX "rec.status.clear")
 #define ST_REC_BGM_CHOICE_KEY CFSTR("STRecBGMChoiceMade")
 
 static inline CGFloat STOverlayButtonScale(void) {
