@@ -52,6 +52,7 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 - (UIImage *)composeAll:(NSArray<UIImage *> *)images;
 - (UIImage *)deviceFrame:(UIImage *)image;
 - (void)save:(UIImage *)image job:(NSUInteger)job;
+- (void)presentDeletePromptWithFingerprints:(NSArray<NSData *> *)fingerprints savedKey:(CFStringRef)savedKey;
 @end
 
 static UIImage *STOriginal(id value) {
@@ -456,28 +457,31 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     } else [self finish:job result:ST_NO_ACCESS];
 }
 - (void)writeAsset:(UIImage *)image job:(NSUInteger)job {
-    // Compute the exact-source fingerprints in memory BEFORE the save starts and
-    // persist them to the shared exchange file (/var/tmp) plus cfprefs. SpringBoard
-    // reads that file when the save event arrives; no SpringBoard-side scan needed.
+    // Fingerprints are computed from the in-memory source images before saving.
+    // They are passed straight to the delete prompt inside this process, so the
+    // prompt never depends on cross-process files or preferences being readable.
     BOOL needsDeleteInfo = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
+    NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
     if (needsDeleteInfo) {
+        for (UIImage *sourceImage in self.sourceImagesForDelete) {
+            NSData *fp = STSourceFingerprint(sourceImage);
+            if (fp) [deleteFingerprints addObject:fp];
+        }
+        // Also persist for the SpringBoard fallback path.
         STWriteSourceFingerprints(self.sourceImagesForDelete);
-        NSLog(@"[ScreenshotTools] delete info written count=%lu", (unsigned long)self.sourceImagesForDelete.count);
+        NSLog(@"[ScreenshotTools] delete fingerprints in memory=%lu", (unsigned long)deleteFingerprints.count);
     }
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            BOOL deletePrompt = success && needsDeleteInfo;
+            BOOL deletePrompt = success && needsDeleteInfo && deleteFingerprints.count>=2;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
             if(deletePrompt){
-                // Darwin notifications carry only the name; SpringBoard reads the
-                // persisted fingerprint set from the shared exchange file.
                 self.busy = NO;
-                STPost(ST_HIDE);
-                STPost(saved);
+                [self presentDeletePromptWithFingerprints:[deleteFingerprints copy] savedKey:saved];
                 return;
             }
             [self finish:job result:success ? saved : ST_FAILED];
@@ -501,6 +505,58 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     } completionHandler:finish];
 }
 @end
+
+- (void)presentDeletePromptWithFingerprints:(NSArray<NSData *> *)fingerprints savedKey:(CFStringRef)savedKey {
+    if (fingerprints.count < 2) return;
+    BOOL longShot = savedKey && CFEqual(savedKey, ST_LONG_SAVED);
+    CFStringRef savedName = longShot ? ST_LONG_SAVED : ST_PAIR_SAVED;
+    // Only tell SpringBoard after the user answered: its preview dismissal hides
+    // the window that hosts this remote view (and the alert on top of it).
+    void (^finish)(void) = ^{
+        STPost(ST_HIDE);
+        STPost(savedName);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *host = self.editor;
+        @try {
+            if (host && host.viewIfLoaded && host.viewIfLoaded.window) {
+                UIViewController *top = host;
+                while (top.presentedViewController) top = top.presentedViewController;
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
+                                                                               message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)fingerprints.count]
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                    STClearSourceFingerprints();
+                    finish();
+                }]];
+                [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                    STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (ok) { finish(); return; }
+                            @try {
+                                UIViewController *again = self.editor;
+                                if (again && again.viewIfLoaded && again.viewIfLoaded.window) {
+                                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
+                                    [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { finish(); }]];
+                                    [again presentViewController:fail animated:YES completion:nil];
+                                    return;
+                                }
+                            } @catch (__unused NSException *e) {}
+                            finish();
+                        });
+                    });
+                }]];
+                [top presentViewController:alert animated:YES completion:nil];
+                return;
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] delete prompt exception: %@", e.reason);
+        }
+        // Could not present here: hand over to SpringBoard (it reads the shared file).
+        finish();
+        STPost(ST_ASK_DELETE);
+    });
+}
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : CFEqual(name, ST_LONG) ? 2 : 3;

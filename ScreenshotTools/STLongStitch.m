@@ -7,14 +7,15 @@
 // Vertical long-screenshot stitching.
 //
 // 1. Convert both screenshots to 8-bit grayscale.
-// 2. Coarse search a downscaled edge map for the scroll offset d: compare the
-//    lower screenshot's visible region below its status/navigation area with
-//    the upper screenshot shifted by d rows. Ignore the home indicator band of
-//    the upper screenshot and flat (featureless) pixels.
-// 3. Require a clear winner (low score and a distinct second-best offset), then
-//    refine the offset at full resolution.
-// 4. Composite the upper screenshot with the part of the lower screenshot below
-//    the overlap. No overlap -> nil, never a blind concatenation.
+// 2. Detect the static UI chrome that does not scroll: the fixed top header
+//    (status bar + navigation/title/search area) and the fixed bottom overlay
+//    (chat composer / toolbar). They are identical in both shots at the same rows,
+//    so the first differing run marks where scrollable content starts/ends.
+// 3. Compare the two scrollable viewports only: lower row y matches upper row y+d
+//    for y in [0, Vc-d). Coarse edge-map search gives candidate offsets, then a
+//    full-resolution gradient check refines the winner.
+// 4. Composite the upper image with the not-yet-shown rows of the lower image.
+//    No clear match -> nil, never a blind concatenation.
 
 typedef struct {
     uint8_t *gray;
@@ -88,6 +89,9 @@ static int16_t *STEdgeMap(const uint8_t *g, size_t w, size_t h) {
     return edges;
 }
 
+// Compare edge maps when the upper view is shifted up by d rows: upper[y+d] vs
+// lower[y] for y in [skipB, h-skipBottom-d). (skipB/skipBottom are zero because
+// the fixed chrome was already cropped from both views.)
 static double STCoarseScore(const int16_t *ea, const int16_t *eb, size_t w, size_t h,
                             int d, int skipB, int skipBottom, int minEdge,
                             long minFeatures, long *outFeatures) {
@@ -109,32 +113,6 @@ static double STCoarseScore(const int16_t *ea, const int16_t *eb, size_t w, size
     if (outFeatures) *outFeatures = count;
     if (count < minFeatures || count == 0) return INFINITY;
     return (double)sum / (double)count;
-}
-
-static inline int STFullGradient(const STGrayImage *img, size_t x, size_t y);
-static size_t STFixedBottomOverlayCrop(const STGrayImage *a,const STGrayImage *b){
-    if(!a||!b||!a->gray||!b->gray||a->width!=b->width||a->height!=b->height)return 0;
-    size_t w=a->width,h=a->height,begin=(size_t)(h*.66),end=(size_t)(h*.98),span=end-begin;
-    const size_t bands[2][2]={{w/28,w/9},{w-w/9,w-w/32}}; // fixed left speaker and right controls
-    size_t run=0,runStart=0;
-    for(size_t y=begin;y<end;y++){
-        BOOL identical[2]={NO,NO};
-        for(int j=0;j<2;j++){
-            size_t x0=bands[j][0],x1=bands[j][1];uint64_t sa=0,sb=0,saa=0,sbb=0;int64_t sab=0;size_t n=0;
-            for(size_t x=x0;x<x1;x+=2){int va=STFullGradient(a,x,y),vb=STFullGradient(b,x,y);sa+=va;sb+=vb;saa+=(uint64_t)va*va;sbb+=(uint64_t)vb*vb;sab+=(int64_t)va*vb;n++;}
-            if(n<8)continue;double ma=(double)sa/n,mb=(double)sb/n,va=(double)saa/n-ma*ma,vb=(double)sbb/n-mb*mb,den=sqrt(fmax(0,va)*fmax(0,vb));
-            if(den>1){double c=(((double)sab/n)-ma*mb)/den;identical[j]=c>0.90;}
-        }
-        if(identical[0]&&identical[1]){if(!run)runStart=y;run++;}
-        else run=0;
-        if(run>=26){
-            size_t cropStart=runStart>5?runStart-5:runStart;
-            size_t crop=h-cropStart;
-            if(crop>(size_t)(h*.30)||crop<(size_t)(h*.08))return 0;
-            return crop;
-        }
-    }
-    return 0;
 }
 
 static inline int STFullGradient(const STGrayImage *img, size_t x, size_t y) {
@@ -170,10 +148,110 @@ static double STFullScore(const STGrayImage *a, const STGrayImage *b, int d,
     return (double)sum / (double)count;
 }
 
+static int STCompareDoubles(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+static double STMedianOfDoubles(double *values, size_t count) {
+    if (!count) return 0.0;
+    double *copy = malloc(count * sizeof(double));
+    if (!copy) return values[0];
+    memcpy(copy, values, count * sizeof(double));
+    qsort(copy, count, sizeof(double), STCompareDoubles);
+    double result = copy[count / 2];
+    free(copy);
+    return result;
+}
+
+// Static chrome detection: rows [0, header) and [h-footer, h) are identical in
+// both screenshots (the UI on top of / below the scrollable area). Content rows
+// differ because the list scrolled, so the first sustained difference run marks
+// the content boundary. Cropping the same rows from both views keeps the
+// upper[y+d] == lower[y] relation intact even if the estimate swallows a few
+// blank content rows.
+static void STDetectFixedOverlay(const STGrayImage *a, const STGrayImage *b, size_t *outHeader, size_t *outFooter) {
+    size_t header = 0, footer = 0;
+    size_t w = a->width, h = b->height;
+    if (!w || h < 64 || a->height < h) { *outHeader = 0; *outFooter = 0; return; }
+    size_t x0 = w / 10, x1 = w - w / 10;
+    if (x1 <= x0 + 8) { x0 = 0; x1 = w; }
+    size_t cols = x1 - x0;
+
+    size_t maxy = (size_t)(h * 0.32);
+    if (maxy < 40) maxy = 40;
+    if (maxy > h) maxy = h;
+    double *diff = malloc(maxy * sizeof(double));
+    if (diff) {
+        for (size_t y = 0; y < maxy; y++) {
+            const uint8_t *ra = a->gray + y * w, *rb = b->gray + y * w;
+            unsigned long long sum = 0;
+            for (size_t x = x0; x < x1; x++) sum += (unsigned long long)abs((int)ra[x] - (int)rb[x]);
+            diff[y] = (double)sum / (double)cols;
+        }
+        size_t baseCount = maxy < 150 ? maxy : 150;
+        double base = STMedianOfDoubles(diff, baseCount);
+        double th = fmax(base + 3.0, fmax(base * 1.8, 2.0));
+        if (maxy > 36) {
+            for (size_t y = 24; y + 12 < maxy; y++) {
+                if (diff[y] > th) {
+                    int hits = 0;
+                    for (size_t k = y; k < y + 12; k++) if (diff[k] > th) hits++;
+                    if (hits >= 6) { header = y > 3 ? y - 3 : 0; break; }
+                }
+            }
+        }
+        free(diff);
+    }
+
+    size_t fmax = (size_t)(h * 0.40);
+    if (fmax > h) fmax = h;
+    diff = malloc(fmax * sizeof(double));
+    if (diff) {
+        for (size_t i = 0; i < fmax; i++) {
+            size_t y = h - fmax + i;
+            const uint8_t *ra = a->gray + y * w, *rb = b->gray + y * w;
+            unsigned long long sum = 0;
+            for (size_t x = x0; x < x1; x++) sum += (unsigned long long)abs((int)ra[x] - (int)rb[x]);
+            diff[i] = (double)sum / (double)cols;
+        }
+        size_t baseCount = fmax < 150 ? fmax : 150;
+        double base = STMedianOfDoubles(diff + (fmax - baseCount), baseCount);
+        double th = fmax(base + 3.0, fmax(base * 1.8, 2.0));
+        for (long i = (long)fmax - 24; i > 12; i--) {
+            if (diff[i] > th) {
+                int hits = 0;
+                long from = i - 12; if (from < 0) from = 0;
+                for (long k = from; k <= i; k++) if (diff[k] > th) hits++;
+                if (hits >= 6) {
+                    long crop = ((long)fmax - 1 - i) - 3;
+                    footer = crop > 0 ? (size_t)crop : 0;
+                    break;
+                }
+            }
+        }
+        free(diff);
+    }
+
+    if (header > (size_t)(h * 0.30)) header = 0;
+    if (footer > (size_t)(h * 0.35)) footer = 0;
+    if (h - header - footer < 128) { header = 0; footer = 0; }
+    *outHeader = header;
+    *outFooter = footer;
+}
+
+static size_t gLongStitchFixedTopCrop = 0;
 static size_t gLongStitchFixedBottomCrop = 0;
+static size_t gLongStitchViewHeight = 0;
 static size_t gLongStitchReferenceWidth = 0;
 static size_t gLongStitchReferenceHeight = 0;
-void STResetLongStitchState(void) { gLongStitchFixedBottomCrop=0; gLongStitchReferenceWidth=0; gLongStitchReferenceHeight=0; }
+void STResetLongStitchState(void) {
+    gLongStitchFixedTopCrop = 0;
+    gLongStitchFixedBottomCrop = 0;
+    gLongStitchViewHeight = 0;
+    gLongStitchReferenceWidth = 0;
+    gLongStitchReferenceHeight = 0;
+}
 
 static UIImage *STCompositeLongScreenshot(UIImage *upper, UIImage *lower, size_t cutTop, size_t cropUpperBottom, size_t cropLowerBottom) {
     CGImageRef cgA = upper.CGImage, cgB = lower.CGImage;
@@ -213,83 +291,96 @@ static UIImage *STCompositeLongScreenshot(UIImage *upper, UIImage *lower, size_t
 
 UIImage *STStitchLongScreenshot(UIImage *upper, UIImage *lower) {
     if (!upper || !lower) return nil;
-    STGrayImage a=STGrayCreate(upper), b=STGrayCreate(lower);
-    UIImage *result=nil;
-    if(!a.gray||!b.gray||a.width!=b.width||a.height<b.height) goto done;
-    size_t W=a.width, screenH=b.height;
-    BOOL firstPair=(gLongStitchReferenceWidth==0);
-    size_t footerCrop=firstPair ? STFixedBottomOverlayCrop(&a,&b) : 0;
-    if(footerCrop>=screenH*0.25) footerCrop=0;
-    size_t viewH=screenH-footerCrop;
-    if(viewH<128) { footerCrop=0; viewH=screenH; }
-    if(firstPair){ gLongStitchFixedBottomCrop=footerCrop; gLongStitchReferenceWidth=W; gLongStitchReferenceHeight=screenH; }
-    // Search only scrollable content, excluding the chat composer which remains
-    // pinned to the bottom of the screen in every screenshot.
-    STGrayImage upperView=a;
-    upperView.height=viewH;
-    // For the first pair, the screenshot starts at row zero. For subsequent
-    // steps, align against the bottom-most scrollable viewport of the stitched image.
-    upperView.gray=firstPair ? a.gray : a.gray+(a.height-viewH)*W;
-    STGrayImage lowerView=b;
-    lowerView.height=viewH;
+    STGrayImage a = STGrayCreate(upper), b = STGrayCreate(lower);
+    UIImage *result = nil;
+    if (!a.gray || !b.gray || a.width != b.width || a.height < b.height) goto done;
 
-    int factor=(int)lround((double)W/430.0);
-    if(factor<1) factor=1; if(factor>6) factor=6;
-    size_t dw=0,dh=0;
-    uint8_t *da=STGrayDownscale(&upperView,factor,&dw,&dh);
-    size_t dbw=0,dbh=0;
-    uint8_t *db=STGrayDownscale(&lowerView,factor,&dbw,&dbh);
-    if(!da||!db||dw<32||dh<64||dbw!=dw||dbh!=dh){free(da);free(db);goto fallback;}
-    int16_t *ea=STEdgeMap(da,dw,dh),*eb=STEdgeMap(db,dw,dh);
-    free(da);free(db);
-    if(!ea||!eb){free(ea);free(eb);goto fallback;}
-    int skipTop=(int)(dh*0.07),skipBottom=(int)(dh*0.02),minMatch=(int)(dh*0.03);
-    int dMin=(int)(dh*0.02);if(dMin<3)dMin=3;
-    int dMax=(int)dh-skipTop-skipBottom-minMatch;
-    double *scores=NULL;int bestD=-1;double best=INFINITY;
-    if(dMax>dMin){
-        scores=malloc((size_t)(dMax+1)*sizeof(double));
-        if(!scores){free(ea);free(eb);goto fallback;}
-        for(int i=0;i<=dMax;i++)scores[i]=INFINITY;
-        long minFeatures=(long)(dw/5);if(minFeatures<80)minFeatures=80;
-        for(int d=dMin;d<=dMax;d++){
-            long features=0;
-            double score=STCoarseScore(ea,eb,dw,dh,d,skipTop,skipBottom,10,minFeatures,&features);
-            scores[d]=score;if(score<best){best=score;bestD=d;}
+    size_t screenH = b.height;
+    BOOL firstPair = (gLongStitchReferenceWidth == 0);
+    size_t hdr = 0, ftr = 0, viewH = 0;
+    if (firstPair) {
+        STDetectFixedOverlay(&a, &b, &hdr, &ftr);
+        viewH = screenH - hdr - ftr;
+        if (viewH < 128) { hdr = 0; ftr = 0; viewH = screenH; }
+        gLongStitchFixedTopCrop = hdr;
+        gLongStitchFixedBottomCrop = ftr;
+        gLongStitchViewHeight = viewH;
+        gLongStitchReferenceWidth = a.width;
+        gLongStitchReferenceHeight = screenH;
+    } else {
+        hdr = gLongStitchFixedTopCrop;
+        ftr = gLongStitchFixedBottomCrop;
+        viewH = gLongStitchViewHeight;
+    }
+    if (viewH < 128 || a.height < viewH || b.height < hdr + ftr) goto done;
+
+    // Scrollable viewports only: fixed header/footer rows are identical in both
+    // screenshots and would otherwise be compared against scrolled content.
+    STGrayImage up, lo;
+    up.width = a.width; up.height = viewH;
+    up.gray = firstPair ? (a.gray + hdr * a.width) : (a.gray + (a.height - viewH) * a.width);
+    lo.width = b.width; lo.height = viewH;
+    lo.gray = b.gray + hdr * b.width;
+
+    int factor = (int)lround((double)a.width / 430.0);
+    if (factor < 1) factor = 1;
+    if (factor > 6) factor = 6;
+    size_t dw = 0, dh = 0, dbw = 0, dbh = 0;
+    uint8_t *da = STGrayDownscale(&up, factor, &dw, &dh);
+    uint8_t *db = STGrayDownscale(&lo, factor, &dbw, &dbh);
+    if (!da || !db || dw < 32 || dh < 24 || dbw != dw || dbh != dh) { free(da); free(db); goto done; }
+    int16_t *ea = STEdgeMap(da, dw, dh), *eb = STEdgeMap(db, dw, dh);
+    free(da); free(db);
+    if (!ea || !eb) { free(ea); free(eb); goto done; }
+
+    int dMin = (int)(dh * 0.004); if (dMin < 2) dMin = 2;
+    int minOverlap = (int)(dh * 0.02); if (minOverlap < 12) minOverlap = 12;
+    int dMax = (int)dh - minOverlap;
+    double *scores = NULL;
+    int bestD = -1;
+    double best = INFINITY;
+    if (dMax > dMin) {
+        scores = malloc((size_t)(dMax + 1) * sizeof(double));
+        if (!scores) { free(ea); free(eb); goto done; }
+        for (int i = 0; i <= dMax; i++) scores[i] = INFINITY;
+        long minFeatures = (long)(dw / 18); if (minFeatures < 24) minFeatures = 24;
+        for (int d = dMin; d <= dMax; d++) {
+            long features = 0;
+            double score = STCoarseScore(ea, eb, dw, dh, d, 0, 0, 8, minFeatures, &features);
+            scores[d] = score;
+            if (score < best) { best = score; bestD = d; }
         }
     }
-    free(ea);free(eb);
-    if(bestD<0||!isfinite(best)||best>48.0){free(scores);goto fallback;}
-    double second=INFINITY;
-    for(int d=dMin;d<=dMax;d++) if(abs(d-bestD)>2&&scores[d]<second) second=scores[d];
+    free(ea); free(eb);
+    if (bestD < 0 || !isfinite(best) || best > 42.0) { free(scores); goto done; }
+    double second = INFINITY;
+    for (int d = dMin; d <= dMax; d++) {
+        if (abs(d - bestD) > 2 && scores[d] < second) second = scores[d];
+    }
     free(scores);
-    // Accept a repeated-content best only when there is a pronounced gap to second place.
-    if(isfinite(second)&&second<best*1.035) goto fallback;
+    // Only treat a close runner-up as ambiguous when the winner is not already strong.
+    if (isfinite(second) && second < best * 1.05 && best > 14.0) goto done;
 
-    int center=bestD*factor, lo=center-factor, hi=center+factor;
-    if(lo<1)lo=1;
-    int skipTopFull=(int)(viewH*0.07),skipBottomFull=(int)(viewH*0.02),minMatchFull=(int)(viewH*0.03);
-    int dLimit=(int)viewH-skipTopFull-skipBottomFull-minMatchFull;
-    if(hi>dLimit)hi=dLimit;
-    double bestFull=INFINITY;int bestFullD=-1;
-    long minFeaturesFull=(long)(W/6);if(minFeaturesFull<200)minFeaturesFull=200;
-    for(int d=lo;d<=hi;d++){
-        long features=0;double score=STFullScore(&upperView,&lowerView,d,skipTopFull,skipBottomFull,26,minFeaturesFull,&features);
-        if(score<bestFull){bestFull=score;bestFullD=d;}
+    int center = bestD * factor, loD = center - factor - 1, hiD = center + factor + 1;
+    if (loD < 1) loD = 1;
+    int limit = (int)viewH - 6;
+    if (hiD > limit) hiD = limit;
+    double bestFull = INFINITY;
+    int bestFullD = -1;
+    long minFeaturesFull = 80;
+    for (int d = loD; d <= hiD; d++) {
+        long features = 0;
+        double score = STFullScore(&up, &lo, d, 0, 0, 18, minFeaturesFull, &features);
+        if (score < bestFull) { bestFull = score; bestFullD = d; }
     }
-    if(bestFullD>=1&&isfinite(bestFull)&&bestFull<=72.0){
-        size_t scroll=(size_t)bestFullD;
-        if(scroll>=viewH) goto fallback;
-        size_t cutTop=viewH-scroll;
-        result=STCompositeLongScreenshot(upper,lower,cutTop,firstPair?footerCrop:0,firstPair?footerCrop:0);
-        goto done;
+    if (bestFullD >= 1 && isfinite(bestFull) && bestFull <= 64.0) {
+        size_t scroll = (size_t)bestFullD;
+        if (scroll < viewH) {
+            size_t cutTop = hdr + viewH - scroll;
+            result = STCompositeLongScreenshot(upper, lower, cutTop, firstPair ? ftr : 0, ftr);
+        }
     }
-
-fallback:
-    // Conservative fallback: if content overlap could not be established, do not
-    // concatenate with an invented seam. Return nil so the UI asks for a better scroll.
-    result=nil;
 done:
-    free(a.gray);free(b.gray);
+    free(a.gray); free(b.gray);
     return result;
 }

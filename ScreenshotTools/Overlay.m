@@ -519,22 +519,6 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
     else STPost(ST_SHOW);
 }
 
-// The screenshot service asks on its own preview controller. If that window is
-// already gone, the service posts ST_ASK_DELETE and we present here instead.
-// Nothing is fired blindly a second later: a stale popup after every long
-// screenshot was worse than only asking when the sources are really known.
-static void STRequestDeletePrompt(NSUInteger count, NSArray<NSData *> *fingerprints) {
-    // Prefer the set posted with the save event; fall back to the persisted copy.
-    NSArray<NSData *> *fps = fingerprints.count >= 2 ? [fingerprints copy] : STReadSourceFingerprints();
-    if (fps.count < 2 && count >= 2) fps = STReadSourceFingerprints();
-    if (fps.count < 2) return;
-    NSUInteger n = MAX(fps.count, count);
-    NSLog(@"[ScreenshotTools] delete prompt armed count=%lu fps=%lu", (unsigned long)n, (unsigned long)fps.count);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        STAskDeleteScreenshotsWithInfo(n, fps);
-    });
-}
-
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -573,8 +557,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
-        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; STRequestDeletePrompt(sourceCount, sourceFingerprints); }
-        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; STRequestDeletePrompt(sourceCount, sourceFingerprints); }
+        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; }
+        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];
