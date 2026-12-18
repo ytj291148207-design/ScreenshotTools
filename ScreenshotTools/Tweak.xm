@@ -504,8 +504,6 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         [PHAssetChangeRequest creationRequestForAssetFromImage:image];
     } completionHandler:finish];
 }
-@end
-
 - (void)presentDeletePromptWithFingerprints:(NSArray<NSData *> *)fingerprints savedKey:(CFStringRef)savedKey {
     if (fingerprints.count < 2) return;
     BOOL longShot = savedKey && CFEqual(savedKey, ST_LONG_SAVED);
@@ -557,6 +555,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         STPost(ST_ASK_DELETE);
     });
 }
+
+@end
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : CFEqual(name, ST_LONG) ? 2 : 3;
