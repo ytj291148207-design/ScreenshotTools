@@ -173,7 +173,7 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         [close addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:close];
 
-        CGFloat y = kSTBGMCardPadding + titleHeight + 10.0;
+        __block CGFloat y = kSTBGMCardPadding + titleHeight + 10.0;
         UILabel *section = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, 20.0)];
         section.text = list.bgms.count ? [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)list.bgms.count]
                                        : @"还没有导入 BGM";
