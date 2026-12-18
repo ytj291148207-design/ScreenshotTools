@@ -1149,6 +1149,16 @@ static UIWindow *gFrameWindow;
     }
 }
 
+- (void)failWithMessage:(NSString *)message {
+    if (self.cancelled) return;
+    self.rasterizedTemplate = nil;
+    [self releaseFastHoleBuffer];
+    self.processing = NO;
+    self.exportSession = nil;
+    STHideHUD();
+    [self notifyMessage:message];
+}
+
 - (void)notifyMessage:(NSString *)message {
     [self setRecordStatus:@""];
     // Plain UIAlertController while the record HUD/overlay windows are still
