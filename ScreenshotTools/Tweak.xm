@@ -613,6 +613,7 @@ static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef
     dispatch_async(dispatch_get_main_queue(), ^{ [[STScreenshotManager shared] performAction:action]; });
 }
 
+%group ScreenshotDeletePromptHooks
 %hook SSSScreenshotsViewController
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion {
     // The preview controller is being torn down; a prompt attached as its child
@@ -627,6 +628,7 @@ static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef
     %orig;
     STShowPendingDeletePrompt();
 }
+%end
 %end
 
 static void STRefreshBindingLater(SSSScreenshotsViewController *editor, NSUInteger generation) {
@@ -697,6 +699,7 @@ static void STSetupHooks(void) {
         STListen(ST_EDIT, STAction);
         STListen(ST_EDIT_CLOSED, STEditClosedCallback);
         %init(ScreenshotEditorHooks);
+        %init(ScreenshotDeletePromptHooks);
         if ([editor instancesRespondToSelector:@selector(parentScreenshotView:animated:)]) {
             %init(ScreenshotAddedHooks);
         }
