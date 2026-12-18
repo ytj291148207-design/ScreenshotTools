@@ -345,5 +345,42 @@ static inline NSURL *STBGMFileURL(void) {
     return STBGMURLs().firstObject;
 }
 
+// ---------------------------------------------------------------- watermark
+#define ST_WATERMARK_ENABLED_KEY CFSTR("STWatermarkEnabled")
+#define ST_WATERMARK_MODE_KEY CFSTR("STWatermarkMode")
+#define ST_WATERMARK_OPACITY_KEY CFSTR("STWatermarkOpacity")
+#define ST_WATERMARK_SCALE_KEY CFSTR("STWatermarkScale")
+typedef NS_ENUM(NSInteger, STWatermarkMode) {
+    STWatermarkModeBeforeFrame = 0,   // watermark the source photo/video first, then frame it
+    STWatermarkModeAfterFrame = 1     // frame first, then overlay the watermark over the whole output
+};
+static inline NSString *STWatermarkPath(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/watermark.png";
+}
+static inline BOOL STWatermarkEnabled(void) {
+    return STEnabled(ST_WATERMARK_ENABLED_KEY);
+}
+static inline NSInteger STWatermarkModeValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_MODE_KEY, ST_DOMAIN));
+    NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkModeBeforeFrame;
+    return mode == STWatermarkModeAfterFrame ? STWatermarkModeAfterFrame : STWatermarkModeBeforeFrame;
+}
+static inline NSString *STWatermarkModeTitle(NSInteger mode) {
+    return mode == STWatermarkModeAfterFrame ? @"先套壳，后加水印（覆盖整图）" : @"先加水印，再套壳（水印在画面内）";
+}
+static inline CGFloat STWatermarkOpacityValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_OPACITY_KEY, ST_DOMAIN));
+    CGFloat opacity = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.70;
+    return MAX(0.05, MIN(1.0, opacity));
+}
+static inline CGFloat STWatermarkScaleValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_SCALE_KEY, ST_DOMAIN));
+    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.45;
+    return MAX(0.10, MIN(1.0, scale));
+}
+
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);

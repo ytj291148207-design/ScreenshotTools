@@ -1,4 +1,5 @@
 #import "STRecord.h"
+#import "STWatermark.h"
 #import "STShared.h"
 #import "STFrame.h"
 #import "STIcons.h"
@@ -1505,6 +1506,10 @@ static UIWindow *gFrameWindow;
     self.rasterizedTemplate = templateImage;
     CIImage *shellImage = templateImage ? [CIImage imageWithCGImage:templateImage.CGImage] : nil;
     if (!shellImage) { [self failWithMessage:@"套壳素材不可用，无法处理录屏。"]; return; }
+    // Optional watermark: either composited onto each source frame before it is
+    // placed inside the phone screen, or over the whole rendered canvas after framing.
+    UIImage *watermarkImage = STWatermarkReady() ? STWatermarkLoadImage() : nil;
+    BOOL watermarkAfterFrame = STWatermarkModeValue() == STWatermarkModeAfterFrame;
     // Precompute the screen hole in output pixels (top-left origin) and in Core Image coordinates (bottom-left).
     double qminX = quad.p[0].x, qmaxX = quad.p[0].x, qminY = quad.p[0].y, qmaxY = quad.p[0].y;
     for (int i = 1; i < 4; i++) {
@@ -1809,6 +1814,13 @@ static UIWindow *gFrameWindow;
                         CIImage *normalized = (extent.origin.x == 0 && extent.origin.y == 0)
                             ? source
                             : [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+                        if (watermarkImage && !watermarkAfterFrame) {
+                            CIImage *overlay = STWatermarkOverlayCIImage(watermarkImage, normalized.extent);
+                            if (overlay) {
+                                CIImage *combined = [overlay imageByCompositingOverImage:normalized];
+                                if (combined) normalized = [combined imageByCroppingToRect:normalized.extent];
+                            }
+                        }
                         CIImage *render = nil;
                         if (rectangular) {
                             CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
@@ -1827,6 +1839,13 @@ static UIWindow *gFrameWindow;
                             }
                             CIImage *background = warp.outputImage;
                             if (background) render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+                        }
+                        if (render && watermarkImage && watermarkAfterFrame) {
+                            CIImage *overlay = STWatermarkOverlayCIImage(watermarkImage, canvas);
+                            if (overlay) {
+                                CIImage *combined = [overlay imageByCompositingOverImage:render];
+                                if (combined) render = [combined imageByCroppingToRect:canvas];
+                            }
                         }
                         if (render) {
                             [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];

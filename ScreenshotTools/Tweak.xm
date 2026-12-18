@@ -1,4 +1,5 @@
 #import "STShared.h"
+#import "STWatermark.h"
 #import "STFrame.h"
 #import "STLongStitch.h"
 #import "STRecord.h"
@@ -249,12 +250,22 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                     UIImage *output = nil;
                     NSUInteger usedShots = 0;
                     NSUInteger usedStart = 0;
+                    UIImage *watermarkImage = STWatermarkReady() ? STWatermarkLoadImage() : nil;
+                    BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
                     if (action == 1) {
                         NSArray<UIImage *> *pairImages = images;
-                        if (STEnabled(ST_PAIR_FRAME_KEY)) {
-                            NSMutableArray<UIImage *> *framed = [NSMutableArray arrayWithCapacity:images.count];
-                            CFStringRef frameError = nil;
+                        if (watermarkImage && !watermarkAfter) {
+                            NSMutableArray<UIImage *> *marked = [NSMutableArray arrayWithCapacity:images.count];
                             for (UIImage *shotImage in images) {
+                                UIImage *item = STWatermarkApplyToImage(shotImage, watermarkImage) ?: shotImage;
+                                [marked addObject:item];
+                            }
+                            pairImages = marked;
+                        }
+                        if (STEnabled(ST_PAIR_FRAME_KEY)) {
+                            NSMutableArray<UIImage *> *framed = [NSMutableArray arrayWithCapacity:pairImages.count];
+                            CFStringRef frameError = nil;
+                            for (UIImage *shotImage in pairImages) {
                                 STActiveFrame *sel = [STActiveFrame openWithError:NULL];
                                 if (!sel) { frameError = ST_NO_FRAME; break; }
                                 UIImage *decorated = nil;
@@ -272,6 +283,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                             pairImages = framed;
                         }
                         output = [self composeAll:pairImages];
+                        if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
                     }
                     else if (action == 2) {
                         STResetLongStitchState();
@@ -280,10 +292,20 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                         for (NSUInteger i = 1; i < count && acc; i++) {
                             acc = STStitchLongScreenshot(acc, images[i]);
                         }
-                        if (acc && count >= 2) { output=acc; usedShots=count; usedStart=0; }
+                        if (acc && count >= 2) {
+                            UIImage *marked = watermarkImage ? STWatermarkApplyToImage(acc, watermarkImage) : nil;
+                            output = marked ?: acc;
+                            usedShots = count;
+                            usedStart = 0;
+                        }
                     }
-                    else if (selection.kind == STFrameCustom) output = [selection applyOnce:images[0]];
-                    else if (selection.kind == STFrameBuiltin) output = [self deviceFrame:images[0]];
+                    else {
+                        UIImage *baseImage = images[0];
+                        if (watermarkImage && !watermarkAfter) baseImage = STWatermarkApplyToImage(baseImage, watermarkImage) ?: baseImage;
+                        if (selection.kind == STFrameCustom) output = [selection applyOnce:baseImage];
+                        else if (selection.kind == STFrameBuiltin) output = [self deviceFrame:baseImage];
+                        if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
+                    }
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (!output) {
                             if (action == 2) [self finish:job result:ST_NO_OVERLAP];
