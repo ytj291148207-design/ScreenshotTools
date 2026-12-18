@@ -52,6 +52,7 @@ void STPresentSystemAlert(UIAlertController *alert) {
     [gAlertRoot presentViewController:alert animated:YES completion:nil];
 }
 
+static void STShowResultAlert(NSString *title, NSString *message);
 typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
 @interface STBGMChooserController : UITableViewController
 @property(nonatomic,copy) NSArray<NSURL *> *bgms;
