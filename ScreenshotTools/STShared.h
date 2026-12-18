@@ -146,8 +146,8 @@ static inline BOOL STUntagFingerprint(NSData *data, NSData **rawOut) {
     // Accept both the current 64x64 set (4096 bytes) and the older 32x32 set
     // (1024 bytes) so an install upgraded mid-session still matches exact photos.
     if (data.length >= 4) {
-        static const char tag3[4] = "STF3";
-        static const char tag2[4] = "STF2";
+        static const char tag3[5] = "STF3";
+        static const char tag2[5] = "STF2";
         if (memcmp(data.bytes, tag3, 4) == 0 && data.length == 4 + 4096) {
             if (rawOut) *rawOut = [data subdataWithRange:NSMakeRange(4, 4096)];
             return YES;

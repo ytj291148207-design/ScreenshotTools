@@ -97,8 +97,7 @@ static void STShowPendingDeletePrompt(void) {
 @property (nonatomic, weak) SSSScreenshot *previousCurrentScreenshot;
 @property (nonatomic, copy) NSArray<SSSScreenshot *> *knownVisibleScreenshots;
 @property (nonatomic, copy) NSArray<SSSScreenshot *> *actionScreenshots;
-// Set when a long/pair result is waiting on the user's "delete originals?" answer.
-@property (nonatomic, copy) void (^deletePromptHandler)(void);
+
 - (void)refreshScreenshotBinding:(SSSScreenshotsViewController *)editor;
 + (instancetype)shared;
 - (void)performAction:(NSInteger)action;
@@ -363,9 +362,9 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 - (void)promptDeleteOriginals:(NSUInteger)job savedKey:(CFStringRef)savedKey {
     NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
     SSSScreenshotsViewController *presenter = self.editor;
-    NSString *doneText = (savedKey && CFEqual(savedKey, ST_LONG_SAVED)) ? @"长截图已另存到照片" : @"左右拼图已另存到照片";
+    BOOL longShot = savedKey && CFEqual(savedKey, ST_LONG_SAVED);
     if (fingerprints.count < 2) {
-        STPost(doneText);
+        STPost(longShot ? ST_LONG_SAVED : ST_PAIR_SAVED);
         return;
     }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
@@ -379,7 +378,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             if (!ok) NSLog(@"[ScreenshotTools] delete originals failed: %@", message);
         });
     }]];
-    STPost(doneText);
+    STPost(longShot ? ST_LONG_SAVED : ST_PAIR_SAVED);
     // Two routes, whichever the preview lets us use:
     //  1) present on the preview controller if it is still on screen;
     //  2) otherwise park it and let the dismiss hook / SpringBoard show it.
