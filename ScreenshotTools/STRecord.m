@@ -55,25 +55,24 @@ void STPresentSystemAlert(UIAlertController *alert) {
 static void STShowResultAlert(NSString *title, NSString *message);
 typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
 
-// BGM card: plain views laid out by hand instead of a table view. Every track is
-// a fixed-height row, so the card height is exactly rows*rowHeight + chrome and
-// nothing ever scrolls, jumps, or clips a row.
+// BGM card: plain views laid out by hand instead of a table view. Every entry is
+// a fixed-height row (the imported tracks first, then "no BGM / keep original
+// audio"), so the card height is exactly entries*rowHeight + chrome and nothing
+// ever scrolls, jumps or clips. Touching the dim area does nothing on purpose.
 static const CGFloat kSTBGMRowHeight = 52.0;
 static const CGFloat kSTBGMCardPadding = 16.0;
+static const NSInteger kSTBGMRowNoBGM = -1000;
 
 @interface STBGMChooserController : UIViewController
 @property(nonatomic,copy) NSArray<NSURL *> *bgms;
 @property(nonatomic,copy) STBGMChoiceHandler choice;
 - (void)cancel;
 - (void)rowTapped:(UIControl *)sender;
-- (void)keepOriginalTapped;
 @end
 @implementation STBGMChooserController
 - (void)cancel {
-    self.choice = nil;
-    dispatch_async(dispatch_get_main_queue(), ^{ STDismissSystemAlert(); });
-}
-- (void)keepOriginalTapped {
+    // Closing the card without choosing = keep the original audio; never leave
+    // the recorder waiting forever on a dismissed prompt.
     STBGMChoiceHandler handler = self.choice;
     self.choice = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -83,6 +82,7 @@ static const CGFloat kSTBGMCardPadding = 16.0;
     });
 }
 - (void)rowTapped:(UIControl *)sender {
+    if (sender.tag == kSTBGMRowNoBGM) { [self cancel]; return; }
     NSInteger row = sender.tag;
     if (row < 0 || row >= (NSInteger)self.bgms.count) return;
     STBGMChoiceHandler handler = self.choice;
@@ -112,22 +112,19 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         UIFont *actionFont = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
         CGFloat actionHeight = MAX(44.0, ceil(actionFont.lineHeight) + 18.0);
         CGFloat titleHeight = ceil(titleFont.lineHeight);
-        CGFloat chrome = kSTBGMCardPadding              // top padding
-                       + titleHeight + 10.0             // title
-                       + 24.0                           // section label
-                       + kSTBGMRowHeight * (CGFloat)list.bgms.count
-                       + 12.0 + actionHeight            // action row
-                       + kSTBGMCardPadding;             // bottom padding
+        NSInteger entryCount = (NSInteger)list.bgms.count + 1;   // + "keep original"
+        CGFloat chrome = kSTBGMCardPadding + titleHeight + 10.0 + 24.0
+                       + kSTBGMRowHeight * (CGFloat)entryCount
+                       + 12.0 + actionHeight + kSTBGMCardPadding;
 
         CGFloat usable = screen.size.height - (landscape ? 40.0 : 120.0);
         CGFloat rowHeight = kSTBGMRowHeight;
-        BOOL tooMany = chrome > usable;
-        if (tooMany) {
-            // Only this absurd case compresses rows; nothing is hidden but each row
-            // gets tighter rather than the card outgrowing the screen.
-            CGFloat fixed = chrome - kSTBGMRowHeight * (CGFloat)list.bgms.count;
-            rowHeight = MAX(34.0, (usable - fixed) / (CGFloat)MAX((NSInteger)list.bgms.count, 1));
-            chrome = fixed + rowHeight * (CGFloat)list.bgms.count;
+        if (chrome > usable) {
+            // Only when dozens of tracks are imported: squeeze row height evenly so
+            // every entry is still on screen, never hidden behind a scroll view.
+            CGFloat fixed = chrome - kSTBGMRowHeight * (CGFloat)entryCount;
+            rowHeight = MAX(34.0, (usable - fixed) / (CGFloat)MAX(entryCount, 1));
+            chrome = fixed + rowHeight * (CGFloat)entryCount;
         }
         CGFloat cardHeight = MIN(chrome, usable);
         CGFloat cardWidth = MIN(landscape ? 500.0 : 460.0, screen.size.width - 36.0);
@@ -142,10 +139,11 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         root.view.frame = screen;
         gAlertRoot = root;
         gAlertWindow.rootViewController = root;
-        UIControl *dimmer = [[UIControl alloc] initWithFrame:root.view.bounds];
+        // Tapping outside does nothing: the choice is mandatory once recording stopped.
+        UIView *dimmer = [[UIView alloc] initWithFrame:root.view.bounds];
         dimmer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         dimmer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
-        [dimmer addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+        dimmer.userInteractionEnabled = YES;
         [root.view addSubview:dimmer];
 
         UIView *card = [[UIView alloc] initWithFrame:CGRectMake(round((screen.size.width - cardWidth) / 2.0),
@@ -177,40 +175,49 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
 
         CGFloat y = kSTBGMCardPadding + titleHeight + 10.0;
         UILabel *section = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, 20.0)];
-        section.text = [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)list.bgms.count];
+        section.text = list.bgms.count ? [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)list.bgms.count]
+                                       : @"还没有导入 BGM";
         section.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
         section.textColor = UIColor.secondaryLabelColor;
         [card addSubview:section];
         y += 24.0;
 
-        for (NSUInteger i = 0; i < list.bgms.count; i++) {
+        CGFloat nameLine = nameFont.lineHeight, subLine = subFont.lineHeight;
+        CGFloat textTop = MAX(3.0, (rowHeight - (nameLine + subLine)) / 2.0 - 1.0);
+        CGFloat iconSide = MIN(24.0, MAX(16.0, rowHeight - 14.0));
+        void (^addRow)(NSInteger, NSString *, NSString *, NSArray<NSString *> *, UIColor *) =
+        ^(NSInteger tag, NSString *name, NSString *subtitle, NSArray<NSString *> *icons, UIColor *tint) {
             UIControl *row = [[UIControl alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, rowHeight)];
-            row.tag = (NSInteger)i;
+            row.tag = tag;
             row.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.06];
             row.layer.cornerRadius = 11.0;
             row.layer.cornerCurve = kCACornerCurveContinuous;
             [row addTarget:list action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
-            NSURL *url = list.bgms[i];
-            NSString *name = url.lastPathComponent.stringByDeletingPathExtension;
-            if (!name.length) name = url.lastPathComponent;
 
-            UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12.0, (rowHeight - 24.0) / 2.0, 24.0, 24.0)];
-            icon.image = STIconNamedSized(@"music", 24.0);
-            icon.tintColor = UIColor.systemBlueColor;
+            UIImage *iconImage = nil;
+            for (NSString *iconName in icons) {
+                iconImage = STIconNamedSized(iconName, iconSide);
+                if (iconImage) break;
+                if (@available(iOS 13.0, *)) iconImage = [UIImage systemImageNamed:iconName withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:iconSide - 4.0 weight:UIImageSymbolWeightRegular]];
+                if (iconImage) break;
+            }
+            UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12.0, (rowHeight - iconSide) / 2.0, iconSide, iconSide)];
+            icon.image = iconImage;
+            icon.tintColor = tint;
             icon.contentMode = UIViewContentModeScaleAspectFit;
             [row addSubview:icon];
 
-            CGFloat textX = 44.0;
+            CGFloat textX = 12.0 + iconSide + 8.0;
             CGFloat textW = innerWidth - textX - 34.0;
-            UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(textX, (rowHeight - (nameFont.lineHeight + subFont.lineHeight)) / 2.0 - 1.0, textW, nameFont.lineHeight)];
+            UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(textX, textTop, textW, nameLine)];
             nameLabel.text = name;
             nameLabel.font = nameFont;
             nameLabel.textColor = UIColor.labelColor;
             nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
             [row addSubview:nameLabel];
 
-            UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(textX, CGRectGetMaxY(nameLabel.frame) + 1.0, textW, subFont.lineHeight)];
-            sub.text = @"使用这首音乐";
+            UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(textX, CGRectGetMaxY(nameLabel.frame) + 1.0, textW, subLine)];
+            sub.text = subtitle;
             sub.font = subFont;
             sub.textColor = UIColor.secondaryLabelColor;
             [row addSubview:sub];
@@ -223,37 +230,27 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
 
             [card addSubview:row];
             y += rowHeight + 6.0;
+        };
+
+        for (NSUInteger i = 0; i < list.bgms.count; i++) {
+            NSURL *url = list.bgms[i];
+            NSString *name = url.lastPathComponent.stringByDeletingPathExtension;
+            if (!name.length) name = url.lastPathComponent;
+            addRow((NSInteger)i, name, @"使用这首音乐", @[@"music"], UIColor.systemBlueColor);
         }
-        if (!list.bgms.count) {
-            UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, 24.0)];
-            empty.text = @"还没有导入 BGM，可到设置里添加。";
-            empty.font = subFont;
-            empty.textColor = UIColor.secondaryLabelColor;
-            [card addSubview:empty];
-            y += 28.0;
-        }
+        // The "no BGM" choice lives in the same list, so it can never be missed.
+        addRow(kSTBGMRowNoBGM, @"不使用 BGM（保留原声）", @"视频里的声音原样保留", @[@"volumeoff", @"speaker.slash.fill"], UIColor.secondaryLabelColor);
 
         y += 2.0;
-        CGFloat half = (innerWidth - 10.0) / 2.0;
-        UIButton *mute = [UIButton buttonWithType:UIButtonTypeSystem];
-        mute.frame = CGRectMake(kSTBGMCardPadding, y, half, actionHeight);
-        [mute setTitle:@"保留原视频音频" forState:UIControlStateNormal];
-        mute.titleLabel.font = actionFont;
-        mute.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.12];
-        mute.layer.cornerRadius = 12.0;
-        mute.tintColor = UIColor.labelColor;
-        [mute addTarget:list action:@selector(keepOriginalTapped) forControlEvents:UIControlEventTouchUpInside];
-        [card addSubview:mute];
-
-        UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-        cancel.frame = CGRectMake(kSTBGMCardPadding + half + 10.0, y, half, actionHeight);
-        [cancel setTitle:@"取消" forState:UIControlStateNormal];
-        cancel.titleLabel.font = actionFont;
-        cancel.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.12];
-        cancel.layer.cornerRadius = 12.0;
-        cancel.tintColor = UIColor.secondaryLabelColor;
-        [cancel addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
-        [card addSubview:cancel];
+        UIButton *keep = [UIButton buttonWithType:UIButtonTypeSystem];
+        keep.frame = CGRectMake(kSTBGMCardPadding, y, innerWidth, actionHeight);
+        [keep setTitle:@"确定并关闭" forState:UIControlStateNormal];
+        keep.titleLabel.font = actionFont;
+        keep.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.12];
+        keep.layer.cornerRadius = 12.0;
+        keep.tintColor = UIColor.secondaryLabelColor;
+        [keep addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:keep];
 
         [root addChildViewController:list];
         list.view.frame = card.bounds;
@@ -276,11 +273,11 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
             NSURL *url = bgms[(NSUInteger)i];
             [sheet addAction:[UIAlertAction actionWithTitle:url.lastPathComponent style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(YES,url); }]];
         }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"使用原视频音频" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(NO,nil); }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"不使用 BGM（保留原声）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(NO,nil); }]];
         STPresentSystemAlert(sheet);
     }
 }
+
 static void STShowResultAlert(NSString *title, NSString *message) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -858,7 +855,9 @@ static UIWindow *gFrameWindow;
     self.videoReader = nil;
     [self.audioReader cancelReading];
     self.audioReader = nil;
-    if (self.videoWriter && self.videoWriter.status == AVAssetWriterStatusWriting) [self.videoWriter cancelWriting];
+    if (self.videoWriter && self.videoWriter.status == AVAssetWriterStatusWriting) {
+        @try { [self.videoWriter cancelWriting]; } @catch (__unused NSException *e) {}
+    }
     self.videoWriter = nil;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (self.tempVideoURL) { [fm removeItemAtURL:self.tempVideoURL error:nil]; self.tempVideoURL = nil; }
@@ -1486,6 +1485,35 @@ static UIWindow *gFrameWindow;
     __block NSInteger pendingInputs = hasAudio ? 2 : 1;
     __block BOOL finishStarted = NO;
     __block BOOL attemptAborted = NO;
+    __block BOOL writerAborted = NO;
+    // AVAssetWriterInput raises an ObjC exception when a pixel buffer is appended
+    // after the writer was cancelled/finished (prepareToEndSession). Inside a
+    // dispatch block that exception terminates the whole process — this is what
+    // aborted SpringBoard. Every append goes through these guarded helpers.
+    __block BOOL (^appendLoupeFrame)(CVPixelBufferRef, int64_t) = ^BOOL(CVPixelBufferRef buf, int64_t index) {
+        if (writerAborted || self.cancelled) return NO;
+        if (writer.status != AVAssetWriterStatusWriting) { writerAborted = YES; return NO; }
+        @try {
+            return [adaptor appendPixelBuffer:buf withPresentationTime:CMTimeMake(index, outputFPS)];
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] appendPixelBuffer exception: %@", e.reason);
+            writerAborted = YES;
+            self.failDetail = [NSString stringWithFormat:@"writer-abort: %@", e.reason ?: @"-"];
+            return NO;
+        }
+    };
+    __block BOOL (^appendLoupeAudio)(CMSampleBufferRef) = ^BOOL(CMSampleBufferRef sbuf) {
+        if (writerAborted || self.cancelled) return NO;
+        if (writer.status != AVAssetWriterStatusWriting) { writerAborted = YES; return NO; }
+        @try {
+            return [audioIn appendSampleBuffer:sbuf];
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] appendSampleBuffer exception: %@", e.reason);
+            writerAborted = YES;
+            self.failDetail = [NSString stringWithFormat:@"writer-abort: %@", e.reason ?: @"-"];
+            return NO;
+        }
+    };
     void (^finishWriterIfReady)(void) = ^{
         dispatch_async(finishQueue, ^{
             if (attemptAborted) return;
@@ -1535,7 +1563,7 @@ static UIWindow *gFrameWindow;
                     NSUInteger guardCount = 0;
                     while (lastOutputFrameIndex < endIndex && guardCount++ < (NSUInteger)(outputFPS * 2)) {
                         int64_t nextIndex = lastOutputFrameIndex + 1;
-                        if (![adaptor appendPixelBuffer:heldOutputBuffer withPresentationTime:CMTimeMake(nextIndex, outputFPS)]) break;
+                        if (!appendLoupeFrame(heldOutputBuffer, nextIndex)) break;
                         lastOutputFrameIndex = nextIndex; encodedFrameCount++;
                     }
                     CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL;
@@ -1596,7 +1624,7 @@ static UIWindow *gFrameWindow;
                             int64_t targetIndex = isfinite(sec) && sec > 0 ? (int64_t)llround(sec * outputFPS) : 0;
                             if (targetIndex < 0) targetIndex = 0;
                             if (!heldOutputBuffer) {
-                                wrote = [adaptor appendPixelBuffer:outputBuffer withPresentationTime:CMTimeMake(targetIndex, outputFPS)];
+                                wrote = appendLoupeFrame(outputBuffer, targetIndex);
                                 if (wrote) {
                                     CVPixelBufferRetain(outputBuffer); heldOutputBuffer = outputBuffer;
                                     lastOutputFrameIndex = targetIndex; encodedFrameCount++;
@@ -1611,11 +1639,11 @@ static UIWindow *gFrameWindow;
                                 }
                                 while (lastOutputFrameIndex + 1 < targetIndex) {
                                     int64_t nextIndex = lastOutputFrameIndex + 1;
-                                    if (![adaptor appendPixelBuffer:heldOutputBuffer withPresentationTime:CMTimeMake(nextIndex, outputFPS)]) { wrote = NO; break; }
+                                    if (!appendLoupeFrame(heldOutputBuffer, nextIndex)) { wrote = NO; break; }
                                     lastOutputFrameIndex = nextIndex; encodedFrameCount++; wrote = YES;
                                 }
                                 if (lastOutputFrameIndex + 1 == targetIndex) {
-                                    if ([adaptor appendPixelBuffer:outputBuffer withPresentationTime:CMTimeMake(targetIndex, outputFPS)]) {
+                                    if (appendLoupeFrame(outputBuffer, targetIndex)) {
                                         CVPixelBufferRetain(outputBuffer);
                                         CVPixelBufferRelease(heldOutputBuffer);
                                         heldOutputBuffer = outputBuffer;
@@ -1637,9 +1665,15 @@ static UIWindow *gFrameWindow;
             if (!wrote) {
                 videoFinished = YES;
                 attemptAborted = YES;
+                writerAborted = YES;
                 if (heldOutputBuffer) { CVPixelBufferRelease(heldOutputBuffer); heldOutputBuffer = NULL; }
+                // Stop the audio input first: its block may otherwise keep
+                // appending samples into the writer we are about to cancel.
+                if (hasAudio && audioIn) {
+                    @try { [audioIn markAsFinished]; } @catch (__unused NSException *e) {}
+                }
                 [reader cancelReading];
-                [writer cancelWriting];
+                @try { [writer cancelWriting]; } @catch (__unused NSException *e) {}
                 self.videoReader = nil;
                 self.videoWriter = nil;
                 self.audioReader = nil;
@@ -1684,7 +1718,7 @@ static UIWindow *gFrameWindow;
                     break;
                 }
                 CFTimeInterval audioWorkStart = CACurrentMediaTime();
-                BOOL ok = [audioIn appendSampleBuffer:sample];
+                BOOL ok = appendLoupeAudio(sample);
                 CFRelease(sample);
                 audioWorkSeconds += CACurrentMediaTime() - audioWorkStart;
                 if (!ok) {

@@ -525,8 +525,9 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
 // screenshot was worse than only asking when the sources are really known.
 static void STRequestDeletePrompt(NSUInteger count, NSArray<NSData *> *fingerprints) {
     (void)count; (void)fingerprints;
-    // Give the preview controller a beat to show its own alert before we do.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // The service shows the prompt in its own window; only fall back here when
+    // nobody answers within a beat and the set is still unanswered.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (STReadSourceFingerprints().count < 2) return;  // already answered
         STAskDeleteScreenshotsWithInfo(0, nil);
     });
