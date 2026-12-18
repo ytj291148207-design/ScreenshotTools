@@ -204,27 +204,27 @@ static void STDetectFixedOverlay(const STGrayImage *a, const STGrayImage *b, siz
         free(diff);
     }
 
-    size_t fmax = (size_t)(h * 0.40);
-    if (fmax > h) fmax = h;
-    diff = malloc(fmax * sizeof(double));
+    size_t footMax = (size_t)(h * 0.40);
+    if (footMax > h) footMax = h;
+    diff = malloc(footMax * sizeof(double));
     if (diff) {
-        for (size_t i = 0; i < fmax; i++) {
-            size_t y = h - fmax + i;
+        for (size_t i = 0; i < footMax; i++) {
+            size_t y = h - footMax + i;
             const uint8_t *ra = a->gray + y * w, *rb = b->gray + y * w;
             unsigned long long sum = 0;
             for (size_t x = x0; x < x1; x++) sum += (unsigned long long)abs((int)ra[x] - (int)rb[x]);
             diff[i] = (double)sum / (double)cols;
         }
-        size_t baseCount = fmax < 150 ? fmax : 150;
-        double base = STMedianOfDoubles(diff + (fmax - baseCount), baseCount);
+        size_t baseCount = footMax < 150 ? footMax : 150;
+        double base = STMedianOfDoubles(diff + (footMax - baseCount), baseCount);
         double th = fmax(base + 3.0, fmax(base * 1.8, 2.0));
-        for (long i = (long)fmax - 24; i > 12; i--) {
+        for (long i = (long)footMax - 24; i > 12; i--) {
             if (diff[i] > th) {
                 int hits = 0;
                 long from = i - 12; if (from < 0) from = 0;
                 for (long k = from; k <= i; k++) if (diff[k] > th) hits++;
                 if (hits >= 6) {
-                    long crop = ((long)fmax - 1 - i) - 3;
+                    long crop = ((long)footMax - 1 - i) - 3;
                     footer = crop > 0 ? (size_t)crop : 0;
                     break;
                 }
