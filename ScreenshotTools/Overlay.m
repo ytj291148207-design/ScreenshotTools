@@ -521,8 +521,15 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
+    NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         CFStringRef key = (__bridge CFStringRef)event;
+        NSUInteger sourceCount = [payload[@"count"] unsignedIntegerValue];
+        NSMutableArray<NSData *> *sourceFingerprints = [NSMutableArray array];
+        for(id item in payload[@"fingerprints"]) if([item isKindOfClass:NSString.class]) {
+            NSData *d=[[NSData alloc] initWithBase64EncodedString:item options:0];
+            if(d.length) [sourceFingerprints addObject:d];
+        }
         if (CFEqual(key, ST_CAPTURE)) {
             CFTimeInterval now = CACurrentMediaTime();
             BOOL newCapture = now > gCaptureArmedUntil || now - gLastScheduledShow > 1.0;
@@ -550,8 +557,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
-        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
-        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshots(0); }); }
+        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshotsWithInfo(sourceCount, sourceFingerprints); }); }
+        else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ STAskDeleteScreenshotsWithInfo(sourceCount, sourceFingerprints); }); }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];

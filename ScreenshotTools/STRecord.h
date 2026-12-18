@@ -7,6 +7,7 @@ FOUNDATION_EXPORT void STStartRecordingFrameMonitor(void);
 
 // After a multi-screenshot result is saved, offer exact-source deletion.
 FOUNDATION_EXPORT void STAskDeleteScreenshots(NSUInteger count);
+FOUNDATION_EXPORT void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> * _Nullable fingerprints);
 FOUNDATION_EXPORT void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message));
 
 

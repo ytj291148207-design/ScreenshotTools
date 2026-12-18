@@ -110,6 +110,10 @@ static inline BOOL STEnabled(CFStringRef key) {
 static inline void STPost(CFStringRef name) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, YES);
 }
+static inline void STPostInfo(CFStringRef name, NSDictionary *info) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name,
+        (__bridge CFDictionaryRef)info, NULL, YES);
+}
 static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, callback, name,
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
@@ -148,7 +152,8 @@ static inline NSData *STSourceFingerprint(UIImage *image) {
 static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id value=CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STSourceFingerprints"), ST_DOMAIN));
-    NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : [NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
+    NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : nil;
+    if(!encoded.count) encoded=[NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
     NSMutableArray *result=[NSMutableArray array];
     for(id item in encoded) if([item isKindOfClass:NSString.class]) { NSData *d=[[NSData alloc] initWithBase64EncodedString:item options:0]; if(d.length) [result addObject:d]; }
     return [result copy];
@@ -169,12 +174,16 @@ static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSString *path=STSourceFingerprintPath(); [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     [encoded writeToFile:path atomically:YES];
+    NSString *countPath=[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
+    [[NSString stringWithFormat:@"%lu",(unsigned long)images.count] writeToFile:countPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 static inline void STClearSourceFingerprints(void) {
     CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), NULL, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];
+    NSString *countPath=[[STSourceFingerprintPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
+    [[NSFileManager defaultManager] removeItemAtPath:countPath error:nil];
 }
 static inline NSURL *STBGMFolder(void) {
     return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];

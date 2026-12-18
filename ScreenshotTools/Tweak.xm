@@ -37,6 +37,7 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 @property (nonatomic) STFrameKind frameKind;
 @property (nonatomic) NSInteger action; // 0 frame, 1 side-by-side, 2 long screenshot
 @property (nonatomic) NSUInteger longShotCount;
+@property (nonatomic) NSInteger actionRetry;
 @property (nonatomic, copy) NSArray<UIImage *> *sourceImagesForDelete;
 @property (nonatomic) CFTimeInterval lastScreenshotBindTime;
 @property (nonatomic, weak) SSSScreenshot *latestBoundScreenshot;
@@ -89,17 +90,26 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         delivered = YES;
         if (finish) finish(image);
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    __block NSInteger watchdogAttempts = 0;
+    __block void (^watchdog)(void);
+    watchdog = ^{
         if (delivered) return;
         UIImage *fallback = STShotFallbackImage(shot);
         if (fallback) { deliver(fallback); return; }
+        watchdogAttempts++;
+        if (watchdogAttempts < 3) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), watchdog);
+            return;
+        }
         delivered = YES;
         if (finish) finish(nil);
-    });
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), watchdog);
     __block void (^requestOnce)(void);
     requestOnce = ^{
         attempts++;
-        [shot requestImageInTransition:NO withBlock:^(id value) {
+        BOOL transition = attempts > 1;
+        [shot requestImageInTransition:transition withBlock:^(id value) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (delivered) return;
                 UIImage *image = STOriginal(value);
@@ -173,7 +183,20 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
         if (!current) { STPost(ST_NO_IMAGE); return; }
         shots = @[current];
     } else {
-        if (shots.count < 2) { STPost(ST_NEED_TWO); return; }
+        if (shots.count < 2) {
+            // The second screenshot preview is inserted a beat after capture.
+            if (self.actionRetry < 10) {
+                self.actionRetry += 1;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [self performAction:action];
+                });
+                return;
+            }
+            self.actionRetry = 0;
+            STPost(ST_NEED_TWO);
+            return;
+        }
+        self.actionRetry = 0;
         // Pin this exact preview queue; later PhotoKit changes cannot affect the action.
         self.actionScreenshots = [shots copy];
     }
@@ -435,12 +458,28 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            if(success && self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2)) STWriteSourceFingerprints(self.sourceImagesForDelete);
+            BOOL deletePrompt = success && self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
+            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+            if(deletePrompt){
+                payload[@"count"] = @(self.sourceImagesForDelete.count);
+                NSMutableArray<NSString *> *encoded = [NSMutableArray array];
+                for(UIImage *sourceImage in self.sourceImagesForDelete){
+                    NSData *fp = STSourceFingerprint(sourceImage);
+                    if(fp) [encoded addObject:[fp base64EncodedStringWithOptions:0]];
+                }
+                if(encoded.count) payload[@"fingerprints"] = encoded;
+                STWriteSourceFingerprints(self.sourceImagesForDelete);
+            }
             self.sourceImagesForDelete=nil;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
+            if(deletePrompt && success){
+                self.busy = NO;
+                STPostInfo(saved, payload);
+                return;
+            }
             [self finish:job result:success ? saved : ST_FAILED];
         });
     };

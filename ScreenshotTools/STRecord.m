@@ -187,8 +187,15 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 
 // ---------------------------------------------------------------- delete originals
 static NSUInteger STStoredSourceCount(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
     id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_COUNT_KEY, ST_DOMAIN));
-    return [value isKindOfClass:NSNumber.class]?[value unsignedIntegerValue]:0;
+    NSUInteger n=[value isKindOfClass:NSNumber.class]?[value unsignedIntegerValue]:0;
+    if(n==0){
+        NSString *countPath=[[STSourceFingerprintPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
+        NSString *text=[NSString stringWithContentsOfFile:countPath encoding:NSUTF8StringEncoding error:nil];
+        n=(NSUInteger)text.integerValue;
+    }
+    return n;
 }
 
 static void STDeleteRecentScreenshotAssets(NSUInteger count, void (^completion)(BOOL ok, NSString *message)) {
@@ -268,19 +275,21 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     }];
 }
 
-void STAskDeleteScreenshots(NSUInteger count) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    NSArray<NSData *> *fingerprints=STReadSourceFingerprints();
-    NSUInteger sourceCount=MAX(STStoredSourceCount(),fingerprints.count);
+void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
+    NSUInteger sourceCount=MAX(count,fingerprints.count);
     if(sourceCount<2) return;
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"截图已保存" message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？",(unsigned long)sourceCount] preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ STDismissSystemAlert(); STClearSourceFingerprints(); }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
         STDismissSystemAlert();
-        if(fingerprints.count) STDeleteSourceFingerprints(fingerprints,^(BOOL ok,NSString *message){ if(!ok) STShowResultAlert(@"无法删除原图",message); });
-        else STDeleteRecentScreenshotAssets(sourceCount,^(BOOL ok,NSString *message){ if(!ok) STShowResultAlert(@"无法删除原图",message); });
+        STDeleteSourceFingerprints(fingerprints ?: @[], ^(BOOL ok, NSString *message) {
+            if(!ok) STShowResultAlert(@"无法删除原图", message);
+        });
     }]];
     STPresentSystemAlert(alert);
+}
+void STAskDeleteScreenshots(NSUInteger count) {
+    STAskDeleteScreenshotsWithInfo(count, STReadSourceFingerprints());
 }
 
 @interface STHUDWindow : UIWindow
@@ -718,7 +727,9 @@ static UIWindow *gFrameWindow;
         return;
     }
     self.waitingVideo = YES;
-    [self findRecentVideoWithAttempts:12];
+    STShowHUD();
+    STUpdateHUD(0.02f);
+    [self findRecentVideoWithAttempts:90];
 }
 
 - (void)beginFastPostProcess {
@@ -731,7 +742,11 @@ static UIWindow *gFrameWindow;
         return;
     }
     self.waitingVideo = YES;
-    [self scanDCIMWithAttempts:10 previousSize:-1];
+    STShowHUD();
+    STUpdateHUD(0.02f);
+    // Long recordings can take tens of seconds to be written into Photos.
+    // Poll DCIM first, then fall back to the Photos library.
+    [self scanDCIMWithAttempts:120 previousSize:-1];
 }
 
 - (NSURL *)newestDCIMRecordingWithSize:(long long *)outSize {
@@ -799,7 +814,7 @@ static UIWindow *gFrameWindow;
         return;
     }
     if (attempts > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self scanDCIMWithAttempts:attempts - 1 previousSize:(url ? size : previousSize)];
         });
     } else {
@@ -863,7 +878,7 @@ static UIWindow *gFrameWindow;
         });
     } else {
         self.waitingVideo = NO;
-        [self failWithMessage:@"未找到刚录制的屏幕视频，请稍后再试。"];
+        [self failWithMessage:@"系统尚未把录屏保存到照片，请稍后重试。"];
     }
 }
 
