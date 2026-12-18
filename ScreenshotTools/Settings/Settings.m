@@ -293,19 +293,17 @@
     if (w <= 0 || h <= 0) { [self showMessage:@"水印照片尺寸无效。"]; return; }
     CGFloat maxSide = 1200.0;
     CGFloat scale = MIN(1.0, maxSide / MAX(w, h));
-    if (scale < 0.999) {
-        size_t nw = (size_t)MAX(1.0, floor(w * scale)), nh = (size_t)MAX(1.0, floor(h * scale));
-        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, nw * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-        CGColorSpaceRelease(space);
-        if (ctx) {
-            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-            CGContextDrawImage(ctx, CGRectMake(0, 0, nw, nh), cg);
-            CGImageRef small = CGBitmapContextCreateImage(ctx);
-            CGContextRelease(ctx);
-            if (small) { image = [UIImage imageWithCGImage:small scale:1 orientation:image.imageOrientation]; CGImageRelease(small); }
-        }
-    }
+    CGSize target = CGSizeMake(MAX(1.0, round(w * scale)), MAX(1.0, round(h * scale)));
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1;
+    format.opaque = NO;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
+    // drawInRect respects UIImage.imageOrientation, so photos picked from the
+    // album (HEIC with an orientation tag) are baked upright into the PNG.
+    image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    }];
     NSData *png = UIImagePNGRepresentation(image);
     NSString *path = STWatermarkPath();
     [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
