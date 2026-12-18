@@ -61,20 +61,14 @@ typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"选择录屏 BGM";
-    self.tableView.rowHeight = 60;
+    self.tableView.rowHeight = 54;
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.alwaysBounceVertical = NO;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
-    self.navigationItem.prompt = @"请选择一首背景音乐";
-    UILabel *footer = [[UILabel alloc] initWithFrame:CGRectMake(0,0,self.tableView.bounds.size.width,52)];
-    footer.text = @"点击曲目即可使用；原视频音频将按设置参与混合。";
-    footer.textColor = UIColor.secondaryLabelColor;
-    footer.font = [UIFont systemFontOfSize:12];
-    footer.textAlignment = NSTextAlignmentCenter;
-    footer.numberOfLines = 2;
-    self.tableView.tableFooterView = footer;
 }
 - (void)cancel {
     self.choice = nil;
-    STDismissSystemAlert();
+    dispatch_async(dispatch_get_main_queue(), ^{ STDismissSystemAlert(); });
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? self.bgms.count : 1; }
@@ -106,13 +100,16 @@ typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
     NSURL *url = indexPath.section == 0 ? self.bgms[indexPath.row] : nil;
     BOOL useBGM = indexPath.section == 0;
     self.choice = nil;
-    STDismissSystemAlert();
-    if (handler) handler(useBGM,url);
+    // Dismiss on the next runloop so this controller remains alive for the
+    // remainder of UIKit's didSelectRow callback (avoids use-after-free crash).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STDismissSystemAlert();
+        if (handler) handler(useBGM,url);
+    });
 }
 @end
 
 static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handler) {
-    // Compact action-sheet style dialog: all tracks remain vertically scrollable.
     STDismissSystemAlert();
     STBGMChooserController *list = [[STBGMChooserController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.bgms = bgms ?: @[];
@@ -130,19 +127,38 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
     gAlertRoot = root;
     gAlertWindow.rootViewController = root;
     UIControl *dimmer = [[UIControl alloc] initWithFrame:root.view.bounds];
+    dimmer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     dimmer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
     [dimmer addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
     [root.view addSubview:dimmer];
-    CGFloat width = MIN(540.0, screen.size.width - 32.0);
-    CGFloat maxHeight = screen.size.height * 0.68;
-    CGFloat rowCount = MIN(bgms.count + 1, 6);
-    CGFloat height = MIN(maxHeight, 104.0 + rowCount * 60.0);
+
+    CGFloat width = MIN(520.0, screen.size.width - 28.0);
+    CGFloat maxHeight = screen.size.height - 120.0;
+    // Measure the table once so the card grows to fit every BGM item and only
+    // scrolls when the content really exceeds the screen.
+    [list view];
+    list.tableView.frame = CGRectMake(0, 0, width, MAX(120.0, maxHeight - 64.0));
+    [list.tableView layoutIfNeeded];
+    CGFloat contentH = list.tableView.contentSize.height;
+    if (contentH < 80.0) {
+        contentH = 56.0 * (list.bgms.count + 1) + (list.bgms.count ? 40.0 : 0.0) + 24.0;
+    }
+    CGFloat navigationBarHeight = 44.0;
+    CGFloat height = MIN(maxHeight, navigationBarHeight + contentH + 14.0);
+    height = MAX(height, 190.0);
+    list.tableView.frame = CGRectMake(0, 0, width, MAX(120.0, height - navigationBarHeight));
+    list.tableView.alwaysBounceVertical = (contentH + navigationBarHeight > maxHeight);
+
     navigation.view.frame = CGRectMake((screen.size.width - width) / 2.0,
                                        (screen.size.height - height) / 2.0,
                                        width, height);
     navigation.view.layer.cornerRadius = 18.0;
     navigation.view.layer.cornerCurve = kCACornerCurveContinuous;
     navigation.view.clipsToBounds = YES;
+    navigation.view.layer.shadowColor = UIColor.blackColor.CGColor;
+    navigation.view.layer.shadowOpacity = 0.25;
+    navigation.view.layer.shadowRadius = 24.0;
+    navigation.view.layer.shadowOffset = CGSizeMake(0, 8);
     [root.view addSubview:navigation.view];
     [root addChildViewController:navigation];
     [navigation didMoveToParentViewController:root];
@@ -1012,6 +1028,7 @@ static UIWindow *gFrameWindow;
 
     // BGM needs mixing, so decode only this branch to PCM and encode AAC once in the same writer.
     if (!audioPassthrough && ((audioKeepOriginal && sourceAudio) || audioBgmActive)) {
+        @try {
         AVMutableComposition *audioComp = [AVMutableComposition composition];
         NSMutableArray<AVAudioMixInputParameters *> *mixParams = [NSMutableArray array];
         if (audioKeepOriginal && sourceAudio) {
@@ -1067,7 +1084,11 @@ static UIWindow *gFrameWindow;
             if ([writer canAddInput:audioIn]) [writer addInput:audioIn];
             else { audioIn = nil; hasAudio = NO; audioReader = nil; audioOut = nil; }
         }
-    }
+            } @catch (__unused NSException *audioException) {
+            if (audioIn) { [audioIn markAsFinished]; audioIn = nil; }
+            audioReader = nil; audioOut = nil; hasAudio = NO;
+        }
+}
     self.audioReader = audioReader;
     self.audioPassthroughUsed = audioPassthrough;
 

@@ -145,24 +145,33 @@ static inline NSData *STSourceFingerprint(UIImage *image) {
     return [NSData dataWithBytes:pixels length:sizeof(pixels)];
 }
 static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
-    NSArray *encoded=[NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
+    id value=CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STSourceFingerprints"), ST_DOMAIN));
+    NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : [NSArray arrayWithContentsOfFile:STSourceFingerprintPath()];
     NSMutableArray *result=[NSMutableArray array];
-    for(id value in encoded) if([value isKindOfClass:NSString.class]) { NSData *d=[[NSData alloc] initWithBase64EncodedString:value options:0]; if(d.length) [result addObject:d]; }
-    return result;
+    for(id item in encoded) if([item isKindOfClass:NSString.class]) { NSData *d=[[NSData alloc] initWithBase64EncodedString:item options:0]; if(d.length) [result addObject:d]; }
+    return [result copy];
 }
 static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
     if(a.length!=b.length || a.length==0) return NO;
     const uint8_t *x=(const uint8_t *)a.bytes,*y=(const uint8_t *)b.bytes; unsigned long long total=0;
     for(NSUInteger i=0;i<a.length;i++) total+=(unsigned long long)abs((int)x[i]-(int)y[i]);
-    return (double)total/(double)a.length < 10.0;
+    return (double)total/(double)a.length < 24.0;
 }
 static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     NSMutableArray *encoded=[NSMutableArray array];
     for(UIImage *image in images) { NSData *d=STSourceFingerprint(image); if(d) [encoded addObject:[d base64EncodedStringWithOptions:0]]; }
+    // cfprefsd is shared between SpringBoard and ScreenshotServicesService and is
+    // not blocked by the service sandbox; also keep the old file as a fallback.
+    CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), (__bridge CFPropertyListRef)[encoded copy], ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
     NSString *path=STSourceFingerprintPath(); [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     [encoded writeToFile:path atomically:YES];
 }
-static inline void STClearSourceFingerprints(void) { [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil]; }
+static inline void STClearSourceFingerprints(void) {
+    CFPreferencesSetAppValue(CFSTR("STSourceFingerprints"), NULL, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];
+}
 static inline NSURL *STBGMFolder(void) {
     return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];
 }

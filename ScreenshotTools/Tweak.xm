@@ -54,33 +54,64 @@ static void STEditClosedCallback(CFNotificationCenterRef center, void *observer,
 
 static UIImage *STOriginal(id value) {
     if ([value isKindOfClass:NSData.class]) value = [UIImage imageWithData:value scale:1];
-    return [value isKindOfClass:UIImage.class] && [(UIImage *)value CGImage] ? value : nil;
+    if ([value isKindOfClass:UIImage.class] && [(UIImage *)value CGImage]) return value;
+    if (value && [value respondsToSelector:NSSelectorFromString(@"backingImage")]) {
+        @try { id inner = [value valueForKey:@"backingImage"]; return STOriginal(inner); } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+static UIImage *STShotFallbackImage(id shot) {
+    if (!shot) return nil;
+    NSArray<NSString *> *names = @[@"backingImage", @"image", @"previewImage", @"snapshotImage", @"fullImage"];
+    for (NSString *name in names) {
+        SEL sel = NSSelectorFromString(name);
+        if (![shot respondsToSelector:sel]) continue;
+        @try {
+            id value = [shot valueForKey:name];
+            UIImage *image = STOriginal(value);
+            if (image) return image;
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
 }
 
 static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
+    if (!shot) { if (finish) finish(nil); return; }
     if (![shot respondsToSelector:@selector(requestImageInTransition:withBlock:)]) {
-        finish([shot respondsToSelector:@selector(backingImage)] ? STOriginal(shot.backingImage) : nil);
+        if (finish) finish(STShotFallbackImage(shot));
         return;
     }
-    // Always ask the screenshot service for this model's current image first.
-    // Its backingImage may briefly lag one frame while the new preview is inserted.
-    UIImage *fallback = [shot respondsToSelector:@selector(backingImage)] ? STOriginal(shot.backingImage) : nil;
     __block BOOL delivered = NO;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (delivered) return;
+    __block NSInteger attempts = 0;
+    void (^deliver)(UIImage *) = ^(UIImage *image) {
+        if (delivered || !image) return;
         delivered = YES;
-        finish(fallback);
+        if (finish) finish(image);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (delivered) return;
+        UIImage *fallback = STShotFallbackImage(shot);
+        if (fallback) { deliver(fallback); return; }
+        delivered = YES;
+        if (finish) finish(nil);
     });
-    [shot requestImageInTransition:NO withBlock:^(id value) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (delivered) return;
-            UIImage *image = STOriginal(value);
-            if (!image && [shot respondsToSelector:@selector(backingImage)]) image = STOriginal(shot.backingImage);
-            if (!image) return; // allow the watchdog fallback if the callback is transiently empty
-            delivered = YES;
-            finish(image);
-        });
-    }];
+    __block void (^requestOnce)(void);
+    requestOnce = ^{
+        attempts++;
+        [shot requestImageInTransition:NO withBlock:^(id value) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (delivered) return;
+                UIImage *image = STOriginal(value);
+                if (!image) image = STShotFallbackImage(shot);
+                if (image) { deliver(image); return; }
+                if (attempts < 3) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), requestOnce);
+                }
+            });
+        }];
+    };
+    requestOnce();
 }
 
 @implementation STScreenshotManager
