@@ -1580,6 +1580,7 @@ static UIWindow *gFrameWindow;
         if (!srgbSpace) srgbSpace = CGColorSpaceCreateDeviceRGB();
         NSDictionary *ciOptions = @{
             kCIContextUseSoftwareRenderer: @NO,
+            kCIContextCacheIntermediates: @NO,
             kCIContextWorkingColorSpace: (__bridge id)srgbSpace,
             kCIContextOutputColorSpace: (__bridge id)srgbSpace
         };
@@ -1752,6 +1753,8 @@ static UIWindow *gFrameWindow;
     __block CMTime lastVideoPTS = kCMTimeInvalid;
     [videoIn requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
         while (videoIn.isReadyForMoreMediaData && !videoFinished) {
+            @autoreleasepool {
+
             if (self.cancelled || writerAborted) {
                 videoFinished = YES;
                 if (pendingOutputBuffer) { CVPixelBufferRelease(pendingOutputBuffer); pendingOutputBuffer = NULL; }
@@ -1992,6 +1995,8 @@ static UIWindow *gFrameWindow;
                 lastHUD = now;
                 float progress = (float)MIN(1.0, ptsSeconds / duration) * 0.96f;
                 dispatch_async(dispatch_get_main_queue(), ^{ STUpdateHUD(progress); });
+            }
+        
             }
         }
     }];
