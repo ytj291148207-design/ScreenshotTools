@@ -2412,6 +2412,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)promptDeleteOriginal {
+    // The editor has its own save prompt; when the global ask switch is off,
+    // keep the original silently. Do not create a dead-end alert.
+    if (!STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) { [self finishEditor]; return; }
     __weak typeof(self) weakSelf = self;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"图片已保存" message:@"是否删除原图？" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
@@ -2433,12 +2436,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)deleteOriginalScreenshotWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
     NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
     if (fingerprints.count == 0) {
-        completion(NO, @"没有记录到本次截图预览的原图，未删除任何照片。");
+        // The editor can outlive the ScreenshotServicesService exchange file.
+        // Use the same short-window, screenshot-only fallback as SpringBoard.
+        STDeleteNewestScreenshotWithin(180.0, completion);
         return;
     }
-    // Match the exact screenshot models used to enter the editor; no generic
-    // "latest screenshot" scan and no deletion of unrelated album items.
-    STDeleteSourceFingerprints(fingerprints, completion);
+    STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
+        if (ok) { if (completion) completion(YES, @""); return; }
+        STDeleteNewestScreenshotWithin(180.0, completion);
+    });
 }
 
 - (void)finishEditor {

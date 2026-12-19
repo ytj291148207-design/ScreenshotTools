@@ -81,13 +81,13 @@
 }
 
 - (UIView *)makeBrandHeader {
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 208)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 156)];
     header.backgroundColor = UIColor.clearColor;
     self.brandHeader = header;
     UIStackView *col = [[UIStackView alloc] init];
     col.axis = UILayoutConstraintAxisVertical;
     col.alignment = UIStackViewAlignmentCenter;
-    col.spacing = 6;
+    col.spacing = 3;
     col.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:col];
 
@@ -100,8 +100,8 @@
     icon.layer.shadowOpacity = 0.18;
     icon.layer.shadowRadius = 10;
     icon.layer.shadowOffset = CGSizeMake(0, 4);
-    [icon.widthAnchor constraintEqualToConstant:72].active = YES;
-    [icon.heightAnchor constraintEqualToConstant:72].active = YES;
+    [icon.widthAnchor constraintEqualToConstant:64].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:64].active = YES;
     [col addArrangedSubview:icon];
 
     UILabel *title = [[UILabel alloc] init];

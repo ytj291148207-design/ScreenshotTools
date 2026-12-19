@@ -266,8 +266,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
                     if (action == 3) {
+                        // Keep the exact source screenshot fingerprint alive while
+                        // the editor window is open. The editor may be launched
+                        // after the preview is dismissed, so it must not depend on
+                        // a stale/cleared exchange file from an earlier action.
                         STWriteSourceFingerprints(@[images[0]]);
-                        self.sourceImagesForDelete = nil;
+                        self.sourceImagesForDelete = @[images[0]];
                         dispatch_async(dispatch_get_main_queue(), ^{
                             self.busy = NO;
                             [self presentEditorWithImage:images[0]];
