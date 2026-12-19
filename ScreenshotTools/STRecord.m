@@ -351,6 +351,7 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
 }
 
 void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
+    if (!STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) { STClearSourceFingerprints(); return; }
     // Prefer the set we were given; otherwise read the shared exchange file the
     // screenshot service wrote before saving.
     NSArray<NSData *> *fps = fingerprints.count ? [fingerprints copy] : STReadSourceFingerprints();
@@ -1920,11 +1921,8 @@ static UIWindow *gFrameWindow;
                             ? source
                             : [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
                         if (watermarkImage && !watermarkAfterFrame) {
-                            CIImage *overlay = STWatermarkOverlayCIImage(watermarkImage, normalized.extent);
-                            if (overlay) {
-                                CIImage *combined = [overlay imageByCompositingOverImage:normalized];
-                                if (combined) normalized = [combined imageByCroppingToRect:normalized.extent];
-                            }
+                            CIImage *combined = STWatermarkCompositeCIImage(normalized, watermarkImage);
+                            if (combined) normalized = combined;
                         }
                         CIImage *render = nil;
                         if (rectangular) {
@@ -1946,11 +1944,8 @@ static UIWindow *gFrameWindow;
                             if (background) render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
                         }
                         if (render && watermarkImage && watermarkAfterFrame) {
-                            CIImage *overlay = STWatermarkOverlayCIImage(watermarkImage, canvas);
-                            if (overlay) {
-                                CIImage *combined = [overlay imageByCompositingOverImage:render];
-                                if (combined) render = [combined imageByCroppingToRect:canvas];
-                            }
+                            CIImage *combined = STWatermarkCompositeCIImage(render, watermarkImage);
+                            if (combined) render = combined;
                         }
                         if (render) {
                             [ciContext render:render toCVPixelBuffer:outputBuffer bounds:canvas colorSpace:colorSpace];

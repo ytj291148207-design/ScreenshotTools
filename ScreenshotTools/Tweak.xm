@@ -507,7 +507,9 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=2;
+            BOOL askDeleteOriginal = STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES);
+            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=2 && askDeleteOriginal;
+            if (promptDeleteInfo && !deletePrompt) STClearSourceFingerprints();
             BOOL autoDelete = success && autoDeleteFrame && deleteFingerprints.count>=1;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :

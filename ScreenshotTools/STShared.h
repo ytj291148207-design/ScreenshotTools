@@ -385,6 +385,62 @@ static inline CGFloat STWatermarkScaleValue(void) {
     CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.45;
     return MAX(0.10, MIN(1.0, scale));
 }
+// ---- watermark extras merged from SnapFrame-Lite: blend modes, blur strength, position
+#define ST_WATERMARK_BLEND_KEY CFSTR("STWatermarkBlendMode")
+#define ST_WATERMARK_BLUR_KEY CFSTR("STWatermarkBlurRadius")
+#define ST_WATERMARK_POSITION_KEY CFSTR("STWatermarkPosition")
+typedef NS_ENUM(NSInteger, STWatermarkBlendMode) {
+    STWatermarkBlendNormal = 0,     // 正常
+    STWatermarkBlendOverlay = 1,    // 叠加
+    STWatermarkBlendScreen = 2,     // 滤色
+    STWatermarkBlendSoftLight = 3,  // 柔光
+    STWatermarkBlendBlur = 4        // 高斯模糊
+};
+static inline NSInteger STWatermarkBlendModeValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_BLEND_KEY, ST_DOMAIN));
+    NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkBlendNormal;
+    return MAX(STWatermarkBlendNormal, MIN(STWatermarkBlendBlur, mode));
+}
+static inline NSString *STWatermarkBlendModeTitle(NSInteger mode) {
+    switch (mode) {
+        case STWatermarkBlendOverlay: return @"叠加";
+        case STWatermarkBlendScreen: return @"滤色";
+        case STWatermarkBlendSoftLight: return @"柔光";
+        case STWatermarkBlendBlur: return @"高斯模糊";
+        default: return @"正常";
+    }
+}
+static inline CGFloat STWatermarkBlurValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_BLUR_KEY, ST_DOMAIN));
+    CGFloat radius = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 30.0;
+    return MAX(0.0, MIN(100.0, radius));
+}
+typedef NS_ENUM(NSInteger, STWatermarkPosition) {
+    STWatermarkPositionCenter = 0,
+    STWatermarkPositionTopLeft = 1,
+    STWatermarkPositionTopRight = 2,
+    STWatermarkPositionBottomLeft = 3,
+    STWatermarkPositionBottomRight = 4
+};
+static inline NSInteger STWatermarkPositionValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_POSITION_KEY, ST_DOMAIN));
+    NSInteger pos = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkPositionCenter;
+    return MAX(STWatermarkPositionCenter, MIN(STWatermarkPositionBottomRight, pos));
+}
+static inline NSString *STWatermarkPositionTitle(NSInteger pos) {
+    switch (pos) {
+        case STWatermarkPositionTopLeft: return @"左上角";
+        case STWatermarkPositionTopRight: return @"右上角";
+        case STWatermarkPositionBottomLeft: return @"左下角";
+        case STWatermarkPositionBottomRight: return @"右下角";
+        default: return @"居中";
+    }
+}
+// Ask before deleting the source screenshots after pair / long screenshot saves.
+#define ST_ASK_DELETE_ORIGINAL_KEY CFSTR("STAskDeleteOriginalEnabled")
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);

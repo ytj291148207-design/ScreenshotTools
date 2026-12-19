@@ -9,9 +9,12 @@ NS_ASSUME_NONNULL_BEGIN
 // device frame first and overlay the watermark over the entire output image.
 FOUNDATION_EXPORT BOOL STWatermarkReady(void);
 FOUNDATION_EXPORT UIImage * _Nullable STWatermarkLoadImage(void);
-// Draw the watermark over a UIImage (centered, scaled/opacity from preferences).
+// Draw the watermark over a UIImage (position/scale/opacity/blend from preferences).
 FOUNDATION_EXPORT UIImage * _Nullable STWatermarkApplyToImage(UIImage *base, UIImage *watermark);
-// CoreImage overlay image fitted to `extent` (origin-relative), with opacity applied.
+// CoreImage overlay image fitted to `extent` (origin-relative), with optional
+// Gaussian blur and opacity applied.
 FOUNDATION_EXPORT CIImage * _Nullable STWatermarkOverlayCIImage(UIImage *watermark, CGRect extent);
+// Composite the watermark (with its blend mode: 正常/叠加/滤色/柔光/高斯模糊) over base.
+FOUNDATION_EXPORT CIImage * _Nullable STWatermarkCompositeCIImage(CIImage *base, UIImage * _Nullable watermark);
 
 NS_ASSUME_NONNULL_END
