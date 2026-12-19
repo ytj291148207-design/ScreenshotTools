@@ -1,6 +1,8 @@
 #import "STFrameUI.h"
 
-@interface STFrameEditor ()
+@interface STFrameEditor () <UIScrollViewDelegate>
+@property(nonatomic,strong) UIScrollView *scrollView;
+@property(nonatomic) CGSize fitSize;
 @property(nonatomic,strong) UIImageView *canvas;
 @property(nonatomic,strong) UIImage *shell;
 @property(nonatomic,strong) CAShapeLayer *guide;
@@ -28,7 +30,7 @@
     self.view.backgroundColor=UIColor.systemGroupedBackgroundColor;
     self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"保存" style:UIBarButtonItemStyleDone target:self action:@selector(saveFrame)];
     self.quad=self.initial;
-    self.shell=STReadPNG(self.png,1400);
+    self.shell=STReadPNG(self.png,0);
     self.canvas=[[UIImageView alloc] initWithImage:self.shell];
     self.canvas.backgroundColor=[UIColor colorWithWhite:0.66 alpha:0.24];
     self.canvas.layer.cornerRadius=12;
@@ -39,7 +41,17 @@
     self.canvas.layer.shadowOpacity=0.16;
     self.canvas.layer.shadowRadius=14;
     self.canvas.layer.shadowOffset=CGSizeMake(0,5);
-    [self.view addSubview:self.canvas];
+    self.scrollView=[[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.scrollView.delegate=self;
+    self.scrollView.minimumZoomScale=1.0;
+    self.scrollView.maximumZoomScale=6.0;
+    self.scrollView.bouncesZoom=YES;
+    self.scrollView.showsVerticalScrollIndicator=NO;
+    self.scrollView.showsHorizontalScrollIndicator=NO;
+    self.scrollView.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    self.scrollView.backgroundColor=UIColor.clearColor;
+    [self.scrollView addSubview:self.canvas];
+    [self.view addSubview:self.scrollView];
     self.guide=[CAShapeLayer layer];
     self.guide.strokeColor=UIColor.systemBlueColor.CGColor;
     self.guide.fillColor=[UIColor.systemBlueColor colorWithAlphaComponent:0.1].CGColor;
@@ -93,10 +105,38 @@
     CGRect safe=UIEdgeInsetsInsetRect(self.view.bounds,self.view.safeAreaInsets);
     CGFloat height=MIN(138,safe.size.height*0.39);
     self.footer.frame=CGRectMake(safe.origin.x+12,CGRectGetMaxY(safe)-height-4,safe.size.width-24,height);
-    safe.size.height-=height+6;
-    CGFloat scale=MAX(0.001,MIN((safe.size.width-56)/self.pixels.width,(safe.size.height-50)/self.pixels.height));
-    CGFloat w=self.pixels.width*scale,h=self.pixels.height*scale;
-    self.canvas.frame=CGRectMake(CGRectGetMidX(safe)-w/2,CGRectGetMidY(safe)-h/2,w,h);
+    CGRect area=CGRectMake(safe.origin.x,safe.origin.y,safe.size.width,safe.size.height-height-10);
+    self.scrollView.frame=area;
+    CGFloat scale=MAX(0.001,MIN((area.size.width-28)/self.pixels.width,(area.size.height-16)/self.pixels.height));
+    CGSize fit=CGSizeMake(round(self.pixels.width*scale),round(self.pixels.height*scale));
+    if (!CGSizeEqualToSize(fit,self.fitSize)) {
+        self.fitSize=fit;
+        self.canvas.transform=CGAffineTransformIdentity;
+        self.canvas.frame=CGRectMake(0,0,fit.width,fit.height);
+        self.scrollView.zoomScale=1.0;
+        self.scrollView.contentSize=fit;
+        [self centerZoomContent];
+    }
+    [self redraw];
+}
+- (void)centerZoomContent {
+    CGSize boundsSize=self.scrollView.bounds.size;
+    CGSize contentSize=self.scrollView.contentSize;
+    CGFloat left=MAX(0.0,(boundsSize.width-contentSize.width)/2.0);
+    CGFloat top=MAX(0.0,(boundsSize.height-contentSize.height)/2.0);
+    self.scrollView.contentInset=UIEdgeInsetsMake(top,left,top,left);
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    return self.canvas;
+}
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    CGSize boundsSize=scrollView.bounds.size;
+    CGSize contentSize=self.canvas.frame.size;
+    scrollView.contentSize=CGSizeMake(MAX(boundsSize.width,contentSize.width),MAX(boundsSize.height,contentSize.height));
+    [self centerZoomContent];
+    [self redraw];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     [self redraw];
 }
 - (void)redraw {
@@ -142,8 +182,13 @@
         [feedback selectionChanged];
     }
     CGPoint delta=[pan translationInView:self.view];
-    [self moveTo:(STPixel){self.origin.x+delta.x*self.pixels.width/self.canvas.bounds.size.width,
-                           self.origin.y+delta.y*self.pixels.height/self.canvas.bounds.size.height}];
+    CGPoint topLeft=[self.canvas convertPoint:CGPointZero toView:self.view];
+    CGPoint topRight=[self.canvas convertPoint:CGPointMake(self.canvas.bounds.size.width,0) toView:self.view];
+    CGPoint bottomLeft=[self.canvas convertPoint:CGPointMake(0,self.canvas.bounds.size.height) toView:self.view];
+    CGFloat screenW=fabs(topRight.x-topLeft.x), screenH=fabs(bottomLeft.y-topLeft.y);
+    if (screenW<1) screenW=1; if (screenH<1) screenH=1;
+    [self moveTo:(STPixel){self.origin.x+delta.x*self.pixels.width/screenW,
+                           self.origin.y+delta.y*self.pixels.height/screenH}];
     if (pan.state==UIGestureRecognizerStateEnded) {
         UIImpactFeedbackGenerator *feedback=[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [feedback impactOccurred];
@@ -171,6 +216,7 @@
     return [NSData dataWithBytes:buf length:strlen(buf)];
 }
 - (void)togglePreview {
+    if (self.scrollView.zoomScale>1.001) [self.scrollView setZoomScale:1.0 animated:YES];
     if (self.previewing) {
         // Restore the raw shell with a cross-dissolve below.
     } else {

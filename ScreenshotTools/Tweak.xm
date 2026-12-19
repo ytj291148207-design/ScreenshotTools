@@ -522,8 +522,11 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             }
             if (autoDelete) {
                 // 套壳后不保留原图: delete the exact source screenshot silently.
+                // If this service process is refused by PhotoKit, hand the persisted
+                // fingerprints to SpringBoard which retries the deletion.
                 STDeleteSourceFingerprints([deleteFingerprints copy], ^(BOOL ok, NSString *message) {
                     NSLog(@"[ScreenshotTools] auto delete original after frame ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                    if (!ok) STPost(ST_AUTO_DELETE);
                 });
                 [self finish:job result:saved];
                 return;

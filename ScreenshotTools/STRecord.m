@@ -302,14 +302,11 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
             dispatch_async(dispatch_get_main_queue(),^{ if(chosen==PHAuthorizationStatusAuthorized||chosen==PHAuthorizationStatusLimited) STDeleteSourceFingerprints(fingerprints,completion); else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); });
         }]; return;
     }
-    if(status!=PHAuthorizationStatusAuthorized&&status!=PHAuthorizationStatusLimited){
-        if(completion)completion(NO,@"需要相册读写权限，原图仍保留。");
-        return;
-    }
-    // Photos hands back renditions that differ from the screenshot-service image
-    // (resize, colour profile, fast-format approximation), so match several sizes
-    // and keep the best candidate per expected fingerprint instead of requiring a
-    // byte-close hit once.
+    // System processes (ScreenshotServicesService / SpringBoard) have photo-library
+    // entitlements but do not expose a usage-description string, so their ReadWrite
+    // authorization status can read NotDetermined/Denied even though PHPhotoLibrary
+    // will accept the change. Attempt the deletion first instead of giving up on
+    // the status check; the completion handler reports any real permission error.
     NSArray<NSValue *> *probeSizes = @[[NSValue valueWithCGSize:CGSizeMake(96, 96)],
                                        [NSValue valueWithCGSize:CGSizeMake(160, 160)],
                                        [NSValue valueWithCGSize:CGSizeMake(256, 256)]];
@@ -317,11 +314,10 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
     NSMutableArray<PHAsset *> *targets=[NSMutableArray array];
     NSMutableArray<NSData *> *unmatched=[NSMutableArray arrayWithArray:fingerprints];
-    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-1800];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-3600];
     for(PHAsset *asset in result){
         if(!unmatched.count) break;
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        if(!(asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot)) continue;
         BOOL matched=NO;
         for(NSValue *sizeValue in probeSizes){
             PHImageRequestOptions *req=[PHImageRequestOptions new];
@@ -345,9 +341,20 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
         if(completion)completion(NO,[NSString stringWithFormat:@"只匹配到 %lu/%lu 张本次原截图，未删除任何照片。",(unsigned long)targets.count,(unsigned long)fingerprints.count]);
         return;
     }
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:targets]; } completionHandler:^(BOOL success,NSError *error){
-        dispatch_async(dispatch_get_main_queue(),^{ if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); } else if(completion)completion(NO,@"删除请求失败，原图仍保留。"); });
-    }];
+    @try {
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:targets]; } completionHandler:^(BOOL success,NSError *error){
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); }
+                else {
+                    NSLog(@"[ScreenshotTools] delete originals failed: %@", error.localizedDescription);
+                    if(completion)completion(NO,error.localizedDescription.length ? [NSString stringWithFormat:@"删除请求失败：%@", error.localizedDescription] : @"删除请求失败，原图仍保留。");
+                }
+            });
+        }];
+    } @catch (NSException *e) {
+        NSLog(@"[ScreenshotTools] delete originals exception: %@", e.reason);
+        if(completion)completion(NO,@"删除请求失败，原图仍保留。");
+    }
 }
 
 void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
@@ -805,9 +812,11 @@ static UIWindow *gFrameWindow;
 // waits for the photo library; the picked track is applied to every snapshot.
 
 - (void)setRecordStatus:(NSString *)text {
-    // Darwin notifications carry only the name (no userInfo across processes),
-    // so show/clear are separate notifications.
-    if (text.length) STPost(ST_REC_STATUS); else STPost(ST_REC_STATUS_CLEAR);
+    // The recording pipeline already shows the liquid progress pill (STHUDProgressView)
+    // with percentage + "点按取消". Posting ST_REC_STATUS here used to make the
+    // SpringBoard overlay show its own spinner status pill at the same time, i.e.
+    // two progress indicators on screen. Keep only the liquid HUD pill.
+    (void)text;
 }
 
 - (void)resetRecordingSessionState {

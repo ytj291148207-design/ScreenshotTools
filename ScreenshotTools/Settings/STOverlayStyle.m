@@ -22,10 +22,7 @@
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     return section == 0 ? @"按键位置" : @"按键背景";
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"水平位置：从左到右；垂直位置：从屏幕底部到顶部；按键大小可按 75%–140% 调节。调整即时生效，按键会自动避开屏幕边缘。";
-    return @"背景颜色默认跟随系统深浅色；点「背景颜色」可自定义颜色，不透明度对自定义颜色和默认背景都生效。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UISlider *)sliderMin:(CGFloat)min max:(CGFloat)max value:(CGFloat)value action:(SEL)action {
     UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 130, 32)];
     slider.minimumValue = min;

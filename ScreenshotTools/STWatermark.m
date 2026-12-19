@@ -27,26 +27,10 @@ UIImage *STWatermarkLoadImage(void) {
 }
 
 static CGRect STWatermarkFitRect(CGSize base, CGSize mark) {
+    // 铺满模式: the watermark always covers the whole base image (stretched to
+    // full width and height, centered by definition). Position/size choices are gone.
     if (base.width <= 0 || base.height <= 0 || mark.width <= 0 || mark.height <= 0) return CGRectZero;
-    CGFloat scale = STWatermarkScaleValue();
-    CGFloat width = base.width * scale;
-    CGFloat ratio = mark.height / mark.width;
-    CGFloat height = width * ratio;
-    if (width > base.width) { width = base.width; height = width * ratio; }
-    if (height > base.height) { height = base.height; width = height / ratio; }
-    CGFloat x = (base.width - width) / 2.0;
-    CGFloat y = (base.height - height) / 2.0;
-    CGFloat margin = MIN(base.width, base.height) * 0.03;
-    switch (STWatermarkPositionValue()) {
-        case STWatermarkPositionTopLeft: x = margin; y = margin; break;
-        case STWatermarkPositionTopRight: x = base.width - width - margin; y = margin; break;
-        case STWatermarkPositionBottomLeft: x = margin; y = base.height - height - margin; break;
-        case STWatermarkPositionBottomRight: x = base.width - width - margin; y = base.height - height - margin; break;
-        default: break;
-    }
-    x = MAX(0.0, MIN(base.width - width, x));
-    y = MAX(0.0, MIN(base.height - height, y));
-    return CGRectMake(x, y, width, height);
+    return CGRectMake(0, 0, base.width, base.height);
 }
 
 static CIContext *STWatermarkCIContext(void) {

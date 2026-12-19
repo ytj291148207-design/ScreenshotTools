@@ -75,9 +75,7 @@
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     return section ? @"我的套壳" : @"添加素材";
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return section ? @"升级后请重新点选一次，显示蓝色勾即已保存。点右侧 ⓘ 重新定位或导出 CFG。左滑可删除本地副本。" : @"可直接选 ZIP，无需解压。多套素材请将每套 PNG 和 CFG 设为同名。也可同时选择两个文件，或只选 PNG 手动定位。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;

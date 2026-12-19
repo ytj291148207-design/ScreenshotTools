@@ -45,9 +45,7 @@
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return self.order.count; }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return @"预览按键顺序（从上到下）"; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"按住右侧三条横线拖动调整顺序；隐藏的按键不占位置。对应按钮显示在截图预览右侧。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     NSString *key = self.order[path.row];
