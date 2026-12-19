@@ -293,7 +293,7 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 // ---------------------------------------------------------------- delete originals
 void STDeleteSourceAssetIdentifiers(NSArray<NSString *> *identifiers, void (^completion)(BOOL ok, NSString *message)) {
     NSMutableArray<NSString *> *valid=[NSMutableArray array];
-    for(id value in identifiers) if([value isKindOfClass:NSString.class] && value.length) [valid addObject:value];
+    for(id value in identifiers) if([value isKindOfClass:NSString.class] && [(NSString *)value length]) [valid addObject:value];
     if(!valid.count){ if(completion) completion(NO,@"没有记录到原截图资产ID。"); return; }
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithLocalIdentifiers:valid options:nil];
     if(result.count < valid.count){
