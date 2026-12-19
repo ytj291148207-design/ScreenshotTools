@@ -425,6 +425,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic) BOOL bgmChoiceDone;
 @property (nonatomic) NSUInteger captureGeneration;
 @property (nonatomic) NSUInteger bgmPromptToken;
+@property (nonatomic) BOOL recUIShown;
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -437,6 +438,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)resetRecordingSessionState;
 - (void)abortPendingCaptureProcessing;
 - (void)finishRecordingAndBeginProcessing;
+- (void)ensureRecordUI;
+- (void)abortSilentNoRecording;
 @end
 // ---------------------------------------------------------------- progress HUD
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
@@ -813,6 +816,7 @@ static UIWindow *gFrameWindow;
     self.waitingVideo = NO;
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
+    self.recUIShown = NO;
     self.bgmPromptToken++;
     for (NSString *marker in STLiveMarkerPaths()) {
         [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
@@ -834,6 +838,7 @@ static UIWindow *gFrameWindow;
     self.bgmPromptToken++;
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
+    self.recUIShown = NO;
     STDismissSystemAlert();
     STHideHUD();
     [self setRecordStatus:@""];
@@ -896,6 +901,7 @@ static UIWindow *gFrameWindow;
 - (void)cancelProcessing {
     self.cancelled = YES;
     self.bgmPromptToken++;
+    self.recUIShown = NO;
     [self releaseFastHoleBuffer];
     self.processing = NO;
     self.waitingVideo = NO;
@@ -970,18 +976,38 @@ static UIWindow *gFrameWindow;
     self.processing = NO;
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
+    self.recUIShown = NO;
     BOOL needAsk = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
     self.bgmChoiceDone = !needAsk;
     if (!needAsk) self.chosenBGMURL = nil;
+    // Scan quietly first. A normal screen recording leaves a video in DCIM as
+    // soon as it starts, so it is found within a fraction of a second after the
+    // stop. A "直播屏幕"/broadcast to another app (Picsew and friends) never
+    // creates a recording file: without this guard the HUD and BGM card would
+    // appear and wait forever for a file that does not exist.
+    [self scanDCIMWithAttempts:80 previousSize:-1 sameCount:0];
+}
+
+- (void)ensureRecordUI {
+    if (self.recUIShown) return;
+    self.recUIShown = YES;
     [self setRecordStatus:@"准备处理录屏"];
     STShowHUD();
     STUpdateHUD(0.02f);
-    // Prompt right away: the card is independent from the DCIM scan, so the
-    // user can choose a track while the system is still finalising the file.
-    // Export waits for the answer (bgmChoiceDone) so a slow choice can never
-    // race the export with the previous "no BGM" default.
-    if (needAsk) [self promptAudioBeforeScan];
-    [self scanDCIMWithAttempts:400 previousSize:-1 sameCount:0];
+    if (!self.bgmChoiceDone) [self promptAudioBeforeScan];
+}
+
+- (void)abortSilentNoRecording {
+    if (!self.waitingVideo || self.processing) return;
+    self.waitingVideo = NO;
+    self.pendingDCIMURL = nil;
+    self.pendingPhotoAsset = nil;
+    self.recUIShown = NO;
+    self.bgmPromptToken++;
+    STDismissSystemAlert();
+    STHideHUD();
+    [self setRecordStatus:@""];
+    NSLog(@"[ScreenshotTools] no recording file found after capture ended; skip framing (app broadcast?)");
 }
 
 - (void)promptAudioBeforeScan {
@@ -1094,6 +1120,7 @@ static UIWindow *gFrameWindow;
         if (streak >= 2) {
             NSLog(@"[ScreenshotTools][Perf] dcimStable size=%lld wait=%.2fs", size,
                   self.recordStartDate ? -[self.recordStartDate timeIntervalSinceNow] : -1);
+            [self ensureRecordUI];
             if (!self.bgmChoiceDone) {
                 // File is ready but the BGM card is still up: hold the URL and
                 // export as soon as the user answers.
@@ -1105,21 +1132,21 @@ static UIWindow *gFrameWindow;
             return;
         }
         if (attempts > 0) {
-            [self setRecordStatus:@"正在写入录屏文件"];
+            if (self.recUIShown) [self setRecordStatus:@"正在写入录屏文件"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self scanDCIMWithAttempts:attempts - 1 previousSize:size sameCount:streak];
             });
             return;
         }
     } else if (attempts > 0) {
-        if (attempts % 40 == 0) [self setRecordStatus:@"等待录屏保存"];
+        if (attempts % 40 == 0 && self.recUIShown) [self setRecordStatus:@"等待录屏保存"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self scanDCIMWithAttempts:attempts - 1 previousSize:-1 sameCount:0];
         });
         return;
     }
-    // DCIM gave nothing: fall back to the Photos library once, then fail.
-    [self findRecentVideoWithAttempts:40];
+    // DCIM gave nothing: quickly check the Photos library, otherwise give up silently.
+    [self findRecentVideoWithAttempts:10];
 }
 
 - (BOOL)bgmChoiceMade {
@@ -1174,6 +1201,7 @@ static UIWindow *gFrameWindow;
     if (fresh) {
         self.recordStartDate = nil;
         self.baselineVideoID = nil;
+        [self ensureRecordUI];
         if (!self.bgmChoiceDone) {
             self.pendingPhotoAsset = asset;
             [self setRecordStatus:@"等待选择 BGM"];
@@ -1184,19 +1212,21 @@ static UIWindow *gFrameWindow;
         return;
     }
     if (attempts > 0) {
-        [self setRecordStatus:@"等待系统保存录屏"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.recUIShown) [self setRecordStatus:@"等待系统保存录屏"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self findRecentVideoWithAttempts:attempts - 1];
         });
     } else {
-        self.waitingVideo = NO;
-        [self failWithMessage:@"系统尚未把录屏保存到照片，请稍后重试。"];
+        // No real recording showed up: likely an app broadcast. Do not leave a
+        // stuck progress pill or an error alert behind.
+        [self abortSilentNoRecording];
     }
 }
 
 - (void)startExportWithAsset:(PHAsset *)asset {
     if (self.cancelled) return;
     if (!self.bgmChoiceDone) { self.pendingPhotoAsset = asset; return; }
+    self.waitingVideo = NO;
     PHVideoRequestOptions *options = [PHVideoRequestOptions new];
     options.networkAccessAllowed = NO;
     options.version = PHVideoRequestOptionsVersionCurrent;

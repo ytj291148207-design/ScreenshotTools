@@ -192,8 +192,13 @@ static void STDetectFixedOverlay(const STGrayImage *a, const STGrayImage *b, siz
         size_t baseCount = maxy < 150 ? maxy : 150;
         double base = STMedianOfDoubles(diff, baseCount);
         double th = fmax(base + 3.0, fmax(base * 1.8, 2.0));
-        if (maxy > 36) {
-            for (size_t y = 24; y + 12 < maxy; y++) {
+        // Skip the status bar band: its time/temperature/current/network text
+        // changes between screenshots, which used to be mistaken for scrolling
+        // content and produced a tiny header crop. Start below it instead.
+        size_t startY = (size_t)(h * 0.055);
+        if (startY < 24) startY = 24;
+        if (maxy > startY + 24) {
+            for (size_t y = startY; y + 12 < maxy; y++) {
                 if (diff[y] > th) {
                     int hits = 0;
                     for (size_t k = y; k < y + 12; k++) if (diff[k] > th) hits++;
