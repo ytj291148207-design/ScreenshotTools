@@ -41,6 +41,7 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_SOURCE_COUNT_KEY CFSTR("STSourceScreenshotCount")
+#define ST_SOURCE_ASSET_IDS_KEY CFSTR("STSourceAssetIdentifiers")
 #define ST_SOURCE_FINGERPRINTS_KEY CFSTR("STSourceFingerprints")
 // Stamped into every persisted fingerprint; readers ignore entries without the
 // tag so a stale or foreign dump can never trigger the delete-original prompt.
@@ -173,6 +174,12 @@ static inline NSArray<NSString *> *STSourceExchangePaths(void) {
              @"/tmp/com.netskao.screenshottools.source.plist",
              @"/private/tmp/com.netskao.screenshottools.source.plist"];
 }
+static inline NSArray<NSString *> *STSourceAssetIDExchangePaths(void) {
+    return @[@"/var/tmp/com.netskao.screenshottools.source_asset_ids.plist",
+             @"/private/var/tmp/com.netskao.screenshottools.source_asset_ids.plist",
+             @"/tmp/com.netskao.screenshottools.source_asset_ids.plist",
+             @"/private/tmp/com.netskao.screenshottools.source_asset_ids.plist"];
+}
 static inline NSData *STFingerprintPixels(UIImage *image, size_t side) {
     CGImageRef source=image.CGImage; if(!source || side==0 || side>128) return nil;
     size_t count=side*side; NSMutableData *buffer=[NSMutableData dataWithLength:count];
@@ -294,6 +301,24 @@ static inline BOOL STFingerprintsMatch(NSData *a, NSData *b) {
     if ((double)total / (double)(sideSmall * sideSmall) < 26.0) return YES;
     return STFingerprintsCoarseMatch(ls, sideSmall, ll, sideLarge);
 }
+static inline void STWriteSourceAssetIdentifiers(NSArray<NSString *> *identifiers) {
+    NSMutableArray *valid=[NSMutableArray array];
+    for(id value in identifiers) if([value isKindOfClass:NSString.class] && [value length]) [valid addObject:value];
+    CFPreferencesSetAppValue(ST_SOURCE_ASSET_IDS_KEY, (__bridge CFPropertyListRef)[valid copy], ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    for(NSString *path in STSourceAssetIDExchangePaths()) [valid writeToFile:path atomically:YES];
+}
+static inline NSArray<NSString *> *STReadSourceAssetIdentifiers(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_ASSET_IDS_KEY, ST_DOMAIN));
+    if([value isKindOfClass:NSArray.class] && [value count]) return value;
+    for(NSString *path in STSourceAssetIDExchangePaths()) {
+        NSArray *array=[NSArray arrayWithContentsOfFile:path];
+        if(array.count) return array;
+    }
+    return @[];
+}
+
 static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     NSMutableArray *encoded=[NSMutableArray array];
     for(UIImage *image in images) {
@@ -316,10 +341,12 @@ static inline void STWriteSourceFingerprints(NSArray<UIImage *> *images) {
     [[NSString stringWithFormat:@"%lu",(unsigned long)images.count] writeToFile:countPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 static inline void STClearSourceFingerprints(void) {
+    CFPreferencesSetAppValue(ST_SOURCE_ASSET_IDS_KEY, NULL, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_FINGERPRINTS_KEY, NULL, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_SOURCE_COUNT_KEY, NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for(NSString *candidate in STSourceExchangePaths()) [[NSFileManager defaultManager] removeItemAtPath:candidate error:nil];
+    for(NSString *candidate in STSourceAssetIDExchangePaths()) [[NSFileManager defaultManager] removeItemAtPath:candidate error:nil];
     [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];
     NSString *countPath=[[STSourceFingerprintPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
     [[NSFileManager defaultManager] removeItemAtPath:countPath error:nil];

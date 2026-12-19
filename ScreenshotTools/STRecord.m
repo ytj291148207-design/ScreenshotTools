@@ -291,6 +291,29 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 }
 
 // ---------------------------------------------------------------- delete originals
+void STDeleteSourceAssetIdentifiers(NSArray<NSString *> *identifiers, void (^completion)(BOOL ok, NSString *message)) {
+    NSMutableArray<NSString *> *valid=[NSMutableArray array];
+    for(id value in identifiers) if([value isKindOfClass:NSString.class] && value.length) [valid addObject:value];
+    if(!valid.count){ if(completion) completion(NO,@"没有记录到原截图资产ID。"); return; }
+    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithLocalIdentifiers:valid options:nil];
+    if(result.count < valid.count){
+        if(completion) completion(NO,[NSString stringWithFormat:@"只找到 %lu/%lu 个原截图资产。",(unsigned long)result.count,(unsigned long)valid.count]);
+        return;
+    }
+    NSMutableArray<PHAsset *> *assets=[NSMutableArray arrayWithCapacity:result.count];
+    for(PHAsset *asset in result) [assets addObject:asset];
+    @try {
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:assets]; } completionHandler:^(BOOL success,NSError *error){
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(success){ STClearSourceFingerprints(); if(completion) completion(YES,@""); }
+                else if(completion) completion(NO,error.localizedDescription ?: @"删除请求失败，原图仍保留。");
+            });
+        }];
+    } @catch (NSException *e) {
+        if(completion) completion(NO,@"删除请求失败，原图仍保留。");
+    }
+}
+
 void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message)) {
     if (!fingerprints.count) {
         if(completion) completion(NO,@"没有记录到本次截图的来源图片。");

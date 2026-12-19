@@ -65,6 +65,22 @@ static UIImage *STOriginal(id value) {
     return nil;
 }
 
+static NSString *STScreenshotAssetIdentifier(id shot) {
+    if (!shot) return nil;
+    for (NSString *key in @[@"assetIdentifier", @"localIdentifier", @"assetLocalIdentifier", @"photoAssetIdentifier", @"identifier"]) {
+        @try {
+            id value=[shot valueForKey:key];
+            if([value isKindOfClass:NSString.class] && [value length]) return value;
+        } @catch (__unused NSException *e) {}
+    }
+    @try {
+        id asset=[shot valueForKey:@"asset"];
+        id local=[asset valueForKey:@"localIdentifier"];
+        if([local isKindOfClass:NSString.class] && [local length]) return local;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
 static UIImage *STShotFallbackImage(id shot) {
     if (!shot) return nil;
     NSArray<NSString *> *names = @[@"backingImage", @"image", @"previewImage", @"snapshotImage", @"fullImage"];
@@ -262,6 +278,19 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             if (!image) { [self finish:job result:ST_NO_IMAGE]; return; }
             images[i] = image;
             if (--remaining) return;
+            // Preserve the system screenshot asset identifier before the preview
+            // window disappears. This is more reliable than thumbnail fingerprints
+            // and lets SpringBoard delete the exact original asset.
+            if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+                NSMutableArray<NSString *> *assetIDs=[NSMutableArray array];
+                for (SSSScreenshot *shot in pinnedShots) {
+                    NSString *identifier=STScreenshotAssetIdentifier(shot);
+                    if(identifier.length) [assetIDs addObject:identifier];
+                    else NSLog(@"[ScreenshotTools] no asset identifier on screenshot model %@", shot);
+                }
+                NSLog(@"[ScreenshotTools] captured source asset IDs=%lu", (unsigned long)assetIDs.count);
+                if(assetIDs.count) STWriteSourceAssetIdentifiers(assetIDs);
+            }
             // Keep the captured preview images in memory; do not consult the photo library.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {

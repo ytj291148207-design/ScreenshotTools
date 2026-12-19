@@ -520,9 +520,20 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
 }
 
 static void STAutoDeleteRetry(NSInteger retries) {
+    NSLog(@"[ScreenshotTools] auto-delete retry remaining=%ld", (long)retries);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSArray<NSString *> *assetIDs = STReadSourceAssetIdentifiers();
         NSArray<NSData *> *stored = STReadSourceFingerprints();
-        if (stored.count) {
+        NSLog(@"[ScreenshotTools] auto-delete assetIDs=%lu fingerprints=%lu", (unsigned long)assetIDs.count, (unsigned long)stored.count);
+        if (assetIDs.count) {
+            STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
+                NSLog(@"[ScreenshotTools] SpringBoard assetID delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
+                else if (!ok) STDeleteNewestScreenshotWithin(180.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
+                    NSLog(@"[ScreenshotTools] SpringBoard auto delete fallback ok=%@ msg=%@", fallbackOK ? @"YES" : @"NO", fallbackMessage ?: @"");
+                });
+            });
+        } else if (stored.count) {
             STDeleteSourceFingerprints(stored, ^(BOOL ok, NSString *message) {
                 NSLog(@"[ScreenshotTools] SpringBoard auto delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
                 if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
