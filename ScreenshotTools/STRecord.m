@@ -16,10 +16,13 @@ static UIViewController *gAlertRoot;
 
 static UIWindowScene *STActiveScene(void) {
     UIWindowScene *fallback = nil;
+    UIWindowScene *anyScene = nil;
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *scene = (UIWindowScene *)candidate;
-        if (scene.screen != UIScreen.mainScreen || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (scene.screen != UIScreen.mainScreen) continue;
+        if (!anyScene) anyScene = scene;
+        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
         if (!fallback) fallback = scene;
         for (UIWindow *w in scene.windows) {
             NSString *cls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
@@ -27,7 +30,7 @@ static UIWindowScene *STActiveScene(void) {
             if (!w.hidden) return scene;
         }
     }
-    return fallback;
+    return fallback ?: anyScene;
 }
 void STDismissSystemAlert(void) {
     if (!gAlertWindow) return;
@@ -420,6 +423,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic, strong) NSURL *pendingDCIMURL;
 @property (nonatomic, strong) PHAsset *pendingPhotoAsset;
 @property (nonatomic) BOOL bgmChoiceDone;
+@property (nonatomic) NSUInteger captureGeneration;
+@property (nonatomic) NSUInteger bgmPromptToken;
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -429,6 +434,9 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)releaseFastHoleBuffer;
 - (void)st_runExportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM forceBGRA:(BOOL)forceBGRA;
 - (void)st_finishAudioAndExport:(NSURL *)videoOnlyURL sourceAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM;
+- (void)resetRecordingSessionState;
+- (void)abortPendingCaptureProcessing;
+- (void)finishRecordingAndBeginProcessing;
 @end
 // ---------------------------------------------------------------- progress HUD
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
@@ -798,38 +806,86 @@ static UIWindow *gFrameWindow;
     if (text.length) STPost(ST_REC_STATUS); else STPost(ST_REC_STATUS_CLEAR);
 }
 
-- (void)captureChanged {
-    BOOL captured = UIScreen.mainScreen.isCaptured;
-    if (captured && !self.recording) {
-        self.recording = YES;
-        self.recordStartDate = [NSDate date];
-        self.baselineVideoID = nil;
-        self.cancelled = NO;
-        self.waitingVideo = NO;
-        for (NSString *marker in STLiveMarkerPaths()) {
+- (void)resetRecordingSessionState {
+    self.recordStartDate = [NSDate date];
+    self.baselineVideoID = nil;
+    self.cancelled = NO;
+    self.waitingVideo = NO;
+    self.pendingDCIMURL = nil;
+    self.pendingPhotoAsset = nil;
+    self.bgmPromptToken++;
+    for (NSString *marker in STLiveMarkerPaths()) {
+        [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+    }
+    // A record-time BGM decision must never leak into the next session.
+    CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, NULL, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
+
+// A capture that ends because another app was launched / the recording picked an
+// app can briefly flip isCaptured to NO and back to YES mid-recording. If that
+// blip were treated as the end of the recording, the HUD + BGM card would start
+// while still recording and then sit at the progress pill forever waiting for a
+// track. Any post-process that started before the capture really ended is
+// aborted as soon as isCaptured becomes YES again.
+- (void)abortPendingCaptureProcessing {
+    if (!self.waitingVideo || self.processing) return;
+    self.waitingVideo = NO;
+    self.bgmPromptToken++;
+    self.pendingDCIMURL = nil;
+    self.pendingPhotoAsset = nil;
+    STDismissSystemAlert();
+    STHideHUD();
+    [self setRecordStatus:@""];
+}
+
+- (void)finishRecordingAndBeginProcessing {
+    [self hideFrameWindow];
+    BOOL liveFramed = NO;
+    for (NSString *marker in STLiveMarkerPaths()) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:marker]) {
+            liveFramed = YES;
             [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
         }
-        // A record-time BGM decision must never leak into the next session.
-        CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, NULL, ST_DOMAIN);
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-    } else if (!captured && self.recording) {
+    }
+    if (liveFramed) {
+        self.waitingVideo = NO;
+        return;
+    }
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    if (STEnabled(ST_REC_KEY) && !self.processing) {
+        [self beginFastPostProcess];
+    }
+}
+
+- (void)captureChanged {
+    BOOL captured = UIScreen.mainScreen.isCaptured;
+    if (captured) {
+        // Capture came back: a provisional "recording ended" was a transient blip
+        // during an app-picker hand-off. Abort its pending UI first.
+        if (!self.recording) {
+            [self abortPendingCaptureProcessing];
+            self.recording = YES;
+            [self resetRecordingSessionState];
+        } else {
+            [self abortPendingCaptureProcessing];
+        }
+        self.captureGeneration++;
+        return;
+    }
+    if (self.recording) {
         self.recording = NO;
-        [self hideFrameWindow];
-        BOOL liveFramed = NO;
-        for (NSString *marker in STLiveMarkerPaths()) {
-            if ([[NSFileManager defaultManager] fileExistsAtPath:marker]) {
-                liveFramed = YES;
-                [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+        NSUInteger generation = ++self.captureGeneration;
+        // Wait a beat before treating the capture as finished; app-specific
+        // recordings (选择 App 录屏) can blink isCaptured during hand-off.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (generation != self.captureGeneration) return;
+            if (UIScreen.mainScreen.isCaptured) {
+                self.recording = YES;
+                return;
             }
-        }
-        if (liveFramed) {
-            self.waitingVideo = NO;
-            return;
-        }
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-        if (STEnabled(ST_REC_KEY) && !self.processing) {
-            [self beginFastPostProcess];
-        }
+            [self finishRecordingAndBeginProcessing];
+        });
     }
 }
 
@@ -839,6 +895,7 @@ static UIWindow *gFrameWindow;
 
 - (void)cancelProcessing {
     self.cancelled = YES;
+    self.bgmPromptToken++;
     [self releaseFastHoleBuffer];
     self.processing = NO;
     self.waitingVideo = NO;
@@ -931,16 +988,29 @@ static UIWindow *gFrameWindow;
     if (!STEnabled(ST_REC_ASK_KEY)) return;
     NSArray<NSURL *> *bgms = STBGMURLs();
     if (!bgms.count) return;
+    NSUInteger token = ++self.bgmPromptToken;
     __weak typeof(self) weakSelf = self;
     [self presentAudioChooser:^(BOOL useBGM, NSURL *bgmURL) {
         STRecordManager *strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf.bgmPromptToken != token) return;
+        strongSelf.bgmPromptToken++;
         strongSelf.chosenBGMURL = useBGM ? bgmURL : nil;
         strongSelf.bgmChoiceDone = YES;
         CFPreferencesSetAppValue(ST_REC_BGM_CHOICE_KEY, (__bridge CFPropertyListRef)@(YES), ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         [strongSelf resumeAfterBGMChoice];
     }];
+    // Never let a missed/invisible chooser (e.g. recording stopped inside another
+    // app) freeze the progress pill forever: fall back to the original audio.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        STRecordManager *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.bgmPromptToken != token) return;
+        strongSelf.bgmPromptToken++;
+        strongSelf.chosenBGMURL = nil;
+        strongSelf.bgmChoiceDone = YES;
+        STDismissSystemAlert();
+        [strongSelf resumeAfterBGMChoice];
+    });
 }
 
 - (void)resumeAfterBGMChoice {
@@ -1014,7 +1084,7 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)scanDCIMWithAttempts:(NSInteger)attempts previousSize:(long long)previousSize sameCount:(NSInteger)sameCount {
-    if (self.cancelled) return;
+    if (self.cancelled || !self.waitingVideo) return;
     long long size = 0;
     NSURL *url = [self newestDCIMRecordingWithSize:&size];
     if (url && size > 20000) {
@@ -1089,7 +1159,7 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)findRecentVideoWithAttempts:(NSInteger)attempts {
-    if (self.cancelled) return;
+    if (self.cancelled || !self.waitingVideo) return;
     PHFetchOptions *options = [PHFetchOptions new];
     options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     options.fetchLimit = 1;
