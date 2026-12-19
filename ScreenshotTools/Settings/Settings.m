@@ -467,7 +467,7 @@
         if (path.row == 1) {
             UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
             content.text = @"水印模式";
-            content.image = STIconNamedSized(@"tuning", 26.0);
+            content.image = STIconNamedSized(@"watermarkMode", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
             content.secondaryText = STWatermarkModeTitle(STWatermarkModeValue());
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -477,7 +477,7 @@
         if (path.row == 2) {
             UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
             content.text = @"选择水印照片";
-            content.image = STIconNamedSized(@"gallery", 26.0);
+            content.image = STIconNamedSized(@"watermarkPhoto", 26.0);
             content.imageProperties.tintColor = UIColor.systemPinkColor;
             content.secondaryText = [[NSFileManager defaultManager] fileExistsAtPath:STWatermarkPath()] ? @"已选择（点按更换）" : @"未选择";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -488,7 +488,7 @@
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
             BOOL isScale = path.row == 3;
             content.text = isScale ? @"水印大小" : @"水印不透明度";
-            content.image = STIconNamedSized(isScale ? @"moveh" : @"circle", 26.0);
+            content.image = STIconNamedSized(isScale ? @"watermarkSize" : @"watermarkOpacity", 26.0);
             content.imageProperties.tintColor = isScale ? UIColor.systemTealColor : UIColor.systemPurpleColor;
             CGFloat value = isScale ? STWatermarkScaleValue() : STWatermarkOpacityValue();
             UISlider *slider = isScale ? [self watermarkSliderMin:0.10 max:1.0 value:value tag:0]
@@ -509,7 +509,7 @@
         }
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"启用水印";
-        content.image = STIconNamedSized(@"palette", 26.0);
+        content.image = STIconNamedSized(@"watermark", 26.0);
         content.imageProperties.tintColor = UIColor.systemPinkColor;
         cell.contentConfiguration = content;
         cell.accessoryView = self.watermarkSwitch;
