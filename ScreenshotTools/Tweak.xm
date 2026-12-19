@@ -127,6 +127,27 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     requestOnce();
 }
 
+static UIWindow *gSTDeletePromptWindow = nil;
+static UIViewController *gSTDeletePromptRoot = nil;
+static UIAlertController *gSTDeletePromptAlert = nil;
+
+static void STCloseDeletePromptWindow(UIAlertController *alert) {
+    UIViewController *root = gSTDeletePromptRoot;
+    UIWindow *window = gSTDeletePromptWindow;
+    gSTDeletePromptRoot = nil;
+    gSTDeletePromptWindow = nil;
+    gSTDeletePromptAlert = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            UIViewController *presenter = alert.presentingViewController ?: root;
+            [presenter dismissViewControllerAnimated:NO completion:nil];
+        } @catch (__unused NSException *e) {}
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            window.hidden = YES;
+        });
+    });
+}
+
 @implementation STScreenshotManager
 + (instancetype)shared {
     static STScreenshotManager *manager;
@@ -526,7 +547,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                 // fingerprints were persisted above; SpringBoard waits a beat, then
                 // deletes the matching screenshot (falling back to the newest recent
                 // screenshot when the exchange data is unavailable).
-                if (!self.cancelled) STPost(ST_AUTO_DELETE);
+                STPost(ST_AUTO_DELETE);
                 [self finish:job result:saved];
                 return;
             }
@@ -554,54 +575,81 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     if (fingerprints.count < 2) return;
     BOOL longShot = savedKey && CFEqual(savedKey, ST_LONG_SAVED);
     CFStringRef savedName = longShot ? ST_LONG_SAVED : ST_PAIR_SAVED;
-    // Only tell SpringBoard after the user answered: its preview dismissal hides
-    // the window that hosts this remote view (and the alert on top of it).
-    void (^finish)(void) = ^{
-        STPost(ST_HIDE);
-        STPost(savedName);
-    };
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIViewController *host = self.editor;
-        @try {
-            if (host && host.viewIfLoaded && host.viewIfLoaded.window) {
-                UIViewController *top = host;
-                while (top.presentedViewController) top = top.presentedViewController;
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
-                                                                               message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)fingerprints.count]
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
-                    STClearSourceFingerprints();
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
+                                                                       message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)fingerprints.count]
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        void (^finish)(void) = ^{
+            STPost(ST_HIDE);
+            STPost(savedName);
+        };
+        [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+            STClearSourceFingerprints();
+            STCloseDeletePromptWindow(alert);
+            finish();
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (ok) {
+                        STCloseDeletePromptWindow(alert);
+                        finish();
+                        return;
+                    }
+                    @try {
+                        UIViewController *again = gSTDeletePromptRoot;
+                        if (again && again.viewIfLoaded && again.viewIfLoaded.window) {
+                            UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
+                            [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+                                STCloseDeletePromptWindow(fail);
+                                finish();
+                            }]];
+                            [again presentViewController:fail animated:YES completion:nil];
+                            return;
+                        }
+                    } @catch (__unused NSException *e) {}
+                    STCloseDeletePromptWindow(alert);
                     finish();
-                }]];
-                [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-                    STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (ok) { finish(); return; }
-                            @try {
-                                UIViewController *again = self.editor;
-                                if (again && again.viewIfLoaded && again.viewIfLoaded.window) {
-                                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
-                                    [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { finish(); }]];
-                                    [again presentViewController:fail animated:YES completion:nil];
-                                    return;
-                                }
-                            } @catch (__unused NSException *e) {}
-                            finish();
-                        });
-                    });
-                }]];
-                [top presentViewController:alert animated:YES completion:nil];
+                    STShowResultAlert(@"无法删除原图", message);
+                });
+            });
+        }]];
+        @try {
+            // Present in our own window: the screenshot preview window is dismissed
+            // by the system right after save and would take an alert attached to it
+            // down with it before the user can answer.
+            UIWindowScene *scene = nil;
+            UIWindowScene *anyScene = nil;
+            for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+                if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+                UIWindowScene *windowScene = (UIWindowScene *)candidate;
+                if (!anyScene) anyScene = windowScene;
+                if (windowScene.activationState == UISceneActivationStateForegroundActive) { scene = windowScene; break; }
+            }
+            if (!scene) scene = anyScene;
+            if (scene) {
+                UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+                window.frame = scene.coordinateSpace.bounds;
+                window.windowLevel = UIWindowLevelAlert + 1000;
+                window.backgroundColor = UIColor.clearColor;
+                UIViewController *root = [UIViewController new];
+                root.view.backgroundColor = UIColor.clearColor;
+                window.rootViewController = root;
+                window.hidden = NO;
+                gSTDeletePromptWindow = window;
+                gSTDeletePromptRoot = root;
+                gSTDeletePromptAlert = alert;
+                [root presentViewController:alert animated:YES completion:nil];
                 return;
             }
         } @catch (NSException *e) {
-            NSLog(@"[ScreenshotTools] delete prompt exception: %@", e.reason);
+            NSLog(@"[ScreenshotTools] delete prompt window exception: %@", e.reason);
         }
         // Could not present here: hand over to SpringBoard (it reads the shared file).
         finish();
         STPost(ST_ASK_DELETE);
     });
 }
-
 @end
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
