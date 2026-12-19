@@ -284,14 +284,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
         }
     }
     self.busy = YES;
-    STClearSourceFingerprints();
+    // Clear stale image fingerprints, but keep the screenshot-asset session IDs
+    // captured by the SpringBoard PhotoKit observer.
+    STClearSourceFingerprintsOnly();
     self.sourceImagesForDelete = nil;
     self.frameKind = selection.kind;
     self.action = action;
-    if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
-        // Capture the source asset before the new framed output is written.
-        STCaptureLatestSourceAssetID();
-    }
     NSUInteger job = ++self.job;
     __block NSUInteger remaining = shots.count;
     NSMutableArray *images = [NSMutableArray arrayWithCapacity:shots.count];
@@ -309,16 +307,6 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             // Preserve the system screenshot asset identifier before the preview
             // window disappears. This is more reliable than thumbnail fingerprints
             // and lets SpringBoard delete the exact original asset.
-            if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
-                NSMutableArray<NSString *> *assetIDs=[NSMutableArray array];
-                for (SSSScreenshot *shot in pinnedShots) {
-                    NSString *identifier=STScreenshotAssetIdentifier(shot);
-                    if(identifier.length) [assetIDs addObject:identifier];
-                    else NSLog(@"[ScreenshotTools] no asset identifier on screenshot model %@", shot);
-                }
-                NSLog(@"[ScreenshotTools] captured source asset IDs=%lu", (unsigned long)assetIDs.count);
-                if(assetIDs.count) STWriteSourceAssetIdentifiers(assetIDs);
-            }
             // Keep the captured preview images in memory; do not consult the photo library.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
@@ -407,9 +395,13 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                                 self.sourceImagesForDelete=[images copy];
                             } else {
                                 self.sourceImagesForDelete=nil;
-                                STClearSourceFingerprints();
                                 if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+                                    // Keep session asset IDs intact; exact source is
+                                    // removed after output save succeeds.
+                                    STClearSourceFingerprintsOnly();
                                     self.sourceImagesForDelete = @[images[0]];
+                                } else {
+                                    STClearSourceFingerprints();
                                 }
                             }
                             [self save:output job:job];
@@ -730,6 +722,16 @@ static void STRefreshBindingLater(SSSScreenshotsViewController *editor, NSUInteg
 static void STBind(SSSScreenshotsViewController *editor) {
     STScreenshotManager *manager = [STScreenshotManager shared];
     [manager refreshScreenshotBinding:editor];
+    if (STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+        NSString *modelID = STScreenshotAssetIdentifier(manager.latestBoundScreenshot ?: editor.currentScreenshot);
+        if (modelID.length) {
+            STWriteSourceAssetIdentifiers(@[modelID]);
+            NSLog(@"[ScreenshotTools] preview source model localID=%@", modelID);
+        } else {
+            // Fallback for iOS builds whose screenshot model exposes no PhotoKit ID.
+            STCaptureLatestSourceAssetID();
+        }
+    }
     STPost(ST_CAPTURE);
     STPost(ST_SHOW);
     STRefreshBindingLater(editor, 1);

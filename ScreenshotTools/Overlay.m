@@ -526,35 +526,65 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
 static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
     PHFetchOptions *options=[PHFetchOptions new];
     options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit=8;
+    options.fetchLimit=20;
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
     NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
     for(PHAsset *asset in result){
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0 && asset.localIdentifier.length) {
-            return @[asset.localIdentifier];
-        }
+        // Only track genuine screenshot assets. Do not guess the latest image,
+        // because it can be the newly saved framed output.
+        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0 && asset.localIdentifier.length) return @[asset.localIdentifier];
     }
     return @[];
 }
 static void STAutoDeleteRetry(NSInteger retries) {
-    NSLog(@"[ScreenshotTools] PhotoKit source-asset retry remaining=%ld", (long)retries);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        // Fetch at deletion time exactly as SnapFrame's fetchLatestAndCheck does;
-        // this catches the screenshot asset after Photos finishes registering it.
+    NSLog(@"[ScreenshotTools] auto-delete retry remaining=%ld", (long)retries);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // IMPORTANT: prefer the source asset ID captured when the user tapped
+        // 套壳. Never overwrite it with the newest asset now: the framed output
+        // has already been saved and would be newer than the original screenshot.
+        NSArray<NSString *> *assetIDs = STReadSourceAssetIdentifiers();
+        NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
+        NSLog(@"[ScreenshotTools] auto-delete source IDs=%lu fingerprints=%lu", (unsigned long)assetIDs.count, (unsigned long)fingerprints.count);
+        if (assetIDs.count) {
+            STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
+                NSLog(@"[ScreenshotTools] exact source asset delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                if (ok) return;
+                if (retries > 0) { STAutoDeleteRetry(retries - 1); return; }
+                if (fingerprints.count) {
+                    STDeleteSourceFingerprints(fingerprints, ^(BOOL fingerprintOK, NSString *fingerprintMessage) {
+                        NSLog(@"[ScreenshotTools] fingerprint fallback ok=%@ msg=%@", fingerprintOK ? @"YES" : @"NO", fingerprintMessage ?: @"");
+                        if (!fingerprintOK) NSLog(@"[ScreenshotTools] fingerprint mismatch; did not delete unrelated asset");
+                    });
+                } else {
+                    NSLog(@"[ScreenshotTools] no source ID/fingerprint; original retained rather than deleting unrelated photo");
+                }
+            });
+            return;
+        }
+        if (fingerprints.count) {
+            STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
+                NSLog(@"[ScreenshotTools] fingerprint-only delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
+                else if (!ok) STDeleteNewestScreenshotWithin(600.0, nil);
+            });
+        } else if (retries > 0) {
+            STAutoDeleteRetry(retries - 1);
+        } else {
+            NSLog(@"[ScreenshotTools] no source ID/fingerprint after retries; original retained safely");
+        }
+    });
+}
+static void STCaptureScreenshotAssetIDRetry(NSInteger attempts) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         NSArray<NSString *> *ids=STFetchNewestScreenshotAssetIDs();
         if(ids.count) {
             STWriteSourceAssetIdentifiers(ids);
-            NSLog(@"[ScreenshotTools] newest screenshot localID captured=%@", ids.firstObject);
-            STDeleteSourceAssetIdentifiers(ids, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] exact screenshot delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                if(!ok && retries>0) STAutoDeleteRetry(retries-1);
-                else if(!ok) NSLog(@"[ScreenshotTools] exact screenshot delete exhausted: %@", message ?: @"");
-            });
-        } else if(retries>0) {
-            STAutoDeleteRetry(retries-1);
+            NSLog(@"[ScreenshotTools] screenshot session source localID=%@", ids.firstObject);
+        } else if(attempts>0) {
+            STCaptureScreenshotAssetIDRetry(attempts-1);
         } else {
-            NSLog(@"[ScreenshotTools] no PhotoKit screenshot asset found; original retained");
+            NSLog(@"[ScreenshotTools] no PhotoKit screenshot asset found during preview capture");
         }
     });
 }
@@ -575,12 +605,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             BOOL newCapture = now > gCaptureArmedUntil || now - gLastScheduledShow > 1.0;
             gCaptureArmedUntil = now + 10.0;
             if (newCapture) STShow();
-            if (newCapture) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    NSArray<NSString *> *ids=STFetchNewestScreenshotAssetIDs();
-                    if(ids.count) STWriteSourceAssetIdentifiers(ids);
-                });
-            }
+            if (newCapture) STCaptureScreenshotAssetIDRetry(4);
         }
         else if (CFEqual(key, ST_SHOW)) {
             CFTimeInterval now = CACurrentMediaTime();
