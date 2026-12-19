@@ -57,6 +57,7 @@
     self.items=[NSMutableArray array];
     self.scopedInputURLs=[NSMutableArray array];
     self.selection=STSelectedFrame();
+    if(!self.selection){ STSetSelectedFrame(ST_BUILTIN_ID,NULL); self.selection=STSelectedFrame(); }
     NSArray *urls=[NSFileManager.defaultManager contentsOfDirectoryAtURL:STFrameFolder(nil) includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
     for (NSURL *url in urls) {
         NSString *uid=[[NSUUID alloc] initWithUUIDString:url.lastPathComponent].UUIDString;
@@ -92,7 +93,7 @@
     } else {
         NSDictionary *item=path.row?self.items[path.row-1]:nil;
         BOOL on=item?[self.selection isEqual:item[@"id"]]:[self.selection isEqual:ST_BUILTIN_ID];
-        c.text=item?item[@"name"]:@"内置深色手机壳";
+        c.text=item?item[@"name"]:@"内置极窄边框";
         c.secondaryText=on?@"当前正在使用":(item?@"点击选用，右侧按钮可重新定位或导出":@"系统内置，无需导入");
         c.image=STIconNamedSized(on?@"check":@"circle", 26.0);
         c.imageProperties.tintColor=on?UIColor.systemBlueColor:UIColor.tertiaryLabelColor;

@@ -926,12 +926,44 @@ static NSString *const kSTIconData[] = {
     @"A90rm4DrqNjpXlVlOnAFrnhkkNdGX9LBzUwuowbVu1XlKNw3gnWEvc3fRw32O6rbc2o+btXxEuAc+s8DDMJ2XLHGcxPyKi4RKk/d"
     @"EmAyQ3z+Pn/CxL8X4CZ2ZuG2qeluWrkDtwXb9glZi7ujrAPewS3Q8L45QyKRSCQSiUQikUgkEolEIpFIJBKJhDWfAYBBz+H8UAPj"
     @"AAAAAElFTkSuQmCC",
+    @"iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAABmJLR0QA/wD/AP+gvaeTAAAI0klEQVR4nO2dW4yV1RWAP+fCRWZG"
+    @"EMbUwsigFvSlWqRGI2qLJI1tovEyaLwk1ksTb6GVWC9o9El8rChB04emz62i0qrxrjGptbSKlwimamTAy4wIFJUZGDh9WGd0PBz/"
+    @"tfZ/Pf8560tWZjJ7ztrrX3uf/e+99g0cx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3Ecx3EcxykThxScfzuwEPgx"
+    @"sACYDxwNTANmVH9OKsy6dNgLfAXsqP78ANgMvAdsBF4H9hdlXBEVYA5wIXAWcAbQU4ANjcQu4GXgOeCvwLZizcmGqcDlwDNIba+4"
+    @"1JUx4GngMmBKLE83GF3AcqRWF+3csskQcDdwWKjTG4FO4GZgO8U7suyyHVhR9WkpOB14i+Id12yyCVgaUA65MwVYAxygeGc1qxwA"
+    @"VgOTjWWSG/3AqxTvoFaRfwPHWgpGI41h4FLgYeIP58aQB3oFaeY2A1uBncCXwL4UbCySSUg8YzoyBF4AHAcsBk4COmLq3QWcDzyf"
+    @"go2xWQaMEl6DR4FHgPOA7tytbhx6kEJcRzw/jgADuVtd5TeEj+mHgJXAzALsbXRmAncAw4T5dD9wTd7GLiOs8HcDtyBNoRPNNOA2"
+    @"5PUXUglyawmWEtZcrQP68jKuiTgKeJSw18GSrI36EdL5sBi0B3lNOMm4FvGlxec7gWOyMmQK8B+jIYPACVkZ0oL8BHs4fQMZxQnW"
+    @"GA14F5ibhQEtTj8yTLaUweq0Mz8TW4TvXaA3hv524FTgdiSm8A7wBTKXvrf6+9vVtNuBU4C22E9TXo5A4iRaORxA4gyp0Ik439Ls"
+    @"HxWouw+4Fwn8WDs7E/NbhQRXWol+bK+DN4kfZPoONxsy20PYO78XeIh4wY9aGQXWArPiP2LpWIj0+jXf/C5pRt3YpnRDevuXGHWG"
+    @"yufAxXEftIRch+6TYWRNRmx+b8jkEaOuTuCPBn1J5UFKNHeekMfR/bEirvKpwKeK8t3YgjyHAk8YjE1L/l7Ns9mZiyw0jfLFx8Rc"
+    @"Xna5oriChHc1Osm38Mflb7RGS7AS3ReXxlH8jKJ0CFtsP49m//tkbZwHLxldSP8nyg9PhSqdgz7Zs9Kg51JFR618hAQxfoHMm0+r"
+    @"yoLq3+4HtgTqvCj04UvInUT7YAw4MkThbxWFo+hTur3Ye/uDwJVIQEijHbgKe+xg2GBr2ZmFPqS+IUThekXZwwYdDyk6xmUd8YYq"
+    @"3cBjxjzWxNBfNrSZw3VWRR3IrFKUsvMUHX3Ygjx/IFlItw24z5DPCM0fMRwg2gdfYGth+amiaB/6+r97FR3jNTKNeH4btpZgVQp5"
+    @"NTLTkXd9lA9Osii6SlHyqvL5dvT38yAJI1Q1dKPHx7fQ/BNIrxHtg1/XfqCeQxYombyipJ8MzFb+5y5kyVNa7K7qjKIPWJRino2I"
+    @"VjYHlW2cCrBJSf+5kr4F+LPyP3H4E9LyRJH5kqmC0crGVAH6FSWblXTtPfMY2eyH31/VHYXpHVhitLLpr/1DvQqgdfAGlXStBXlC"
+    @"SU+CpluzrexsUdIP2mkcpwL8T0nXIk7/VdKT8L6SHhQNKyG7lXTTJhxt/K4d2aJ9Ps3efy1dSt4jGebdCEwm8PmbbVjUbM+TOfUc"
+    @"pg3PtG+w9vkfKulJ0HRrTWTZ0Zr4g56/XgXQ3vFaH+ETJf1oJT0Jmm7NtrKTSwXQVgBpQ5FfKelJ0HRrtpUdbVX2rto/1KsAHypK"
+    @"tKHUBiX9XIyTEoF0AOco/6PZVna0sjmobOtVgPcUJccr6S8o6X3AFcr/xOFK9Bm/Qg9TyAGtbLSyBfTJoH8qn29DgkVROraS7sEQ"
+    @"Pcjix6g8P6L5Rwn/InAyqB5pTAevUnRUkLBtWtPBluXR96SQVyMzA306eKFFUTv6gpDzFR1zsC0IuY/kC0JWG/IZQZ+hLDvLiPaB"
+    @"eUEI6N8oy2aQtYqOiS1BnNdBD/rStXG5P4b+spFGmX3DckWZZVHoLPTlyuOyDbgaWw3tQLaiae/8cRkCDjfoLTO9yC7qKD9cH6Jw"
+    @"Nvr75A6DnosVHbUyCDwAnI0cpdZVleOAXyKLO7UOZq0UdopWjtxFtA/2AT8IVfq0onQY28aQBxU9WcoDoQ9dQiwbeJ+Mo/gyRWkF"
+    @"Oc1KoxPZq5d34a8npf3xDY62KaSC7MgOZioSO49S/CW2QyEOJd9KsJ7W2Bw6D/iaaF9sI8HdA5bDIR416urEPjJI2uy3wjcfZAOs"
+    @"5o+bkmRgPSDi2gCdFxF+GqZFhmiNDt84N6L7xNpPi2SFIaM9yFFmVmYiPXrLMSeajCDj/GYf6k1kETbfLU8js05sF0BsRV9RXMts"
+    @"JGwcuuO3Uv3MPTR/hK+WedhiIG+Q4qvwdGzHxG1CjjILpQ3ZUHIr8BfkhKvtSMBptPr7xmraLch8RbNP7NQj5Ji409LO3BJzr1QN"
+    @"7E87c4d52Aq/gmy6TZ3JyIIKiwHbMM48OSYWYQ99v0aGl20egz5TOLFzFhR/dupyI/bO8g6kpciUJQEGVZBZqrlZG9WEzMM2zh+X"
+    @"PcDP8jJugLALI75CzhTKclNIs9CNhHe1CN9EGQMuyNvQawi/MuZz5OFa6VhXK73IrF7oKapjyFR6IQwQL5gziiwEGUBOtmhVZiAr"
+    @"eR5Hn8//vn5Wom9+GtfGLUFWm8S943Y/chHFxGvjBvn22ri9KdhYJJOQV990ZOJsPrJ6dzESPY27RH4nclbTi8lNTM5c4B+E12CX"
+    @"eLKBDK+GictkJFjkV8dmJweQIE9m4/w0WIyEbYt2VrPJRjII72ZFB3JZQRbTvq0mw8isXinXOExDjI9zJUyry2fA3cS/k7mhmIIc"
+    @"HP0U+mrjVpYxZAHnJSRYxhVCGsPAUI5Exq5nIbeRzSjAhkZiB/AS8CxyBvOneWZeRAWYSDty2dSJyPh4PhID70HGzV00eI/XwF4k"
+    @"nrETOXvhQ2SX7makY7eRbI7NcxzHcRzHcRzHcRzHcRzHcRzHcRzHcRzHcRzHcRzHcRzHcRzHcRzHcRynCfk/fGYXptvbZAUAAAAA"
+    @"SUVORK5CYII=",
 };
 
 static UIImage *STIconBaseImage(NSString *name) {
     static NSDictionary<NSString *, NSString *> *map; static NSMutableDictionary<NSString *, UIImage *> *cache; static dispatch_once_t once;
     dispatch_once(&once, ^{ NSMutableDictionary *dict = [NSMutableDictionary dictionary];
-        NSArray<NSString *> *keys = @[@"arrow", @"doodle", @"mosaic", @"rect", @"highlight", @"text", @"magnifier", @"undo", @"redo", @"copy", @"frame", @"edit", @"long", @"pair", @"pairframe", @"question", @"volumeoff", @"sort", @"power", @"reset", @"info", @"chart", @"music", @"folderzip", @"folder", @"filezip", @"docadd", @"palette", @"check", @"circle", @"tuning", @"download", @"crop", @"gallery", @"danger", @"warning", @"moveh", @"movev", @"record", @"editorFrame", @"editorCheck", @"watermark", @"watermarkMode", @"watermarkPhoto", @"watermarkSize", @"watermarkOpacity"];
+        NSArray<NSString *> *keys = @[@"arrow", @"doodle", @"mosaic", @"rect", @"highlight", @"text", @"magnifier", @"undo", @"redo", @"copy", @"frame", @"edit", @"long", @"pair", @"pairframe", @"question", @"volumeoff", @"sort", @"power", @"reset", @"info", @"chart", @"music", @"folderzip", @"folder", @"filezip", @"docadd", @"palette", @"check", @"circle", @"tuning", @"download", @"crop", @"gallery", @"danger", @"warning", @"moveh", @"movev", @"record", @"editorFrame", @"editorCheck", @"watermark", @"watermarkMode", @"watermarkPhoto", @"watermarkSize", @"watermarkOpacity", @"keys"];
         for (NSUInteger i=0;i<keys.count;i++) dict[keys[i]]=kSTIconData[i]; map=[dict copy]; cache=[NSMutableDictionary dictionary]; });
     if(!name.length)return nil; UIImage *image=cache[name]; if(image)return image; NSString *s=map[name]; if(!s)return nil; NSData *data=[[NSData alloc]initWithBase64EncodedString:s options:0]; image=data?[UIImage imageWithData:data scale:1.0]:nil; if(image)cache[name]=image; return image;
 }

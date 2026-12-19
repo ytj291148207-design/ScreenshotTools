@@ -210,6 +210,12 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     if (frame) {
         NSError *error = nil;
         selection = [STActiveFrame openWithError:&error];
+        if (!selection && error.code == ENOENT) {
+            // First use / nothing chosen yet: the built-in frame is the default.
+            STSetSelectedFrame(ST_BUILTIN_ID, NULL);
+            error = nil;
+            selection = [STActiveFrame openWithError:&error];
+        }
         if (!selection) {
             NSLog(@"[ScreenshotTools] Cannot open active frame: %ld", (long)error.code);
             STPost(error.code == ENOENT ? ST_NO_FRAME : error.code == EBADMSG ? ST_BAD_FRAME : ST_FRAME_DENIED);
@@ -303,7 +309,7 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                         UIImage *baseImage = images[0];
                         if (watermarkImage && !watermarkAfter) baseImage = STWatermarkApplyToImage(baseImage, watermarkImage) ?: baseImage;
                         if (selection.kind == STFrameCustom) output = [selection applyOnce:baseImage];
-                        else if (selection.kind == STFrameBuiltin) output = [self deviceFrame:baseImage];
+                        else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(baseImage);
                         if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
                     }
                     dispatch_async(dispatch_get_main_queue(), ^{
@@ -320,6 +326,9 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                             } else {
                                 self.sourceImagesForDelete=nil;
                                 STClearSourceFingerprints();
+                                if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+                                    self.sourceImagesForDelete = @[images[0]];
+                                }
                             }
                             [self save:output job:job];
                         }
@@ -482,7 +491,9 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     // Fingerprints are computed from the in-memory source images before saving.
     // They are passed straight to the delete prompt inside this process, so the
     // prompt never depends on cross-process files or preferences being readable.
-    BOOL needsDeleteInfo = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
+    BOOL promptDeleteInfo = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
+    BOOL autoDeleteFrame = self.action==0 && self.sourceImagesForDelete.count>=1 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
+    BOOL needsDeleteInfo = promptDeleteInfo || autoDeleteFrame;
     NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
     if (needsDeleteInfo) {
         for (UIImage *sourceImage in self.sourceImagesForDelete) {
@@ -496,7 +507,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            BOOL deletePrompt = success && needsDeleteInfo && deleteFingerprints.count>=2;
+            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=2;
+            BOOL autoDelete = success && autoDeleteFrame && deleteFingerprints.count>=1;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
@@ -504,6 +516,14 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
             if(deletePrompt){
                 self.busy = NO;
                 [self presentDeletePromptWithFingerprints:[deleteFingerprints copy] savedKey:saved];
+                return;
+            }
+            if (autoDelete) {
+                // 套壳后不保留原图: delete the exact source screenshot silently.
+                STDeleteSourceFingerprints([deleteFingerprints copy], ^(BOOL ok, NSString *message) {
+                    NSLog(@"[ScreenshotTools] auto delete original after frame ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                });
+                [self finish:job result:saved];
                 return;
             }
             [self finish:job result:success ? saved : ST_FAILED];

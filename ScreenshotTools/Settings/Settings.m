@@ -8,6 +8,8 @@
 #import "STOrder.h"
 #import "STOverlayStyle.h"
 
+@class STKeyFeaturesController;
+
 @interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @property(nonatomic, strong) UITableView *toolsTable;
 @property(nonatomic, strong) UISwitch *masterSwitch;
@@ -20,6 +22,7 @@
 @property(nonatomic, strong) UISwitch *askSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
 @property(nonatomic, strong) UISwitch *watermarkSwitch;
+@property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
 @property(nonatomic, strong) UIView *brandHeader;
 @end
 
@@ -27,7 +30,9 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"截图工具";
+    if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
     self.masterSwitch = [self makeSwitch:@"插件开启功能"];
+    self.frameNoKeepSwitch = [self makeSwitch:@"套壳后不保留原图"];
     self.frameSwitch = [self makeSwitch:@"套壳"];
     self.pairSwitch = [self makeSwitch:@"左右拼图"];
     self.longSwitch = [self makeSwitch:@"长截图"];
@@ -144,6 +149,7 @@
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.masterSwitch.on = STMasterEnabled();
+    self.frameNoKeepSwitch.on = STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
     self.frameSwitch.on = STRawEnabled(ST_FRAME_KEY);
     self.pairSwitch.on = STRawEnabled(ST_PAIR_KEY);
     self.longSwitch.on = STRawEnabled(ST_LONG_KEY);
@@ -158,6 +164,7 @@
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_FRAME_KEY;
     if (sender == self.masterSwitch) key = ST_MASTER_KEY;
+    else if (sender == self.frameNoKeepSwitch) key = ST_FRAME_NO_KEEP_ORIGINAL_KEY;
     else if (sender == self.pairSwitch) key = ST_PAIR_KEY;
     else if (sender == self.longSwitch) key = ST_LONG_KEY;
     else if (sender == self.editSwitch) key = ST_EDIT_KEY;
@@ -172,8 +179,8 @@
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 7; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 1;
-    if (section == 1) return 6;
+    if (section == 0) return 2;
+    if (section == 1) return 1;
     if (section == 2) return 2;
     if (section == 3) return 1;
     if (section == 4) return 4;
@@ -191,7 +198,7 @@
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (section == 0)
-        return @"关闭后隐藏截图预览旁的所有按键，并停用长截图、图片编辑与录屏套壳。";
+        return @"关闭后隐藏截图预览旁的所有按键，并停用长截图、图片编辑与录屏套壳。\n「套壳后不保留原图」：默认关闭时套壳后保留原截图；开启后套壳保存完成会自动删除本次原截图（不询问）。";
     if (section == 1)
         return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
     if (section == 2)
@@ -211,9 +218,9 @@
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 1 && path.row == 5) {
-        STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:order animated:YES];
+    if (path.section == 1 && path.row == 0) {
+        STKeyFeaturesController *features = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:features animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:style animated:YES];
@@ -360,7 +367,7 @@
             ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
             ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY,
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
-            ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY,
+            ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
             ST_WATERMARK_ENABLED_KEY, ST_WATERMARK_MODE_KEY, ST_WATERMARK_OPACITY_KEY, ST_WATERMARK_SCALE_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
@@ -427,8 +434,29 @@
     for (id key in order) if (names[key]) [parts addObject:names[key]];
     return [parts componentsJoinedByString:@" › "];
 }
+- (NSString *)keyFeatureSummary {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSMutableArray<NSString *> *on = [NSMutableArray array];
+    if (STRawEnabled(ST_FRAME_KEY)) [on addObject:@"套壳"];
+    if (STRawEnabled(ST_PAIR_KEY)) [on addObject:@"左右拼图"];
+    if (STRawEnabled(ST_LONG_KEY)) [on addObject:@"长截图"];
+    if (STRawEnabled(ST_EDIT_KEY)) [on addObject:@"图片编辑"];
+    if (STRawEnabled(ST_PAIR_FRAME_KEY)) [on addObject:@"拼图套壳"];
+    if (!on.count) return @"全部关闭";
+    return [on componentsJoinedByString:@" · "];
+}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 1 && path.row == 0) {
+        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = @"按键功能";
+        content.image = STIconNamedSized(@"keys", 26.0);
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        content.secondaryText = [self keyFeatureSummary];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
     if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         content.text = @"按键位置与背景";
@@ -457,7 +485,7 @@
         NSString *uid = STSelectedFrame();
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
         NSData *text = uid && !builtin ? STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"name.txt"], 1024) : nil;
-        content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置深色手机壳" :
+        content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" :
             ([[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] ?: @"自定义");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.contentConfiguration = content;
@@ -558,9 +586,15 @@
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (path.section == 0) {
-        content.text = @"插件开启功能";
-        content.image = STIconNamedSized(@"power", 26.0);
-        cell.accessoryView = self.masterSwitch;
+        if (path.row == 1) {
+            content.text = @"套壳后不保留原图";
+            content.image = STIconNamedSized(@"danger", 26.0);
+        } else {
+            content.text = @"插件开启功能";
+            content.image = STIconNamedSized(@"power", 26.0);
+            cell.accessoryView = self.masterSwitch;
+        }
+        if (path.row == 1) cell.accessoryView = self.frameNoKeepSwitch;
     } else if (path.section == 1) {
         if (path.row == 0) {
             content.text = @"显示套壳按键";
@@ -599,7 +633,7 @@
         }
     }
     if (path.section == 0) {
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        content.imageProperties.tintColor = path.row == 1 ? UIColor.systemOrangeColor : UIColor.systemBlueColor;
     } else if (path.section == 1) {
         NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor,
                                        UIColor.systemOrangeColor, UIColor.systemPinkColor, UIColor.systemGrayColor];
@@ -611,5 +645,104 @@
     }
     cell.contentConfiguration = content;
     return cell;
+}
+@end
+
+
+@interface STKeyFeaturesController : UITableViewController
+@property(nonatomic, strong) UISwitch *frameSwitch;
+@property(nonatomic, strong) UISwitch *pairSwitch;
+@property(nonatomic, strong) UISwitch *longSwitch;
+@property(nonatomic, strong) UISwitch *editSwitch;
+@property(nonatomic, strong) UISwitch *pairFrameSwitch;
+@end
+
+@implementation STKeyFeaturesController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"按键功能";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+    self.frameSwitch = [self makeSwitch:@"显示套壳按键"];
+    self.pairSwitch = [self makeSwitch:@"显示左右拼图按键"];
+    self.longSwitch = [self makeSwitch:@"显示长截图按键"];
+    self.editSwitch = [self makeSwitch:@"显示图片编辑按键"];
+    self.pairFrameSwitch = [self makeSwitch:@"拼图套壳"];
+    [self refreshSwitches];
+}
+- (UISwitch *)makeSwitch:(NSString *)label {
+    UISwitch *toggle = [UISwitch new];
+    toggle.accessibilityLabel = label;
+    [toggle addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
+    return toggle;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshSwitches];
+    [self.tableView reloadData];
+}
+- (void)refreshSwitches {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    self.frameSwitch.on = STRawEnabled(ST_FRAME_KEY);
+    self.pairSwitch.on = STRawEnabled(ST_PAIR_KEY);
+    self.longSwitch.on = STRawEnabled(ST_LONG_KEY);
+    self.editSwitch.on = STRawEnabled(ST_EDIT_KEY);
+    self.pairFrameSwitch.on = STRawEnabled(ST_PAIR_FRAME_KEY);
+}
+- (void)toggleChanged:(UISwitch *)sender {
+    CFStringRef key = ST_FRAME_KEY;
+    if (sender == self.pairSwitch) key = ST_PAIR_KEY;
+    else if (sender == self.longSwitch) key = ST_LONG_KEY;
+    else if (sender == self.editSwitch) key = ST_EDIT_KEY;
+    else if (sender == self.pairFrameSwitch) key = ST_PAIR_FRAME_KEY;
+    CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 6; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return @"选择显示哪些按键；「拼图套壳」开启后左右拼图会先给每张截图套壳（内置/自定义当前素材）再并排；「按键排序」可拖动调整预览按键顺序。";
+}
+- (NSString *)orderSummary {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
+    NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : @[@"frame", @"edit", @"long", @"pair"];
+    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"左右拼图"};
+    NSMutableArray *parts = [NSMutableArray array];
+    for (id key in order) if (names[key]) [parts addObject:names[key]];
+    return [parts componentsJoinedByString:@" › "];
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    NSArray<NSString *> *titles = @[@"显示套壳按键", @"显示左右拼图按键", @"显示长截图按键", @"显示图片编辑按键", @"拼图套壳"];
+    NSArray<NSString *> *icons = @[@"frame", @"pair", @"long", @"edit", @"pairframe"];
+    NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor,
+                                   UIColor.systemOrangeColor, UIColor.systemPinkColor];
+    if (path.row < 5) {
+        content.text = titles[(NSUInteger)path.row];
+        content.image = STIconNamedSized(icons[(NSUInteger)path.row], 26.0);
+        content.imageProperties.tintColor = colors[(NSUInteger)path.row];
+        UISwitch *toggle = path.row == 0 ? self.frameSwitch : path.row == 1 ? self.pairSwitch : path.row == 2 ? self.longSwitch : path.row == 3 ? self.editSwitch : self.pairFrameSwitch;
+        cell.contentConfiguration = content;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryView = toggle;
+        return cell;
+    }
+    content.text = @"按键排序";
+    content.image = STIconNamedSized(@"sort", 26.0);
+    content.imageProperties.tintColor = UIColor.systemGrayColor;
+    content.secondaryText = [self orderSummary];
+    cell.contentConfiguration = content;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row == 5) {
+        STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:order animated:YES];
+    }
 }
 @end

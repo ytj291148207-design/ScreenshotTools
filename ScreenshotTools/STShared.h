@@ -345,6 +345,10 @@ static inline NSURL *STBGMFileURL(void) {
     return STBGMURLs().firstObject;
 }
 
+// Keep original screenshot after a single-screenshot 套壳.
+// Default OFF = keep original; ON = delete the exact source screenshot silently.
+#define ST_FRAME_NO_KEEP_ORIGINAL_KEY CFSTR("STFrameNoKeepOriginal")
+
 // ---------------------------------------------------------------- watermark
 #define ST_WATERMARK_ENABLED_KEY CFSTR("STWatermarkEnabled")
 #define ST_WATERMARK_MODE_KEY CFSTR("STWatermarkMode")

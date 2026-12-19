@@ -932,6 +932,7 @@ static UIWindow *gFrameWindow;
 
 - (BOOL)hasUsableFrame:(NSString **)message {
     STActiveFrame *active = [STActiveFrame openWithError:NULL];
+    if (!active) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); active = [STActiveFrame openWithError:NULL]; }
     UIImage *shell = nil;
     STQuad quad;
     if (active && [active readOverlayImage:&shell quad:&quad]) return YES;
@@ -1339,6 +1340,7 @@ static UIWindow *gFrameWindow;
     self.readerStartTime = CACurrentMediaTime(); self.videoDoneTime = 0; self.audioDoneTime = 0;
     self.failDetail = nil;
     STActiveFrame *active = [STActiveFrame openWithError:NULL];
+    if (!active) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); active = [STActiveFrame openWithError:NULL]; }
     UIImage *shell = nil;
     STQuad quad;
     if (!active || ![active readOverlayImage:&shell quad:&quad]) {
