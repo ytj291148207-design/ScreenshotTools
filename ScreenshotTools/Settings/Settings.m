@@ -30,7 +30,7 @@
 @property(nonatomic, strong) UISwitch *watermarkSwitch;
 @end
 
-@interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
+@interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate>
 @property(nonatomic, strong) UITableView *toolsTable;
 @property(nonatomic, strong) UISwitch *masterSwitch;
 @property(nonatomic, strong) UISwitch *frameSwitch;
