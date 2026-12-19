@@ -8,7 +8,13 @@
 #import "STOrder.h"
 #import "STOverlayStyle.h"
 
-@class STKeyFeaturesController;
+@interface STKeyFeaturesController : UITableViewController
+@property(nonatomic, strong) UISwitch *frameSwitch;
+@property(nonatomic, strong) UISwitch *pairSwitch;
+@property(nonatomic, strong) UISwitch *longSwitch;
+@property(nonatomic, strong) UISwitch *editSwitch;
+@property(nonatomic, strong) UISwitch *pairFrameSwitch;
+@end
 
 @interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @property(nonatomic, strong) UITableView *toolsTable;
@@ -648,14 +654,6 @@
 }
 @end
 
-
-@interface STKeyFeaturesController : UITableViewController
-@property(nonatomic, strong) UISwitch *frameSwitch;
-@property(nonatomic, strong) UISwitch *pairSwitch;
-@property(nonatomic, strong) UISwitch *longSwitch;
-@property(nonatomic, strong) UISwitch *editSwitch;
-@property(nonatomic, strong) UISwitch *pairFrameSwitch;
-@end
 
 @implementation STKeyFeaturesController
 - (void)viewDidLoad {
