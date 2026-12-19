@@ -610,7 +610,6 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                     } @catch (__unused NSException *e) {}
                     STCloseDeletePromptWindow(alert);
                     finish();
-                    STShowResultAlert(@"无法删除原图", message);
                 });
             });
         }]];
