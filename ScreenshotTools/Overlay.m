@@ -572,12 +572,21 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
         else if (CFEqual(key, ST_ASK_DELETE)) STAskDeleteScreenshotsWithInfo(0, nil);
         else if (CFEqual(key, ST_AUTO_DELETE)) {
-            NSArray<NSData *> *stored = STReadSourceFingerprints();
-            if (stored.count) {
-                STDeleteSourceFingerprints(stored, ^(BOOL ok, NSString *message) {
-                    NSLog(@"[ScreenshotTools] SpringBoard auto delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                });
-            }
+            // Give Photos a moment to finish registering the framed asset before
+            // deleting the original screenshot; then delete by exact fingerprint,
+            // falling back to the newest recent screenshot if exchange failed.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                NSArray<NSData *> *stored = STReadSourceFingerprints();
+                if (stored.count) {
+                    STDeleteSourceFingerprints(stored, ^(BOOL ok, NSString *message) {
+                        NSLog(@"[ScreenshotTools] SpringBoard auto delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                    });
+                } else {
+                    STDeleteNewestScreenshotWithin(180.0, ^(BOOL ok, NSString *message) {
+                        NSLog(@"[ScreenshotTools] SpringBoard auto delete newest ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                    });
+                }
+            });
         }
         else if (CFEqual(key, ST_REC_STATUS)) {
             controller.active = NO;

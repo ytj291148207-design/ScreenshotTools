@@ -357,6 +357,34 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     }
 }
 
+void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(BOOL ok, NSString *message)) {
+    PHFetchOptions *options=[PHFetchOptions new];
+    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    options.fetchLimit=8;
+    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-MAX(1.0,seconds)];
+    PHAsset *target=nil;
+    for(PHAsset *asset in result){
+        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
+        target=asset; break;
+    }
+    if(!target){
+        if(completion)completion(NO,@"没有找到最近的截图。");
+        return;
+    }
+    @try {
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:@[target]]; } completionHandler:^(BOOL success,NSError *error){
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(success){ STClearSourceFingerprints(); if(completion)completion(YES,@""); }
+                else if(completion)completion(NO,error.localizedDescription ?: @"删除请求失败，原图仍保留。");
+            });
+        }];
+    } @catch (NSException *e) {
+        if(completion)completion(NO,@"删除请求失败，原图仍保留。");
+    }
+}
+
 void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
     if (!STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) { STClearSourceFingerprints(); return; }
     // Prefer the set we were given; otherwise read the shared exchange file the

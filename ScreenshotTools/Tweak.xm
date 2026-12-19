@@ -521,13 +521,12 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
                 return;
             }
             if (autoDelete) {
-                // 套壳后不保留原图: delete the exact source screenshot silently.
-                // If this service process is refused by PhotoKit, hand the persisted
-                // fingerprints to SpringBoard which retries the deletion.
-                STDeleteSourceFingerprints([deleteFingerprints copy], ^(BOOL ok, NSString *message) {
-                    NSLog(@"[ScreenshotTools] auto delete original after frame ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                    if (!ok) STPost(ST_AUTO_DELETE);
-                });
+                // 套壳后不保留原图: let SpringBoard do the deletion (it has the
+                // Photos access the sandboxed screenshot service lacks). The exact
+                // fingerprints were persisted above; SpringBoard waits a beat, then
+                // deletes the matching screenshot (falling back to the newest recent
+                // screenshot when the exchange data is unavailable).
+                if (!self.cancelled) STPost(ST_AUTO_DELETE);
                 [self finish:job result:saved];
                 return;
             }
