@@ -82,13 +82,13 @@
 
 - (UIView *)makeBrandHeader {
     // Compact centered header: icon / title / author+version on one line.
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 140)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 126)];
     header.backgroundColor = UIColor.clearColor;
     self.brandHeader = header;
     UIStackView *col = [[UIStackView alloc] init];
     col.axis = UILayoutConstraintAxisVertical;
     col.alignment = UIStackViewAlignmentCenter;
-    col.spacing = 3;
+    col.spacing = 2;
     col.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:col];
 
@@ -101,8 +101,8 @@
     icon.layer.shadowOpacity = 0.18;
     icon.layer.shadowRadius = 8;
     icon.layer.shadowOffset = CGSizeMake(0, 3);
-    [icon.widthAnchor constraintEqualToConstant:60].active = YES;
-    [icon.heightAnchor constraintEqualToConstant:60].active = YES;
+    [icon.widthAnchor constraintEqualToConstant:56].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:56].active = YES;
     [col addArrangedSubview:icon];
 
     UILabel *title = [[UILabel alloc] init];
@@ -115,17 +115,17 @@
     UIStackView *meta = [[UIStackView alloc] init];
     meta.axis = UILayoutConstraintAxisHorizontal;
     meta.alignment = UIStackViewAlignmentCenter;
-    meta.spacing = 8;
+    meta.spacing = 6;
     UILabel *subtitle = [[UILabel alloc] init];
     subtitle.text = @"作者：Ntonia";
-    subtitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    subtitle.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
     NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
     UILabel *badge = [[UILabel alloc] init];
     badge.text = [NSString stringWithFormat:@"v%@ · 精修版", version];
-    badge.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightSemibold];
+    badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;
     badge.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.12];
     badge.layer.cornerRadius = 7;

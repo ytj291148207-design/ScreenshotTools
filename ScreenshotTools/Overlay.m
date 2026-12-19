@@ -529,7 +529,7 @@ static void STAutoDeleteRetry(NSInteger retries) {
             STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
                 NSLog(@"[ScreenshotTools] SpringBoard assetID delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
                 if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
-                else if (!ok) STDeleteNewestScreenshotWithin(180.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
+                else if (!ok) STDeleteNewestScreenshotWithin(600.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
                     NSLog(@"[ScreenshotTools] SpringBoard auto delete fallback ok=%@ msg=%@", fallbackOK ? @"YES" : @"NO", fallbackMessage ?: @"");
                 });
             });
@@ -537,14 +537,14 @@ static void STAutoDeleteRetry(NSInteger retries) {
             STDeleteSourceFingerprints(stored, ^(BOOL ok, NSString *message) {
                 NSLog(@"[ScreenshotTools] SpringBoard auto delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
                 if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
-                else if (!ok) STDeleteNewestScreenshotWithin(180.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
+                else if (!ok) STDeleteNewestScreenshotWithin(600.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
                     NSLog(@"[ScreenshotTools] SpringBoard auto delete fallback ok=%@ msg=%@", fallbackOK ? @"YES" : @"NO", fallbackMessage ?: @"");
                 });
             });
         } else if (retries > 0) {
             STAutoDeleteRetry(retries - 1);
         } else {
-            STDeleteNewestScreenshotWithin(180.0, ^(BOOL ok, NSString *message) {
+            STDeleteNewestScreenshotWithin(600.0, ^(BOOL ok, NSString *message) {
                 NSLog(@"[ScreenshotTools] SpringBoard auto delete newest ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
             });
         }

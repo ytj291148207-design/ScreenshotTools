@@ -296,12 +296,17 @@ void STDeleteSourceAssetIdentifiers(NSArray<NSString *> *identifiers, void (^com
     for(id value in identifiers) if([value isKindOfClass:NSString.class] && [(NSString *)value length]) [valid addObject:value];
     if(!valid.count){ if(completion) completion(NO,@"没有记录到原截图资产ID。"); return; }
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithLocalIdentifiers:valid options:nil];
-    if(result.count < valid.count){
-        if(completion) completion(NO,[NSString stringWithFormat:@"只找到 %lu/%lu 个原截图资产。",(unsigned long)result.count,(unsigned long)valid.count]);
+    NSMutableArray<PHAsset *> *assets=[NSMutableArray arrayWithCapacity:result.count];
+    for(PHAsset *asset in result) {
+        // An extracted model identifier may be a UI identifier rather than a
+        // PhotoKit identifier; only accept screenshot assets, never the newly
+        // saved framed output or an unrelated photo.
+        if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) [assets addObject:asset];
+    }
+    if(assets.count < valid.count){
+        if(completion) completion(NO,[NSString stringWithFormat:@"只找到 %lu/%lu 个原截图资产。",(unsigned long)assets.count,(unsigned long)valid.count]);
         return;
     }
-    NSMutableArray<PHAsset *> *assets=[NSMutableArray arrayWithCapacity:result.count];
-    for(PHAsset *asset in result) [assets addObject:asset];
     @try {
         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:assets]; } completionHandler:^(BOOL success,NSError *error){
             dispatch_async(dispatch_get_main_queue(),^{
@@ -341,6 +346,7 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     for(PHAsset *asset in result){
         if(!unmatched.count) break;
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
         BOOL matched=NO;
         for(NSValue *sizeValue in probeSizes){
             PHImageRequestOptions *req=[PHImageRequestOptions new];
@@ -383,17 +389,19 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
 void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(BOOL ok, NSString *message)) {
     PHFetchOptions *options=[PHFetchOptions new];
     options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit=8;
+    options.fetchLimit=20;
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
     NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-MAX(1.0,seconds)];
     PHAsset *target=nil;
     for(PHAsset *asset in result){
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        // Restrict fallback to screenshot assets so we never delete the framed
+        // output image or an unrelated photo just because it was saved recently.
         if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
         target=asset; break;
     }
     if(!target){
-        if(completion)completion(NO,@"没有找到最近的截图。");
+        if(completion)completion(NO,@"没有找到最近的截图资产（超过设定时间或系统未标记为截图）。");
         return;
     }
     @try {

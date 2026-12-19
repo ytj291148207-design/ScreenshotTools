@@ -575,11 +575,13 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                 return;
             }
             if (autoDelete) {
-                // 套壳后不保留原图: let SpringBoard do the deletion (it has the
-                // Photos access the sandboxed screenshot service lacks). The exact
-                // fingerprints were persisted above; SpringBoard waits a beat, then
-                // deletes the matching screenshot (falling back to the newest recent
-                // screenshot when the exchange data is unavailable).
+                // Try deleting directly in the screenshot service first (it has the
+                // original screenshot models in memory), then ask SpringBoard as a
+                // guaranteed fallback in case PhotoKit denies this process.
+                NSArray<NSData *> *fps = [deleteFingerprints copy];
+                STDeleteSourceFingerprints(fps, ^(BOOL ok, NSString *message) {
+                    NSLog(@"[ScreenshotTools] screenshot service auto-delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                });
                 STPost(ST_AUTO_DELETE);
                 [self finish:job result:saved];
                 return;
