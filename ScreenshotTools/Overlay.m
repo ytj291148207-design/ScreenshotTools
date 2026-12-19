@@ -2,6 +2,7 @@
 #import "STRecord.h"
 #import "STEditor.h"
 #import "STIcons.h"
+#import <Photos/Photos.h>
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
@@ -519,34 +520,41 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
     else STPost(ST_SHOW);
 }
 
+// SnapFrame-Lite's reliable path: observe/fetch the newest PhotoKit screenshot,
+// retain its localIdentifier, then delete that exact asset. Do not compare the
+// framed output pixels against arbitrary album thumbnails.
+static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
+    PHFetchOptions *options=[PHFetchOptions new];
+    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    options.fetchLimit=8;
+    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
+    for(PHAsset *asset in result){
+        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0 && asset.localIdentifier.length) {
+            return @[asset.localIdentifier];
+        }
+    }
+    return @[];
+}
 static void STAutoDeleteRetry(NSInteger retries) {
-    NSLog(@"[ScreenshotTools] auto-delete retry remaining=%ld", (long)retries);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSArray<NSString *> *assetIDs = STReadSourceAssetIdentifiers();
-        NSArray<NSData *> *stored = STReadSourceFingerprints();
-        NSLog(@"[ScreenshotTools] auto-delete assetIDs=%lu fingerprints=%lu", (unsigned long)assetIDs.count, (unsigned long)stored.count);
-        if (assetIDs.count) {
-            STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] SpringBoard assetID delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
-                else if (!ok) STDeleteNewestScreenshotWithin(600.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
-                    NSLog(@"[ScreenshotTools] SpringBoard auto delete fallback ok=%@ msg=%@", fallbackOK ? @"YES" : @"NO", fallbackMessage ?: @"");
-                });
+    NSLog(@"[ScreenshotTools] PhotoKit source-asset retry remaining=%ld", (long)retries);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Fetch at deletion time exactly as SnapFrame's fetchLatestAndCheck does;
+        // this catches the screenshot asset after Photos finishes registering it.
+        NSArray<NSString *> *ids=STFetchNewestScreenshotAssetIDs();
+        if(ids.count) {
+            STWriteSourceAssetIdentifiers(ids);
+            NSLog(@"[ScreenshotTools] newest screenshot localID captured=%@", ids.firstObject);
+            STDeleteSourceAssetIdentifiers(ids, ^(BOOL ok, NSString *message) {
+                NSLog(@"[ScreenshotTools] exact screenshot delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                if(!ok && retries>0) STAutoDeleteRetry(retries-1);
+                else if(!ok) NSLog(@"[ScreenshotTools] exact screenshot delete exhausted: %@", message ?: @"");
             });
-        } else if (stored.count) {
-            STDeleteSourceFingerprints(stored, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] SpringBoard auto delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
-                else if (!ok) STDeleteNewestScreenshotWithin(600.0, ^(BOOL fallbackOK, NSString *fallbackMessage) {
-                    NSLog(@"[ScreenshotTools] SpringBoard auto delete fallback ok=%@ msg=%@", fallbackOK ? @"YES" : @"NO", fallbackMessage ?: @"");
-                });
-            });
-        } else if (retries > 0) {
-            STAutoDeleteRetry(retries - 1);
+        } else if(retries>0) {
+            STAutoDeleteRetry(retries-1);
         } else {
-            STDeleteNewestScreenshotWithin(600.0, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] SpringBoard auto delete newest ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-            });
+            NSLog(@"[ScreenshotTools] no PhotoKit screenshot asset found; original retained");
         }
     });
 }
@@ -567,6 +575,12 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             BOOL newCapture = now > gCaptureArmedUntil || now - gLastScheduledShow > 1.0;
             gCaptureArmedUntil = now + 10.0;
             if (newCapture) STShow();
+            if (newCapture) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    NSArray<NSString *> *ids=STFetchNewestScreenshotAssetIDs();
+                    if(ids.count) STWriteSourceAssetIdentifiers(ids);
+                });
+            }
         }
         else if (CFEqual(key, ST_SHOW)) {
             CFTimeInterval now = CACurrentMediaTime();

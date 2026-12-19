@@ -298,10 +298,10 @@ void STDeleteSourceAssetIdentifiers(NSArray<NSString *> *identifiers, void (^com
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithLocalIdentifiers:valid options:nil];
     NSMutableArray<PHAsset *> *assets=[NSMutableArray arrayWithCapacity:result.count];
     for(PHAsset *asset in result) {
-        // An extracted model identifier may be a UI identifier rather than a
-        // PhotoKit identifier; only accept screenshot assets, never the newly
-        // saved framed output or an unrelated photo.
-        if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) [assets addObject:asset];
+        // IDs captured before the framed output is created are authoritative;
+        // accept the exact asset even when this iOS build does not set the
+        // PhotoScreenshot subtype bit.
+        [assets addObject:asset];
     }
     if(assets.count < valid.count){
         if(completion) completion(NO,[NSString stringWithFormat:@"只找到 %lu/%lu 个原截图资产。",(unsigned long)assets.count,(unsigned long)valid.count]);

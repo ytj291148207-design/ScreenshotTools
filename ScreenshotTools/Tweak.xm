@@ -81,6 +81,30 @@ static NSString *STScreenshotAssetIdentifier(id shot) {
     return nil;
 }
 
+static void STCaptureLatestSourceAssetID(void) {
+    PHFetchOptions *options=[PHFetchOptions new];
+    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    options.fetchLimit=20;
+    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
+    NSString *fallback=nil;
+    for(PHAsset *asset in result) {
+        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if(!fallback) fallback=asset.localIdentifier;
+        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) {
+            STWriteSourceAssetIdentifiers(@[asset.localIdentifier]);
+            NSLog(@"[ScreenshotTools] pre-captured screenshot assetID=%@", asset.localIdentifier);
+            return;
+        }
+    }
+    if(fallback.length) {
+        STWriteSourceAssetIdentifiers(@[fallback]);
+        NSLog(@"[ScreenshotTools] pre-captured recent image assetID=%@", fallback);
+    } else {
+        NSLog(@"[ScreenshotTools] pre-capture found no recent image asset");
+    }
+}
+
 static UIImage *STShotFallbackImage(id shot) {
     if (!shot) return nil;
     NSArray<NSString *> *names = @[@"backingImage", @"image", @"previewImage", @"snapshotImage", @"fullImage"];
@@ -264,6 +288,10 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     self.sourceImagesForDelete = nil;
     self.frameKind = selection.kind;
     self.action = action;
+    if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+        // Capture the source asset before the new framed output is written.
+        STCaptureLatestSourceAssetID();
+    }
     NSUInteger job = ++self.job;
     __block NSUInteger remaining = shots.count;
     NSMutableArray *images = [NSMutableArray arrayWithCapacity:shots.count];
