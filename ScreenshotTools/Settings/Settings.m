@@ -81,45 +81,44 @@
 }
 
 - (UIView *)makeBrandHeader {
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 128)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(self.view.bounds.size.width, UIScreen.mainScreen.bounds.size.width), 208)];
     header.backgroundColor = UIColor.clearColor;
     self.brandHeader = header;
-    UIStackView *row = [[UIStackView alloc] init];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.alignment = UIStackViewAlignmentCenter;
-    row.spacing = 14;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [header addSubview:row];
+    UIStackView *col = [[UIStackView alloc] init];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.alignment = UIStackViewAlignmentCenter;
+    col.spacing = 6;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:col];
 
     UIImageView *icon = [[UIImageView alloc] initWithImage:[self brandIcon]];
     icon.contentMode = UIViewContentModeScaleAspectFit;
-    icon.layer.cornerRadius = 16;
+    icon.layer.cornerRadius = 18;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     icon.layer.shadowColor = UIColor.blackColor.CGColor;
     icon.layer.shadowOpacity = 0.18;
     icon.layer.shadowRadius = 10;
     icon.layer.shadowOffset = CGSizeMake(0, 4);
-    [icon.widthAnchor constraintEqualToConstant:66].active = YES;
-    [icon.heightAnchor constraintEqualToConstant:66].active = YES;
-    [row addArrangedSubview:icon];
+    [icon.widthAnchor constraintEqualToConstant:72].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:72].active = YES;
+    [col addArrangedSubview:icon];
 
-    UIStackView *text = [[UIStackView alloc] init];
-    text.axis = UILayoutConstraintAxisVertical;
-    text.alignment = UIStackViewAlignmentLeading;
-    text.spacing = 3;
     UILabel *title = [[UILabel alloc] init];
     title.text = @"截图工具";
-    title.font = [UIFont systemFontOfSize:23 weight:UIFontWeightHeavy];
+    title.font = [UIFont systemFontOfSize:24 weight:UIFontWeightHeavy];
     title.textColor = UIColor.labelColor;
-    [text addArrangedSubview:title];
+    title.textAlignment = NSTextAlignmentCenter;
+    [col addArrangedSubview:title];
+
     UILabel *subtitle = [[UILabel alloc] init];
     subtitle.text = @"作者：Ntonia";
     subtitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     subtitle.textColor = UIColor.secondaryLabelColor;
     subtitle.numberOfLines = 1;
-    subtitle.adjustsFontSizeToFitWidth = YES;
-    [text addArrangedSubview:subtitle];
+    subtitle.textAlignment = NSTextAlignmentCenter;
+    [col addArrangedSubview:subtitle];
+
     NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
     UILabel *badge = [[UILabel alloc] init];
     badge.text = [NSString stringWithFormat:@"  v%@ · 精修版  ", version];
@@ -128,13 +127,12 @@
     badge.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.12];
     badge.layer.cornerRadius = 7;
     badge.clipsToBounds = YES;
-    [text addArrangedSubview:badge];
-    [row addArrangedSubview:text];
+    badge.textAlignment = NSTextAlignmentCenter;
+    [col addArrangedSubview:badge];
 
     [NSLayoutConstraint activateConstraints:@[
-        [row.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:20],
-        [row.trailingAnchor constraintLessThanOrEqualToAnchor:header.trailingAnchor constant:-20],
-        [row.centerYAnchor constraintEqualToAnchor:header.centerYAnchor constant:2]
+        [col.centerXAnchor constraintEqualToAnchor:header.centerXAnchor],
+        [col.centerYAnchor constraintEqualToAnchor:header.centerYAnchor constant:2]
     ]];
     return header;
 }
