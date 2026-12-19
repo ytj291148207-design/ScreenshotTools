@@ -1282,6 +1282,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @end
 
 @interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate>
+@property(nonatomic,strong) UIImage *originalSourceImage;
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *undoStack;
@@ -1332,7 +1333,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (instancetype)initWithImage:(UIImage *)image completion:(void (^)(void))completion {
     if ((self = [super initWithNibName:nil bundle:nil])) {
-        _baseImage = STEditorNormalize(image);
+        _originalSourceImage = STEditorNormalize(image);
+        _baseImage = _originalSourceImage;
         _sampler = [[STEditorImageSampler alloc] initWithImage:_baseImage];
         _undoStack = [NSMutableArray array];
         _redoStack = [NSMutableArray array];
@@ -2412,10 +2414,27 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)promptDeleteOriginal {
+    __weak typeof(self) weakSelf = self;
+    // "套壳后不保留原图" also applies to the editor's top 套壳 button.
+    // Delete silently after a framed editor result; only show an error if the
+    // exact source could not be removed.
+    if (self.framed && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+        [self deleteOriginalScreenshotWithCompletion:^(BOOL ok, NSString *message) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!ok) {
+                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
+                    [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf finishEditor]; }]];
+                    [weakSelf presentViewController:fail animated:YES completion:nil];
+                } else {
+                    [weakSelf finishEditor];
+                }
+            });
+        }];
+        return;
+    }
     // The editor has its own save prompt; when the global ask switch is off,
     // keep the original silently. Do not create a dead-end alert.
     if (!STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) { [self finishEditor]; return; }
-    __weak typeof(self) weakSelf = self;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"图片已保存" message:@"是否删除原图？" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
         [weakSelf finishEditor];
@@ -2434,15 +2453,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)deleteOriginalScreenshotWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
-    NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
-    if (fingerprints.count == 0) {
-        // The editor can outlive the ScreenshotServicesService exchange file.
-        // Use the same short-window, screenshot-only fallback as SpringBoard.
+    // Do not depend on the cross-process exchange file here. The editor keeps
+    // the exact original screenshot pixels, so calculate a fresh fingerprint
+    // from that image and match that one asset only.
+    NSData *fingerprint = STSourceFingerprint(self.originalSourceImage ?: self.baseImage);
+    if (!fingerprint) {
         STDeleteNewestScreenshotWithin(180.0, completion);
         return;
     }
-    STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
-        if (ok) { if (completion) completion(YES, @""); return; }
+    STDeleteSourceFingerprints(@[fingerprint], ^(BOOL ok, NSString *message) {
+        if (ok) {
+            if (completion) completion(YES, @"");
+            return;
+        }
+        // Photos may not have returned the final rendition yet; use the same
+        // short recent-screenshot fallback after exact matching fails.
         STDeleteNewestScreenshotWithin(180.0, completion);
     });
 }
