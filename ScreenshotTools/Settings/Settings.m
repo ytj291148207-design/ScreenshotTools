@@ -5,6 +5,7 @@
 #import "WatermarkZip.h"
 
 #import "../STShared.h"
+#import "../STWatermark.h"
 #import "../STFrame.h"
 #import "STFrameUI.h"
 #import "STOrder.h"
@@ -785,6 +786,42 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
+@interface STWatermarkResultPreviewController : UIViewController
+@property(nonatomic,strong) UIImage *image;
+@property(nonatomic,copy) NSString *info;
+@end
+
+@implementation STWatermarkResultPreviewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"水印预览";
+    self.view.backgroundColor = UIColor.blackColor;
+    UIImageView *imageView = [[UIImageView alloc] init];
+    imageView.image = self.image;
+    imageView.contentMode = UIViewContentModeScaleAspectFit;
+    imageView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:imageView];
+    UILabel *caption = [[UILabel alloc] init];
+    caption.text = self.info;
+    caption.textColor = UIColor.whiteColor;
+    caption.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    caption.numberOfLines = 0;
+    caption.textAlignment = NSTextAlignmentCenter;
+    caption.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:caption];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [caption.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
+        [caption.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [caption.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [imageView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [imageView.bottomAnchor constraintEqualToAnchor:caption.topAnchor constant:-8],
+        [imageView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+        [imageView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+    ]];
+}
+@end
+
 @implementation STWatermarkSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -830,7 +867,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 10; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 11; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
     if (path.row == 5 || path.row == 6) return 92.0;
@@ -878,6 +915,17 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    if (path.row == 10) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"预览水印效果";
+        content.image = STIconNamedSized(@"watermarkPhoto", 26.0);
+        content.imageProperties.tintColor = UIColor.systemTealColor;
+        content.secondaryText = STWatermarkReady() ? @"用示例图预览水印" : @"未选择素材";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.contentConfiguration = content;
+        return cell;
+    }
     if (path.row < 5) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
@@ -969,7 +1017,50 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (path.row == 9) {
         STWatermarkLibraryController *library = [[STWatermarkLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
+    } else if (path.row == 10) {
+        [self showWatermarkPreview];
     }
+}
+- (UIImage *)watermarkSampleImage {
+    CGSize size = CGSizeMake(600, 1000);
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextRef cg = context.CGContext;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGFloat comps[] = {0.20, 0.29, 0.47, 1, 0.09, 0.13, 0.24, 1};
+        CGFloat locs[] = {0, 1};
+        CGGradientRef gradient = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
+        if (gradient) {
+            CGContextDrawLinearGradient(cg, gradient, CGPointMake(0, 0), CGPointMake(0, size.height), 0);
+            CGGradientRelease(gradient);
+        }
+        CGColorSpaceRelease(cs);
+        NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+        style.alignment = NSTextAlignmentCenter;
+        NSDictionary *attrs = @{NSFontAttributeName: [UIFont systemFontOfSize:44 weight:UIFontWeightBold],
+                                NSForegroundColorAttributeName: UIColor.whiteColor,
+                                NSParagraphStyleAttributeName: style};
+        [@"示例截图\nSample Screenshot" drawInRect:CGRectMake(40, 420, 520, 160) withAttributes:attrs];
+    }];
+}
+- (void)showWatermarkPreview {
+    if (!STWatermarkReady()) { [self showMessage:@"还没有水印素材（先到「选择水印素材」导入并启用）。"]; return; }
+    UIImage *watermark = STWatermarkLoadImage();
+    if (!watermark) { [self showMessage:@"读取水印素材失败。"]; return; }
+    UIImage *sample = [self watermarkSampleImage];
+    UIImage *result = STWatermarkApplyToImage(sample, watermark);
+    STWatermarkResultPreviewController *vc = [STWatermarkResultPreviewController new];
+    vc.image = result;
+    CGImageRef markCG = watermark.CGImage;
+    vc.info = [NSString stringWithFormat:@"素材 %zux%zu · 模式：%@ · 混合：%@ · 不透明度 %d%% · 模糊 %d%%",
+               CGImageGetWidth(markCG), CGImageGetHeight(markCG),
+               STWatermarkModeValue() == STWatermarkModeAfterFrame ? @"壳外" : @"壳内",
+               STWatermarkBlendModeTitle(STWatermarkBlendModeValue()),
+               (int)round(STWatermarkOpacityValue() * 100.0),
+               (int)round(STWatermarkBlurValue())];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 @end
 

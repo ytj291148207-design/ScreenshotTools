@@ -12,13 +12,13 @@ ScreenshotTools_LIBRARIES = z
 ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
 
 BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCC
-ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/STOrder.m Settings/STOverlayStyle.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m
+ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/STOrder.m Settings/STOverlayStyle.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m STWatermark.m
 ScreenshotToolsSettings_INSTALL_PATH = /Library/PreferenceBundles
 ScreenshotToolsSettings_RESOURCE_DIRS = Settings/Resources
 ScreenshotToolsSettings_CFLAGS = -fobjc-arc -fno-autolink
 # Preferences is already loaded by the Settings host; the CI SDK lacks its link stub.
 ScreenshotToolsSettings_LDFLAGS = -undefined dynamic_lookup
-ScreenshotToolsSettings_FRAMEWORKS = Foundation UIKit CoreFoundation CoreGraphics QuartzCore CoreImage ImageIO UniformTypeIdentifiers PhotosUI Photos
+ScreenshotToolsSettings_FRAMEWORKS = Foundation UIKit CoreFoundation CoreGraphics QuartzCore CoreImage ImageIO UniformTypeIdentifiers PhotosUI Photos Accelerate
 ScreenshotToolsSettings_LIBRARIES = archive z
 ScreenshotToolsSettings_INSTALL = 1
 

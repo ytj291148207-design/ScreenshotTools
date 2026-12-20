@@ -129,6 +129,12 @@ static inline CGFloat STOverlayButtonTextScale(void) {
     CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
     return MAX(0.75, MIN(1.40, scale));
 }
+static inline id STPreferenceNumber(CFStringRef key) {
+    id mirrored = [STSharedFlagsMirror() objectForKey:(__bridge NSString *)key];
+    if ([mirrored isKindOfClass:NSNumber.class]) return mirrored;
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     BOOL found = NO;
     BOOL value = STPreferenceBool(key, &found);
@@ -537,8 +543,7 @@ static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureEnabl
 static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_LONG_KEY); }
 static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_REC_KEY); }
 static inline NSInteger STWatermarkModeValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_MODE_KEY, ST_DOMAIN));
+    id value = STPreferenceNumber(ST_WATERMARK_MODE_KEY);
     NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkModeBeforeFrame;
     return mode == STWatermarkModeAfterFrame ? STWatermarkModeAfterFrame : STWatermarkModeBeforeFrame;
 }
@@ -546,10 +551,9 @@ static inline NSString *STWatermarkModeTitle(NSInteger mode) {
     return mode == STWatermarkModeAfterFrame ? @"壳外（先套壳，后加水印）" : @"壳内（先加水印，再套壳）";
 }
 static inline CGFloat STWatermarkOpacityValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_OPACITY_KEY, ST_DOMAIN));
+    id value = STPreferenceNumber(ST_WATERMARK_OPACITY_KEY);
     CGFloat opacity = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.70;
-    return MAX(0.05, MIN(1.0, opacity));
+    return MAX(0.0, MIN(1.0, opacity));
 }
 static inline CGFloat STWatermarkScaleValue(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -569,8 +573,7 @@ typedef NS_ENUM(NSInteger, STWatermarkBlendMode) {
     STWatermarkBlendBlur = 4        // 高斯模糊
 };
 static inline NSInteger STWatermarkBlendModeValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_BLEND_KEY, ST_DOMAIN));
+    id value = STPreferenceNumber(ST_WATERMARK_BLEND_KEY);
     NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkBlendNormal;
     return MAX(STWatermarkBlendNormal, MIN(STWatermarkBlendBlur, mode));
 }
@@ -584,8 +587,7 @@ static inline NSString *STWatermarkBlendModeTitle(NSInteger mode) {
     }
 }
 static inline CGFloat STWatermarkBlurValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_BLUR_KEY, ST_DOMAIN));
+    id value = STPreferenceNumber(ST_WATERMARK_BLUR_KEY);
     CGFloat radius = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 30.0;
     return MAX(0.0, MIN(100.0, radius));
 }

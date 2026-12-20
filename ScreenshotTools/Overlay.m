@@ -745,16 +745,18 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STAskDeleteFrameOriginal", @"STAskDeletePairOriginal",
                                   @"STAskDeleteLongOriginal", @"STAskDeleteEditOriginal",
                                   @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
-                                  @"STWatermarkEnabled", @"STWatermarkMode",
+                                  @"STWatermarkEnabled", @"STWatermarkMode", @"STWatermarkBlendMode",
+                                  @"STWatermarkOpacity", @"STWatermarkBlurRadius",
                                   @"STWatermarkShotEnabled", @"STWatermarkFrameEnabled", @"STWatermarkPairEnabled",
                                   @"STWatermarkLongEnabled", @"STWatermarkRecEnabled"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {
         id value = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)key, ST_DOMAIN));
-        if ([value isKindOfClass:NSNumber.class]) flags[key] = @([value boolValue]);
+        if ([value isKindOfClass:NSNumber.class]) flags[key] = value;
     }
-    NSString *dir = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+    NSString *dir = STSharedSupportFolder();
+    if (!dir.length) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *path = [dir stringByAppendingPathComponent:@"shared_flags.plist"];
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:flags format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
