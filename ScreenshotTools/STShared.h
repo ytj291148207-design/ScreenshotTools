@@ -574,13 +574,53 @@ static inline void STWatermarkDebugWrite(NSString *text) {
         if ([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) break;
     }
 }
+// Settings 进程直接按 CFPreferences 现状同步所有水印开关标记 + 数值快照到共享支持目录
+// （SpringBoard 写共享目录可能被沙盒挡住；而 Settings 写 active.stf 已证明可写该目录）。
+static inline void STWatermarkSyncAllMarkers(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    BOOL legacyFound = NO;
+    id legacyValue = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ENABLED_KEY, ST_DOMAIN));
+    BOOL legacy = NO;
+    if ([legacyValue isKindOfClass:NSNumber.class]) { legacyFound = YES; legacy = [legacyValue boolValue]; }
+    CFStringRef keys[] = {ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        id value = CFBridgingRelease(CFPreferencesCopyAppValue(keys[i], ST_DOMAIN));
+        BOOL on = NO;
+        if ([value isKindOfClass:NSNumber.class]) on = [value boolValue];
+        else if (CFEqual(keys[i], ST_WATERMARK_SHOT_KEY)) on = YES;
+        else on = legacyFound ? legacy : NO;
+        STWatermarkWriteMarker(keys[i], on);
+    }
+    // 数值快照（截图服务读不到 CFPreferences，镜像文件也可能没写成功）
+    NSString *dir = STSharedSupportFolder();
+    if (dir.length) {
+        NSMutableDictionary *cfg = [NSMutableDictionary dictionary];
+        const char *names[] = {"mode", "blend", "opacity", "blur"};
+        CFStringRef prefKeys[] = {ST_WATERMARK_MODE_KEY, CFSTR("STWatermarkBlendMode"), ST_WATERMARK_OPACITY_KEY, CFSTR("STWatermarkBlurRadius")};
+        for (size_t i = 0; i < 4; i++) {
+            id v = CFBridgingRelease(CFPreferencesCopyAppValue(prefKeys[i], ST_DOMAIN));
+            if ([v isKindOfClass:NSNumber.class]) cfg[@(names[i])] = v;
+        }
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:cfg format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        if (data.length) [data writeToFile:[dir stringByAppendingPathComponent:@"wm.cfg"] atomically:YES];
+    }
+}
 static inline BOOL STWatermarkShotEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_SHOT_KEY); }
 static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_FRAME_KEY); }
 static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_PAIR_KEY); }
 static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_LONG_KEY); }
 static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_REC_KEY); }
+static inline id STWatermarkConfigValue(NSString *name) {
+    NSString *dir = STSharedSupportFolder();
+    if (!dir.length) return nil;
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.cfg"]];
+    if (![cfg isKindOfClass:NSDictionary.class]) return nil;
+    id value = cfg[name];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
 static inline NSInteger STWatermarkModeValue(void) {
     id value = STPreferenceNumber(ST_WATERMARK_MODE_KEY);
+    if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"mode");
     NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkModeBeforeFrame;
     return mode == STWatermarkModeAfterFrame ? STWatermarkModeAfterFrame : STWatermarkModeBeforeFrame;
 }
@@ -589,6 +629,7 @@ static inline NSString *STWatermarkModeTitle(NSInteger mode) {
 }
 static inline CGFloat STWatermarkOpacityValue(void) {
     id value = STPreferenceNumber(ST_WATERMARK_OPACITY_KEY);
+    if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"opacity");
     CGFloat opacity = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.70;
     return MAX(0.0, MIN(1.0, opacity));
 }
@@ -611,6 +652,7 @@ typedef NS_ENUM(NSInteger, STWatermarkBlendMode) {
 };
 static inline NSInteger STWatermarkBlendModeValue(void) {
     id value = STPreferenceNumber(ST_WATERMARK_BLEND_KEY);
+    if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"blend");
     NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkBlendNormal;
     return MAX(STWatermarkBlendNormal, MIN(STWatermarkBlendBlur, mode));
 }
@@ -625,6 +667,7 @@ static inline NSString *STWatermarkBlendModeTitle(NSInteger mode) {
 }
 static inline CGFloat STWatermarkBlurValue(void) {
     id value = STPreferenceNumber(ST_WATERMARK_BLUR_KEY);
+    if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"blur");
     CGFloat radius = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 30.0;
     return MAX(0.0, MIN(100.0, radius));
 }

@@ -786,9 +786,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
-@interface STWatermarkResultPreviewController : UIViewController
+@interface STWatermarkResultPreviewController : UIViewController <UIScrollViewDelegate>
 @property(nonatomic,strong) UIImage *image;
 @property(nonatomic,copy) NSString *info;
+@property(nonatomic,strong) UIScrollView *scrollView;
+@property(nonatomic,strong) UIImageView *imageView;
 @end
 
 @implementation STWatermarkResultPreviewController
@@ -796,11 +798,19 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [super viewDidLoad];
     self.title = @"水印预览";
     self.view.backgroundColor = UIColor.blackColor;
-    UIImageView *imageView = [[UIImageView alloc] init];
-    imageView.image = self.image;
-    imageView.contentMode = UIViewContentModeScaleAspectFit;
-    imageView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:imageView];
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.delegate = self;
+    self.scrollView.minimumZoomScale = 1.0;
+    self.scrollView.maximumZoomScale = 6.0;
+    self.scrollView.bouncesZoom = YES;
+    self.scrollView.showsVerticalScrollIndicator = NO;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.scrollView];
+    self.imageView = [[UIImageView alloc] init];
+    self.imageView.image = self.image;
+    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [self.scrollView addSubview:self.imageView];
     UILabel *caption = [[UILabel alloc] init];
     caption.text = self.info;
     caption.textColor = UIColor.whiteColor;
@@ -814,11 +824,39 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         [caption.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
         [caption.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
         [caption.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
-        [imageView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [imageView.bottomAnchor constraintEqualToAnchor:caption.topAnchor constant:-8],
-        [imageView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
-        [imageView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+        [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:caption.topAnchor constant:-8],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
     ]];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [self.scrollView addGestureRecognizer:doubleTap];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.scrollView.zoomScale <= 1.001) {
+        self.imageView.frame = self.scrollView.bounds;
+        self.scrollView.contentSize = self.scrollView.bounds.size;
+    }
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView { return self.imageView; }
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    // 缩小/放大后把图片保持在滚动视图中间。
+    CGFloat w = scrollView.bounds.size.width, h = scrollView.bounds.size.height;
+    CGFloat cw = scrollView.contentSize.width, ch = scrollView.contentSize.height;
+    UIEdgeInsets inset = UIEdgeInsetsMake(MAX(0, (h - ch) / 2.0), MAX(0, (w - cw) / 2.0), 0, 0);
+    scrollView.contentInset = inset;
+}
+- (void)handleDoubleTap:(UITapGestureRecognizer *)recognizer {
+    if (self.scrollView.zoomScale > 1.001) {
+        [self.scrollView setZoomScale:1.0 animated:YES];
+    } else {
+        CGPoint location = [recognizer locationInView:self.imageView];
+        CGFloat scale = 2.5;
+        CGSize size = self.scrollView.bounds.size;
+        [self.scrollView zoomToRect:CGRectMake(location.x - size.width / (2 * scale), location.y - size.height / (2 * scale), size.width / scale, size.height / scale) animated:YES];
+    }
 }
 @end
 
@@ -844,6 +882,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     STMigrateLegacyWatermarkIfNeeded();
+    STWatermarkSyncAllMarkers();
     [self refreshSwitches];
     [self.tableView reloadData];
 }
@@ -863,17 +902,21 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     else if (sender == self.recWatermarkSwitch) key = ST_WATERMARK_REC_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    STWatermarkWriteMarker(key, sender.on);
+    STWatermarkSyncAllMarkers();
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 11; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     // 上次截图处理时的水印诊断（截图服务写）。
-    NSString *debug = nil;
-    for (NSString *dir in STWatermarkFallbackDirs()) {
-        debug = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.debug"] encoding:NSUTF8StringEncoding error:nil];
-        if (debug.length) break;
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id diagValue = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STWatermarkLastDiag"), ST_DOMAIN));
+    NSString *debug = [diagValue isKindOfClass:NSString.class] ? diagValue : nil;
+    if (!debug.length) {
+        for (NSString *dir in STWatermarkFallbackDirs()) {
+            debug = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.debug"] encoding:NSUTF8StringEncoding error:nil];
+            if (debug.length) break;
+        }
     }
     return debug.length ? [@"上次截图水印诊断：" stringByAppendingString:debug] : nil;
 }
@@ -890,6 +933,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSInteger mode = seg.selectedSegmentIndex == 1 ? STWatermarkModeAfterFrame : STWatermarkModeBeforeFrame;
     CFPreferencesSetAppValue(ST_WATERMARK_MODE_KEY, (__bridge CFPropertyListRef)@(mode), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
+    STWatermarkSyncAllMarkers();
     STPost(ST_CHANGED);
     [self.tableView reloadData];
 }
@@ -898,6 +942,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (mode < STWatermarkBlendNormal || mode > STWatermarkBlendBlur) mode = STWatermarkBlendNormal;
     CFPreferencesSetAppValue(ST_WATERMARK_BLEND_KEY, (__bridge CFPropertyListRef)@(mode), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
+    STWatermarkSyncAllMarkers();
     STPost(ST_CHANGED);
     [self.tableView reloadData];
 }
@@ -915,6 +960,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFStringRef key = slider.tag == 1 ? ST_WATERMARK_OPACITY_KEY : ST_WATERMARK_BLUR_KEY;
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)@(value), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
+    STWatermarkSyncAllMarkers();
     STPost(ST_CHANGED);
     UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
     if (valueLabel) {
@@ -1166,6 +1212,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     STMigrateLegacyWatermarkIfNeeded();
+    STWatermarkSyncAllMarkers();
     [self reloadFiles];
 }
 - (void)reloadFiles {
@@ -1338,7 +1385,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesSetAppValue(ST_WATERMARK_ENABLED_KEY, kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_WATERMARK_SHOT_KEY, kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    STWatermarkWriteMarker(ST_WATERMARK_SHOT_KEY, YES);
+    STWatermarkSyncAllMarkers();
     STPost(ST_CHANGED);
     [self.tableView reloadData];
 }

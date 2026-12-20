@@ -338,6 +338,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                                             (long)STWatermarkModeValue(), (long)STWatermarkBlendModeValue(),
                                             (int)round(STWatermarkOpacityValue() * 100.0), (int)round(STWatermarkBlurValue())];
                         STWatermarkDebugWrite(wmDiag);
+                        NSString *wmdName = [NSString stringWithFormat:@"com.netskao.screenshottools.wmd.%d.%d.%d.%d.%d.%d.%d.%ld.%ld.%d.%d",
+                                            STWatermarkShotEnabled(), STWatermarkFrameEnabled(), STWatermarkPairEnabled(), STWatermarkLongEnabled(),
+                                            watermarkAllowed, STWatermarkReady(), watermarkImage != nil,
+                                            (long)STWatermarkModeValue(), (long)STWatermarkBlendModeValue(),
+                                            (int)round(STWatermarkOpacityValue() * 100.0), (int)round(STWatermarkBlurValue())];
+                        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)wmdName, NULL, NULL, YES);
                     }
                     if (action == 1) {
                         NSArray<UIImage *> *pairImages = images;

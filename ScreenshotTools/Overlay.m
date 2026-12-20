@@ -824,6 +824,17 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
+        // 截图服务的水印诊断（通知名带数据，SpringBoard 存进 CFPreferences 供设置页显示）
+        if ([event hasPrefix:@"com.netskao.screenshottools.wmd."]) {
+            NSArray<NSString *> *p = [[event substringFromIndex:@"com.netskao.screenshottools.wmd.".length] componentsSeparatedByString:@"."];
+            if (p.count >= 11) {
+                NSString *diag = [NSString stringWithFormat:@"shot=%@ frame=%@ pair=%@ long=%@ allowed=%@ ready=%@ img=%@ mode=%@ blend=%@ op=%@%% blur=%@%%",
+                                  p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]];
+                CFPreferencesSetAppValue(CFSTR("STWatermarkLastDiag"), (__bridge CFPropertyListRef)diag, ST_DOMAIN);
+                CFPreferencesAppSynchronize(ST_DOMAIN);
+            }
+            return;
+        }
         // 拼接/长截图 保存完成事件（通知名里带类型和张数）：
         // com.netskao.screenshottools.saved.pair.N / saved.long.N
         if ([event hasPrefix:@"com.netskao.screenshottools.saved.pair."] || [event hasPrefix:@"com.netskao.screenshottools.saved.long."]) {
