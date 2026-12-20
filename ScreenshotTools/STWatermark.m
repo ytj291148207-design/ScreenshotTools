@@ -106,26 +106,28 @@ static CGBlendMode STWatermarkCGBlendMode(NSInteger mode) {
 // 水印画在原图上层：先画原图，再用当前透明度 / 混合模式把水印铺满整张图 draw 上去。
 // 直接使用 CGBitmapContext 位图绘制（不走 UIKit 渲染器，截图服务进程里也稳定）。
 UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
-    if (!base || !watermark) return base;
+    if (!base) return base;
     CGImageRef baseCG = base.CGImage;
-    CGImageRef markCG = watermark.CGImage;
-    if (!baseCG || !markCG) return base;
+    if (!baseCG) return base;
     size_t w = CGImageGetWidth(baseCG), h = CGImageGetHeight(baseCG);
     if (!w || !h) return base;
     CGFloat opacity = MAX(0.0, MIN(1.0, STWatermarkOpacityValue()));
-    if (opacity <= 0.001) return base;
-
     NSInteger blendValue = STWatermarkBlendModeValue();
-    UIImage *mark = [UIImage imageWithCGImage:markCG scale:1.0 orientation:UIImageOrientationUp];
-    if (!mark) return base;
+    CGImageRef markCG = watermark.CGImage;
+    UIImage *mark = markCG ? [UIImage imageWithCGImage:markCG scale:1.0 orientation:UIImageOrientationUp] : nil;
     UIImage *baseImage = [UIImage imageWithCGImage:baseCG scale:1.0 orientation:UIImageOrientationUp];
-    BOOL blurBase = (blendValue == STWatermarkBlendBlur);
-    if (blurBase) {
-        // 水印混合模式=高斯模糊：模糊的是底下的截图（背景），水印本身保持清晰叠加。
-        CGFloat radius = STWatermarkBlurValue() / 100.0 * 0.05 * MIN((CGFloat)w, (CGFloat)h);
-        UIImage *blurred = STWatermarkBoxBlurImage(baseImage, radius);
-        if (blurred) baseImage = blurred;
+    if (!baseImage) return base;
+
+    // 高斯模糊：由「高斯模糊强度」滑杆控制，作用于底下的截图/视频画面；
+    // 不依赖水印透明度，也不依赖是否选择了「高斯模糊」混合模式。
+    CGFloat blurRadius = STWatermarkBlurValue() / 100.0 * 0.05 * MIN((CGFloat)w, (CGFloat)h);
+    BOOL blurredBase = NO;
+    if (blurRadius > 0.3) {
+        UIImage *blurred = STWatermarkBoxBlurImage(baseImage, blurRadius);
+        if (blurred) { baseImage = blurred; blurredBase = YES; }
     }
+    BOOL drawMark = (mark != nil && opacity > 0.001);
+    if (!drawMark && !blurredBase) return base;
 
     size_t bytesPerRow = w * 4;
     NSMutableData *pixels = [NSMutableData dataWithLength:bytesPerRow * h];
@@ -137,10 +139,11 @@ UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
     if (!ctx) return base;
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), baseImage.CGImage);
-    if (opacity > 0.001) {
+    if (drawMark) {
+        CGBlendMode blend = (blendValue == STWatermarkBlendBlur) ? kCGBlendModeNormal : STWatermarkCGBlendMode(blendValue);
         CGContextSaveGState(ctx);
         CGContextSetAlpha(ctx, opacity);
-        CGContextSetBlendMode(ctx, blurBase ? kCGBlendModeNormal : STWatermarkCGBlendMode(blendValue));
+        CGContextSetBlendMode(ctx, blend);
         CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), mark.CGImage);
         CGContextRestoreGState(ctx);
     }
@@ -186,35 +189,35 @@ CIImage *STWatermarkOverlayCIImage(UIImage *watermark, CGRect extent) {
 }
 
 CIImage *STWatermarkCompositeCIImage(CIImage *base, UIImage *watermark) {
-    if (!base || !watermark) return base;
+    if (!base) return base;
     CGRect extent = base.extent;
     if (extent.size.width <= 0 || extent.size.height <= 0) return base;
     NSInteger mode = STWatermarkBlendModeValue();
-    if (mode == STWatermarkBlendBlur) {
-        // 高斯模糊作用于底下的画面（录屏逐帧也一样），水印保持清晰叠加。
-        CGFloat radius = STWatermarkBlurValue() / 100.0 * 0.05 * MIN(extent.size.width, extent.size.height);
-        if (radius > 0.3) {
-            @try {
-                CIImage *clamped = base;
-                CIFilter *clamp = [CIFilter filterWithName:@"CIAffineClamp"];
-                if (clamp) {
-                    [clamp setValue:base forKey:kCIInputImageKey];
-                    [clamp setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity] forKey:@"inputTransform"];
-                    if (clamp.outputImage) clamped = clamp.outputImage;
-                }
-                CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
-                if (blur) {
-                    [blur setValue:clamped forKey:kCIInputImageKey];
-                    [blur setValue:@(radius) forKey:kCIInputRadiusKey];
-                    CIImage *blurredBase = blur.outputImage;
-                    if (blurredBase) base = [blurredBase imageByCroppingToRect:extent];
-                }
-            } @catch (__unused NSException *e) {}
-        }
-        mode = STWatermarkBlendNormal;
+    // 高斯模糊：作用于底下的画面（录屏逐帧一样），由强度滑杆控制，与透明度/混合模式无关。
+    CGFloat radius = STWatermarkBlurValue() / 100.0 * 0.05 * MIN(extent.size.width, extent.size.height);
+    if (radius > 0.3) {
+        @try {
+            CIImage *clamped = base;
+            CIFilter *clamp = [CIFilter filterWithName:@"CIAffineClamp"];
+            if (clamp) {
+                [clamp setValue:base forKey:kCIInputImageKey];
+                [clamp setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity] forKey:@"inputTransform"];
+                if (clamp.outputImage) clamped = clamp.outputImage;
+            }
+            CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+            if (blur) {
+                [blur setValue:clamped forKey:kCIInputImageKey];
+                [blur setValue:@(radius) forKey:kCIInputRadiusKey];
+                CIImage *blurredBase = blur.outputImage;
+                if (blurredBase) base = [blurredBase imageByCroppingToRect:extent];
+            }
+        } @catch (__unused NSException *e) {}
     }
+    CGFloat opacity = STWatermarkOpacityValue();
+    if (!watermark || opacity <= 0.001) return base;
     CIImage *overlay = STWatermarkOverlayCIImage(watermark, extent);
     if (!overlay) return base;
+    if (mode == STWatermarkBlendBlur) mode = STWatermarkBlendNormal;
     CIImage *result = nil;
     if (mode == STWatermarkBlendOverlay || mode == STWatermarkBlendScreen || mode == STWatermarkBlendSoftLight) {
         NSString *filterName = mode == STWatermarkBlendOverlay ? @"CIOverlayBlendMode" :

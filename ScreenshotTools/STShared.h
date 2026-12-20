@@ -135,6 +135,14 @@ static inline id STPreferenceNumber(CFStringRef key) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     return [value isKindOfClass:NSNumber.class] ? value : nil;
 }
+static inline id STWatermarkConfigValue(NSString *name) {
+    NSString *dir = STSharedSupportFolder();
+    if (!dir.length) return nil;
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.cfg"]];
+    if (![cfg isKindOfClass:NSDictionary.class]) return nil;
+    id value = cfg[name];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     BOOL found = NO;
     BOOL value = STPreferenceBool(key, &found);
@@ -545,6 +553,14 @@ static inline BOOL STWatermarkMarkerExistsAnywhere(CFStringRef key) {
 }
 static inline BOOL STWatermarkFeatureEnabled(CFStringRef key) {
     if (STWatermarkMarkerExistsAnywhere(key)) return YES;
+    // Settings 写入的 wm.cfg 快照（截图服务可读）：开关关掉时标记会被删，这里能读到 0。
+    NSString *name = CFEqual(key, ST_WATERMARK_SHOT_KEY) ? @"shot" :
+                     CFEqual(key, ST_WATERMARK_FRAME_KEY) ? @"frame" :
+                     CFEqual(key, ST_WATERMARK_PAIR_KEY) ? @"pair" :
+                     CFEqual(key, ST_WATERMARK_LONG_KEY) ? @"long" :
+                     CFEqual(key, ST_WATERMARK_REC_KEY) ? @"rec" : nil;
+    id cfgValue = name.length ? STWatermarkConfigValue(name) : nil;
+    if ([cfgValue isKindOfClass:NSNumber.class]) return [cfgValue boolValue];
     return STWatermarkFeatureOption(key);
 }
 static inline void STWatermarkWriteMarker(CFStringRef key, BOOL on) {
@@ -601,6 +617,15 @@ static inline void STWatermarkSyncAllMarkers(void) {
             id v = CFBridgingRelease(CFPreferencesCopyAppValue(prefKeys[i], ST_DOMAIN));
             if ([v isKindOfClass:NSNumber.class]) cfg[@(names[i])] = v;
         }
+        NSString *namesBool[] = {@"shot", @"frame", @"pair", @"long", @"rec"};
+        for (size_t i = 0; i < 5; i++) {
+            id value = CFBridgingRelease(CFPreferencesCopyAppValue(keys[i], ST_DOMAIN));
+            BOOL on = NO;
+            if ([value isKindOfClass:NSNumber.class]) on = [value boolValue];
+            else if (CFEqual(keys[i], ST_WATERMARK_SHOT_KEY)) on = YES;
+            else on = legacyFound ? legacy : NO;
+            cfg[namesBool[i]] = @(on);
+        }
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:cfg format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
         if (data.length) [data writeToFile:[dir stringByAppendingPathComponent:@"wm.cfg"] atomically:YES];
     }
@@ -610,14 +635,6 @@ static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureEnab
 static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_PAIR_KEY); }
 static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_LONG_KEY); }
 static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_REC_KEY); }
-static inline id STWatermarkConfigValue(NSString *name) {
-    NSString *dir = STSharedSupportFolder();
-    if (!dir.length) return nil;
-    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.cfg"]];
-    if (![cfg isKindOfClass:NSDictionary.class]) return nil;
-    id value = cfg[name];
-    return [value isKindOfClass:NSNumber.class] ? value : nil;
-}
 static inline NSInteger STWatermarkModeValue(void) {
     id value = STPreferenceNumber(ST_WATERMARK_MODE_KEY);
     if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"mode");
