@@ -72,6 +72,7 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
 #define ST_ASK_DELETE CFSTR(ST_PREFIX "ask.deleteoriginals")
 #define ST_AUTO_DELETE CFSTR(ST_PREFIX "auto.deleteoriginals")
+#define ST_PREPARE_AUTO_DELETE CFSTR(ST_PREFIX "prepare.deleteoriginals")
 #define ST_REC_STATUS CFSTR(ST_PREFIX "rec.status")
 #define ST_REC_STATUS_CLEAR CFSTR(ST_PREFIX "rec.status.clear")
 #define ST_REC_BGM_CHOICE_KEY CFSTR("STRecBGMChoiceMade")
@@ -357,6 +358,11 @@ static inline void STClearSourceFingerprintsOnly(void) {
     [[NSFileManager defaultManager] removeItemAtPath:STSourceFingerprintPath() error:nil];
     NSString *countPath=[[STSourceFingerprintPath() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"last_source_count.txt"];
     [[NSFileManager defaultManager] removeItemAtPath:countPath error:nil];
+}
+static inline void STClearSourceAssetIdentifiersOnly(void) {
+    CFPreferencesSetAppValue(ST_SOURCE_ASSET_IDS_KEY, NULL, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    for(NSString *path in STSourceAssetIDExchangePaths()) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 }
 static inline void STClearSourceFingerprints(void) {
     CFPreferencesSetAppValue(ST_SOURCE_ASSET_IDS_KEY, NULL, ST_DOMAIN);

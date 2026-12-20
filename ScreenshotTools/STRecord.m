@@ -335,9 +335,9 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     // authorization status can read NotDetermined/Denied even though PHPhotoLibrary
     // will accept the change. Attempt the deletion first instead of giving up on
     // the status check; the completion handler reports any real permission error.
-    NSArray<NSValue *> *probeSizes = @[[NSValue valueWithCGSize:CGSizeMake(96, 96)],
-                                       [NSValue valueWithCGSize:CGSizeMake(160, 160)],
-                                       [NSValue valueWithCGSize:CGSizeMake(256, 256)]];
+    NSArray<NSValue *> *probeSizes = @[[NSValue valueWithCGSize:CGSizeMake(256, 256)],
+                                       [NSValue valueWithCGSize:CGSizeMake(512, 512)],
+                                       [NSValue valueWithCGSize:CGSizeMake(1024, 1024)]];
     PHFetchOptions *options=[PHFetchOptions new]; options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
     NSMutableArray<PHAsset *> *targets=[NSMutableArray array];
@@ -346,12 +346,11 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     for(PHAsset *asset in result){
         if(!unmatched.count) break;
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
         BOOL matched=NO;
         for(NSValue *sizeValue in probeSizes){
             PHImageRequestOptions *req=[PHImageRequestOptions new];
             req.networkAccessAllowed=NO; req.synchronous=YES; req.resizeMode=PHImageRequestOptionsResizeModeExact;
-            req.deliveryMode=PHImageRequestOptionsDeliveryModeFastFormat;
+            req.deliveryMode=PHImageRequestOptionsDeliveryModeHighQualityFormat;
             __block UIImage *image=nil;
             [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:sizeValue.CGSizeValue contentMode:PHImageContentModeAspectFit options:req resultHandler:^(UIImage *r,NSDictionary *info){ image=r; }];
             if(!image.CGImage) continue;
@@ -384,6 +383,46 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
         NSLog(@"[ScreenshotTools] delete originals exception: %@", e.reason);
         if(completion)completion(NO,@"删除请求失败，原图仍保留。");
     }
+}
+
+void STResolveSourceAssetIdentifiersFromFingerprints(NSInteger retries) {
+    NSArray<NSData *> *fingerprints=STReadSourceFingerprints();
+    if(!fingerprints.count){ NSLog(@"[ScreenshotTools] prepare delete: no source fingerprints"); return; }
+    NSArray<NSValue *> *sizes=@[[NSValue valueWithCGSize:CGSizeMake(256,256)],
+                                [NSValue valueWithCGSize:CGSizeMake(512,512)],
+                                [NSValue valueWithCGSize:CGSizeMake(1024,1024)]];
+    PHFetchOptions *options=[PHFetchOptions new];
+    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    options.fetchLimit=60;
+    PHFetchResult<PHAsset *> *assets=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
+    NSMutableArray<NSData *> *remaining=[NSMutableArray arrayWithArray:fingerprints];
+    NSMutableArray<NSString *> *ids=[NSMutableArray array];
+    for(PHAsset *asset in assets){
+        if(!remaining.count) break;
+        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        BOOL matched=NO;
+        for(NSValue *v in sizes){
+            PHImageRequestOptions *ro=[PHImageRequestOptions new];
+            ro.networkAccessAllowed=NO; ro.synchronous=YES; ro.deliveryMode=PHImageRequestOptionsDeliveryModeHighQualityFormat; ro.resizeMode=PHImageRequestOptionsResizeModeExact;
+            __block UIImage *thumb=nil;
+            [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:v.CGSizeValue contentMode:PHImageContentModeAspectFit options:ro resultHandler:^(UIImage *image,NSDictionary *info){
+                if([info[PHImageResultIsDegradedKey] boolValue]) return; thumb=image;
+            }];
+            if(!thumb.CGImage) continue;
+            NSData *candidate=STSourceFingerprint(thumb);
+            for(NSUInteger i=0;i<remaining.count;i++) if(STFingerprintsMatch(candidate,remaining[i])) { [remaining removeObjectAtIndex:i]; matched=YES; break; }
+            if(matched) break;
+        }
+        if(matched && asset.localIdentifier.length) [ids addObject:asset.localIdentifier];
+    }
+    if(ids.count==fingerprints.count){
+        STWriteSourceAssetIdentifiers(ids);
+        NSLog(@"[ScreenshotTools] resolved source asset IDs=%lu",(unsigned long)ids.count);
+        return;
+    }
+    NSLog(@"[ScreenshotTools] source resolver matched=%lu/%lu retry=%ld",(unsigned long)ids.count,(unsigned long)fingerprints.count,(long)retries);
+    if(retries>0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ STResolveSourceAssetIdentifiersFromFingerprints(retries-1); });
 }
 
 void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(BOOL ok, NSString *message)) {

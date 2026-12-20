@@ -539,39 +539,34 @@ static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
 }
 static void STAutoDeleteRetry(NSInteger retries) {
     NSLog(@"[ScreenshotTools] auto-delete retry remaining=%ld", (long)retries);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        // IMPORTANT: prefer the source asset ID captured when the user tapped
-        // 套壳. Never overwrite it with the newest asset now: the framed output
-        // has already been saved and would be newer than the original screenshot.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         NSArray<NSString *> *assetIDs = STReadSourceAssetIdentifiers();
         NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
         NSLog(@"[ScreenshotTools] auto-delete source IDs=%lu fingerprints=%lu", (unsigned long)assetIDs.count, (unsigned long)fingerprints.count);
+        if (!assetIDs.count && fingerprints.count) {
+            // The system only commits the preview screenshot to Photos when its
+            // preview closes. Resolve the saved source pixels after dismissal,
+            // not only before the generated frame asset is written.
+            STResolveSourceAssetIdentifiersFromFingerprints(1);
+            assetIDs = STReadSourceAssetIdentifiers();
+        }
         if (assetIDs.count) {
             STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
                 NSLog(@"[ScreenshotTools] exact source asset delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
                 if (ok) return;
                 if (retries > 0) { STAutoDeleteRetry(retries - 1); return; }
-                if (fingerprints.count) {
-                    STDeleteSourceFingerprints(fingerprints, ^(BOOL fingerprintOK, NSString *fingerprintMessage) {
-                        NSLog(@"[ScreenshotTools] fingerprint fallback ok=%@ msg=%@", fingerprintOK ? @"YES" : @"NO", fingerprintMessage ?: @"");
-                        if (!fingerprintOK) NSLog(@"[ScreenshotTools] fingerprint mismatch; did not delete unrelated asset");
-                    });
-                } else {
-                    NSLog(@"[ScreenshotTools] no source ID/fingerprint; original retained rather than deleting unrelated photo");
-                }
+                if (fingerprints.count) STDeleteSourceFingerprints(fingerprints, ^(BOOL fpOK, NSString *fpMessage) {
+                    NSLog(@"[ScreenshotTools] fingerprint fallback ok=%@ msg=%@", fpOK ? @"YES" : @"NO", fpMessage ?: @"");
+                });
             });
-            return;
-        }
-        if (fingerprints.count) {
-            STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] fingerprint-only delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
-                else if (!ok) STDeleteNewestScreenshotWithin(600.0, nil);
-            });
-        } else if (retries > 0) {
+        } else if (fingerprints.count && retries > 0) {
             STAutoDeleteRetry(retries - 1);
+        } else if (fingerprints.count) {
+            STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
+                NSLog(@"[ScreenshotTools] final fingerprint delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+            });
         } else {
-            NSLog(@"[ScreenshotTools] no source ID/fingerprint after retries; original retained safely");
+            NSLog(@"[ScreenshotTools] no source identity; refusing broad album deletion");
         }
     });
 }
@@ -642,8 +637,14 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_BAD_FRAME)) [controller receive:@"套壳素材无法读取或合成，请重新选择"];
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
         else if (CFEqual(key, ST_ASK_DELETE)) STAskDeleteScreenshotsWithInfo(0, nil);
+        else if (CFEqual(key, ST_PREPARE_AUTO_DELETE)) {
+            // Resolve the selected original against PhotoKit before the result is saved.
+            STResolveSourceAssetIdentifiersFromFingerprints(8);
+        }
         else if (CFEqual(key, ST_AUTO_DELETE)) {
-            STAutoDeleteRetry(3);
+            // The source screenshot is committed to Photos only after the
+            // screenshot preview is dismissed; allow the full lifecycle to settle.
+            STAutoDeleteRetry(12);
         }
         else if (CFEqual(key, ST_REC_STATUS)) {
             controller.active = NO;
@@ -659,6 +660,6 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
+    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
 }

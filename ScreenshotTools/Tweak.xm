@@ -65,22 +65,6 @@ static UIImage *STOriginal(id value) {
     return nil;
 }
 
-static NSString *STScreenshotAssetIdentifier(id shot) {
-    if (!shot) return nil;
-    for (NSString *key in @[@"assetIdentifier", @"localIdentifier", @"assetLocalIdentifier", @"photoAssetIdentifier", @"identifier"]) {
-        @try {
-            id value=[shot valueForKey:key];
-            if([value isKindOfClass:NSString.class] && [value length]) return value;
-        } @catch (__unused NSException *e) {}
-    }
-    @try {
-        id asset=[shot valueForKey:@"asset"];
-        id local=[asset valueForKey:@"localIdentifier"];
-        if([local isKindOfClass:NSString.class] && [local length]) return local;
-    } @catch (__unused NSException *e) {}
-    return nil;
-}
-
 static void STCaptureLatestSourceAssetID(void) {
     PHFetchOptions *options=[PHFetchOptions new];
     options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
@@ -284,9 +268,11 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
         }
     }
     self.busy = YES;
-    // Clear stale image fingerprints, but keep the screenshot-asset session IDs
-    // captured by the SpringBoard PhotoKit observer.
+    // Clear stale image fingerprints but deliberately preserve the PhotoKit
+    // localIdentifier captured when this screenshot preview appeared. This is
+    // the identity of the screenshot the user is about to frame.
     STClearSourceFingerprintsOnly();
+    if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) STClearSourceAssetIdentifiersOnly();
     self.sourceImagesForDelete = nil;
     self.frameKind = selection.kind;
     self.action = action;
@@ -304,9 +290,15 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             if (!image) { [self finish:job result:ST_NO_IMAGE]; return; }
             images[i] = image;
             if (--remaining) return;
-            // Preserve the system screenshot asset identifier before the preview
-            // window disappears. This is more reliable than thumbnail fingerprints
-            // and lets SpringBoard delete the exact original asset.
+            // Persist the exact pixels of the selected source screenshot immediately.
+            // SpringBoard resolves these against the recent PhotoKit screenshots
+            // before the framed output is written, then deletes the resolved localID.
+            if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+                // Preserve the source PhotoKit ID captured at preview time.
+                STWriteSourceFingerprints(@[images[i]]);
+                // Resolve the exact pixels used for this frame against recent Photos assets.
+                STPost(ST_PREPARE_AUTO_DELETE);
+            }
             // Keep the captured preview images in memory; do not consult the photo library.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
@@ -722,16 +714,9 @@ static void STRefreshBindingLater(SSSScreenshotsViewController *editor, NSUInteg
 static void STBind(SSSScreenshotsViewController *editor) {
     STScreenshotManager *manager = [STScreenshotManager shared];
     [manager refreshScreenshotBinding:editor];
-    if (STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
-        NSString *modelID = STScreenshotAssetIdentifier(manager.latestBoundScreenshot ?: editor.currentScreenshot);
-        if (modelID.length) {
-            STWriteSourceAssetIdentifiers(@[modelID]);
-            NSLog(@"[ScreenshotTools] preview source model localID=%@", modelID);
-        } else {
-            // Fallback for iOS builds whose screenshot model exposes no PhotoKit ID.
-            STCaptureLatestSourceAssetID();
-        }
-    }
+    // Keep the source asset ID captured by the PhotoKit observer; if unavailable,
+    // the action will resolve the exact selected image fingerprint to a PHAsset.
+
     STPost(ST_CAPTURE);
     STPost(ST_SHOW);
     STRefreshBindingLater(editor, 1);
