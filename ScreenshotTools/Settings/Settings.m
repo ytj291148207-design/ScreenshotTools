@@ -87,6 +87,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"截图工具";
+    STMigrateLegacyAssetFoldersIfNeeded();
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
     self.masterSwitch = [self makeSwitch:@"插件开关"];
     UITableView *table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
@@ -882,6 +883,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     STMigrateLegacyWatermarkIfNeeded();
+    STMigrateLegacyAssetFoldersIfNeeded();
     STWatermarkSyncAllMarkers();
     [self refreshSwitches];
     [self.tableView reloadData];
@@ -1212,6 +1214,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     STMigrateLegacyWatermarkIfNeeded();
+    STMigrateLegacyAssetFoldersIfNeeded();
     STWatermarkSyncAllMarkers();
     [self reloadFiles];
 }

@@ -3,6 +3,13 @@
 #include <string.h>
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
+// 用户素材根目录（和 SnapFrame Lite 一样放在 /var/mobile/Documents 下）
+static inline NSString *STAssetRootFolder(void) {
+    return @"/var/mobile/Documents/截图工具素材";
+}
+static inline NSString *STFrameLibraryFolder(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"套壳素材"];
+}
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
 #define ST_FRAME_KEY CFSTR("STDeviceFrameEnabled")
@@ -482,7 +489,29 @@ static inline NSString *STWatermarkPath(void) {
 }
 #define ST_WATERMARK_ACTIVE_KEY CFSTR("STWatermarkActiveFile")
 static inline NSString *STWatermarkLibraryFolder(void) {
-    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/watermark_library";
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"水印素材"];
+}
+// 把旧版放在 Preferences/...frames 里的套壳素材文件夹和水印素材复制到新目录（幂等）。
+static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *oldFrames = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+    NSString *framesNew = STFrameLibraryFolder();
+    NSString *wmNew = STWatermarkLibraryFolder();
+    if (![fm fileExistsAtPath:framesNew]) [fm createDirectoryAtPath:framesNew withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![fm fileExistsAtPath:wmNew]) [fm createDirectoryAtPath:wmNew withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:oldFrames error:nil];
+    for (NSString *sub in subs) {
+        if (![[NSUUID alloc] initWithUUIDString:sub]) continue;
+        NSString *dst = [framesNew stringByAppendingPathComponent:sub];
+        if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldFrames stringByAppendingPathComponent:sub] toPath:dst error:nil];
+    }
+    NSString *oldWm = [oldFrames stringByAppendingPathComponent:@"watermark_library"];
+    NSArray<NSString *> *wms = [fm contentsOfDirectoryAtPath:oldWm error:nil];
+    for (NSString *name in wms) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"png"]) continue;
+        NSString *dst = [wmNew stringByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldWm stringByAppendingPathComponent:name] toPath:dst error:nil];
+    }
 }
 static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
     NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:STWatermarkLibraryFolder() error:nil];

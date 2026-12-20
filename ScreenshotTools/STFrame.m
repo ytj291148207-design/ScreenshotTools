@@ -1,4 +1,5 @@
 #import "STFrame.h"
+#import "STShared.h"
 #import "STBuiltinFrame.h"
 #import "FrameDocument.h"
 #import <CoreImage/CoreImage.h>
@@ -125,7 +126,7 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
 }
 
 NSURL *STFrameFolder(NSString *identifier) {
-    NSURL *url = [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames" isDirectory:YES];
+    NSURL *url = [NSURL fileURLWithPath:STFrameLibraryFolder() isDirectory:YES];
     if (!identifier) return url;
     NSString *uuid = [[NSUUID alloc] initWithUUIDString:identifier].UUIDString;
     return uuid ? [url URLByAppendingPathComponent:uuid isDirectory:YES] : nil;

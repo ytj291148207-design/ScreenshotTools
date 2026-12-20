@@ -53,6 +53,7 @@
 @implementation STFrameLibraryController
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title=@"套壳选择";
+    STMigrateLegacyAssetFoldersIfNeeded();
     self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
     self.scopedInputURLs=[NSMutableArray array];
