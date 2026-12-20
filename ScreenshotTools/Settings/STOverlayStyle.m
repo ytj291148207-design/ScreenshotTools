@@ -110,19 +110,19 @@
         UISlider *slider = nil;
         if (path.row == 0) {
             content.text = @"水平位置";
-            content.image = STIconNamedSized(@"moveh", 26.0);
+            content.image = STSettingIconNamed(@"moveh", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             content.secondaryText = @"从左到右";
             slider = [self sliderMin:0 max:1 value:STFloatValue(ST_OVERLAY_X_KEY, 0.42) tag:0];
         } else if (path.row == 1) {
             content.text = @"垂直位置";
-            content.image = STIconNamedSized(@"movev", 26.0);
+            content.image = STSettingIconNamed(@"movev", 26.0);
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
             content.secondaryText = @"从底部到顶部";
             slider = [self sliderMin:0 max:1 value:STFloatValue(ST_OVERLAY_Y_KEY, 0.0) tag:1];
         } else {
             content.text = @"按键大小";
-            content.image = STIconNamedSized(@"tuning", 26.0);
+            content.image = STSettingIconNamed(@"tuning", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"75% – 140%";
             slider = [self sliderMin:0.75 max:1.40 value:STOverlayButtonScale() tag:2];
@@ -135,7 +135,7 @@
     if (path.section == 1) {
         if (path.row == 0) {
             content.text = @"背景透明度";
-            content.image = STIconNamedSized(@"circle", 26.0);
+            content.image = STSettingIconNamed(@"circle", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
             content.secondaryText = @"对自定义颜色和默认背景都生效";
             UISlider *slider = [self sliderMin:0.05 max:1.0 value:STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84) tag:3];
@@ -146,17 +146,17 @@
         }
         if (path.row == 1) {
             content.text = @"背景颜色";
-            content.image = STIconNamedSized(@"palette", 26.0);
+            content.image = STSettingIconNamed(@"palette", 26.0);
             content.imageProperties.tintColor = UIColor.systemPinkColor;
             content.secondaryText = [self hexDescriptionForKey:ST_OVERLAY_BG_KEY];
         } else if (path.row == 2) {
             content.text = @"文字颜色";
-            content.image = STIconNamedSized(@"palette", 26.0);
+            content.image = STSettingIconNamed(@"palette", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
             content.secondaryText = [self hexDescriptionForKey:ST_OVERLAY_TEXT_COLOR_KEY];
         } else if (path.row == 3) {
             content.text = @"文字大小";
-            content.image = STIconNamedSized(@"text", 26.0);
+            content.image = STSettingIconNamed(@"text", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             content.secondaryText = @"75% – 140%";
             UISlider *slider = [self sliderMin:0.75 max:1.40 value:STOverlayButtonTextScale() tag:4];
@@ -166,7 +166,7 @@
             return cell;
         } else {
             content.text = @"按键动画";
-            content.image = STIconNamedSized(@"progress", 26.0);
+            content.image = STSettingIconNamed(@"progress", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = STOverlayAnimationStyleTitle(STOverlayAnimationStyleValue());
         }
@@ -175,7 +175,7 @@
         return cell;
     }
     content.text = @"恢复默认外观";
-    content.image = STIconNamedSized(@"reset", 26.0);
+    content.image = STSettingIconNamed(@"reset", 26.0);
     content.imageProperties.tintColor = UIColor.systemRedColor;
     content.textProperties.color = UIColor.systemRedColor;
     cell.contentConfiguration = content;

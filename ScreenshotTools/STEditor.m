@@ -1368,16 +1368,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (NSArray<NSArray<NSString *> *> *)toolItems {
     return @[
-        @[@"箭头", @"arrow"],
-        @[@"涂鸦", @"doodle"],
-        @[@"打码", @"mosaic"],
-        @[@"方框", @"rect"],
-        @[@"高亮", @"highlight"],
+        @[@"箭头", @"mkArrow"],
+        @[@"涂鸦", @"mkDoodle"],
+        @[@"打码", @"mkMosaic"],
+        @[@"方框", @"mkRect"],
+        @[@"高亮", @"mkHighlight"],
         @[@"文字", @"text"],
         @[@"放大镜", @"magnifier"],
-        @[@"撤销", @"undo"],
+        @[@"撤销", @"mkUndo"],
         @[@"重做", @"redo"],
-        @[@"复制", @"copy"]
+        @[@"复制", @"mkCopy"]
     ];
 }
 
@@ -1462,6 +1462,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)applyPillStyleToButton:(UIButton *)button title:(NSString *)title primary:(BOOL)primary {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
+    UIImage *pillIcon = STIconNamedSized(primary ? @"mkSave" : @"mkCancel", 15.0);
+    if (pillIcon) { style.image = pillIcon; style.imagePadding = 4; }
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.baseForegroundColor = primary ? UIColor.whiteColor : UIColor.labelColor;

@@ -90,8 +90,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STMigrateLegacyAssetFoldersIfNeeded();
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
     self.masterSwitch = [self makeSwitch:@"插件开关"];
+    // 简约：系统分组背景 + 圆角卡片，全部用动态颜色，深浅色切换自动跟随。
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     UITableView *table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    table.backgroundColor = UIColor.systemGroupedBackgroundColor;
     table.dataSource = self;
     table.delegate = self;
     table.rowHeight = UITableViewAutomaticDimension;
@@ -111,9 +114,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 
 - (UIImage *)brandIcon {
     NSBundle *bundle = [NSBundle bundleForClass:self.class];
-    UIImage *image = [UIImage imageNamed:@"icon@3x.png" inBundle:bundle compatibleWithTraitCollection:nil];
-    if (!image) image = [UIImage imageNamed:@"icon@2x.png" inBundle:bundle compatibleWithTraitCollection:nil];
-    if (!image) image = STIconNamedSized(@"frame", 26.0);
+    for (NSString *name in @[@"icon@3x", @"icon@2x", @"icon"]) {
+        NSString *path = [bundle pathForResource:name ofType:@"png"];
+        if (path.length) {
+            UIImage *image = [UIImage imageWithContentsOfFile:path];
+            if (image) return image;
+        }
+    }
+    UIImage *image = [UIImage imageNamed:@"icon" inBundle:bundle compatibleWithTraitCollection:nil];
+    if (!image) image = STSettingIconNamed(@"frame", 26.0);
     return image;
 }
 
@@ -332,34 +341,34 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.section == 0) {
         content.text = @"插件开关";
-        content.image = STIconNamedSized(@"power", 26.0);
+        content.image = STSettingIconNamed(@"power", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         cell.accessoryView = self.masterSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if (path.section == 1) {
         if (path.row == 0) {
             content.text = @"套壳功能";
-            content.image = STIconNamedSized(@"frame", 26.0);
+            content.image = STSettingIconNamed(@"frame", 26.0);
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
             content.secondaryText = [self frameFeatureSummary];
         } else if (path.row == 1) {
             content.text = @"水印功能";
-            content.image = STIconNamedSized(@"watermark", 26.0);
+            content.image = STSettingIconNamed(@"watermark", 26.0);
             content.imageProperties.tintColor = UIColor.systemPinkColor;
             content.secondaryText = [self watermarkFeatureSummary];
         } else if (path.row == 2) {
             content.text = @"询问功能";
-            content.image = STIconNamedSized(@"question", 26.0);
+            content.image = STSettingIconNamed(@"question", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
             content.secondaryText = [self askFeatureSummary];
         } else if (path.row == 3) {
             content.text = @"保留原图功能选项";
-            content.image = STIconNamedSized(@"danger", 26.0);
+            content.image = STSettingIconNamed(@"danger", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
             content.secondaryText = [self keepFeatureSummary];
         } else {
             content.text = @"按键功能显示与调整";
-            content.image = STIconNamedSized(@"keys", 26.0);
+            content.image = STSettingIconNamed(@"keys", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             content.secondaryText = [self keyFeatureSummary];
         }
@@ -367,12 +376,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     } else {
         if (path.row == 0) {
             content.text = @"恢复默认设置";
-            content.image = STIconNamedSized(@"reset", 26.0);
+            content.image = STSettingIconNamed(@"reset", 26.0);
             content.imageProperties.tintColor = UIColor.systemRedColor;
             content.textProperties.color = UIColor.systemRedColor;
         } else {
             content.text = @"关于截图工具";
-            content.image = STIconNamedSized(@"info", 26.0);
+            content.image = STSettingIconNamed(@"info", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
             content.secondaryText = [@"v" stringByAppendingString:version];
@@ -448,7 +457,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         NSArray<UIColor *> *colors = @[UIColor.systemPinkColor, UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemPurpleColor, UIColor.systemOrangeColor];
         NSArray<UISwitch *> *switches = @[self.pairFrameSwitch, self.frameSwitch, self.longSwitch, self.pairSwitch, self.editSwitch];
         content.text = titles[(NSUInteger)path.row];
-        content.image = STIconNamedSized(icons[(NSUInteger)path.row], 26.0);
+        content.image = STSettingIconNamed(icons[(NSUInteger)path.row], 26.0);
         content.imageProperties.tintColor = colors[(NSUInteger)path.row];
         cell.contentConfiguration = content;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -457,12 +466,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
     if (path.row == 5) {
         content.text = @"按键排序";
-        content.image = STIconNamedSized(@"sort", 26.0);
+        content.image = STSettingIconNamed(@"sort", 26.0);
         content.imageProperties.tintColor = UIColor.systemGrayColor;
         content.secondaryText = [self orderSummary];
     } else {
         content.text = @"按键位置与背景";
-        content.image = STIconNamedSized(@"tuning", 26.0);
+        content.image = STSettingIconNamed(@"tuning", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"位置 · 颜色 · 动画";
     }
@@ -533,27 +542,27 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.row == 0) {
         content.text = @"套壳时询问 BGM";
-        content.image = STIconNamedSized(@"music", 26.0);
+        content.image = STSettingIconNamed(@"music", 26.0);
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         cell.accessoryView = self.askBGMSwitch;
     } else if (path.row == 1) {
         content.text = @"套壳询问删除原图";
-        content.image = STIconNamedSized(@"frame", 26.0);
+        content.image = STSettingIconNamed(@"frame", 26.0);
         content.imageProperties.tintColor = UIColor.systemOrangeColor;
         cell.accessoryView = self.askFrameDeleteSwitch;
     } else if (path.row == 2) {
         content.text = @"拼接询问删除原图";
-        content.image = STIconNamedSized(@"pair", 26.0);
+        content.image = STSettingIconNamed(@"pair", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         cell.accessoryView = self.askPairDeleteSwitch;
     } else if (path.row == 3) {
         content.text = @"长截图询问删除原图";
-        content.image = STIconNamedSized(@"long", 26.0);
+        content.image = STSettingIconNamed(@"long", 26.0);
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
         cell.accessoryView = self.askLongDeleteSwitch;
     } else {
         content.text = @"图片编辑询问删除原图";
-        content.image = STIconNamedSized(@"edit", 26.0);
+        content.image = STSettingIconNamed(@"edit", 26.0);
         content.imageProperties.tintColor = UIColor.systemTealColor;
         cell.accessoryView = self.askEditDeleteSwitch;
     }
@@ -619,7 +628,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSArray<UISwitch *> *switches = @[self.frameNoKeepSwitch, self.pairNoKeepSwitch, self.longNoKeepSwitch, self.editNoKeepSwitch, self.recNoKeepVideoSwitch];
     NSInteger row = MIN((NSInteger)path.row, (NSInteger)4);
     content.text = titles[(NSUInteger)row];
-    content.image = STIconNamedSized(icons[(NSUInteger)row], 26.0);
+    content.image = STSettingIconNamed(icons[(NSUInteger)row], 26.0);
     content.imageProperties.tintColor = colors[(NSUInteger)row];
     cell.accessoryView = switches[(NSUInteger)row];
     cell.contentConfiguration = content;
@@ -675,7 +684,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.section == 0) {
         content.text = @"套壳选择";
-        content.image = STIconNamedSized(@"gallery", 26.0);
+        content.image = STSettingIconNamed(@"gallery", 26.0);
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
         NSString *uid = STSelectedFrame();
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
@@ -685,19 +694,19 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if (path.row == 0) {
         content.text = @"启用录屏套壳";
-        content.image = STIconNamedSized(@"record", 26.0);
+        content.image = STSettingIconNamed(@"record", 26.0);
         content.imageProperties.tintColor = UIColor.systemRedColor;
         cell.accessoryView = self.recSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if (path.row == 1) {
         content.text = @"导入 BGM 不保留原视频音频";
-        content.image = STIconNamedSized(@"volumeoff", 26.0);
+        content.image = STSettingIconNamed(@"volumeoff", 26.0);
         content.imageProperties.tintColor = UIColor.systemOrangeColor;
         cell.accessoryView = self.bgmMuteSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
         content.text = @"导入 BGM";
-        content.image = STIconNamedSized(@"music", 26.0);
+        content.image = STSettingIconNamed(@"music", 26.0);
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         NSArray<NSURL *> *bgms = STBGMURLs();
         content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
@@ -975,7 +984,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"预览水印效果";
-        content.image = STIconNamedSized(@"watermarkPhoto", 26.0);
+        content.image = STSettingIconNamed(@"watermarkPhoto", 26.0);
         content.imageProperties.tintColor = UIColor.systemTealColor;
         content.secondaryText = STWatermarkReady() ? @"用示例图预览水印" : @"未选择素材";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -991,7 +1000,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         NSArray<UISwitch *> *switches = @[self.shotWatermarkSwitch, self.frameWatermarkSwitch, self.pairWatermarkSwitch, self.longWatermarkSwitch, self.recWatermarkSwitch];
         NSUInteger row = (NSUInteger)path.row;
         content.text = titles[row];
-        content.image = STIconNamedSized(icons[row], 26.0);
+        content.image = STSettingIconNamed(icons[row], 26.0);
         content.imageProperties.tintColor = colors[row];
         cell.contentConfiguration = content;
         cell.accessoryView = switches[row];
@@ -1029,7 +1038,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         BOOL isOpacity = path.row == 7;
         content.text = isOpacity ? @"水印不透明度" : @"高斯模糊强度";
-        content.image = STIconNamedSized(isOpacity ? @"watermarkOpacity" : @"watermarkBlur", 26.0);
+        content.image = STSettingIconNamed(isOpacity ? @"watermarkOpacity" : @"watermarkBlur", 26.0);
         content.imageProperties.tintColor = isOpacity ? UIColor.systemPurpleColor : UIColor.systemIndigoColor;
         UISlider *slider = isOpacity ? [self watermarkSliderMin:0.0 max:1.0 value:STWatermarkOpacityValue() tag:1]
                                      : [self watermarkSliderMin:0.0 max:100.0 value:STWatermarkBlurValue() tag:2];
@@ -1051,7 +1060,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
     content.text = @"选择水印素材";
-    content.image = STIconNamedSized(@"watermarkPhoto", 26.0);
+    content.image = STSettingIconNamed(@"watermarkPhoto", 26.0);
     content.imageProperties.tintColor = UIColor.systemPinkColor;
     NSArray<NSString *> *files = STWatermarkLibraryFiles();
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -1250,11 +1259,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         if (path.row == 0) {
             content.text = @"从相册/文件选择";
-            content.image = STIconNamedSized(@"folder", 26.0);
+            content.image = STSettingIconNamed(@"folder", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
         } else {
             content.text = @"导入 ZIP 水印包";
-            content.image = STIconNamedSized(@"filezip", 26.0);
+            content.image = STSettingIconNamed(@"filezip", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
         }
         cell.contentConfiguration = content;
@@ -1273,7 +1282,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
     content.text = STWatermarkLibraryDisplayName(file);
     content.secondaryText = on ? @"当前正在使用" : @"点按启用 · 右侧 ⓘ 查看/重命名/删除";
-    content.image = [self thumbnailForImage:image side:48.0] ?: STIconNamedSized(@"watermarkPhoto", 26.0);
+    content.image = [self thumbnailForImage:image side:48.0] ?: STSettingIconNamed(@"watermarkPhoto", 26.0);
     content.imageProperties.maximumSize = CGSizeMake(48, 48);
     content.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
     if (on) content.textProperties.color = UIColor.systemBlueColor;
