@@ -40,8 +40,18 @@
     return names[key] ?: key;
 }
 - (NSString *)iconFor:(NSString *)key {
-    NSDictionary *icons = @{@"frame": @"frame", @"edit": @"edit", @"long": @"long", @"pair": @"pair"};
+    // 与悬浮按键使用同一套图标（编辑键 = 裁切样式图标）。
+    NSDictionary *icons = @{@"frame": @"frame", @"edit": @"mkEditCrop", @"long": @"long", @"pair": @"pair"};
     return icons[key] ?: @"rect";
+}
+- (UIColor *)tintFor:(NSString *)key {
+    NSDictionary *colors = @{
+        @"frame": UIColor.systemIndigoColor,
+        @"edit": UIColor.systemOrangeColor,
+        @"long": UIColor.systemTealColor,
+        @"pair": UIColor.systemPurpleColor
+    };
+    return colors[key] ?: UIColor.systemGrayColor;
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return self.order.count; }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
@@ -51,7 +61,8 @@
     NSString *key = self.order[path.row];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = [self nameFor:key];
-    content.image = STSettingIconNamed([self iconFor:key], 26.0);
+    content.image = STIconNamedSized([self iconFor:key], 26.0);
+    content.imageProperties.tintColor = [self tintFor:key];
     cell.contentConfiguration = content;
     cell.showsReorderControl = YES;
     return cell;

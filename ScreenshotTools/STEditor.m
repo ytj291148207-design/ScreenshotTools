@@ -23,7 +23,8 @@ typedef NS_ENUM(NSInteger, STTool) {
     STToolMagnifier = 6,
     STToolUndo = 7,
     STToolRedo = 8,
-    STToolCopy = 9
+    STToolCopy = 9,
+    STToolCrop = 10
 };
 
 static inline BOOL STToolIsStyleTool(STTool tool) {
@@ -1293,7 +1294,251 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 @end
 
-@interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate>
+// ---------------------------------------------------------------- crop overlay
+@class STCropOverlayView;
+@protocol STCropOverlayViewDelegate <NSObject>
+- (void)cropOverlayDidChange:(STCropOverlayView *)overlay;
+@end
+
+// 裁切选择框：四角/四边拖拽缩放、框内拖动平移、九宫格参考线。
+@interface STCropOverlayView : UIView
+@property(nonatomic,weak) id<STCropOverlayViewDelegate> delegate;
+@property(nonatomic) CGRect cropRect;      // 自身 bounds 坐标
+@property(nonatomic) CGFloat aspectRatio;  // 宽/高；0 = 自由
+- (void)setAspectRatioPreservingCenter:(CGFloat)ratio;
+- (CGRect)normalizedCropRect;
+@end
+
+@implementation STCropOverlayView {
+    NSInteger _dragHandle;   // 0 无，1..4 四角（左上/右上/右下/左下），5..8 四边（上/右/下/左），9 拖动整框
+    CGPoint _touchStart;
+    CGRect _startRect;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        self.contentMode = UIViewContentModeRedraw;
+        self.multipleTouchEnabled = NO;
+    }
+    return self;
+}
+
+- (CGFloat)minCropSide {
+    CGRect b = self.bounds;
+    return MAX(1.0, MIN(48.0, MIN(b.size.width, b.size.height) * 0.5));
+}
+
+- (CGRect)clampRectToBounds:(CGRect)rect {
+    CGRect b = self.bounds;
+    if (CGRectIsEmpty(b)) return rect;
+    rect = CGRectStandardize(rect);
+    CGFloat minS = [self minCropSide];
+    rect.size.width = MIN(MAX(rect.size.width, minS), b.size.width);
+    rect.size.height = MIN(MAX(rect.size.height, minS), b.size.height);
+    if (rect.origin.x < 0) rect.origin.x = 0;
+    if (rect.origin.y < 0) rect.origin.y = 0;
+    if (CGRectGetMaxX(rect) > CGRectGetMaxX(b)) rect.origin.x = CGRectGetMaxX(b) - rect.size.width;
+    if (CGRectGetMaxY(rect) > CGRectGetMaxY(b)) rect.origin.y = CGRectGetMaxY(b) - rect.size.height;
+    return rect;
+}
+
+- (void)setCropRect:(CGRect)rect {
+    if (CGRectIsEmpty(self.bounds)) { _cropRect = rect; [self setNeedsDisplay]; return; }
+    _cropRect = [self clampRectToBounds:rect];
+    [self setNeedsDisplay];
+}
+
+- (CGRect)normalizedCropRect {
+    CGRect b = self.bounds;
+    if (CGRectIsEmpty(b)) return CGRectMake(0, 0, 1, 1);
+    CGRect c = CGRectStandardize(CGRectIntersection(_cropRect, b));
+    if (CGRectIsEmpty(c)) return CGRectMake(0, 0, 1, 1);
+    return CGRectMake(c.origin.x / b.size.width, c.origin.y / b.size.height,
+                      c.size.width / b.size.width, c.size.height / b.size.height);
+}
+
+- (void)setAspectRatioPreservingCenter:(CGFloat)ratio {
+    _aspectRatio = MAX(0.0, ratio);
+    if (_aspectRatio > 0.0001 && !CGRectIsEmpty(self.bounds)) {
+        CGRect b = self.bounds;
+        CGRect r = _cropRect;
+        if (CGRectIsEmpty(r)) r = b;
+        CGFloat cx = CGRectGetMidX(r), cy = CGRectGetMidY(r);
+        CGFloat w = r.size.width, h = MAX(1.0, r.size.height);
+        CGFloat nw, nh;
+        if (w / h > _aspectRatio) { nh = h; nw = h * _aspectRatio; }
+        else { nw = w; nh = w / _aspectRatio; }
+        CGFloat maxW = b.size.width, maxH = b.size.height;
+        if (nw > maxW) { nw = maxW; nh = nw / _aspectRatio; }
+        if (nh > maxH) { nh = maxH; nw = nh * _aspectRatio; }
+        CGFloat minS = [self minCropSide];
+        CGFloat minW = MAX(minS, minS * _aspectRatio);
+        if (nw < minW) { nw = MIN(minW, maxW); nh = nw / _aspectRatio; }
+        cx = MIN(MAX(cx, nw / 2.0), maxW - nw / 2.0);
+        cy = MIN(MAX(cy, nh / 2.0), maxH - nh / 2.0);
+        _cropRect = CGRectMake(cx - nw / 2.0, cy - nh / 2.0, nw, nh);
+    }
+    [self setNeedsDisplay];
+    [self.delegate cropOverlayDidChange:self];
+}
+
+#pragma mark drawing
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect b = self.bounds;
+    CGRect c = CGRectIsEmpty(_cropRect) ? b : _cropRect;
+    // 框外压暗
+    UIBezierPath *mask = [UIBezierPath bezierPathWithRect:b];
+    [mask appendPath:[UIBezierPath bezierPathWithRect:c]];
+    mask.usesEvenOddFillRule = YES;
+    [[UIColor colorWithWhite:0 alpha:0.58] setFill];
+    [mask fill];
+    // 九宫格参考线
+    [[UIColor colorWithWhite:1 alpha:0.4] setStroke];
+    UIBezierPath *grid = [UIBezierPath bezierPath];
+    grid.lineWidth = 0.75;
+    for (NSInteger i = 1; i < 3; i++) {
+        CGFloat x = c.origin.x + c.size.width * (CGFloat)i / 3.0;
+        [grid moveToPoint:CGPointMake(x, c.origin.y)];
+        [grid addLineToPoint:CGPointMake(x, CGRectGetMaxY(c))];
+        CGFloat y = c.origin.y + c.size.height * (CGFloat)i / 3.0;
+        [grid moveToPoint:CGPointMake(c.origin.x, y)];
+        [grid addLineToPoint:CGPointMake(CGRectGetMaxX(c), y)];
+    }
+    [grid stroke];
+    // 边框
+    [[UIColor whiteColor] setStroke];
+    UIBezierPath *border = [UIBezierPath bezierPathWithRect:c];
+    border.lineWidth = 1.5;
+    [border stroke];
+    // 四角 L 形把手
+    CGFloat len = MIN(22.0, MIN(c.size.width, c.size.height) * 0.3);
+    UIBezierPath *corners = [UIBezierPath bezierPath];
+    corners.lineWidth = 4.0;
+    corners.lineCapStyle = kCGLineCapRound;
+    CGPoint tl = CGPointMake(c.origin.x, c.origin.y);
+    CGPoint tr = CGPointMake(CGRectGetMaxX(c), c.origin.y);
+    CGPoint br = CGPointMake(CGRectGetMaxX(c), CGRectGetMaxY(c));
+    CGPoint bl = CGPointMake(c.origin.x, CGRectGetMaxY(c));
+    [corners moveToPoint:CGPointMake(tl.x, tl.y + len)]; [corners addLineToPoint:tl]; [corners addLineToPoint:CGPointMake(tl.x + len, tl.y)];
+    [corners moveToPoint:CGPointMake(tr.x - len, tr.y)]; [corners addLineToPoint:tr]; [corners addLineToPoint:CGPointMake(tr.x, tr.y + len)];
+    [corners moveToPoint:CGPointMake(br.x, br.y - len)]; [corners addLineToPoint:br]; [corners addLineToPoint:CGPointMake(br.x - len, br.y)];
+    [corners moveToPoint:CGPointMake(bl.x + len, bl.y)]; [corners addLineToPoint:bl]; [corners addLineToPoint:CGPointMake(bl.x, bl.y - len)];
+    [corners stroke];
+    // 自由模式下显示四边把手
+    if (_aspectRatio <= 0.0001) {
+        [[UIColor whiteColor] setFill];
+        CGFloat pill = MIN(28.0, MIN(c.size.width, c.size.height) * 0.22);
+        CGFloat midX = CGRectGetMidX(c), midY = CGRectGetMidY(c);
+        NSArray<NSValue *> *pills = @[
+            [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, c.origin.y - 2.0, pill, 4.0)],
+            [NSValue valueWithCGRect:CGRectMake(CGRectGetMaxX(c) - 2.0, midY - pill / 2.0, 4.0, pill)],
+            [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, CGRectGetMaxY(c) - 2.0, pill, 4.0)],
+            [NSValue valueWithCGRect:CGRectMake(c.origin.x - 2.0, midY - pill / 2.0, 4.0, pill)]
+        ];
+        for (NSValue *value in pills) {
+            UIBezierPath *pillPath = [UIBezierPath bezierPathWithRoundedRect:value.CGRectValue cornerRadius:2.0];
+            [pillPath fill];
+        }
+    }
+}
+
+#pragma mark touch handling
+- (NSInteger)handleAtPoint:(CGPoint)p {
+    CGRect c = CGRectIsEmpty(_cropRect) ? self.bounds : _cropRect;
+    CGFloat tol = 28.0;
+    CGPoint corners[4] = {
+        CGPointMake(c.origin.x, c.origin.y),
+        CGPointMake(CGRectGetMaxX(c), c.origin.y),
+        CGPointMake(CGRectGetMaxX(c), CGRectGetMaxY(c)),
+        CGPointMake(c.origin.x, CGRectGetMaxY(c))
+    };
+    for (NSInteger i = 0; i < 4; i++) {
+        if (hypot(p.x - corners[i].x, p.y - corners[i].y) <= tol) return i + 1;
+    }
+    if (_aspectRatio <= 0.0001) {
+        CGFloat span = 24.0;
+        if (fabs(p.y - c.origin.y) <= span && p.x >= c.origin.x && p.x <= CGRectGetMaxX(c)) return 5;
+        if (fabs(p.x - CGRectGetMaxX(c)) <= span && p.y >= c.origin.y && p.y <= CGRectGetMaxY(c)) return 6;
+        if (fabs(p.y - CGRectGetMaxY(c)) <= span && p.x >= c.origin.x && p.x <= CGRectGetMaxX(c)) return 7;
+        if (fabs(p.x - c.origin.x) <= span && p.y >= c.origin.y && p.y <= CGRectGetMaxY(c)) return 8;
+    }
+    if (CGRectContainsPoint(CGRectInset(c, 4.0, 4.0), p)) return 9;
+    return 0;
+}
+
+- (CGRect)adjustedRectForHandle:(NSInteger)handle delta:(CGPoint)d {
+    CGRect b = self.bounds, r = _startRect;
+    CGFloat W = b.size.width, H = b.size.height;
+    CGFloat minS = [self minCropSide];
+    if (handle == 9) {
+        CGFloat nx = MIN(MAX(r.origin.x + d.x, 0.0), MAX(0.0, W - r.size.width));
+        CGFloat ny = MIN(MAX(r.origin.y + d.y, 0.0), MAX(0.0, H - r.size.height));
+        return CGRectMake(nx, ny, r.size.width, r.size.height);
+    }
+    CGFloat ratio = _aspectRatio;
+    if (ratio <= 0.0001) {
+        CGFloat x0 = r.origin.x, y0 = r.origin.y, x1 = CGRectGetMaxX(r), y1 = CGRectGetMaxY(r);
+        if (handle == 1 || handle == 4 || handle == 8) x0 = MIN(MAX(x0 + d.x, 0.0), x1 - minS);
+        if (handle == 2 || handle == 3 || handle == 6) x1 = MAX(MIN(x1 + d.x, W), x0 + minS);
+        if (handle == 1 || handle == 2 || handle == 5) y0 = MIN(MAX(y0 + d.y, 0.0), y1 - minS);
+        if (handle == 3 || handle == 4 || handle == 7) y1 = MAX(MIN(y1 + d.y, H), y0 + minS);
+        return CGRectMake(x0, y0, x1 - x0, y1 - y0);
+    }
+    // 固定比例：只处理四角（对角为锚点）；其余情况保持原矩形。
+    if (handle >= 1 && handle <= 4) {
+        CGPoint anchor, corner;
+        CGFloat dirX, dirY;
+        switch (handle) {
+            case 1: anchor = CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r)); corner = CGPointMake(r.origin.x, r.origin.y); dirX = -1; dirY = -1; break;
+            case 2: anchor = CGPointMake(r.origin.x, CGRectGetMaxY(r)); corner = CGPointMake(CGRectGetMaxX(r), r.origin.y); dirX = 1; dirY = -1; break;
+            case 3: anchor = CGPointMake(r.origin.x, r.origin.y); corner = CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r)); dirX = 1; dirY = 1; break;
+            default: anchor = CGPointMake(CGRectGetMaxX(r), r.origin.y); corner = CGPointMake(r.origin.x, CGRectGetMaxY(r)); dirX = -1; dirY = 1; break;
+        }
+        CGPoint p = CGPointMake(corner.x + d.x, corner.y + d.y);
+        CGFloat w = fabs(p.x - anchor.x), h = fabs(p.y - anchor.y);
+        CGFloat ww = MAX(w, h * ratio);
+        CGFloat maxW = (dirX > 0 ? W - anchor.x : anchor.x);
+        CGFloat maxH = (dirY > 0 ? H - anchor.y : anchor.y);
+        CGFloat limitW = MIN(maxW, maxH * ratio);
+        CGFloat minW = MAX(minS, minS * ratio);
+        ww = MIN(MAX(ww, minW), MAX(minW, limitW));
+        CGFloat hh = ww / ratio;
+        CGFloat x = dirX > 0 ? anchor.x : anchor.x - ww;
+        CGFloat y = dirY > 0 ? anchor.y : anchor.y - hh;
+        return CGRectMake(x, y, ww, hh);
+    }
+    return r;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *touch = touches.anyObject;
+    CGPoint p = [touch locationInView:self];
+    _dragHandle = [self handleAtPoint:p];
+    _touchStart = p;
+    _startRect = CGRectIsEmpty(_cropRect) ? self.bounds : _cropRect;
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_dragHandle == 0) return;
+    UITouch *touch = touches.anyObject;
+    CGPoint p = [touch locationInView:self];
+    CGPoint d = CGPointMake(p.x - _touchStart.x, p.y - _touchStart.y);
+    CGRect r = [self adjustedRectForHandle:_dragHandle delta:d];
+    if (CGRectGetWidth(r) < 1.0 || CGRectGetHeight(r) < 1.0) return;
+    _cropRect = [self clampRectToBounds:r];
+    [self setNeedsDisplay];
+    [self.delegate cropOverlayDidChange:self];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { _dragHandle = 0; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { _dragHandle = 0; }
+@end
+
+@interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate, STCropOverlayViewDelegate>
 @property(nonatomic,strong) UIImage *originalSourceImage;
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic,copy) NSString *savedEditedAssetID;
@@ -1338,6 +1583,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL arrowNumberingEnabled;
 @property(nonatomic) BOOL framed;
 @property(nonatomic) BOOL finished;
+// 裁切
+@property(nonatomic,strong) STCropOverlayView *cropOverlay;
+@property(nonatomic,strong) UIView *cropBar;
+@property(nonatomic,strong) UIVisualEffectView *cropBarBlur;
+@property(nonatomic,strong) UIScrollView *cropRatioScroll;
+@property(nonatomic,strong) NSArray<NSNumber *> *cropRatioRatios;
+@property(nonatomic,strong) NSMutableArray<UIButton *> *cropRatioButtons;
+@property(nonatomic,strong) UIButton *cropCancelButton, *cropApplyButton;
+@property(nonatomic,strong) UILabel *cropSizeLabel;
+@property(nonatomic) NSInteger cropRatioIndex;
+@property(nonatomic) CGFloat cropAspectRatio;
+@property(nonatomic) BOOL cropping;
 @end
 
 @implementation STEditorViewController {
@@ -1387,6 +1644,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         @[@"高亮", @"mkHighlight", @"4"],
         @[@"文字", @"mkText", @"5"],
         @[@"放大镜", @"mkMagnifier", @"6"],
+        @[@"裁切", @"mkEditCrop", @"10"],
         @[@"撤销", @"mkUndo", @"7"],
         @[@"重做", @"mkRedo", @"8"],
         @[@"复制", @"mkCopy", @"9"]
@@ -1624,6 +1882,54 @@ static UIImage *STEditorNormalize(UIImage *image) {
         button.layer.shadowOffset = CGSizeMake(0, 3);
     }
 
+    // 裁切控制条（默认隐藏，点工具栏「裁切」后显示）：上排比例，下排 取消 / 尺寸 / 完成。
+    self.cropBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.cropBar.backgroundColor = self.toolBar.backgroundColor;
+    self.cropBar.layer.cornerRadius = 26;
+    self.cropBar.layer.cornerCurve = kCACornerCurveContinuous;
+    self.cropBar.layer.borderWidth = 0.5;
+    self.cropBar.layer.borderColor = self.toolBar.layer.borderColor;
+    self.cropBar.clipsToBounds = YES;
+    self.cropBar.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.cropBar.layer.shadowOpacity = 0.16;
+    self.cropBar.layer.shadowRadius = 18;
+    self.cropBar.layer.shadowOffset = CGSizeMake(0, 8);
+    self.cropBar.hidden = YES;
+    self.cropBarBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+    self.cropBarBlur.userInteractionEnabled = NO;
+    [self.cropBar addSubview:self.cropBarBlur];
+    self.cropRatioScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.cropRatioScroll.showsHorizontalScrollIndicator = NO;
+    self.cropRatioScroll.alwaysBounceHorizontal = YES;
+    [self.cropBar addSubview:self.cropRatioScroll];
+    self.cropRatioRatios = @[@0.0, @1.0, @(4.0 / 3.0), @(3.0 / 4.0), @(16.0 / 9.0), @(9.0 / 16.0)];
+    NSArray<NSString *> *ratioTitles = @[@"自由", @"1:1", @"4:3", @"3:4", @"16:9", @"9:16"];
+    self.cropRatioButtons = [NSMutableArray array];
+    for (NSUInteger i = 0; i < ratioTitles.count; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.tag = (NSInteger)i;
+        button.layer.cornerRadius = 15.0;
+        button.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        [button setTitle:ratioTitles[i] forState:UIControlStateNormal];
+        [button addTarget:self action:@selector(cropRatioPressed:) forControlEvents:UIControlEventTouchUpInside];
+        [self.cropRatioScroll addSubview:button];
+        [self.cropRatioButtons addObject:button];
+    }
+    self.cropCancelButton = [self pillButton:@"取消" primary:NO];
+    [self.cropCancelButton addTarget:self action:@selector(cropCancelPressed) forControlEvents:UIControlEventTouchUpInside];
+    self.cropApplyButton = [self pillButton:@"完成" primary:YES];
+    [self.cropApplyButton addTarget:self action:@selector(cropApplyPressed) forControlEvents:UIControlEventTouchUpInside];
+    self.cropSizeLabel = [[UILabel alloc] init];
+    self.cropSizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.cropSizeLabel.textColor = UIColor.secondaryLabelColor;
+    self.cropSizeLabel.textAlignment = NSTextAlignmentCenter;
+    self.cropSizeLabel.adjustsFontSizeToFitWidth = YES;
+    self.cropSizeLabel.minimumScaleFactor = 0.7;
+    [self.cropBar addSubview:self.cropCancelButton];
+    [self.cropBar addSubview:self.cropApplyButton];
+    [self.cropBar addSubview:self.cropSizeLabel];
+    [self.view addSubview:self.cropBar];
+
     [self applyCanvasStyle];
     [self rebuildStylePanel];
     [self refreshToolButtons];
@@ -1691,6 +1997,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.canvas.frame = imageRect;
         [self clampZoomOffset];
         [self applyZoomTransform];
+    }
+
+    // 裁切条与普通工具栏同位；裁切中保持选择框位置。
+    self.cropBar.frame = self.toolBar.frame;
+    [self layoutCropBar];
+    if (self.cropOverlay) {
+        CGRect norm = [self.cropOverlay normalizedCropRect];
+        CGRect cropFrame = [self.canvas.superview convertRect:self.canvas.frame toView:self.view];
+        if (!CGRectIsEmpty(cropFrame)) {
+            self.cropOverlay.frame = cropFrame;
+            self.cropOverlay.cropRect = CGRectMake(norm.origin.x * cropFrame.size.width,
+                                                   norm.origin.y * cropFrame.size.height,
+                                                   norm.size.width * cropFrame.size.width,
+                                                   norm.size.height * cropFrame.size.height);
+        }
     }
 }
 
@@ -2118,6 +2439,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (tag == STToolUndo) { [self undoPressed]; return; }
     if (tag == STToolRedo) { [self redoPressed]; return; }
     if (tag == STToolCopy) { [self copyPressed]; return; }
+    if (tag == STToolCrop) { [self cropPressed]; return; }
     if (!STToolIsStyleTool((STTool)tag)) return;
     if ((NSInteger)self.currentTool == tag) {
         [self bounceButton:sender];
@@ -2340,13 +2662,180 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self showToast:selection.kind == STFrameBuiltin ? @"已应用内置套壳" : @"已应用自定义套壳"];
 }
 
+#pragma mark crop
+
+- (void)layoutCropBar {
+    if (!self.cropBar || CGRectIsEmpty(self.cropBar.bounds)) return;
+    CGRect b = self.cropBar.bounds;
+    self.cropBarBlur.frame = b;
+    self.cropRatioScroll.frame = CGRectMake(6.0, 4.0, MAX(0.0, b.size.width - 12.0), 30.0);
+    CGFloat x = 0.0;
+    for (UIButton *button in self.cropRatioButtons) {
+        CGSize fit = [button sizeThatFits:CGSizeMake(240.0, 30.0)];
+        CGFloat w = MAX(46.0, ceil(fit.width) + 8.0);
+        button.frame = CGRectMake(x, 0.0, w, 30.0);
+        x += w + 6.0;
+    }
+    self.cropRatioScroll.contentSize = CGSizeMake(x, 30.0);
+    CGFloat rowY = 40.0, rowH = 34.0;
+    self.cropCancelButton.frame = CGRectMake(12.0, rowY, 66.0, rowH);
+    self.cropApplyButton.frame = CGRectMake(b.size.width - 12.0 - 66.0, rowY, 66.0, rowH);
+    self.cropSizeLabel.frame = CGRectMake(84.0, rowY, MAX(0.0, b.size.width - 168.0), rowH);
+}
+
+- (void)refreshCropRatioButtons {
+    for (NSUInteger i = 0; i < self.cropRatioButtons.count; i++) {
+        UIButton *button = self.cropRatioButtons[i];
+        BOOL selected = ((NSInteger)i == self.cropRatioIndex);
+        button.backgroundColor = selected ? UIColor.systemBlueColor : [UIColor.labelColor colorWithAlphaComponent:0.08];
+        [button setTitleColor:(selected ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
+    }
+}
+
+- (void)updateCropSizeLabel {
+    if (!self.cropOverlay || !self.baseImage) return;
+    CGRect norm = [self.cropOverlay normalizedCropRect];
+    CGImageRef cg = self.baseImage.CGImage;
+    size_t pw = cg ? CGImageGetWidth(cg) : (size_t)llround(self.baseImage.size.width);
+    size_t ph = cg ? CGImageGetHeight(cg) : (size_t)llround(self.baseImage.size.height);
+    if (!pw || !ph) return;
+    long w = MAX(1L, (long)llround(norm.size.width * (CGFloat)pw));
+    long h = MAX(1L, (long)llround(norm.size.height * (CGFloat)ph));
+    self.cropSizeLabel.text = [NSString stringWithFormat:@"%ld × %ld", w, h];
+}
+
+- (void)cropOverlayDidChange:(STCropOverlayView *)overlay {
+    [self updateCropSizeLabel];
+}
+
+- (void)cropRatioPressed:(UIButton *)sender {
+    NSInteger index = sender.tag;
+    if (index < 0 || index >= (NSInteger)self.cropRatioRatios.count) return;
+    self.cropRatioIndex = index;
+    CGFloat ratio = self.cropRatioRatios[(NSUInteger)index].doubleValue;
+    self.cropAspectRatio = ratio;
+    [self haptic:UIImpactFeedbackStyleLight];
+    [self bounceButton:sender];
+    [self refreshCropRatioButtons];
+    [self.cropOverlay setAspectRatioPreservingCenter:ratio];
+}
+
+- (void)cropPressed {
+    if (self.cropping || !self.baseImage) return;
+    [self haptic:UIImpactFeedbackStyleLight];
+    [self resetZoomAnimated:NO];
+    [self.view layoutIfNeeded];
+    self.cropping = YES;
+    self.cropRatioIndex = 0;
+    self.cropAspectRatio = 0.0;
+    self.canvas.selectedIndex = -1;
+    [self.canvas setNeedsDisplay];
+    CGRect cropFrame = [self.canvas.superview convertRect:self.canvas.frame toView:self.view];
+    STCropOverlayView *overlay = [[STCropOverlayView alloc] initWithFrame:cropFrame];
+    overlay.delegate = self;
+    overlay.aspectRatio = 0.0;
+    overlay.cropRect = overlay.bounds;
+    overlay.alpha = 0.0;
+    self.cropOverlay = overlay;
+    [self.view addSubview:overlay];
+    [self refreshCropRatioButtons];
+    [self updateCropSizeLabel];
+    self.toolBar.hidden = YES;
+    self.toolBar.alpha = 1.0;
+    for (UIButton *button in @[self.cancelButton, self.frameButton, self.saveButton]) button.hidden = YES;
+    self.cropBar.hidden = NO;
+    self.cropBar.alpha = 0.0;
+    [self layoutCropBar];
+    [self.view bringSubviewToFront:self.cropBar];
+    [UIView animateWithDuration:0.2 animations:^{
+        overlay.alpha = 1.0;
+        self.cropBar.alpha = 1.0;
+    }];
+    [self showToast:@"拖动边角选择裁切范围"];
+}
+
+- (void)exitCropModeAnimated:(BOOL)animated {
+    if (!self.cropping) return;
+    self.cropping = NO;
+    STCropOverlayView *overlay = self.cropOverlay;
+    self.cropOverlay = nil;
+    self.toolBar.hidden = NO;
+    self.toolBar.alpha = 1.0;
+    for (UIButton *button in @[self.cancelButton, self.frameButton, self.saveButton]) button.hidden = NO;
+    self.cropBar.hidden = YES;
+    self.cropBar.alpha = 1.0;
+    [self refreshToolButtons];
+    [self refreshFrameButton];
+    if (animated && overlay) {
+        [UIView animateWithDuration:0.16 animations:^{ overlay.alpha = 0.0; } completion:^(BOOL finished) {
+            [overlay removeFromSuperview];
+        }];
+    } else {
+        [overlay removeFromSuperview];
+    }
+}
+
+- (void)cropCancelPressed {
+    [self haptic:UIImpactFeedbackStyleLight];
+    [self exitCropModeAnimated:YES];
+}
+
+- (void)cropApplyPressed {
+    if (!self.cropping || !self.cropOverlay) return;
+    CGRect norm = [self.cropOverlay normalizedCropRect];
+    if (norm.origin.x < 0.002 && norm.origin.y < 0.002 &&
+        CGRectGetMaxX(norm) > 0.998 && CGRectGetMaxY(norm) > 0.998) {
+        [self showToast:@"未调整裁切范围"];
+        [self exitCropModeAnimated:YES];
+        return;
+    }
+    UIImage *flat = [self renderedImage];
+    CGImageRef cg = flat.CGImage;
+    if (!cg) { [self showToast:@"裁切失败"]; return; }
+    size_t pw = CGImageGetWidth(cg), ph = CGImageGetHeight(cg);
+    CGRect px = CGRectMake(norm.origin.x * (CGFloat)pw, norm.origin.y * (CGFloat)ph,
+                           norm.size.width * (CGFloat)pw, norm.size.height * (CGFloat)ph);
+    px = CGRectIntegral(CGRectIntersection(px, CGRectMake(0, 0, pw, ph)));
+    if (!isfinite(px.size.width) || !isfinite(px.size.height) || px.size.width < 1.0 || px.size.height < 1.0) {
+        [self showToast:@"裁切失败"];
+        return;
+    }
+    CGImageRef cropped = CGImageCreateWithImageInRect(cg, px);
+    if (!cropped) { [self showToast:@"裁切失败"]; return; }
+    UIImage *result = [UIImage imageWithCGImage:cropped scale:flat.scale orientation:UIImageOrientationUp];
+    CGImageRelease(cropped);
+    if (!result) { [self showToast:@"裁切失败"]; return; }
+    [self pushUndoState];
+    [self haptic:UIImpactFeedbackStyleMedium];
+    self.baseImage = result;
+    self.framed = NO;
+    self.preFrameSnapshot = nil;
+    self.sampler = [[STEditorImageSampler alloc] initWithImage:result];
+    self.canvas.sampler = self.sampler;
+    self.canvas.baseImage = result;
+    [self.canvas.annotations removeAllObjects];
+    self.canvas.selectedIndex = -1;
+    self.imageView.image = result;
+    [self exitCropModeAnimated:NO];
+    [self.view setNeedsLayout];
+    [self.canvas setNeedsDisplay];
+    [self refreshFrameButton];
+    [self refreshToolButtons];
+    [self showToast:[NSString stringWithFormat:@"已裁切 %ld × %ld", (long)px.size.width, (long)px.size.height]];
+}
+
 - (void)applyEditorAppearance {
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     self.tintOverlay.backgroundColor = dark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
     self.toolBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
     self.toolBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
+    self.cropBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
+    self.cropBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
     [self applyPillStyleToButton:self.cancelButton title:@"取消" primary:NO];
     [self applyPillStyleToButton:self.saveButton title:@"保存" primary:YES];
+    [self applyPillStyleToButton:self.cropCancelButton title:@"取消" primary:NO];
+    [self applyPillStyleToButton:self.cropApplyButton title:@"完成" primary:YES];
+    [self layoutCropBar];
     [self refreshFrameButton];
     [self refreshToolButtons];
     if (self.stylePanel) [self rebuildStylePanel];
