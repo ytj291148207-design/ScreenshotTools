@@ -21,6 +21,7 @@
 @property(nonatomic) NSUInteger lifetime;
 @property(nonatomic) NSUInteger operation;
 @property(nonatomic) NSUInteger toastGeneration;
+@property(nonatomic) CFTimeInterval busySince;
 @property(nonatomic,copy) NSString *bgSignature;
 @property(nonatomic) CFTimeInterval suppressUntil;
 @property(nonatomic) CGFloat appliedButtonScale;
@@ -350,6 +351,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [feedback impactOccurred];
     self.busy = YES;
+    self.busySince = CACurrentMediaTime();
     NSUInteger op = ++self.operation;
     self.suppressUntil = CACurrentMediaTime() + 1.5;
     self.active = NO;
@@ -729,6 +731,29 @@ static void STWriteSharedFlagsMirror(void) {
     if (data.length) [data writeToFile:path atomically:YES];
 }
 
+// 套壳保存成功：由 SpringBoard 弹「是否删除这张原截图？」询问。
+// 截图服务进程里的 UIWindow 在本机弹不出来（present 成功但不可见），所以完全交给 SpringBoard。
+static void STShowFrameDeletePrompt(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
+                                                                           message:@"是否删除这张原截图？"
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+                STDismissSystemAlert();
+                STClearSourceFingerprints();
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+                STDismissSystemAlert();
+                STAutoDeleteRetry(12);
+            }]];
+            STPresentSystemAlert(alert);
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] frame delete prompt exception: %@", e.reason);
+        }
+    });
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -744,6 +769,11 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             CFTimeInterval now = CACurrentMediaTime();
             BOOL newCapture = now > gCaptureArmedUntil || now - gLastScheduledShow > 1.0;
             gCaptureArmedUntil = now + 10.0;
+            // 上一次操作若已超过 8 秒仍处于 busy（例如弹窗没弹出来），自动复位，避免后续点击全部被忽略。
+            if (newCapture && controller.busy && controller.busySince > 0 && now - controller.busySince > 8.0) {
+                controller.busy = NO;
+                [controller clearStatus];
+            }
             if (newCapture) STShow();
         }
         else if (CFEqual(key, ST_SHOW)) {
@@ -784,6 +814,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_FRAME_DENIED)) [controller receive:@"截图服务无法打开共享素材"];
         else if (CFEqual(key, ST_BAD_FRAME)) [controller receive:@"套壳素材无法读取或合成，请重新选择"];
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
+        else if (CFEqual(key, ST_ASK_DELETE_FRAME)) STShowFrameDeletePrompt();
         else if (CFEqual(key, ST_ASK_DELETE)) {
             // 稍等保存提示/预览收起后再弹 SpringBoard 侧的删除询问。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -818,7 +849,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
+    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
     STWriteSharedFlagsMirror();
 }

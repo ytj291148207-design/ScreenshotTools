@@ -593,6 +593,13 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
             if(deletePrompt){
                 self.busy = NO;
+                if (self.action == 0) {
+                    // 套壳单张原图：询问弹窗完全交给 SpringBoard（本进程里的 UIWindow
+                    // 会 present 成功但实际不可见，导致保存后毫无反应）。
+                    STPost(ST_ASK_DELETE_FRAME);
+                    [self finish:job result:saved];
+                    return;
+                }
                 gSTDeletePromptPresented = NO;
                 gSTDeletePromptFallbackPosted = NO;
                 [self presentDeletePromptWithFingerprints:[deleteFingerprints copy] savedKey:saved];

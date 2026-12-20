@@ -72,6 +72,9 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_BUSY CFSTR(ST_PREFIX "result.busy")
 #define ST_ASK_DELETE CFSTR(ST_PREFIX "ask.deleteoriginals")
 #define ST_AUTO_DELETE CFSTR(ST_PREFIX "auto.deleteoriginals")
+// 套壳保存成功 → 由 SpringBoard 弹「是否删除这张原截图？」询问（截图服务内的
+// UIWindow 在本进程无法显示，改为完全由 SpringBoard 负责弹窗与删除）。
+#define ST_ASK_DELETE_FRAME CFSTR(ST_PREFIX "ask.deleteframe")
 #define ST_PREPARE_AUTO_DELETE CFSTR(ST_PREFIX "prepare.deleteoriginals")
 #define ST_REC_STATUS CFSTR(ST_PREFIX "rec.status")
 #define ST_REC_STATUS_CLEAR CFSTR(ST_PREFIX "rec.status.clear")
