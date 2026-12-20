@@ -462,11 +462,12 @@ void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerp
     // screenshot service wrote before saving.
     NSArray<NSData *> *fps = fingerprints.count ? [fingerprints copy] : STReadSourceFingerprints();
     NSUInteger sourceCount = fps.count;
-    if (sourceCount < 2) {
+    if (sourceCount < 1) {
         NSLog(@"[ScreenshotTools] delete prompt skipped: no fingerprints (count=%lu)", (unsigned long)count);
         return;
     }
-    NSString *message = [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)sourceCount];
+    NSString *message = sourceCount == 1 ? @"是否删除这张原截图？"
+        : [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)sourceCount];
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"

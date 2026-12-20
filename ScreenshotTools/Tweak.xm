@@ -558,9 +558,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     // Fingerprints are computed from the in-memory source images before saving.
     // They are passed straight to the delete prompt inside this process, so the
     // prompt never depends on cross-process files or preferences being readable.
-    BOOL promptDeleteInfo = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
-    BOOL autoDeleteFrame = self.action==0 && self.sourceImagesForDelete.count>=1 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
-    BOOL needsDeleteInfo = promptDeleteInfo || autoDeleteFrame;
+    BOOL pairOrLongPrompt = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
+    // 套壳后不保留原图：改为保存后询问「是否删除这张原截图？」（询问删除原图开关
+    // 关闭时仍保持旧行为：静默交给 SpringBoard 删除）。
+    BOOL frameNoKeep = self.action==0 && self.sourceImagesForDelete.count>=1 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
+    BOOL promptDeleteInfo = pairOrLongPrompt || frameNoKeep;
+    BOOL needsDeleteInfo = promptDeleteInfo;
     NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
     if (needsDeleteInfo) {
         for (UIImage *sourceImage in self.sourceImagesForDelete) {
@@ -575,9 +578,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
             BOOL askDeleteOriginal = STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES);
-            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=2 && askDeleteOriginal;
+            NSUInteger needCount = self.action == 0 ? 1 : 2;
+            // 套壳的单张原图询问始终弹出（只要开启「套壳后不保留原图」）；
+            // 拼图/长截图沿用「询问删除原图」开关。
+            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=needCount && (self.action == 0 || askDeleteOriginal);
             if (promptDeleteInfo && !deletePrompt) STClearSourceFingerprints();
-            BOOL autoDelete = success && autoDeleteFrame && deleteFingerprints.count>=1;
+            BOOL autoDelete = success && frameNoKeep && !deletePrompt && deleteFingerprints.count>=1;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
@@ -604,12 +610,14 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     STSaveImageToAlbum(image, prefix, finish);
 }
 - (void)presentDeletePromptWithFingerprints:(NSArray<NSData *> *)fingerprints savedKey:(CFStringRef)savedKey {
-    if (fingerprints.count < 2) return;
-    BOOL longShot = savedKey && CFEqual(savedKey, ST_LONG_SAVED);
-    CFStringRef savedName = longShot ? ST_LONG_SAVED : ST_PAIR_SAVED;
+    if (fingerprints.count < 1) return;
+    BOOL singleSource = fingerprints.count == 1;
+    CFStringRef savedName = savedKey ?: ST_PAIR_SAVED;
+    NSString *promptMessage = singleSource ? @"是否删除这张原截图？"
+        : [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)fingerprints.count];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
-                                                                       message:[NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)fingerprints.count]
+                                                                       message:promptMessage
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         void (^finish)(void) = ^{
             STPost(ST_HIDE);
@@ -634,6 +642,7 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                             UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
                             [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
                                 STCloseDeletePromptWindow(fail);
+                                if (singleSource) STPost(ST_AUTO_DELETE);   // 交给 SpringBoard 再试一次
                                 finish();
                             }]];
                             [again presentViewController:fail animated:YES completion:nil];
@@ -641,6 +650,7 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                         }
                     } @catch (__unused NSException *e) {}
                     STCloseDeletePromptWindow(alert);
+                    if (singleSource) STPost(ST_AUTO_DELETE);
                     finish();
                 });
             });

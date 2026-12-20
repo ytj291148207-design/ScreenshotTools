@@ -367,7 +367,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     // Keep the screenshot model attached while the screenshot-service action
     // reads its backing image. The preview is dismissed after save completion.
     STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : button == self.longButton ? ST_LONG : ST_EDIT);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];
     });
 }
