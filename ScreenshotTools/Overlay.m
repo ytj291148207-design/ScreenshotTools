@@ -754,6 +754,19 @@ static void STShowFrameDeletePrompt(void) {
     });
 }
 
+// 套壳保存成功：SpringBoard 里读到的开关最可靠。
+// 「套壳询问删除原图」开 → 弹询问；否则「套壳后不保留原图」开 → 静默删除原图。
+static void STHandleFrameSaved(void) {
+    if (!STMasterEnabled()) return;
+    if (STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY)) {
+        STShowFrameDeletePrompt();
+        return;
+    }
+    if (STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
+        STAutoDeleteRetry(12);
+    }
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -800,7 +813,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STDismissSystemScreenshotPreviewWindow();
             STOpenEditorFromPasteboard(8);
         }
-        else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; }
+        else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; STHandleFrameSaved(); }
         else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; }
         else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
@@ -808,8 +821,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_NO_IMAGE)) [controller receive:@"未读到原图，请重新截图"];
         else if (CFEqual(key, ST_NO_ACCESS)) [controller receive:@"截图服务没有照片写入权限"];
         else if (CFEqual(key, ST_BUSY)) [controller receive:@"上一张仍在处理中"];
-        else if (CFEqual(key, ST_CUSTOM_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"自定义套壳已保存"]; }
-        else if (CFEqual(key, ST_BUILTIN_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"内置套壳已保存"]; }
+        else if (CFEqual(key, ST_CUSTOM_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"自定义套壳已保存"]; STHandleFrameSaved(); }
+        else if (CFEqual(key, ST_BUILTIN_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"内置套壳已保存"]; STHandleFrameSaved(); }
         else if (CFEqual(key, ST_NO_FRAME)) [controller receive:@"请到设置中重新点选套壳素材"];
         else if (CFEqual(key, ST_FRAME_DENIED)) [controller receive:@"截图服务无法打开共享素材"];
         else if (CFEqual(key, ST_BAD_FRAME)) [controller receive:@"套壳素材无法读取或合成，请重新选择"];

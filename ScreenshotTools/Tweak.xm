@@ -557,18 +557,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     } else [self finish:job result:ST_NO_ACCESS];
 }
 - (void)writeAsset:(UIImage *)image job:(NSUInteger)job {
-    // Fingerprints are computed from the in-memory source images before saving.
-    // They are passed straight to the delete prompt inside this process, so the
-    // prompt never depends on cross-process files or preferences being readable.
-    // 询问功能 → 套壳 / 拼接 / 长截图 各自独立的「询问删除原图」开关
-    // （未单独设置过的沿用旧统一开关，默认开）。「套壳后不保留原图」开启时也询问。
-    BOOL askFrameDelete = self.action==0 && self.sourceImagesForDelete.count>=1 && STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY);
+    // 拼接 / 长截图 的「询问删除原图」在这里处理（多张，指纹在内存中）。
+    // 套壳(action 0) 的删除决策不再在截图服务里判断（这里读 CFPreferences 不可靠），
+    // 保存成功后发 ST_*_SAVED 事件，由 SpringBoard 按真实开关弹询问或静默删除原图。
     BOOL askPairDelete = self.action==1 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY);
     BOOL askLongDelete = self.action==2 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
-    BOOL frameNoKeep = self.action==0 && self.sourceImagesForDelete.count>=1 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
-    BOOL promptWanted = askFrameDelete || askPairDelete || askLongDelete;
-    BOOL silentWanted = frameNoKeep && !promptWanted;
-    BOOL promptDeleteInfo = promptWanted || silentWanted;
+    BOOL promptDeleteInfo = askPairDelete || askLongDelete;
     BOOL needsDeleteInfo = promptDeleteInfo;
     NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
     if (needsDeleteInfo) {
@@ -583,23 +577,18 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            NSUInteger needCount = self.action == 0 ? 1 : 2;
-            BOOL deletePrompt = success && promptWanted && deleteFingerprints.count>=needCount;
-            BOOL autoDelete = success && silentWanted && !deletePrompt && deleteFingerprints.count>=1;
-            if (promptDeleteInfo && !deletePrompt && !autoDelete) STClearSourceFingerprints();
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
-            if(deletePrompt){
+            if (self.action == 0) {
+                [self finish:job result:success ? saved : ST_FAILED];
+                return;
+            }
+            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=2;
+            if (promptDeleteInfo && !deletePrompt) STClearSourceFingerprints();
+            if (deletePrompt) {
                 self.busy = NO;
-                if (self.action == 0) {
-                    // 套壳单张原图：询问弹窗完全交给 SpringBoard（本进程里的 UIWindow
-                    // 会 present 成功但实际不可见，导致保存后毫无反应）。
-                    STPost(ST_ASK_DELETE_FRAME);
-                    [self finish:job result:saved];
-                    return;
-                }
                 gSTDeletePromptPresented = NO;
                 gSTDeletePromptFallbackPosted = NO;
                 [self presentDeletePromptWithFingerprints:[deleteFingerprints copy] savedKey:saved];
@@ -610,14 +599,6 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                         STPost(ST_ASK_DELETE);
                     }
                 });
-                return;
-            }
-            if (autoDelete) {
-                // Hand the deletion to SpringBoard only: this screenshot service
-                // process has no photo-library read access, so a local attempt just
-                // fails. SpringBoard resolves the real screenshot asset itself.
-                STPost(ST_AUTO_DELETE);
-                [self finish:job result:saved];
                 return;
             }
             [self finish:job result:success ? saved : ST_FAILED];
