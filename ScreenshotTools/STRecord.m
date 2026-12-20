@@ -1599,11 +1599,12 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     // advertising a very low average rate in Photos. Preserve every decoded frame
     // by sampling onto a deterministic output timeline.
     int outputFPS=expectedFPS>=50?60:30;
-    // SnapFrame-Lite style bitrate: ~source rate * 1.05, capped by resolution tier.
+    // Bitrate: follow the source rate with headroom; higher caps so re-encoding
+    // doesn't visibly degrade the recording (was capped at 12 Mbps).
     double estimatedRate = sourceVideo.estimatedDataRate;
-    double bitrateCap = (MIN(outW, outH) >= 1080) ? 12000000.0 : 4000000.0;
-    double targetRate = estimatedRate > 0.0 ? MIN(estimatedRate * 1.05, bitrateCap) : bitrateCap;
-    long long averageBitRate = (long long)MAX(1500000.0, targetRate);
+    double bitrateCap = (MIN(outW, outH) >= 1080) ? 30000000.0 : 10000000.0;
+    double targetRate = estimatedRate > 0.0 ? MIN(MAX(estimatedRate * 1.10, 6000000.0), bitrateCap) : bitrateCap;
+    long long averageBitRate = (long long)MAX(2000000.0, targetRate);
     NSDictionary *compression = @{
         AVVideoAverageBitRateKey: @(averageBitRate),
         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
@@ -2283,7 +2284,8 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     NSURL *finalURL = [NSURL fileURLWithPath:finalPath];
     [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
     self.tempFinalURL = finalURL;
-    NSString *preset = (audioMix || audioTracks > 1 || bgmActive) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
+    // 只有需要真正混音（多条音轨）才重新编码；单音轨（仅原声或仅 BGM）直接 passthrough，避免视频被二次压缩。
+    NSString *preset = (audioMix || audioTracks > 1) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
     AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:preset];
     if (!exportSession) { [self failWithMessage:@"无法创建录屏套壳导出任务。"]; return; }
     exportSession.outputURL = finalURL;

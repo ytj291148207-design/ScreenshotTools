@@ -8,13 +8,24 @@ static UIImage *gSTWatermarkCachedImage = nil;
 static NSString *gSTWatermarkCachedPath = nil;
 static NSDate *gSTWatermarkCachedDate = nil;
 
+static NSString *STWatermarkResolvedPath(void) {
+    NSString *primary = STWatermarkPath();
+    if (primary.length && [[NSFileManager defaultManager] fileExistsAtPath:primary]) return primary;
+    for (NSString *dir in STWatermarkFallbackDirs()) {
+        NSString *candidate = [dir stringByAppendingPathComponent:@"watermark.png"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) return candidate;
+    }
+    return primary;
+}
+
 BOOL STWatermarkReady(void) {
     // 是否启用由各功能的开关决定（STWatermarkShotEnabled / FrameEnabled ...），这里只看素材是否存在。
-    return [[NSFileManager defaultManager] fileExistsAtPath:STWatermarkPath()];
+    NSString *path = STWatermarkResolvedPath();
+    return path.length && [[NSFileManager defaultManager] fileExistsAtPath:path];
 }
 
 UIImage *STWatermarkLoadImage(void) {
-    NSString *path = STWatermarkPath();
+    NSString *path = STWatermarkResolvedPath();
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
     NSDate *modified = attrs[NSFileModificationDate];
     if (gSTWatermarkCachedImage && [gSTWatermarkCachedPath isEqualToString:path] &&

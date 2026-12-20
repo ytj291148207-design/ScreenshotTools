@@ -870,8 +870,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 11; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     // 上次截图处理时的水印诊断（截图服务写）。
-    NSString *debug = [NSString stringWithContentsOfFile:[STSharedSupportFolder() stringByAppendingPathComponent:@"wm.debug"] encoding:NSUTF8StringEncoding error:nil];
-    if (!debug.length) debug = [NSString stringWithContentsOfFile:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/wm.debug" encoding:NSUTF8StringEncoding error:nil];
+    NSString *debug = nil;
+    for (NSString *dir in STWatermarkFallbackDirs()) {
+        debug = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.debug"] encoding:NSUTF8StringEncoding error:nil];
+        if (debug.length) break;
+    }
     return debug.length ? [@"上次截图水印诊断：" stringByAppendingString:debug] : nil;
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
@@ -1027,6 +1030,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
 }
 - (UIImage *)watermarkSampleImage {
+    // 优先用设置包内的示例照片（用户提供）。
+    NSBundle *bundle = [NSBundle bundleForClass:self.class];
+    UIImage *photo = [UIImage imageNamed:@"watermark_preview.jpg" inBundle:bundle compatibleWithTraitCollection:nil];
+    if (photo) return photo;
     CGSize size = CGSizeMake(600, 1000);
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1;

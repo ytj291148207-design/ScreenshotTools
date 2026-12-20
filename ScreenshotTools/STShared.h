@@ -526,16 +526,41 @@ static inline BOOL STWatermarkFeatureOption(CFStringRef key) {
     if (legacyFound) return legacy;
     return NO;
 }
-static inline BOOL STWatermarkFeatureEnabled(CFStringRef key) {
+static inline NSArray<NSString *> *STWatermarkFallbackDirs(void) {
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    NSString *sf = STSharedSupportFolder();
+    if (sf.length) [dirs addObject:sf];
+    [dirs addObject:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"];
+    [dirs addObject:@"/var/tmp"];
+    return dirs;
+}
+static inline BOOL STWatermarkMarkerExistsAnywhere(CFStringRef key) {
     NSString *marker = STWatermarkMarkerPath(key);
-    if (marker.length && [[NSFileManager defaultManager] fileExistsAtPath:marker]) return YES;
+    if (!marker.length) return NO;
+    NSString *name = marker.lastPathComponent;
+    for (NSString *dir in STWatermarkFallbackDirs()) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:name]]) return YES;
+    }
+    return NO;
+}
+static inline BOOL STWatermarkFeatureEnabled(CFStringRef key) {
+    if (STWatermarkMarkerExistsAnywhere(key)) return YES;
     return STWatermarkFeatureOption(key);
 }
 static inline void STWatermarkWriteMarker(CFStringRef key, BOOL on) {
     NSString *marker = STWatermarkMarkerPath(key);
     if (!marker.length) return;
-    if (on) [[NSFileManager defaultManager] createFileAtPath:marker contents:[@"1" dataUsingEncoding:NSUTF8StringEncoding] attributes:nil];
-    else [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+    NSString *name = marker.lastPathComponent;
+    for (NSString *dir in STWatermarkFallbackDirs()) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        if (on) {
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                [[NSFileManager defaultManager] createFileAtPath:path contents:[@"1" dataUsingEncoding:NSUTF8StringEncoding] attributes:nil];
+            }
+        } else {
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        }
+    }
 }
 // 截图服务把水印处理时的开关/素材状态写到共享目录，供设置页显示诊断。
 static inline void STWatermarkDebugWrite(NSString *text) {
