@@ -219,7 +219,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 1) return 5;
-    if (section == 2) return 2;
+    if (section == 2) return 1;
     return 1;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
@@ -240,8 +240,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 4) next = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
-        [self confirmResetSettings];
-    } else if (path.section == 2 && path.row == 1) {
         [self showAbout];
     }
 }
@@ -350,43 +348,31 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.text = @"套壳功能";
             content.image = STSettingIconNamed(@"frame", 26.0);
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
-            content.secondaryText = [self frameFeatureSummary];
         } else if (path.row == 1) {
             content.text = @"水印功能";
             content.image = STSettingIconNamed(@"watermark", 26.0);
             content.imageProperties.tintColor = UIColor.systemPinkColor;
-            content.secondaryText = [self watermarkFeatureSummary];
         } else if (path.row == 2) {
             content.text = @"询问功能";
             content.image = STSettingIconNamed(@"question", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            content.secondaryText = [self askFeatureSummary];
         } else if (path.row == 3) {
             content.text = @"保留原图功能选项";
             content.image = STSettingIconNamed(@"danger", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            content.secondaryText = [self keepFeatureSummary];
         } else {
             content.text = @"按键功能显示与调整";
             content.image = STSettingIconNamed(@"keys", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
-            content.secondaryText = [self keyFeatureSummary];
         }
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
-        if (path.row == 0) {
-            content.text = @"恢复默认设置";
-            content.image = STSettingIconNamed(@"reset", 26.0);
-            content.imageProperties.tintColor = UIColor.systemRedColor;
-            content.textProperties.color = UIColor.systemRedColor;
-        } else {
-            content.text = @"关于截图工具";
-            content.image = STSettingIconNamed(@"info", 26.0);
-            content.imageProperties.tintColor = UIColor.systemBlueColor;
-            NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
-            content.secondaryText = [@"v" stringByAppendingString:version];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        }
+        content.text = @"关于截图工具";
+        content.image = STSettingIconNamed(@"info", 26.0);
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+        content.secondaryText = [@"v" stringByAppendingString:version];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
     cell.contentConfiguration = content;
     return cell;

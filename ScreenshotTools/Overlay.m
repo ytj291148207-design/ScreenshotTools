@@ -112,7 +112,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
     self.frameButton = [self button:@"套壳" icon:@"frame" identifier:@"deviceframe"];
-    self.editButton = [self button:@"编辑" icon:@"edit" identifier:@"edit"];
+    self.editButton = [self button:@"编辑" icon:@"mkEditCrop" identifier:@"edit"];
     self.longButton = [self button:@"长截图" icon:@"long" identifier:@"longscreenshot"];
     self.pairButton = [self button:@"左右拼图" icon:@"pair" identifier:@"sidebyside"];
 
@@ -185,7 +185,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.bgSignature = sig;
     self.appliedButtonScale = scale;
     NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图", @"左右拼图"];
-    NSArray<NSString *> *icons = @[@"frame", @"edit", @"long", @"pair"];
+    NSArray<NSString *> *icons = @[@"frame", @"mkEditCrop", @"long", @"pair"];
     NSArray<UIButton *> *buttons = @[self.frameButton, self.editButton, self.longButton, self.pairButton];
     for (NSUInteger i = 0; i < buttons.count; i++) {
         UIButton *button = buttons[i];
