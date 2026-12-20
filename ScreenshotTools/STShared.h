@@ -102,10 +102,11 @@ static inline NSDictionary *STSharedFlagsMirror(void) {
     return cached;
 }
 static inline BOOL STPreferenceBool(CFStringRef key, BOOL *found) {
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
-    if ([value isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [value boolValue]; }
+    // 共享镜像（SpringBoard 收到变更后刷新）优先：截图服务的 CFPreferences 缓存可能过期。
     id mirrored = [STSharedFlagsMirror() objectForKey:(__bridge NSString *)key];
     if ([mirrored isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [mirrored boolValue]; }
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [value boolValue]; }
     if (found) *found = NO;
     return NO;
 }
@@ -482,6 +483,24 @@ static inline NSString *STWatermarkLibraryDisplayName(NSString *file) {
 static inline BOOL STWatermarkEnabled(void) {
     return STEnabled(ST_WATERMARK_ENABLED_KEY);
 }
+// 分功能水印开关（未设置过的沿用旧「启用水印」开关的值）
+#define ST_WATERMARK_FRAME_KEY CFSTR("STWatermarkFrameEnabled")
+#define ST_WATERMARK_PAIR_KEY CFSTR("STWatermarkPairEnabled")
+#define ST_WATERMARK_LONG_KEY CFSTR("STWatermarkLongEnabled")
+#define ST_WATERMARK_REC_KEY CFSTR("STWatermarkRecEnabled")
+static inline BOOL STWatermarkFeatureOption(CFStringRef key) {
+    BOOL found = NO;
+    BOOL value = STPreferenceBool(key, &found);
+    if (found) return value;
+    BOOL legacyFound = NO;
+    BOOL legacy = STPreferenceBool(ST_WATERMARK_ENABLED_KEY, &legacyFound);
+    if (legacyFound) return legacy;
+    return NO;
+}
+static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_FRAME_KEY); }
+static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_PAIR_KEY); }
+static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_LONG_KEY); }
+static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_REC_KEY); }
 static inline NSInteger STWatermarkModeValue(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_MODE_KEY, ST_DOMAIN));
@@ -489,7 +508,7 @@ static inline NSInteger STWatermarkModeValue(void) {
     return mode == STWatermarkModeAfterFrame ? STWatermarkModeAfterFrame : STWatermarkModeBeforeFrame;
 }
 static inline NSString *STWatermarkModeTitle(NSInteger mode) {
-    return mode == STWatermarkModeAfterFrame ? @"先套壳，后加水印（覆盖整图）" : @"先加水印，再套壳（水印在画面内）";
+    return mode == STWatermarkModeAfterFrame ? @"壳外（先套壳，后加水印）" : @"壳内（先加水印，再套壳）";
 }
 static inline CGFloat STWatermarkOpacityValue(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);

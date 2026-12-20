@@ -1799,7 +1799,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     if (!shellImage) { [self failWithMessage:@"套壳素材不可用，无法处理录屏。"]; return; }
     // Optional watermark: either composited onto each source frame before it is
     // placed inside the phone screen, or over the whole rendered canvas after framing.
-    UIImage *watermarkImage = STWatermarkReady() ? STWatermarkLoadImage() : nil;
+    UIImage *watermarkImage = (STWatermarkRecEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
     BOOL watermarkAfterFrame = STWatermarkModeValue() == STWatermarkModeAfterFrame;
     // Precompute the screen hole in output pixels (top-left origin) and in Core Image coordinates (bottom-left).
     double qminX = quad.p[0].x, qmaxX = quad.p[0].x, qminY = quad.p[0].y, qmaxY = quad.p[0].y;

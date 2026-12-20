@@ -745,7 +745,9 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STAskDeleteFrameOriginal", @"STAskDeletePairOriginal",
                                   @"STAskDeleteLongOriginal", @"STAskDeleteEditOriginal",
                                   @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
-                                  @"STWatermarkEnabled", @"STWatermarkMode"];
+                                  @"STWatermarkEnabled", @"STWatermarkMode",
+                                  @"STWatermarkFrameEnabled", @"STWatermarkPairEnabled",
+                                  @"STWatermarkLongEnabled", @"STWatermarkRecEnabled"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {

@@ -6,7 +6,7 @@ static NSString *gSTWatermarkPath = nil;
 static NSDate *gSTWatermarkDate = nil;
 
 BOOL STWatermarkReady(void) {
-    if (!STWatermarkEnabled()) return NO;
+    // 是否启用由各功能的开关决定（STWatermarkFrameEnabled 等），这里只看素材是否存在。
     return [[NSFileManager defaultManager] fileExistsAtPath:STWatermarkPath()];
 }
 
