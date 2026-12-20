@@ -275,7 +275,9 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     // localIdentifier captured when this screenshot preview appeared. This is
     // the identity of the screenshot the user is about to frame.
     STClearSourceFingerprintsOnly();
-    if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) STClearSourceAssetIdentifiersOnly();
+    // 套壳动作总是记录原图像素：是否询问/删除由保存完成后的开关判断，
+    // 不再依赖截图服务能否读到 CFPreferences（沙盒内可能读不到，导致此前全部静默失效）。
+    if (action == 0) STClearSourceAssetIdentifiersOnly();
     self.sourceImagesForDelete = nil;
     self.frameKind = selection.kind;
     self.action = action;
@@ -296,10 +298,9 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             // Persist the exact pixels of the selected source screenshot immediately.
             // SpringBoard resolves these against the recent PhotoKit screenshots
             // before the framed output is written, then deletes the resolved localID.
-            if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
-                // Preserve the source PhotoKit ID captured at preview time.
+            if (action == 0) {
+                // 保存本次套壳的原图指纹，供询问/自动删除使用。
                 STWriteSourceFingerprints(@[images[i]]);
-                // Resolve the exact pixels used for this frame against recent Photos assets.
                 STPost(ST_PREPARE_AUTO_DELETE);
             }
             // Keep the captured preview images in memory; do not consult the photo library.
@@ -390,9 +391,8 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                                 self.sourceImagesForDelete=[images copy];
                             } else {
                                 self.sourceImagesForDelete=nil;
-                                if (action == 0 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
-                                    // Keep session asset IDs intact; exact source is
-                                    // removed after output save succeeds.
+                                if (action == 0) {
+                                    // 套壳原图始终保留在内存里交给 writeAsset 判断询问/删除。
                                     STClearSourceFingerprintsOnly();
                                     self.sourceImagesForDelete = @[images[0]];
                                 } else {
@@ -566,7 +566,9 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     BOOL askPairDelete = self.action==1 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY);
     BOOL askLongDelete = self.action==2 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
     BOOL frameNoKeep = self.action==0 && self.sourceImagesForDelete.count>=1 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
-    BOOL promptDeleteInfo = askFrameDelete || askPairDelete || askLongDelete || frameNoKeep;
+    BOOL promptWanted = askFrameDelete || askPairDelete || askLongDelete;
+    BOOL silentWanted = frameNoKeep && !promptWanted;
+    BOOL promptDeleteInfo = promptWanted || silentWanted;
     BOOL needsDeleteInfo = promptDeleteInfo;
     NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
     if (needsDeleteInfo) {
@@ -582,9 +584,9 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
             NSUInteger needCount = self.action == 0 ? 1 : 2;
-            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=needCount;
-            if (promptDeleteInfo && !deletePrompt) STClearSourceFingerprints();
-            BOOL autoDelete = success && frameNoKeep && !deletePrompt && deleteFingerprints.count>=1;
+            BOOL deletePrompt = success && promptWanted && deleteFingerprints.count>=needCount;
+            BOOL autoDelete = success && silentWanted && !deletePrompt && deleteFingerprints.count>=1;
+            if (promptDeleteInfo && !deletePrompt && !autoDelete) STClearSourceFingerprints();
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :

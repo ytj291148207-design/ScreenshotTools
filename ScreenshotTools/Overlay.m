@@ -706,6 +706,29 @@ static void STAutoDeleteRetry(NSInteger retries) {
     STAutoDeleteAttempt(retries, nil);
 }
 
+// SpringBoard 可以正常读 CFPreferences；把截图服务用到的开关镜像到共享
+// frames 目录（截图服务沙盒可读），供其沙盒读不到偏好时兜底。
+static void STWriteSharedFlagsMirror(void) {
+    NSArray<NSString *> *keys = @[@"STPluginEnabled", @"STDeviceFrameEnabled", @"STSideBySideEnabled",
+                                  @"STLongScreenshotEnabled", @"STImageEditEnabled", @"STPairFrameEnabled",
+                                  @"STFrameNoKeepOriginal", @"STAskDeleteOriginalEnabled",
+                                  @"STAskDeleteFrameOriginal", @"STAskDeletePairOriginal",
+                                  @"STAskDeleteLongOriginal", @"STAskDeleteEditOriginal",
+                                  @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
+                                  @"STWatermarkEnabled", @"STWatermarkMode"];
+    NSMutableDictionary *flags = [NSMutableDictionary dictionary];
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    for (NSString *key in keys) {
+        id value = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)key, ST_DOMAIN));
+        if ([value isKindOfClass:NSNumber.class]) flags[key] = @([value boolValue]);
+    }
+    NSString *dir = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:@"shared_flags.plist"];
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:flags format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (data.length) [data writeToFile:path atomically:YES];
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -735,7 +758,11 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             if (!controller.busy) [controller clearStatus];
             [controller update];
         }
-        else if (CFEqual(key, ST_CHANGED)) { CFPreferencesAppSynchronize(ST_DOMAIN); [controller update]; }
+        else if (CFEqual(key, ST_CHANGED)) {
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STWriteSharedFlagsMirror();
+            [controller update];
+        }
         else if (CFEqual(key, ST_EDIT_SHOW)) {
             controller.active = NO; controller.busy = NO; controller.suppressUntil = 0;
             [controller clearStatus];
@@ -793,4 +820,5 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
 void STInstallScreenshotOverlayObservers(void) {
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
+    STWriteSharedFlagsMirror();
 }

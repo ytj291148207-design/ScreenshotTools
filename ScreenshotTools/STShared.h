@@ -82,9 +82,32 @@ static inline CGFloat STOverlayButtonScale(void) {
     CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
     return MAX(0.75, MIN(1.40, scale));
 }
-static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
+// ScreenshotServicesService 的沙盒读不到 CFPreferences 时，回退到 SpringBoard
+// 通过 ST_CHANGED 时同步到共享 frames 目录的开关镜像（该目录截图服务可读）。
+static inline NSDictionary *STSharedFlagsMirror(void) {
+    static NSDictionary *cached = nil;
+    static NSDate *cachedDate = nil;
+    NSString *path = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/shared_flags.plist";
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    NSDate *modified = attrs.fileModificationDate;
+    if (cached && ((modified == nil && cachedDate == nil) || (modified && [modified isEqualToDate:cachedDate]))) return cached;
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+    cached = [dict isKindOfClass:NSDictionary.class] ? dict : nil;
+    cachedDate = modified;
+    return cached;
+}
+static inline BOOL STPreferenceBool(CFStringRef key, BOOL *found) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
-    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : defaultValue;
+    if ([value isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [value boolValue]; }
+    id mirrored = [STSharedFlagsMirror() objectForKey:(__bridge NSString *)key];
+    if ([mirrored isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [mirrored boolValue]; }
+    if (found) *found = NO;
+    return NO;
+}
+static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
+    BOOL found = NO;
+    BOOL value = STPreferenceBool(key, &found);
+    return found ? value : defaultValue;
 }
 static inline BOOL STRawEnabled(CFStringRef key) {
     return STFlag(key, YES);
@@ -500,11 +523,12 @@ static inline NSString *STWatermarkPositionTitle(NSInteger pos) {
 #define ST_ASK_DELETE_LONG_KEY CFSTR("STAskDeleteLongOriginal")
 #define ST_ASK_DELETE_EDIT_KEY CFSTR("STAskDeleteEditOriginal")
 static inline BOOL STAskDeleteOption(CFStringRef key) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
-    if ([value isKindOfClass:NSNumber.class]) return [value boolValue];
-    id legacy = CFBridgingRelease(CFPreferencesCopyAppValue(ST_ASK_DELETE_ORIGINAL_KEY, ST_DOMAIN));
-    if ([legacy isKindOfClass:NSNumber.class]) return [legacy boolValue];
+    BOOL found = NO;
+    BOOL value = STPreferenceBool(key, &found);
+    if (found) return value;
+    BOOL legacyFound = NO;
+    BOOL legacy = STPreferenceBool(ST_ASK_DELETE_ORIGINAL_KEY, &legacyFound);
+    if (legacyFound) return legacy;
     return YES;
 }
 
