@@ -312,7 +312,7 @@ void STDeleteSourceAssetIdentifiers(NSArray<NSString *> *identifiers, void (^com
         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{ [PHAssetChangeRequest deleteAssets:assets]; } completionHandler:^(BOOL success,NSError *error){
             dispatch_async(dispatch_get_main_queue(),^{
                 if(success){ STClearSourceFingerprints(); if(completion) completion(YES,@""); }
-                else if(completion) completion(NO,error.localizedDescription ?: @"删除请求失败，原图仍保留。");
+                else if(completion) completion(NO,error ? [NSString stringWithFormat:@"删除失败(%ld) %@",(long)error.code,error.localizedDescription ?: @""] : @"删除请求失败，原图仍保留。");
             });
         }];
     } @catch (NSException *e) {
@@ -394,9 +394,9 @@ void STResolveSourceAssetIdentifiersFromFingerprints(NSInteger retries) {
                                 [NSValue valueWithCGSize:CGSizeMake(1024,1024)]];
     PHFetchOptions *options=[PHFetchOptions new];
     options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit=60;
+    options.fetchLimit=16;
     PHFetchResult<PHAsset *> *assets=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
+    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-300.0];
     NSMutableArray<NSData *> *remaining=[NSMutableArray arrayWithArray:fingerprints];
     NSMutableArray<NSString *> *ids=[NSMutableArray array];
     for(PHAsset *asset in assets){
@@ -423,7 +423,7 @@ void STResolveSourceAssetIdentifiersFromFingerprints(NSInteger retries) {
         return;
     }
     NSLog(@"[ScreenshotTools] source resolver matched=%lu/%lu retry=%ld",(unsigned long)ids.count,(unsigned long)fingerprints.count,(long)retries);
-    if(retries>0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ STResolveSourceAssetIdentifiersFromFingerprints(retries-1); });
+    if(retries>0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ STResolveSourceAssetIdentifiersFromFingerprints(retries-1); });
 }
 
 void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(BOOL ok, NSString *message)) {

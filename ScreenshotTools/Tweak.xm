@@ -588,13 +588,9 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                 return;
             }
             if (autoDelete) {
-                // Try deleting directly in the screenshot service first (it has the
-                // original screenshot models in memory), then ask SpringBoard as a
-                // guaranteed fallback in case PhotoKit denies this process.
-                NSArray<NSData *> *fps = [deleteFingerprints copy];
-                STDeleteSourceFingerprints(fps, ^(BOOL ok, NSString *message) {
-                    NSLog(@"[ScreenshotTools] screenshot service auto-delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                });
+                // Hand the deletion to SpringBoard only: this screenshot service
+                // process has no photo-library read access, so a local attempt just
+                // fails. SpringBoard resolves the real screenshot asset itself.
                 STPost(ST_AUTO_DELETE);
                 [self finish:job result:saved];
                 return;

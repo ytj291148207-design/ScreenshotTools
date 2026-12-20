@@ -20,11 +20,13 @@
 @property(nonatomic) BOOL wasActive;
 @property(nonatomic) NSUInteger lifetime;
 @property(nonatomic) NSUInteger operation;
+@property(nonatomic) NSUInteger toastGeneration;
 @property(nonatomic,copy) NSString *bgSignature;
 @property(nonatomic) CFTimeInterval suppressUntil;
 @property(nonatomic) CGFloat appliedButtonScale;
 - (void)update;
 - (void)receive:(NSString *)message;
+- (void)toastResult:(NSString *)message ok:(BOOL)ok;
 - (void)clearStatus;
 @end
 
@@ -373,6 +375,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     if (!self.busy) return;
     self.busy = NO;
     NSUInteger op = self.operation;
+    NSUInteger gen = ++self.toastGeneration;
     BOOL success = [message containsString:@"已"];
     [self showStatusText:message
                     icon:success ? @"check" : @"warning"
@@ -382,11 +385,35 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     [feedback notificationOccurred:success ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
     [self update];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (self.operation == op && !self.busy) {
+        if (self.operation == op && self.toastGeneration == gen && !self.busy) {
             self.statusPill.hidden = YES;
             self.statusPill.alpha = 0;
             [self update];
         }
+    });
+}
+// Asynchronous follow-up (auto delete result) that arrives after the main
+// "saved" toast has already cleared busy. Shows the same status pill without
+// requiring an in-flight operation.
+- (void)toastResult:(NSString *)message ok:(BOOL)ok {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.busy) return;
+        NSUInteger op = self.operation;
+        NSUInteger gen = ++self.toastGeneration;
+        [self showStatusText:message
+                        icon:ok ? @"check" : @"warning"
+                        tint:ok ? UIColor.systemGreenColor : UIColor.systemOrangeColor
+                        busy:NO];
+        UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
+        [feedback notificationOccurred:ok ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
+        [self update];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((ok ? 2.0 : 4.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.operation == op && self.toastGeneration == gen && !self.busy) {
+                self.statusPill.hidden = YES;
+                self.statusPill.alpha = 0;
+                [self update];
+            }
+        });
     });
 }
 @end
@@ -520,68 +547,163 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
     else STPost(ST_SHOW);
 }
 
-// SnapFrame-Lite's reliable path: observe/fetch the newest PhotoKit screenshot,
-// retain its localIdentifier, then delete that exact asset. Do not compare the
-// framed output pixels against arbitrary album thumbnails.
+// ---------------------------------------------------------------- auto delete originals
+// The framed result is always written into the "截屏工具" album. The system
+// screenshot is never in that album, so album membership + the Photos
+// PhotoScreenshot subtype identify the real source. The previous logic trusted
+// originalFilename prefixes and otherwise fell back to "the newest image",
+// which could select the just-saved tk-n.png instead of the screenshot.
+static NSString *const kSTOutputAlbumTitle = @"截屏工具";
+
 static BOOL STAssetIsOurSavedOutput(PHAsset *asset) {
     NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:asset];
-    NSString *name = resources.firstObject.originalFilename ?: @"";
-    for (NSString *prefix in @[@"tk-", @"pt-", @"cjt-", @"lptk-"]) if ([name hasPrefix:prefix]) return YES;
+    for (PHAssetResource *resource in resources) {
+        NSString *name = resource.originalFilename ?: @"";
+        for (NSString *prefix in @[@"tk-", @"pt-", @"cjt-", @"lptk-"]) if ([name hasPrefix:prefix]) return YES;
+    }
     return NO;
 }
+// Every image/video this tweak writes goes into this album, so its members are
+// never candidates for the original screenshot.
+static NSSet<NSString *> *STOutputAlbumAssetIDs(void) {
+    NSMutableSet<NSString *> *ids = [NSMutableSet set];
+    @try {
+        PHFetchOptions *options = [PHFetchOptions new];
+        options.predicate = [NSPredicate predicateWithFormat:@"title == %@", kSTOutputAlbumTitle];
+        PHFetchResult<PHAssetCollection *> *albums = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum subtype:PHAssetCollectionSubtypeAny options:options];
+        for (PHAssetCollection *album in albums) {
+            PHFetchResult<PHAsset *> *assets = [PHAsset fetchAssetsInAssetCollection:album options:nil];
+            for (PHAsset *asset in assets) if (asset.localIdentifier.length) [ids addObject:asset.localIdentifier];
+        }
+    } @catch (__unused NSException *e) {}
+    return ids;
+}
+// The system "截屏" smart album contains only real screenshots.
+static NSArray<NSString *> *STScreenshotSmartAlbumIDs(void) {
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    @try {
+        PHFetchOptions *options = [PHFetchOptions new];
+        options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+        options.fetchLimit = 12;
+        PHFetchResult<PHAssetCollection *> *albums = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum subtype:PHAssetCollectionSubtypeSmartAlbumScreenshots options:nil];
+        for (PHAssetCollection *album in albums) {
+            PHFetchResult<PHAsset *> *assets = [PHAsset fetchAssetsInAssetCollection:album options:options];
+            for (PHAsset *asset in assets) if (asset.localIdentifier.length) [ids addObject:asset.localIdentifier];
+            if (ids.count) break;
+        }
+    } @catch (__unused NSException *e) {}
+    return ids;
+}
+// A usable source must be recent, still in the library and not one of our outputs.
+static BOOL STAssetIsRecentSource(PHAsset *asset, NSSet<NSString *> *outputIDs, NSDate *cutoff) {
+    if (!asset || !asset.localIdentifier.length) return NO;
+    if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) return NO;
+    if ([outputIDs containsObject:asset.localIdentifier]) return NO;
+    if (STAssetIsOurSavedOutput(asset)) return NO;
+    return YES;
+}
 static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
-    PHFetchOptions *options=[PHFetchOptions new];
-    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit=20;
-    PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
-    NSString *fallback=nil;
-    for(PHAsset *asset in result){
-        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        if(!asset.localIdentifier.length) continue;
-        if(STAssetIsOurSavedOutput(asset)) continue;
-        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) return @[asset.localIdentifier];
-        if(!fallback && -[asset.creationDate timeIntervalSinceNow] < 180.0) fallback=asset.localIdentifier;
+    @try {
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-900.0];
+    NSSet<NSString *> *outputIDs = STOutputAlbumAssetIDs();
+    // 1) The system "截屏" smart album contains only real screenshots.
+    for (NSString *identifier in STScreenshotSmartAlbumIDs()) {
+        PHFetchResult<PHAsset *> *known = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil];
+        PHAsset *asset = known.firstObject;
+        if (STAssetIsRecentSource(asset, outputIDs, cutoff)) return @[asset.localIdentifier];
     }
-    // Some iOS builds don't mark preview-written screenshots with the subtype;
-    // the newest non-output image from the last 3 minutes is the source screenshot.
-    return fallback.length ? @[fallback] : @[];
+    // 2) Recent images carrying the PhotoScreenshot subtype.
+    PHFetchOptions *options = [PHFetchOptions new];
+    options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+    options.fetchLimit = 40;
+    PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+    for (PHAsset *asset in result) {
+        if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
+        if (!STAssetIsRecentSource(asset, outputIDs, cutoff)) continue;
+        if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) return @[asset.localIdentifier];
+    }
+    // 3) An exact ID resolved for this action (fingerprint resolver), provided it
+    //    still exists, is recent and is not one of our outputs.
+    NSArray<NSString *> *recorded = STReadSourceAssetIdentifiers();
+    if (recorded.count) {
+        PHFetchResult<PHAsset *> *known = [PHAsset fetchAssetsWithLocalIdentifiers:recorded options:nil];
+        for (PHAsset *asset in known) {
+            if (STAssetIsRecentSource(asset, outputIDs, cutoff)) return @[asset.localIdentifier];
+        }
+    }
+    // Never fall back to "some recent image": deleting a photo that is not a
+    // screenshot is worse than keeping the original.
+        return @[];
+    } @catch (NSException *exception) {
+        NSLog(@"[ScreenshotTools] source scan failed: %@", exception.reason);
+    }
+    return @[];
+}
+
+static PHAuthorizationStatus STPhotosReadWriteStatus(void) {
+    @try { return [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite]; }
+    @catch (__unused NSException *e) { return PHAuthorizationStatusDenied; }
+}
+// If PhotoKit never asked this process for photo access, request it - but only
+// when the main bundle actually carries the usage string (calling the request
+// without it makes TCC terminate the process).
+static void STRequestPhotosReadWriteIfNeeded(void) {
+    if (STPhotosReadWriteStatus() != PHAuthorizationStatusNotDetermined) return;
+    id description = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
+    if (![description isKindOfClass:NSString.class] || ![(NSString *)description length]) return;
+    @try {
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen) {
+            NSLog(@"[ScreenshotTools] photos read-write authorization=%ld", (long)chosen);
+        }];
+    } @catch (__unused NSException *e) {}
+}
+static NSString *STShortAutoDeleteError(NSString *message, PHAuthorizationStatus status) {
+    if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
+        if ([message rangeOfString:@"权限"].location != NSNotFound) return message;
+        return [NSString stringWithFormat:@"无相册权限(%ld)", (long)status];
+    }
+    if ([message rangeOfString:@"只找到"].location != NSNotFound) return @"找不到原截图资产";
+    if (!message.length) return @"删除失败";
+    return message.length > 20 ? [[message substringToIndex:20] stringByAppendingString:@"…"] : message;
+}
+static void STShowAutoDeleteResult(BOOL ok, NSString *message) {
+    NSLog(@"[ScreenshotTools] auto-delete result ok=%@ detail=%@", ok ? @"YES" : @"NO", message ?: @"");
+    CFPreferencesSetAppValue(CFSTR("STLastAutoDeleteResult"), (__bridge CFPropertyListRef)(ok ? @"OK" : (message ?: @"failed")), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSString *text = ok ? @"已自动删除原图" : [NSString stringWithFormat:@"原图未删：%@", message.length ? message : @"未知原因"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (controller) [controller toastResult:text ok:ok];
+    });
+}
+static void STAutoDeleteAttempt(NSInteger retries, NSString *lastError) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSArray<NSString *> *assetIDs = STFetchNewestScreenshotAssetIDs();
+            NSLog(@"[ScreenshotTools] auto-delete attempt left=%ld ids=%lu lastErr=%@", (long)retries, (unsigned long)assetIDs.count, lastError ?: @"");
+            if (assetIDs.count) {
+                STWriteSourceAssetIdentifiers(assetIDs);
+                STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
+                    NSLog(@"[ScreenshotTools] auto-delete originals ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                    if (ok) {
+                        STShowAutoDeleteResult(YES, nil);
+                    } else if (retries > 0) {
+                        STAutoDeleteAttempt(retries - 1, message ?: lastError);
+                    } else {
+                        STShowAutoDeleteResult(NO, STShortAutoDeleteError(message ?: lastError, STPhotosReadWriteStatus()));
+                    }
+                });
+                return;
+            }
+            if (retries > 0) { STAutoDeleteAttempt(retries - 1, lastError); return; }
+            PHAuthorizationStatus status = STPhotosReadWriteStatus();
+            NSString *reason = (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited)
+                ? @"未找到原截图" : [NSString stringWithFormat:@"无相册权限(%ld)", (long)status];
+            STShowAutoDeleteResult(NO, reason);
+        }
+    });
 }
 static void STAutoDeleteRetry(NSInteger retries) {
-    NSLog(@"[ScreenshotTools] auto-delete retry remaining=%ld", (long)retries);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        // Track from PhotoKit each attempt (SnapFrame's fetchLatestAndCheck):
-        // the original screenshot may only become visible after its preview closes.
-        // Our own saved results all have tk-/pt-/cjt-/lptk- names and are skipped.
-        NSArray<NSString *> *assetIDs = STFetchNewestScreenshotAssetIDs();
-        if (assetIDs.count) {
-            STWriteSourceAssetIdentifiers(assetIDs);
-            NSLog(@"[ScreenshotTools] auto-delete fresh source ID=%@", assetIDs.firstObject);
-        } else {
-            assetIDs = STReadSourceAssetIdentifiers();
-        }
-        if (assetIDs.count) {
-            STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] source asset delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
-            });
-            return;
-        }
-        if (retries > 0) STAutoDeleteRetry(retries - 1);
-    });
-}
-static void STCaptureScreenshotAssetIDRetry(NSInteger attempts) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSArray<NSString *> *ids=STFetchNewestScreenshotAssetIDs();
-        if(ids.count) {
-            STWriteSourceAssetIdentifiers(ids);
-            NSLog(@"[ScreenshotTools] screenshot session source localID=%@", ids.firstObject);
-        } else if(attempts>0) {
-            STCaptureScreenshotAssetIDRetry(attempts-1);
-        } else {
-            NSLog(@"[ScreenshotTools] no PhotoKit screenshot asset found during preview capture");
-        }
-    });
+    STAutoDeleteAttempt(retries, nil);
 }
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
@@ -600,7 +722,6 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             BOOL newCapture = now > gCaptureArmedUntil || now - gLastScheduledShow > 1.0;
             gCaptureArmedUntil = now + 10.0;
             if (newCapture) STShow();
-            if (newCapture) STCaptureScreenshotAssetIDRetry(4);
         }
         else if (CFEqual(key, ST_SHOW)) {
             CFTimeInterval now = CACurrentMediaTime();
@@ -638,12 +759,17 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
         else if (CFEqual(key, ST_ASK_DELETE)) STAskDeleteScreenshotsWithInfo(0, nil);
         else if (CFEqual(key, ST_PREPARE_AUTO_DELETE)) {
-            // Resolve the selected original against PhotoKit before the result is saved.
-            STResolveSourceAssetIdentifiersFromFingerprints(8);
+            // Resolve the selected original against PhotoKit before the result is
+            // saved. Thumbnail requests are synchronous, so keep them off the main
+            // thread (a blocked SpringBoard main queue delayed the delete retries).
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                STResolveSourceAssetIdentifiersFromFingerprints(4);
+            });
         }
         else if (CFEqual(key, ST_AUTO_DELETE)) {
             // The source screenshot is committed to Photos only after the
             // screenshot preview is dismissed; allow the full lifecycle to settle.
+            STRequestPhotosReadWriteIfNeeded();
             STAutoDeleteRetry(12);
         }
         else if (CFEqual(key, ST_REC_STATUS)) {
