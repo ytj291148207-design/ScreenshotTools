@@ -868,7 +868,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 11; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    // 上次截图处理时的水印诊断（截图服务写）。
+    NSString *debug = [NSString stringWithContentsOfFile:[STSharedSupportFolder() stringByAppendingPathComponent:@"wm.debug"] encoding:NSUTF8StringEncoding error:nil];
+    if (!debug.length) debug = [NSString stringWithContentsOfFile:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/wm.debug" encoding:NSUTF8StringEncoding error:nil];
+    return debug.length ? [@"上次截图水印诊断：" stringByAppendingString:debug] : nil;
+}
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
     if (path.row == 5 || path.row == 6) return 92.0;
     return UITableViewAutomaticDimension;

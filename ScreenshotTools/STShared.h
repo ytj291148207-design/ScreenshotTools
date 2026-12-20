@@ -537,6 +537,18 @@ static inline void STWatermarkWriteMarker(CFStringRef key, BOOL on) {
     if (on) [[NSFileManager defaultManager] createFileAtPath:marker contents:[@"1" dataUsingEncoding:NSUTF8StringEncoding] attributes:nil];
     else [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
 }
+// 截图服务把水印处理时的开关/素材状态写到共享目录，供设置页显示诊断。
+static inline void STWatermarkDebugWrite(NSString *text) {
+    if (!text.length) return;
+    NSArray<NSString *> *dirs = @[(STSharedSupportFolder() ?: @""),
+                                  @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames",
+                                  @"/var/tmp"];
+    for (NSString *dir in dirs) {
+        if (!dir.length) continue;
+        NSString *path = [dir stringByAppendingPathComponent:@"wm.debug"];
+        if ([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) break;
+    }
+}
 static inline BOOL STWatermarkShotEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_SHOT_KEY); }
 static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_FRAME_KEY); }
 static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_PAIR_KEY); }

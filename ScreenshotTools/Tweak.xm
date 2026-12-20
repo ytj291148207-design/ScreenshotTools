@@ -331,6 +331,14 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                     }
                     UIImage *watermarkImage = (watermarkAllowed && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
                     BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
+                    {
+                        NSString *wmDiag = [NSString stringWithFormat:@"action=%ld shot=%d frame=%d pair=%d long=%d allowed=%d ready=%d img=%d mode=%ld blend=%ld op=%d%% blur=%d%%",
+                                            (long)action, STWatermarkShotEnabled(), STWatermarkFrameEnabled(), STWatermarkPairEnabled(), STWatermarkLongEnabled(),
+                                            watermarkAllowed, STWatermarkReady(), watermarkImage != nil,
+                                            (long)STWatermarkModeValue(), (long)STWatermarkBlendModeValue(),
+                                            (int)round(STWatermarkOpacityValue() * 100.0), (int)round(STWatermarkBlurValue())];
+                        STWatermarkDebugWrite(wmDiag);
+                    }
                     if (action == 1) {
                         NSArray<UIImage *> *pairImages = images;
                         if (watermarkImage && !watermarkAfter) {
