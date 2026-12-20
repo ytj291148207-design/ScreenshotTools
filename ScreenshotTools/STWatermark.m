@@ -43,8 +43,7 @@ static CIContext *STWatermarkCIContext(void) {
     return context;
 }
 
-UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
-    if (!base || !watermark) return base;
+static UIImage *STWatermarkApplyToImageCIFallback(UIImage *base, UIImage *watermark) {
     CGImageRef baseCG = base.CGImage;
     if (!baseCG || !watermark.CGImage) return base;
     CIImage *baseCI = [[CIImage alloc] initWithCGImage:baseCG];
@@ -56,6 +55,83 @@ UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
     UIImage *image = [UIImage imageWithCGImage:result scale:base.scale orientation:base.imageOrientation];
     CGImageRelease(result);
     return image;
+}
+
+// 高斯模糊（仅高斯模糊混合模式用）；失败则返回原图。
+static UIImage *STWatermarkBlurredImage(UIImage *watermark, CGFloat radius) {
+    if (!watermark.CGImage || radius <= 0.3) return watermark;
+    @try {
+        CIImage *input = [[CIImage alloc] initWithCGImage:watermark.CGImage];
+        if (!input) return watermark;
+        CGRect extent = input.extent;
+        CIImage *clamped = input;
+        CIFilter *clampFilter = [CIFilter filterWithName:@"CIAffineClamp"];
+        if (clampFilter) {
+            [clampFilter setValue:input forKey:kCIInputImageKey];
+            [clampFilter setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity] forKey:@"inputTransform"];
+            if (clampFilter.outputImage) clamped = clampFilter.outputImage;
+        }
+        CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+        if (!blur) return watermark;
+        [blur setValue:clamped forKey:kCIInputImageKey];
+        [blur setValue:@(radius) forKey:kCIInputRadiusKey];
+        CIImage *out = blur.outputImage;
+        if (!out) return watermark;
+        out = [out imageByCroppingToRect:extent];
+        CGImageRef cg = [STWatermarkCIContext() createCGImage:out fromRect:extent];
+        if (!cg) return watermark;
+        UIImage *result = [UIImage imageWithCGImage:cg scale:watermark.scale orientation:watermark.imageOrientation];
+        CGImageRelease(cg);
+        return result ?: watermark;
+    } @catch (__unused NSException *e) { return watermark; }
+}
+
+// 用 CoreGraphics 把水印画在原图上层（source-over / 混合模式由水印混合模式决定）。
+// 不走 CIContext 输出：截图服务进程里 CIContext 可能创建/渲染失败，导致水印永远出不来。
+UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
+    if (!base || !watermark) return base;
+    CGImageRef baseCG = base.CGImage;
+    CGImageRef markCG = watermark.CGImage;
+    if (!baseCG || !markCG) return base;
+    size_t w = CGImageGetWidth(baseCG), h = CGImageGetHeight(baseCG);
+    if (!w || !h) return base;
+
+    NSInteger blendValue = STWatermarkBlendModeValue();
+    CGFloat opacity = STWatermarkOpacityValue();
+    UIImage *mark = watermark;
+    CGBlendMode blend = kCGBlendModeNormal;
+    if (blendValue == STWatermarkBlendBlur) {
+        CGFloat radius = STWatermarkBlurValue() / 100.0 * 0.02 * MIN((CGFloat)w, (CGFloat)h);
+        mark = STWatermarkBlurredImage(watermark, radius);
+    } else if (blendValue == STWatermarkBlendOverlay) {
+        blend = kCGBlendModeOverlay;
+    } else if (blendValue == STWatermarkBlendScreen) {
+        blend = kCGBlendModeScreen;
+    } else if (blendValue == STWatermarkBlendSoftLight) {
+        blend = kCGBlendModeSoftLight;
+    }
+    UIImage *output = nil;
+    @try {
+        UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+        format.scale = 1.0;
+        format.opaque = NO;
+        format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake((CGFloat)w, (CGFloat)h) format:format];
+        output = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            CGContextRef cg = context.CGContext;
+            [[UIImage imageWithCGImage:baseCG] drawInRect:CGRectMake(0, 0, (CGFloat)w, (CGFloat)h)];
+            CGContextSaveGState(cg);
+            CGContextSetAlpha(cg, MAX(0.0, MIN(1.0, opacity)));
+            CGContextSetBlendMode(cg, blend);
+            [mark drawInRect:CGRectMake(0, 0, (CGFloat)w, (CGFloat)h)];
+            CGContextRestoreGState(cg);
+        }];
+    } @catch (__unused NSException *e) { output = nil; }
+    if (!output || !output.CGImage) {
+        // CoreGraphics 失败时退回 CoreImage 管线再试一次。
+        return STWatermarkApplyToImageCIFallback(base, watermark);
+    }
+    return [UIImage imageWithCGImage:output.CGImage scale:base.scale orientation:base.imageOrientation];
 }
 
 CIImage *STWatermarkOverlayCIImage(UIImage *watermark, CGRect extent) {
