@@ -93,13 +93,14 @@ static CGBlendMode STWatermarkCGBlendMode(NSInteger mode) {
 }
 
 // 水印画在原图上层：先画原图，再用当前透明度 / 混合模式把水印铺满整张图 draw 上去。
+// 直接使用 CGBitmapContext 位图绘制（不走 UIKit 渲染器，截图服务进程里也稳定）。
 UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
     if (!base || !watermark) return base;
     CGImageRef baseCG = base.CGImage;
     CGImageRef markCG = watermark.CGImage;
     if (!baseCG || !markCG) return base;
-    CGFloat w = (CGFloat)CGImageGetWidth(baseCG), h = (CGFloat)CGImageGetHeight(baseCG);
-    if (w <= 0 || h <= 0) return base;
+    size_t w = CGImageGetWidth(baseCG), h = CGImageGetHeight(baseCG);
+    if (!w || !h) return base;
     CGFloat opacity = MAX(0.0, MIN(1.0, STWatermarkOpacityValue()));
     if (opacity <= 0.001) return base;
 
@@ -110,31 +111,34 @@ UIImage *STWatermarkApplyToImage(UIImage *base, UIImage *watermark) {
     BOOL blurBase = (blendValue == STWatermarkBlendBlur);
     if (blurBase) {
         // 水印混合模式=高斯模糊：模糊的是底下的截图（背景），水印本身保持清晰叠加。
-        CGFloat radius = STWatermarkBlurValue() / 100.0 * 0.05 * MIN(w, h);
+        CGFloat radius = STWatermarkBlurValue() / 100.0 * 0.05 * MIN((CGFloat)w, (CGFloat)h);
         UIImage *blurred = STWatermarkBoxBlurImage(baseImage, radius);
         if (blurred) baseImage = blurred;
     }
 
-    __block UIImage *output = nil;
-    @try {
-        UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-        format.scale = 1.0;
-        format.opaque = NO;
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:format];
-        output = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-            CGContextRef cg = context.CGContext;
-            [baseImage drawInRect:CGRectMake(0, 0, w, h)];
-            if (opacity > 0.001) {
-                CGContextSaveGState(cg);
-                CGContextSetAlpha(cg, opacity);
-                CGContextSetBlendMode(cg, blurBase ? kCGBlendModeNormal : STWatermarkCGBlendMode(blendValue));
-                [mark drawInRect:CGRectMake(0, 0, w, h)];
-                CGContextRestoreGState(cg);
-            }
-        }];
-    } @catch (__unused NSException *e) { output = nil; }
-    if (!output || !output.CGImage) return base;
-    return [UIImage imageWithCGImage:output.CGImage scale:base.scale orientation:base.imageOrientation];
+    size_t bytesPerRow = w * 4;
+    NSMutableData *pixels = [NSMutableData dataWithLength:bytesPerRow * h];
+    if (!pixels.length) return base;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels.mutableBytes, w, h, 8, bytesPerRow, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return base;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), baseImage.CGImage);
+    if (opacity > 0.001) {
+        CGContextSaveGState(ctx);
+        CGContextSetAlpha(ctx, opacity);
+        CGContextSetBlendMode(ctx, blurBase ? kCGBlendModeNormal : STWatermarkCGBlendMode(blendValue));
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), mark.CGImage);
+        CGContextRestoreGState(ctx);
+    }
+    CGImageRef outCG = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!outCG) return base;
+    UIImage *output = [UIImage imageWithCGImage:outCG scale:base.scale orientation:base.imageOrientation];
+    CGImageRelease(outCG);
+    return output ?: base;
 }
 
 #pragma mark - CoreImage 合成（录屏逐帧用）
