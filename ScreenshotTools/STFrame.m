@@ -31,6 +31,10 @@ static NSString *STActivePath(void) {
     return path;
 }
 
+NSString *STSharedSupportFolder(void) {
+    return STActivePath().stringByDeletingLastPathComponent;
+}
+
 @implementation STActiveFrame {
     int _fd;
     STFrameHeader _header;

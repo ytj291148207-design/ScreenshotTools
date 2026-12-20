@@ -88,11 +88,12 @@ static inline CGFloat STOverlayButtonScale(void) {
     return MAX(0.75, MIN(1.40, scale));
 }
 // ScreenshotServicesService 的沙盒读不到 CFPreferences 时，回退到 SpringBoard
-// 通过 ST_CHANGED 时同步到共享 frames 目录的开关镜像（该目录截图服务可读）。
+// 通过 ST_CHANGED 时同步到共享支持目录的开关镜像（该目录截图服务可读）。
+FOUNDATION_EXPORT NSString *STSharedSupportFolder(void);
 static inline NSDictionary *STSharedFlagsMirror(void) {
     static NSDictionary *cached = nil;
     static NSDate *cachedDate = nil;
-    NSString *path = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/shared_flags.plist";
+    NSString *path = [STSharedSupportFolder() stringByAppendingPathComponent:@"shared_flags.plist"];
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
     NSDate *modified = attrs.fileModificationDate;
     if (cached && ((modified == nil && cachedDate == nil) || (modified && [modified isEqualToDate:cachedDate]))) return cached;
@@ -462,7 +463,8 @@ typedef NS_ENUM(NSInteger, STWatermarkMode) {
     STWatermarkModeAfterFrame = 1     // frame first, then overlay the watermark over the whole output
 };
 static inline NSString *STWatermarkPath(void) {
-    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/watermark.png";
+    // 必须放在截图服务进程可读的共享支持目录（与 active.stf 同目录）。
+    return [STSharedSupportFolder() stringByAppendingPathComponent:@"watermark.png"];
 }
 #define ST_WATERMARK_ACTIVE_KEY CFSTR("STWatermarkActiveFile")
 static inline NSString *STWatermarkLibraryFolder(void) {
@@ -506,7 +508,7 @@ static inline NSString *STWatermarkMarkerPath(CFStringRef key) {
     else if (CFEqual(key, ST_WATERMARK_LONG_KEY)) name = @"wm.long";
     else if (CFEqual(key, ST_WATERMARK_REC_KEY)) name = @"wm.rec";
     if (!name) return nil;
-    return [@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/" stringByAppendingString:name];
+    return [STSharedSupportFolder() stringByAppendingPathComponent:name];
 }
 static inline BOOL STWatermarkFeatureOption(CFStringRef key) {
     BOOL found = NO;

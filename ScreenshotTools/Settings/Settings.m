@@ -3,11 +3,24 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
 #import "WatermarkZip.h"
+
 #import "../STShared.h"
 #import "../STFrame.h"
 #import "STFrameUI.h"
 #import "STOrder.h"
 #import "STOverlayStyle.h"
+
+// 旧版本水印在 /var/mobile/Library/Preferences/...frames/watermark.png，
+// 截图服务进程读不到那个目录；迁移到与 active.stf 同目录的共享支持目录。
+static void STMigrateLegacyWatermarkIfNeeded(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *newPath = STWatermarkPath();
+    NSString *oldPath = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/watermark.png";
+    if ([fm fileExistsAtPath:newPath]) return;
+    if (![fm fileExistsAtPath:oldPath]) return;
+    [fm createDirectoryAtPath:[newPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm copyItemAtPath:oldPath toPath:newPath error:nil];
+}
 
 @interface STKeyFeaturesController : UITableViewController
 @property(nonatomic, strong) UISwitch *frameSwitch;
@@ -793,6 +806,7 @@
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    STMigrateLegacyWatermarkIfNeeded();
     [self refreshSwitches];
     [self.tableView reloadData];
 }
@@ -858,7 +872,10 @@
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
-    if (valueLabel) valueLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(value * 100)];
+    if (valueLabel) {
+        valueLabel.text = slider.tag == 2 ? [NSString stringWithFormat:@"%d%%", (int)round(value)]
+                                          : [NSString stringWithFormat:@"%d%%", (int)round(value * 100)];
+    }
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     if (path.row < 5) {
@@ -919,7 +936,8 @@
         valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
         valueLabel.textColor = UIColor.secondaryLabelColor;
         valueLabel.textAlignment = NSTextAlignmentRight;
-        valueLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
+        valueLabel.text = isOpacity ? [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)]
+                                    : [NSString stringWithFormat:@"%d%%", (int)round(slider.value)];
         [box addSubview:valueLabel];
         cell.contentConfiguration = content;
         cell.accessoryView = box;
@@ -1040,6 +1058,7 @@
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    STMigrateLegacyWatermarkIfNeeded();
     [self reloadFiles];
 }
 - (void)reloadFiles {

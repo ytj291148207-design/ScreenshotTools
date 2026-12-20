@@ -1,5 +1,6 @@
 #import "STWatermark.h"
 #import "STShared.h"
+#import <Accelerate/Accelerate.h>
 
 static UIImage *gSTWatermarkImage = nil;
 static NSString *gSTWatermarkPath = nil;
@@ -57,9 +58,55 @@ static UIImage *STWatermarkApplyToImageCIFallback(UIImage *base, UIImage *waterm
     return image;
 }
 
+// vImage 三次盒式模糊近似高斯（不依赖 CoreImage，截图服务里也稳定可用）。失败返回 nil。
+static UIImage *STWatermarkBoxBlurImage(UIImage *image, CGFloat radius) {
+    CGImageRef cg = image.CGImage;
+    if (!cg || radius < 0.5) return nil;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (!w || !h) return nil;
+    size_t bytesPerRow = w * 4;
+    NSMutableData *bufA = [NSMutableData dataWithLength:bytesPerRow * h];
+    NSMutableData *bufB = [NSMutableData dataWithLength:bytesPerRow * h];
+    if (!bufA.length || !bufB.length) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(bufA.mutableBytes, w, h, 8, bytesPerRow, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    vImage_Buffer a = { bufA.mutableBytes, (vImagePixelCount)h, (vImagePixelCount)w, bytesPerRow };
+    vImage_Buffer b = { bufB.mutableBytes, (vImagePixelCount)h, (vImagePixelCount)w, bytesPerRow };
+    int ksize = ((int)lround(radius) * 2) | 1;
+    if (ksize < 3) ksize = 3;
+    if (ksize > 255) ksize = 255;
+    vImage_Error err = kvImageNoError;
+    for (int pass = 0; pass < 3; pass++) {
+        err = vImageBoxConvolve_ARGB8888(&a, &b, NULL, 0, 0, (uint32_t)ksize, (uint32_t)ksize, NULL, kvImageEdgeExtend);
+        if (err != kvImageNoError) break;
+        vImage_Buffer t = a; a = b; b = t;
+    }
+    if (err != kvImageNoError) return nil;
+    NSData *resultData = (a.data == bufA.mutableBytes) ? bufA : bufB;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)resultData);
+    if (!provider) return nil;
+    CGColorSpaceRef outCS = CGColorSpaceCreateDeviceRGB();
+    CGImageRef outCG = CGImageCreate(w, h, 8, 32, bytesPerRow, outCS,
+                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+                                     provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(outCS);
+    CGDataProviderRelease(provider);
+    if (!outCG) return nil;
+    UIImage *out = [UIImage imageWithCGImage:outCG scale:image.scale orientation:image.imageOrientation];
+    CGImageRelease(outCG);
+    return out;
+}
+
 // 高斯模糊（仅高斯模糊混合模式用）；失败则返回原图。
 static UIImage *STWatermarkBlurredImage(UIImage *watermark, CGFloat radius) {
     if (!watermark.CGImage || radius <= 0.3) return watermark;
+    UIImage *box = STWatermarkBoxBlurImage(watermark, radius);
+    if (box) return box;
     @try {
         CIImage *input = [[CIImage alloc] initWithCGImage:watermark.CGImage];
         if (!input) return watermark;
