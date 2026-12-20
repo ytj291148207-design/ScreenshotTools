@@ -746,7 +746,7 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STAskDeleteLongOriginal", @"STAskDeleteEditOriginal",
                                   @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
                                   @"STWatermarkEnabled", @"STWatermarkMode",
-                                  @"STWatermarkFrameEnabled", @"STWatermarkPairEnabled",
+                                  @"STWatermarkShotEnabled", @"STWatermarkFrameEnabled", @"STWatermarkPairEnabled",
                                   @"STWatermarkLongEnabled", @"STWatermarkRecEnabled"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -759,6 +759,11 @@ static void STWriteSharedFlagsMirror(void) {
     NSString *path = [dir stringByAppendingPathComponent:@"shared_flags.plist"];
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:flags format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (data.length) [data writeToFile:path atomically:YES];
+    // 水印分功能开关：把解析后的开/关状态同步成共享目录里的标记文件（截图服务只认文件）。
+    CFStringRef wmKeys[] = {ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY};
+    for (size_t i = 0; i < sizeof(wmKeys) / sizeof(wmKeys[0]); i++) {
+        STWatermarkWriteMarker(wmKeys[i], STWatermarkFeatureOption(wmKeys[i]));
+    }
 }
 
 // 套壳保存成功：由 SpringBoard 弹「是否删除这张原截图？」询问。

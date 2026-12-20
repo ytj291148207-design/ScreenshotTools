@@ -323,7 +323,12 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                     NSUInteger usedShots = 0;
                     NSUInteger usedStart = 0;
                     // 水印按功能分别开关：套壳 / 拼图 / 长截图（录屏套壳在 STRecord 里判断）。
-                    BOOL watermarkAllowed = action == 0 ? STWatermarkFrameEnabled() : action == 1 ? STWatermarkPairEnabled() : action == 2 ? STWatermarkLongEnabled() : NO;
+                    BOOL watermarkAllowed = NO;
+                    if (STWatermarkShotEnabled()) {
+                        if (action == 0) watermarkAllowed = STWatermarkFrameEnabled();
+                        else if (action == 1) watermarkAllowed = STWatermarkPairEnabled();
+                        else if (action == 2) watermarkAllowed = STWatermarkLongEnabled();
+                    }
                     UIImage *watermarkImage = (watermarkAllowed && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
                     BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
                     if (action == 1) {

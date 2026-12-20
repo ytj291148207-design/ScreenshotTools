@@ -475,7 +475,15 @@ static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
     [files sortUsingSelector:@selector(localizedStandardCompare:)];
     return [files copy];
 }
+#define ST_WATERMARK_NAMES_KEY CFSTR("STWatermarkNames")
 static inline NSString *STWatermarkLibraryDisplayName(NSString *file) {
+    if (file.length) {
+        id names = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_NAMES_KEY, ST_DOMAIN));
+        if ([names isKindOfClass:NSDictionary.class]) {
+            id custom = ((NSDictionary *)names)[file];
+            if ([custom isKindOfClass:NSString.class] && [(NSString *)custom length]) return custom;
+        }
+    }
     NSArray<NSString *> *files = STWatermarkLibraryFiles();
     NSUInteger idx = file.length ? [files indexOfObject:file] : NSNotFound;
     return idx == NSNotFound ? (file ?: @"") : [NSString stringWithFormat:@"素材%lu", (unsigned long)idx + 1];
@@ -484,23 +492,48 @@ static inline BOOL STWatermarkEnabled(void) {
     return STEnabled(ST_WATERMARK_ENABLED_KEY);
 }
 // 分功能水印开关（未设置过的沿用旧「启用水印」开关的值）
+#define ST_WATERMARK_SHOT_KEY CFSTR("STWatermarkShotEnabled")
 #define ST_WATERMARK_FRAME_KEY CFSTR("STWatermarkFrameEnabled")
 #define ST_WATERMARK_PAIR_KEY CFSTR("STWatermarkPairEnabled")
 #define ST_WATERMARK_LONG_KEY CFSTR("STWatermarkLongEnabled")
 #define ST_WATERMARK_REC_KEY CFSTR("STWatermarkRecEnabled")
+// 共享目录里的开关标记文件（截图服务一定能读到；由 SpringBoard/设置写入）
+static inline NSString *STWatermarkMarkerPath(CFStringRef key) {
+    NSString *name = nil;
+    if (CFEqual(key, ST_WATERMARK_SHOT_KEY)) name = @"wm.shot";
+    else if (CFEqual(key, ST_WATERMARK_FRAME_KEY)) name = @"wm.frame";
+    else if (CFEqual(key, ST_WATERMARK_PAIR_KEY)) name = @"wm.pair";
+    else if (CFEqual(key, ST_WATERMARK_LONG_KEY)) name = @"wm.long";
+    else if (CFEqual(key, ST_WATERMARK_REC_KEY)) name = @"wm.rec";
+    if (!name) return nil;
+    return [@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/" stringByAppendingString:name];
+}
 static inline BOOL STWatermarkFeatureOption(CFStringRef key) {
     BOOL found = NO;
     BOOL value = STPreferenceBool(key, &found);
     if (found) return value;
+    if (CFEqual(key, ST_WATERMARK_SHOT_KEY)) return YES;   // 截图水印默认开启
     BOOL legacyFound = NO;
     BOOL legacy = STPreferenceBool(ST_WATERMARK_ENABLED_KEY, &legacyFound);
     if (legacyFound) return legacy;
     return NO;
 }
-static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_FRAME_KEY); }
-static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_PAIR_KEY); }
-static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_LONG_KEY); }
-static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureOption(ST_WATERMARK_REC_KEY); }
+static inline BOOL STWatermarkFeatureEnabled(CFStringRef key) {
+    NSString *marker = STWatermarkMarkerPath(key);
+    if (marker.length && [[NSFileManager defaultManager] fileExistsAtPath:marker]) return YES;
+    return STWatermarkFeatureOption(key);
+}
+static inline void STWatermarkWriteMarker(CFStringRef key, BOOL on) {
+    NSString *marker = STWatermarkMarkerPath(key);
+    if (!marker.length) return;
+    if (on) [[NSFileManager defaultManager] createFileAtPath:marker contents:[@"1" dataUsingEncoding:NSUTF8StringEncoding] attributes:nil];
+    else [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+}
+static inline BOOL STWatermarkShotEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_SHOT_KEY); }
+static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_FRAME_KEY); }
+static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_PAIR_KEY); }
+static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_LONG_KEY); }
+static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_REC_KEY); }
 static inline NSInteger STWatermarkModeValue(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_MODE_KEY, ST_DOMAIN));
