@@ -1059,12 +1059,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STWatermarkResultPreviewController *vc = [STWatermarkResultPreviewController new];
     vc.image = result;
     CGImageRef markCG = watermark.CGImage;
-    vc.info = [NSString stringWithFormat:@"素材 %zux%zu · 模式：%@ · 混合：%@ · 不透明度 %d%% · 模糊 %d%%",
+    NSInteger blend = STWatermarkBlendModeValue();
+    NSString *hint = (blend == STWatermarkBlendOverlay || blend == STWatermarkBlendScreen || blend == STWatermarkBlendSoftLight)
+        ? @"\n提示：叠加/滤色/柔光在白色或很浅的截图上会被冲白（结果几乎看不见水印），浅色画面请用「正常」或「高斯模糊」。"
+        : @"";
+    vc.info = [NSString stringWithFormat:@"素材 %zux%zu · 模式：%@ · 混合：%@ · 不透明度 %d%% · 模糊 %d%%%@",
                CGImageGetWidth(markCG), CGImageGetHeight(markCG),
                STWatermarkModeValue() == STWatermarkModeAfterFrame ? @"壳外" : @"壳内",
-               STWatermarkBlendModeTitle(STWatermarkBlendModeValue()),
+               STWatermarkBlendModeTitle(blend),
                (int)round(STWatermarkOpacityValue() * 100.0),
-               (int)round(STWatermarkBlurValue())];
+               (int)round(STWatermarkBlurValue()), hint];
     [self.navigationController pushViewController:vc animated:YES];
 }
 @end

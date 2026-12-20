@@ -1,6 +1,7 @@
 #import "STEditor.h"
 #import "STShared.h"
 #import "STFrame.h"
+#import "STWatermark.h"
 #import "STRecord.h"
 #import "STIcons.h"
 #import <Photos/Photos.h>
@@ -2292,6 +2293,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         return;
     }
     UIImage *current = [self renderedImage];
+    // 水印：编辑器「套壳」同样按 截图水印 + 套壳水印 开关与模式处理。
+    UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+    BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
+    if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
     UIImage *output = nil;
     if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
     else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
@@ -2299,6 +2304,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [self showAlertTitle:@"套壳失败" message:@"当前套壳素材无法合成，请重新选择。"];
         return;
     }
+    if (watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
     STEditorSnapshot *before = [self makeSnapshot];
     [self pushUndoState];
     [self haptic:UIImpactFeedbackStyleMedium];
