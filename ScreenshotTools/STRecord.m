@@ -1425,7 +1425,7 @@ static UIWindow *gFrameWindow;
             if (success) [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
             else [self failWithMessage:@"保存视频失败，请重试。"];
         });
-    }];
+    });
 }
 
 - (void)exportAsset:(AVAsset *)sourceAsset useBGM:(BOOL)useBGM {
