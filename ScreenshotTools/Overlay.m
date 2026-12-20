@@ -839,7 +839,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         // com.netskao.screenshottools.saved.pair.N / saved.long.N
         if ([event hasPrefix:@"com.netskao.screenshottools.saved.pair."] || [event hasPrefix:@"com.netskao.screenshottools.saved.long."]) {
             BOOL pair = [event rangeOfString:@".saved.pair."].location != NSNotFound;
-            NSInteger cnt = [[event lastPathComponent] integerValue];
+            NSInteger cnt = [[event pathExtension] integerValue];
             STHandleMultiSaved(pair, cnt);
             return;
         }

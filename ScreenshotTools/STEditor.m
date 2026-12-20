@@ -1285,6 +1285,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate>
 @property(nonatomic,strong) UIImage *originalSourceImage;
 @property(nonatomic,strong) UIImage *baseImage;
+@property(nonatomic,copy) NSString *savedEditedAssetID;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *undoStack;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *redoStack;
@@ -2383,13 +2384,17 @@ static UIImage *STEditorNormalize(UIImage *image) {
     NSURL *fileURL = [NSURL fileURLWithPath:path];
     __weak typeof(self) weakSelf = self;
     void (^performSave)(void) = ^{
+        __block PHObjectPlaceholder *placeholder = nil;
         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
+            PHAssetChangeRequest *request = [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
+            placeholder = request.placeholderForCreatedAsset;
         } completionHandler:^(BOOL success, NSError *error) {
             [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+            NSString *createdIdentifier = placeholder.localIdentifier;
             dispatch_async(dispatch_get_main_queue(), ^{
                 weakSelf.saveButton.enabled = YES;
                 if (!success) { [weakSelf showAlertTitle:@"保存失败" message:@"写入相册失败，请重试。"]; return; }
+                weakSelf.savedEditedAssetID = createdIdentifier;
                 [weakSelf promptDeleteOriginal];
             });
         }];
@@ -2477,19 +2482,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
     // Do not depend on the cross-process exchange file here. The editor keeps
     // the exact original screenshot pixels, so calculate a fresh fingerprint
     // from that image and match that one asset only.
+    // 排除刚保存的编辑结果本身（否则指纹相同/相近时会把编辑后的图片删掉）。
+    NSArray<NSString *> *excluded = self.savedEditedAssetID.length ? @[self.savedEditedAssetID] : nil;
     NSData *fingerprint = STSourceFingerprint(self.originalSourceImage ?: self.baseImage);
     if (!fingerprint) {
-        STDeleteNewestScreenshotWithin(180.0, completion);
+        STDeleteNewestScreenshotWithinExcluding(180.0, excluded, completion);
         return;
     }
-    STDeleteSourceFingerprints(@[fingerprint], ^(BOOL ok, NSString *message) {
+    STDeleteSourceFingerprintsExcluding(@[fingerprint], excluded, ^(BOOL ok, NSString *message) {
         if (ok) {
             if (completion) completion(YES, @"");
             return;
         }
         // Photos may not have returned the final rendition yet; use the same
         // short recent-screenshot fallback after exact matching fails.
-        STDeleteNewestScreenshotWithin(180.0, completion);
+        STDeleteNewestScreenshotWithinExcluding(180.0, excluded, completion);
     });
 }
 

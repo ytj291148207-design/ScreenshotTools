@@ -321,6 +321,10 @@ void STDeleteSourceAssetIdentifiers(NSArray<NSString *> *identifiers, void (^com
 }
 
 void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completion)(BOOL ok, NSString *message)) {
+    STDeleteSourceFingerprintsExcluding(fingerprints, nil, completion);
+}
+
+void STDeleteSourceFingerprintsExcluding(NSArray<NSData *> *fingerprints, NSArray<NSString *> *excludedIdentifiers, void (^completion)(BOOL ok, NSString *message)) {
     if (!fingerprints.count) {
         if(completion) completion(NO,@"没有记录到本次截图的来源图片。");
         return;
@@ -328,7 +332,7 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     PHAuthorizationStatus status=[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
     if(status==PHAuthorizationStatusNotDetermined && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"] length]){
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus chosen){
-            dispatch_async(dispatch_get_main_queue(),^{ if(chosen==PHAuthorizationStatusAuthorized||chosen==PHAuthorizationStatusLimited) STDeleteSourceFingerprints(fingerprints,completion); else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); });
+            dispatch_async(dispatch_get_main_queue(),^{ if(chosen==PHAuthorizationStatusAuthorized||chosen==PHAuthorizationStatusLimited) STDeleteSourceFingerprintsExcluding(fingerprints,excludedIdentifiers,completion); else if(completion)completion(NO,@"需要相册读写权限，原图仍保留。"); });
         }]; return;
     }
     // System processes (ScreenshotServicesService / SpringBoard) have photo-library
@@ -347,6 +351,7 @@ void STDeleteSourceFingerprints(NSArray<NSData *> *fingerprints, void (^completi
     for(PHAsset *asset in result){
         if(!unmatched.count) break;
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if(excludedIdentifiers.count && asset.localIdentifier && [excludedIdentifiers containsObject:asset.localIdentifier]) continue;
         BOOL matched=NO;
         for(NSValue *sizeValue in probeSizes){
             PHImageRequestOptions *req=[PHImageRequestOptions new];
@@ -427,6 +432,10 @@ void STResolveSourceAssetIdentifiersFromFingerprints(NSInteger retries) {
 }
 
 void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(BOOL ok, NSString *message)) {
+    STDeleteNewestScreenshotWithinExcluding(seconds, nil, completion);
+}
+
+void STDeleteNewestScreenshotWithinExcluding(NSTimeInterval seconds, NSArray<NSString *> *excludedIdentifiers, void (^completion)(BOOL ok, NSString *message)) {
     PHFetchOptions *options=[PHFetchOptions new];
     options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     options.fetchLimit=20;
@@ -435,6 +444,7 @@ void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(B
     PHAsset *target=nil;
     for(PHAsset *asset in result){
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
+        if(excludedIdentifiers.count && asset.localIdentifier && [excludedIdentifiers containsObject:asset.localIdentifier]) continue;
         // Restrict fallback to screenshot assets so we never delete the framed
         // output image or an unrelated photo just because it was saved recently.
         if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
