@@ -2,6 +2,7 @@
 #import "../STIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
+#import "WatermarkZip.h"
 #import "../STShared.h"
 #import "../STFrame.h"
 #import "STFrameUI.h"
@@ -24,6 +25,14 @@
 @property(nonatomic, strong) UISwitch *askEditDeleteSwitch;
 @end
 
+@interface STKeepOriginalSettingsController : UITableViewController
+@property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *pairNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *longNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *editNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *recNoKeepVideoSwitch;
+@end
+
 @interface STFrameSettingsController : UITableViewController <UIDocumentPickerDelegate>
 @property(nonatomic, strong) UISwitch *recSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
@@ -31,6 +40,9 @@
 
 @interface STWatermarkSettingsController : UITableViewController <PHPickerViewControllerDelegate>
 @property(nonatomic, strong) UISwitch *watermarkSwitch;
+@end
+
+@interface STWatermarkLibraryController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @end
 
 @interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate>
@@ -58,12 +70,7 @@
     [super viewDidLoad];
     self.title = @"截图工具";
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
-    self.masterSwitch = [self makeSwitch:@"插件开启功能"];
-    self.frameNoKeepSwitch = [self makeSwitch:@"套壳后不保留原图"];
-    self.pairNoKeepSwitch = [self makeSwitch:@"拼接不保留原图"];
-    self.longNoKeepSwitch = [self makeSwitch:@"长截图不保留原图"];
-    self.editNoKeepSwitch = [self makeSwitch:@"图片编辑不保留原图"];
-    self.recNoKeepVideoSwitch = [self makeSwitch:@"录屏套壳不保留原视频"];
+    self.masterSwitch = [self makeSwitch:@"插件开关"];
     UITableView *table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     table.dataSource = self;
@@ -174,28 +181,17 @@
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.masterSwitch.on = STMasterEnabled();
-    self.frameNoKeepSwitch.on = STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
-    self.pairNoKeepSwitch.on = STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO);
-    self.longNoKeepSwitch.on = STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO);
-    self.editNoKeepSwitch.on = STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO);
-    self.recNoKeepVideoSwitch.on = STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO);
     [self.toolsTable reloadData];
 }
 - (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = ST_FRAME_NO_KEEP_ORIGINAL_KEY;
-    if (sender == self.masterSwitch) key = ST_MASTER_KEY;
-    else if (sender == self.pairNoKeepSwitch) key = ST_PAIR_NO_KEEP_ORIGINAL_KEY;
-    else if (sender == self.longNoKeepSwitch) key = ST_LONG_NO_KEEP_ORIGINAL_KEY;
-    else if (sender == self.editNoKeepSwitch) key = ST_EDIT_NO_KEEP_ORIGINAL_KEY;
-    else if (sender == self.recNoKeepVideoSwitch) key = ST_REC_NO_KEEP_VIDEO_KEY;
-    CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_MASTER_KEY, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 7;
-    if (section == 4) return 2;
+    if (section == 1) return 5;
+    if (section == 2) return 2;
     return 1;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
@@ -207,21 +203,17 @@
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 0 && path.row == 6) {
-        STAskSettingsController *ask = [[STAskSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:ask animated:YES];
-    } else if (path.section == 1) {
-        STKeyFeaturesController *features = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:features animated:YES];
-    } else if (path.section == 2) {
-        STFrameSettingsController *frame = [[STFrameSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:frame animated:YES];
-    } else if (path.section == 3) {
-        STWatermarkSettingsController *watermark = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:watermark animated:YES];
-    } else if (path.section == 4 && path.row == 0) {
+    if (path.section == 1) {
+        UIViewController *next = nil;
+        if (path.row == 0) next = [[STAskSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 1) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 2) next = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 3) next = [[STFrameSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 4) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        if (next) [self.navigationController pushViewController:next animated:YES];
+    } else if (path.section == 2 && path.row == 0) {
         [self confirmResetSettings];
-    } else if (path.section == 4 && path.row == 1) {
+    } else if (path.section == 2 && path.row == 1) {
         [self showAbout];
     }
 }
@@ -233,7 +225,7 @@
             ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
             ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY,
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
-            ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
+            ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_OVERLAY_TEXT_COLOR_KEY, ST_OVERLAY_TEXT_SCALE_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
             ST_WATERMARK_ENABLED_KEY, ST_WATERMARK_MODE_KEY, ST_WATERMARK_OPACITY_KEY, ST_WATERMARK_SCALE_KEY,
             ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
@@ -292,6 +284,16 @@
     NSString *rec = STRawEnabled(ST_REC_KEY) ? @"录屏套壳开启" : @"录屏套壳关闭";
     return [NSString stringWithFormat:@"%@ · %@", name, rec];
 }
+- (NSString *)keepFeatureSummary {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSMutableArray<NSString *> *on = [NSMutableArray array];
+    if (STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"套壳"];
+    if (STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"拼接"];
+    if (STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"长截图"];
+    if (STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"图片编辑"];
+    if (STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO)) [on addObject:@"录屏套壳"];
+    return on.count ? [on componentsJoinedByString:@" · "] : @"全部关闭";
+}
 - (NSString *)watermarkFeatureSummary {
     if (!STFlag(ST_WATERMARK_ENABLED_KEY, NO)) return @"已关闭";
     NSString *mode = STWatermarkModeValue() == STWatermarkModeAfterFrame ? @"套壳后" : @"套壳前";
@@ -301,66 +303,38 @@
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.section == 0) {
+        content.text = @"插件开关";
+        content.image = STIconNamedSized(@"power", 26.0);
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        cell.accessoryView = self.masterSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (path.section == 1) {
         if (path.row == 0) {
-            content.text = @"插件开启功能";
-            content.image = STIconNamedSized(@"power", 26.0);
-            content.imageProperties.tintColor = UIColor.systemBlueColor;
-            cell.accessoryView = self.masterSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (path.row == 1) {
-            content.text = @"套壳后不保留原图";
-            content.image = STIconNamedSized(@"danger", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            cell.accessoryView = self.frameNoKeepSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (path.row == 2) {
-            content.text = @"拼接不保留原图";
-            content.image = STIconNamedSized(@"danger", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            cell.accessoryView = self.pairNoKeepSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (path.row == 3) {
-            content.text = @"长截图不保留原图";
-            content.image = STIconNamedSized(@"danger", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            cell.accessoryView = self.longNoKeepSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (path.row == 4) {
-            content.text = @"图片编辑不保留原图";
-            content.image = STIconNamedSized(@"danger", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            cell.accessoryView = self.editNoKeepSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (path.row == 5) {
-            content.text = @"录屏套壳不保留原视频";
-            content.image = STIconNamedSized(@"danger", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            cell.accessoryView = self.recNoKeepVideoSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else {
             content.text = @"询问功能";
             content.image = STIconNamedSized(@"question", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
             content.secondaryText = [self askFeatureSummary];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (path.row == 1) {
+            content.text = @"保留原图功能选项";
+            content.image = STIconNamedSized(@"danger", 26.0);
+            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            content.secondaryText = [self keepFeatureSummary];
+        } else if (path.row == 2) {
+            content.text = @"按键功能显示与调整";
+            content.image = STIconNamedSized(@"keys", 26.0);
+            content.imageProperties.tintColor = UIColor.systemBlueColor;
+            content.secondaryText = [self keyFeatureSummary];
+        } else if (path.row == 3) {
+            content.text = @"套壳功能";
+            content.image = STIconNamedSized(@"frame", 26.0);
+            content.imageProperties.tintColor = UIColor.systemIndigoColor;
+            content.secondaryText = [self frameFeatureSummary];
+        } else {
+            content.text = @"水印功能";
+            content.image = STIconNamedSized(@"watermark", 26.0);
+            content.imageProperties.tintColor = UIColor.systemPinkColor;
+            content.secondaryText = [self watermarkFeatureSummary];
         }
-    } else if (path.section == 1) {
-        content.text = @"按键功能";
-        content.image = STIconNamedSized(@"keys", 26.0);
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
-        content.secondaryText = [self keyFeatureSummary];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (path.section == 2) {
-        content.text = @"套壳功能";
-        content.image = STIconNamedSized(@"frame", 26.0);
-        content.imageProperties.tintColor = UIColor.systemIndigoColor;
-        content.secondaryText = [self frameFeatureSummary];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (path.section == 3) {
-        content.text = @"水印功能";
-        content.image = STIconNamedSized(@"watermark", 26.0);
-        content.imageProperties.tintColor = UIColor.systemPinkColor;
-        content.secondaryText = [self watermarkFeatureSummary];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         if (path.row == 0) {
@@ -386,7 +360,7 @@
 @implementation STKeyFeaturesController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"按键功能";
+    self.title = @"按键功能显示与调整";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.frameSwitch = [self makeSwitch:@"显示套壳按键"];
@@ -426,7 +400,7 @@
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 8; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 7; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (NSString *)orderSummary {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -440,18 +414,17 @@
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    NSArray<NSString *> *titles = @[@"显示套壳按键", @"显示左右拼图按键", @"显示长截图按键", @"显示图片编辑按键", @"拼图套壳"];
-    NSArray<NSString *> *icons = @[@"frame", @"pair", @"long", @"edit", @"pairframe"];
-    NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor,
-                                   UIColor.systemOrangeColor, UIColor.systemPinkColor];
     if (path.row < 5) {
+        NSArray<NSString *> *titles = @[@"拼图套壳", @"显示套壳按键", @"显示长截图按键", @"显示左右拼图按键", @"显示图片编辑按键"];
+        NSArray<NSString *> *icons = @[@"pairframe", @"frame", @"long", @"pair", @"edit"];
+        NSArray<UIColor *> *colors = @[UIColor.systemPinkColor, UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemPurpleColor, UIColor.systemOrangeColor];
+        NSArray<UISwitch *> *switches = @[self.pairFrameSwitch, self.frameSwitch, self.longSwitch, self.pairSwitch, self.editSwitch];
         content.text = titles[(NSUInteger)path.row];
         content.image = STIconNamedSized(icons[(NSUInteger)path.row], 26.0);
         content.imageProperties.tintColor = colors[(NSUInteger)path.row];
-        UISwitch *toggle = path.row == 0 ? self.frameSwitch : path.row == 1 ? self.pairSwitch : path.row == 2 ? self.longSwitch : path.row == 3 ? self.editSwitch : self.pairFrameSwitch;
         cell.contentConfiguration = content;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.accessoryView = toggle;
+        cell.accessoryView = switches[(NSUInteger)path.row];
         return cell;
     }
     if (path.row == 5) {
@@ -459,35 +432,15 @@
         content.image = STIconNamedSized(@"sort", 26.0);
         content.imageProperties.tintColor = UIColor.systemGrayColor;
         content.secondaryText = [self orderSummary];
-    } else if (path.row == 6) {
+    } else {
         content.text = @"按键位置与背景";
         content.image = STIconNamedSized(@"tuning", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
-        content.secondaryText = @"位置 · 背景";
-    } else {
-        content.text = @"按键动画";
-        content.image = STIconNamedSized(@"progress", 26.0);
-        content.imageProperties.tintColor = UIColor.systemPurpleColor;
-        content.secondaryText = STOverlayAnimationStyleTitle(STOverlayAnimationStyleValue());
+        content.secondaryText = @"位置 · 颜色 · 动画";
     }
     cell.contentConfiguration = content;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
-}
-- (void)showAnimationChooser {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"按键弹出动画" message:@"截图预览稳定后，按排序依次显示悬浮按键。" preferredStyle:UIAlertControllerStyleAlert];
-    NSInteger current = STOverlayAnimationStyleValue();
-    for (NSInteger style = STOverlayAnimationSpringRight; style <= STOverlayAnimationWave; style++) {
-        NSString *title = [NSString stringWithFormat:@"%@%@", style == current ? @"✓ " : @"", STOverlayAnimationStyleTitle(style)];
-        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            CFPreferencesSetAppValue(ST_OVERLAY_ANIM_KEY, (__bridge CFPropertyListRef)@(style), ST_DOMAIN);
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            STPost(ST_CHANGED);
-            [self.tableView reloadData];
-        }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
@@ -497,8 +450,6 @@
     } else if (path.row == 6) {
         STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:style animated:YES];
-    } else if (path.row == 7) {
-        [self showAnimationChooser];
     }
 }
 @end
@@ -578,6 +529,71 @@
         content.imageProperties.tintColor = UIColor.systemTealColor;
         cell.accessoryView = self.askEditDeleteSwitch;
     }
+    cell.contentConfiguration = content;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+@end
+
+
+@implementation STKeepOriginalSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"保留原图功能选项";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+    self.frameNoKeepSwitch = [self makeSwitch:@"套壳不保留原图"];
+    self.pairNoKeepSwitch = [self makeSwitch:@"拼接不保留原图"];
+    self.longNoKeepSwitch = [self makeSwitch:@"长截图不保留原图"];
+    self.editNoKeepSwitch = [self makeSwitch:@"图片编辑不保留原图"];
+    self.recNoKeepVideoSwitch = [self makeSwitch:@"录屏套壳不保留原视频"];
+    [self refreshSwitches];
+}
+- (UISwitch *)makeSwitch:(NSString *)label {
+    UISwitch *toggle = [UISwitch new];
+    toggle.accessibilityLabel = label;
+    [toggle addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
+    return toggle;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshSwitches];
+    [self.tableView reloadData];
+}
+- (void)refreshSwitches {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    self.frameNoKeepSwitch.on = STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
+    self.pairNoKeepSwitch.on = STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO);
+    self.longNoKeepSwitch.on = STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO);
+    self.editNoKeepSwitch.on = STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO);
+    self.recNoKeepVideoSwitch.on = STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO);
+}
+- (void)toggleChanged:(UISwitch *)sender {
+    CFStringRef key = ST_FRAME_NO_KEEP_ORIGINAL_KEY;
+    if (sender == self.pairNoKeepSwitch) key = ST_PAIR_NO_KEEP_ORIGINAL_KEY;
+    else if (sender == self.longNoKeepSwitch) key = ST_LONG_NO_KEEP_ORIGINAL_KEY;
+    else if (sender == self.editNoKeepSwitch) key = ST_EDIT_NO_KEEP_ORIGINAL_KEY;
+    else if (sender == self.recNoKeepVideoSwitch) key = ST_REC_NO_KEEP_VIDEO_KEY;
+    CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 5; }
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    NSArray<NSString *> *titles = @[@"套壳不保留原图", @"拼接不保留原图", @"长截图不保留原图", @"图片编辑不保留原图", @"录屏套壳不保留原视频"];
+    NSArray<NSString *> *icons = @[@"frame", @"pair", @"long", @"edit", @"record"];
+    NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor, UIColor.systemOrangeColor, UIColor.systemRedColor];
+    NSArray<UISwitch *> *switches = @[self.frameNoKeepSwitch, self.pairNoKeepSwitch, self.longNoKeepSwitch, self.editNoKeepSwitch, self.recNoKeepVideoSwitch];
+    NSInteger row = MIN((NSInteger)path.row, (NSInteger)4);
+    content.text = titles[(NSUInteger)row];
+    content.image = STIconNamedSized(icons[(NSUInteger)row], 26.0);
+    content.imageProperties.tintColor = colors[(NSUInteger)row];
+    cell.accessoryView = switches[(NSUInteger)row];
     cell.contentConfiguration = content;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return cell;
@@ -857,6 +873,16 @@
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.row == 0) {
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"启用水印";
+        content.image = STIconNamedSized(@"watermark", 26.0);
+        content.imageProperties.tintColor = UIColor.systemPinkColor;
+        cell.contentConfiguration = content;
+        cell.accessoryView = self.watermarkSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
     if (path.row == 1 || path.row == 2) {
         UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
         if (path.row == 1) {
@@ -874,23 +900,13 @@
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.row == 3) {
-        UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
-        content.text = @"选择水印照片";
-        content.image = STIconNamedSized(@"watermarkPhoto", 26.0);
-        content.imageProperties.tintColor = UIColor.systemPinkColor;
-        content.secondaryText = [[NSFileManager defaultManager] fileExistsAtPath:STWatermarkPath()] ? @"已选择（点按更换）" : @"未选择";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.contentConfiguration = content;
-        return cell;
-    }
-    if (path.row == 4 || path.row == 5) {
+    if (path.row == 3 || path.row == 4) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        BOOL isOpacity = path.row == 4;
+        BOOL isOpacity = path.row == 3;
         content.text = isOpacity ? @"水印不透明度" : @"高斯模糊强度";
         content.image = STIconNamedSized(isOpacity ? @"watermarkOpacity" : @"watermarkBlur", 26.0);
         content.imageProperties.tintColor = isOpacity ? UIColor.systemPurpleColor : UIColor.systemIndigoColor;
-        UISlider *slider = isOpacity ? [self watermarkSliderMin:0.05 max:1.0 value:STWatermarkOpacityValue() tag:1]
+        UISlider *slider = isOpacity ? [self watermarkSliderMin:0.0 max:1.0 value:STWatermarkOpacityValue() tag:1]
                                      : [self watermarkSliderMin:0.0 max:100.0 value:STWatermarkBlurValue() tag:2];
         UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 180, 32)];
         [box addSubview:slider];
@@ -899,27 +915,341 @@
         valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
         valueLabel.textColor = UIColor.secondaryLabelColor;
         valueLabel.textAlignment = NSTextAlignmentRight;
-        valueLabel.text = isOpacity ? [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)]
-                                    : [NSString stringWithFormat:@"%d", (int)round(slider.value)];
+        valueLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
         [box addSubview:valueLabel];
         cell.contentConfiguration = content;
         cell.accessoryView = box;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = @"启用水印";
-    content.image = STIconNamedSized(@"watermark", 26.0);
+    UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+    content.text = @"选择水印素材";
+    content.image = STIconNamedSized(@"watermarkPhoto", 26.0);
     content.imageProperties.tintColor = UIColor.systemPinkColor;
+    NSArray<NSString *> *files = STWatermarkLibraryFiles();
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id active = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ACTIVE_KEY, ST_DOMAIN));
+    NSString *activeFile = [active isKindOfClass:NSString.class] ? active : nil;
+    if (activeFile.length && [files containsObject:activeFile]) {
+        content.secondaryText = [NSString stringWithFormat:@"当前：%@ · 共 %lu 个", STWatermarkLibraryDisplayName(activeFile), (unsigned long)files.count];
+    } else if (files.count) {
+        content.secondaryText = [NSString stringWithFormat:@"共 %lu 个素材", (unsigned long)files.count];
+    } else {
+        content.secondaryText = @"未选择（点按进入素材库）";
+    }
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.contentConfiguration = content;
-    cell.accessoryView = self.watermarkSwitch;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (path.row == 1) [self showWatermarkModeChooser];
     else if (path.row == 2) [self showWatermarkBlendChooser];
-    else if (path.row == 3) [self pickWatermarkPhoto];
+    else if (path.row == 5) {
+        STWatermarkLibraryController *library = [STWatermarkLibraryController new];
+        [self.navigationController pushViewController:library animated:YES];
+    }
+}
+@end
+
+// ---------------------------------------------------------------- watermark library
+@interface STWatermarkCell : UICollectionViewCell
+@property(nonatomic,strong) UIImageView *thumb;
+@property(nonatomic,strong) UILabel *caption;
+@property(nonatomic,strong) UILabel *checkBadge;
+@end
+
+@implementation STWatermarkCell
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.contentView.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        self.contentView.layer.cornerRadius = 12;
+        self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
+        self.contentView.clipsToBounds = YES;
+        self.thumb = [[UIImageView alloc] init];
+        self.thumb.contentMode = UIViewContentModeScaleAspectFit;
+        self.thumb.backgroundColor = UIColor.clearColor;
+        [self.contentView addSubview:self.thumb];
+        self.caption = [[UILabel alloc] init];
+        self.caption.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        self.caption.textAlignment = NSTextAlignmentCenter;
+        self.caption.textColor = UIColor.labelColor;
+        [self.contentView addSubview:self.caption];
+        self.checkBadge = [[UILabel alloc] init];
+        self.checkBadge.text = @"✓";
+        self.checkBadge.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+        self.checkBadge.textColor = UIColor.whiteColor;
+        self.checkBadge.backgroundColor = UIColor.systemBlueColor;
+        self.checkBadge.textAlignment = NSTextAlignmentCenter;
+        self.checkBadge.layer.cornerRadius = 9;
+        self.checkBadge.clipsToBounds = YES;
+        self.checkBadge.hidden = YES;
+        [self.contentView addSubview:self.checkBadge];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = CGRectGetWidth(self.contentView.bounds), h = CGRectGetHeight(self.contentView.bounds);
+    self.thumb.frame = CGRectMake(6, 6, w - 12, MAX(0, h - 32));
+    self.caption.frame = CGRectMake(2, h - 24, w - 4, 20);
+    self.checkBadge.frame = CGRectMake(w - 24, 6, 18, 18);
+}
+@end
+
+@interface STWatermarkLibraryController ()
+@property(nonatomic,strong) UICollectionView *grid;
+@property(nonatomic,strong) NSArray<NSString *> *files;
+@property(nonatomic,strong) UILabel *emptyLabel;
+@property(nonatomic,strong) UIButton *sourceButton;
+@property(nonatomic,strong) UIButton *zipButton;
+@end
+
+@implementation STWatermarkLibraryController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"选择水印素材";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.files = @[];
+
+    self.sourceButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *c1 = [UIButtonConfiguration filledButtonConfiguration];
+    c1.title = @"从相册/文件选择";
+    c1.image = STIconNamedSized(@"folder", 18.0) ?: [UIImage systemImageNamed:@"photo.on.rectangle"];
+    c1.imagePadding = 6;
+    c1.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    c1.baseBackgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    c1.baseForegroundColor = UIColor.labelColor;
+    self.sourceButton.configuration = c1;
+    [self.sourceButton addTarget:self action:@selector(chooseSource) forControlEvents:UIControlEventTouchUpInside];
+
+    self.zipButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *c2 = [UIButtonConfiguration filledButtonConfiguration];
+    c2.title = @"导入 ZIP 水印包";
+    c2.image = STIconNamedSized(@"filezip", 18.0) ?: [UIImage systemImageNamed:@"doc.zipper"];
+    c2.imagePadding = 6;
+    c2.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    c2.baseBackgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    c2.baseForegroundColor = UIColor.labelColor;
+    self.zipButton.configuration = c2;
+    [self.zipButton addTarget:self action:@selector(importZip) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[self.sourceButton, self.zipButton]];
+    actions.axis = UILayoutConstraintAxisVertical;
+    actions.spacing = 10;
+    actions.distribution = UIStackViewDistributionFillEqually;
+    actions.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:actions];
+
+    UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
+    layout.minimumInteritemSpacing = 10;
+    layout.minimumLineSpacing = 14;
+    layout.sectionInset = UIEdgeInsetsMake(6, 16, 24, 16);
+    self.grid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
+    self.grid.backgroundColor = UIColor.clearColor;
+    self.grid.alwaysBounceVertical = YES;
+    self.grid.dataSource = self;
+    self.grid.delegate = self;
+    [self.grid registerClass:STWatermarkCell.class forCellWithReuseIdentifier:@"wm"];
+    self.grid.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.grid];
+
+    self.emptyLabel = [[UILabel alloc] init];
+    self.emptyLabel.text = @"还没有水印素材\n点上方按钮从相册、文件或 ZIP 导入";
+    self.emptyLabel.numberOfLines = 0;
+    self.emptyLabel.textAlignment = NSTextAlignmentCenter;
+    self.emptyLabel.textColor = UIColor.secondaryLabelColor;
+    self.emptyLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    self.emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.emptyLabel];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [actions.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [actions.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [actions.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [actions.heightAnchor constraintEqualToConstant:100],
+        [self.grid.topAnchor constraintEqualToAnchor:actions.bottomAnchor constant:4],
+        [self.grid.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.grid.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.grid.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.emptyLabel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [self.emptyLabel.topAnchor constraintEqualToAnchor:actions.bottomAnchor constant:70],
+        [self.emptyLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
+        [self.emptyLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
+    ]];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadFiles];
+}
+- (void)reloadFiles {
+    self.files = STWatermarkLibraryFiles();
+    self.emptyLabel.hidden = self.files.count > 0;
+    [self.grid reloadData];
+}
+- (void)showMessage:(NSString *)text {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"水印素材" message:text preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+#pragma mark - grid
+- (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section { return (NSInteger)self.files.count; }
+- (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    STWatermarkCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"wm" forIndexPath:indexPath];
+    NSString *file = self.files[(NSUInteger)indexPath.item];
+    NSString *path = [STWatermarkLibraryFolder() stringByAppendingPathComponent:file];
+    cell.thumb.image = [UIImage imageWithContentsOfFile:path];
+    cell.caption.text = [NSString stringWithFormat:@"素材%ld", (long)indexPath.item + 1];
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id active = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ACTIVE_KEY, ST_DOMAIN));
+    BOOL on = [active isKindOfClass:NSString.class] && [active isEqualToString:file];
+    cell.checkBadge.hidden = !on;
+    return cell;
+}
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
+    CGFloat avail = CGRectGetWidth(collectionView.bounds) - 32.0 - 30.0;
+    CGFloat side = floor(avail / 4.0);
+    if (side < 60.0) side = 60.0;
+    return CGSizeMake(side, side + 26.0);
+}
+- (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    if ((NSUInteger)indexPath.item >= self.files.count) return;
+    [self activateFile:self.files[(NSUInteger)indexPath.item]];
+}
+- (void)activateFile:(NSString *)file {
+    NSData *data = [NSData dataWithContentsOfFile:[STWatermarkLibraryFolder() stringByAppendingPathComponent:file]];
+    if (!data.length) { [self showMessage:@"读取水印素材失败。"]; return; }
+    NSString *activePath = STWatermarkPath();
+    [[NSFileManager defaultManager] createDirectoryAtPath:[activePath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![data writeToFile:activePath atomically:YES]) { [self showMessage:@"启用该水印素材失败。"]; return; }
+    CFPreferencesSetAppValue(ST_WATERMARK_ACTIVE_KEY, (__bridge CFPropertyListRef)file, ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_WATERMARK_ENABLED_KEY, kCFBooleanTrue, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [self.grid reloadData];
+}
+- (void)ensureActiveSelection {
+    NSArray<NSString *> *files = STWatermarkLibraryFiles();
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id active = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ACTIVE_KEY, ST_DOMAIN));
+    BOOL valid = [active isKindOfClass:NSString.class] && [files containsObject:active];
+    if (!valid && files.count) [self activateFile:files.firstObject];
+}
+#pragma mark - import
+- (void)chooseSource {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择水印素材" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从相册选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self pickFromPhotos]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从文件选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self pickFromFiles]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)pickFromPhotos {
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.filter = [PHPickerFilter imagesFilter];
+    config.selectionLimit = 10;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)pickFromFiles {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeImage] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = YES;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)importZip {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeZIP] asCopy:NO];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (!results.count) return;
+    [self importPickerResults:results index:0 imported:0];
+}
+- (void)importPickerResults:(NSArray<PHPickerResult *> *)results index:(NSUInteger)index imported:(NSUInteger)imported {
+    if (index >= results.count) { [self finishImport:imported]; return; }
+    NSItemProvider *provider = results[index].itemProvider;
+    if (![provider hasItemConformingToTypeIdentifier:@"public.image"]) {
+        [self importPickerResults:results index:index + 1 imported:imported];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [provider loadDataRepresentationForTypeIdentifier:@"public.image" completionHandler:^(NSData *data, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STWatermarkLibraryController *strong = weakSelf;
+            if (!strong) return;
+            NSUInteger next = imported;
+            if (data.length && [strong storeImportedImageData:data]) next++;
+            [strong importPickerResults:results index:index + 1 imported:next];
+        });
+    }];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if (!urls.count) return;
+    NSURL *first = urls.firstObject;
+    if ([first.pathExtension.lowercaseString isEqualToString:@"zip"]) {
+        NSString *dir = STWatermarkLibraryFolder();
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        BOOL scoped = [first startAccessingSecurityScopedResource];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            int count = STWatermarkZipExtract(first.path.UTF8String, dir.UTF8String);
+            if (scoped) [first stopAccessingSecurityScopedResource];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STWatermarkLibraryController *strong = weakSelf;
+                if (!strong) return;
+                if (count <= 0) {
+                    [strong reloadFiles];
+                    [strong showMessage:@"ZIP 里没有可用的 PNG 水印素材。"];
+                    return;
+                }
+                [strong ensureActiveSelection];
+                [strong reloadFiles];
+                STPost(ST_CHANGED);
+                [strong showMessage:[NSString stringWithFormat:@"已导入 %d 个水印素材。", count]];
+            });
+        });
+        return;
+    }
+    NSUInteger imported = 0;
+    for (NSURL *url in urls) {
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSData *data = [NSData dataWithContentsOfURL:url options:0 error:nil];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (data.length && [self storeImportedImageData:data]) imported++;
+    }
+    [self finishImport:imported];
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {}
+- (BOOL)storeImportedImageData:(NSData *)data {
+    UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+    if (!image || !image.CGImage) return NO;
+    CGImageRef cg = image.CGImage;
+    CGFloat w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w <= 0 || h <= 0) return NO;
+    CGFloat maxSide = 1200.0;
+    CGFloat scale = MIN(1.0, maxSide / MAX(w, h));
+    CGSize target = CGSizeMake(MAX(1.0, round(w * scale)), MAX(1.0, round(h * scale)));
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1; format.opaque = NO; format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
+    image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    }];
+    NSData *png = UIImagePNGRepresentation(image);
+    if (!png.length) return NO;
+    NSString *dir = STWatermarkLibraryFolder();
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *name = [NSString stringWithFormat:@"wm-%010ld-%04d.png", (long)([[NSDate date] timeIntervalSince1970] * 1000), (int)arc4random_uniform(10000)];
+    return [png writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
+}
+- (void)finishImport:(NSUInteger)count {
+    [self ensureActiveSelection];
+    [self reloadFiles];
+    if (count == 0) { [self showMessage:@"没有导入到可用的水印图片。"]; return; }
+    STPost(ST_CHANGED);
+    [self showMessage:[NSString stringWithFormat:@"已导入 %lu 个水印素材。", (unsigned long)count]];
 }
 @end

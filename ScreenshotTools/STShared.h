@@ -16,6 +16,8 @@
 #define ST_OVERLAY_BG_KEY CFSTR("STOverlayBackgroundColor")
 #define ST_OVERLAY_ALPHA_KEY CFSTR("STOverlayBackgroundOpacity")
 #define ST_OVERLAY_SCALE_KEY CFSTR("STOverlayButtonScale")
+#define ST_OVERLAY_TEXT_COLOR_KEY CFSTR("STOverlayTextColor")
+#define ST_OVERLAY_TEXT_SCALE_KEY CFSTR("STOverlayTextScale")
 #define ST_OVERLAY_ANIM_KEY CFSTR("STOverlayAnimationStyle")
 typedef NS_ENUM(NSInteger, STOverlayAnimationStyle) {
     STOverlayAnimationSpringRight = 0,
@@ -106,6 +108,24 @@ static inline BOOL STPreferenceBool(CFStringRef key, BOOL *found) {
     if ([mirrored isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [mirrored boolValue]; }
     if (found) *found = NO;
     return NO;
+}
+static inline UIColor *STOverlayButtonTextColor(void) {
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_TEXT_COLOR_KEY, ST_DOMAIN));
+    if ([stored isKindOfClass:NSString.class] && [stored length] == 6) {
+        unsigned int rgb = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:stored];
+        if ([scanner scanHexInt:&rgb]) {
+            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                   green:((rgb >> 8) & 0xFF) / 255.0
+                                    blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+        }
+    }
+    return UIColor.labelColor;
+}
+static inline CGFloat STOverlayButtonTextScale(void) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_TEXT_SCALE_KEY, ST_DOMAIN));
+    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
+    return MAX(0.75, MIN(1.40, scale));
 }
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     BOOL found = NO;
@@ -442,6 +462,22 @@ typedef NS_ENUM(NSInteger, STWatermarkMode) {
 };
 static inline NSString *STWatermarkPath(void) {
     return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/watermark.png";
+}
+#define ST_WATERMARK_ACTIVE_KEY CFSTR("STWatermarkActiveFile")
+static inline NSString *STWatermarkLibraryFolder(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/watermark_library";
+}
+static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
+    NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:STWatermarkLibraryFolder() error:nil];
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    for (NSString *name in names) if ([name.pathExtension.lowercaseString isEqualToString:@"png"]) [files addObject:name];
+    [files sortUsingSelector:@selector(localizedStandardCompare:)];
+    return [files copy];
+}
+static inline NSString *STWatermarkLibraryDisplayName(NSString *file) {
+    NSArray<NSString *> *files = STWatermarkLibraryFiles();
+    NSUInteger idx = file.length ? [files indexOfObject:file] : NSNotFound;
+    return idx == NSNotFound ? (file ?: @"") : [NSString stringWithFormat:@"素材%lu", (unsigned long)idx + 1];
 }
 static inline BOOL STWatermarkEnabled(void) {
     return STEnabled(ST_WATERMARK_ENABLED_KEY);

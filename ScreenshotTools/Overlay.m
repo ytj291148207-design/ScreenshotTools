@@ -81,13 +81,13 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     style.image = STIconNamedSized(icon, 15.0 * scale) ?: [UIImage systemImageNamed:@"circle"];
     style.imagePadding = 5 * scale;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6 * scale, 10 * scale, 6 * scale, 10 * scale);
-    style.baseForegroundColor = UIColor.labelColor;
+    style.baseForegroundColor = STOverlayButtonTextColor();
     style.baseBackgroundColor = STOverlayButtonBackgroundColor();
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 * scale weight:UIImageSymbolWeightSemibold];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
         NSMutableDictionary *updated = [attributes mutableCopy];
-        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 * scale weight:UIFontWeightSemibold];
+        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 * scale * STOverlayButtonTextScale() weight:UIFontWeightSemibold];
         return updated;
     };
     button.configuration = style;
