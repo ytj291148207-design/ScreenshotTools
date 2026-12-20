@@ -1238,10 +1238,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @interface STToolButton : UIButton
 @property(nonatomic,strong) UIImageView *iconView;
 @property(nonatomic,strong) UILabel *captionLabel;
+@property(nonatomic,strong) UIView *selectionBackground;
 @end
 @implementation STToolButton
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
+        // 选中背景：比按钮小一圈的圆角块，不贴边、不被工具栏圆角裁掉。
+        _selectionBackground = [[UIView alloc] init];
+        _selectionBackground.backgroundColor = UIColor.systemBlueColor;
+        _selectionBackground.userInteractionEnabled = NO;
+        _selectionBackground.hidden = YES;
+        _selectionBackground.layer.cornerRadius = 13.0;
+        _selectionBackground.layer.cornerCurve = kCACornerCurveContinuous;
+        [self addSubview:_selectionBackground];
         _iconView = [[UIImageView alloc] init];
         _iconView.contentMode = UIViewContentModeScaleAspectFit;
         _iconView.userInteractionEnabled = NO;
@@ -1262,6 +1271,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    self.selectionBackground.frame = CGRectInset(self.bounds, 3.0, 4.0);
     CGFloat iconSize = 19.0;
     CGFloat labelHeight = 11.0;
     CGFloat total = iconSize + 1.0 + labelHeight;
@@ -1275,7 +1285,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.iconView.tintColor = fg;
     self.captionLabel.text = title;
     self.captionLabel.textColor = fg;
-    self.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.clearColor;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionBackground.hidden = !selected;
     self.enabled = enabled;
     self.alpha = enabled ? 1.0 : 0.32;
     [self setNeedsLayout];
@@ -1367,17 +1378,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (NSArray<NSArray<NSString *> *> *)toolItems {
+    // {标题, 图标名, STTool 代码}；显示顺序：涂鸦在箭头左边。
     return @[
-        @[@"箭头", @"mkArrow"],
-        @[@"涂鸦", @"mkDoodle"],
-        @[@"打码", @"mkMosaic"],
-        @[@"方框", @"mkRect"],
-        @[@"高亮", @"mkHighlight"],
-        @[@"文字", @"text"],
-        @[@"放大镜", @"magnifier"],
-        @[@"撤销", @"mkUndo"],
-        @[@"重做", @"redo"],
-        @[@"复制", @"mkCopy"]
+        @[@"涂鸦", @"mkDoodle", @"1"],
+        @[@"箭头", @"mkArrow", @"0"],
+        @[@"打码", @"mkMosaic", @"2"],
+        @[@"方框", @"mkRect", @"3"],
+        @[@"高亮", @"mkHighlight", @"4"],
+        @[@"文字", @"mkText", @"5"],
+        @[@"放大镜", @"mkMagnifier", @"6"],
+        @[@"撤销", @"mkUndo", @"7"],
+        @[@"重做", @"mkRedo", @"8"],
+        @[@"复制", @"mkCopy", @"9"]
     ];
 }
 
@@ -1589,7 +1601,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     NSArray<NSArray<NSString *> *> *items = [self toolItems];
     for (NSUInteger i = 0; i < items.count; i++) {
         STToolButton *button = [STToolButton buttonWithType:UIButtonTypeCustom];
-        button.tag = (NSInteger)i;
+        button.tag = [items[i][2] integerValue];
         button.accessibilityLabel = items[i][0];
         [button addTarget:self action:@selector(toolButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
         [self.toolScroll addSubview:button];
@@ -1767,11 +1779,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
     for (NSUInteger i = 0; i < self.toolButtons.count && i < items.count; i++) {
         UIButton *button = self.toolButtons[i];
         STToolButton *toolButton = [button isKindOfClass:STToolButton.class] ? (STToolButton *)button : nil;
-        BOOL drawing = STToolIsStyleTool((STTool)i);
-        BOOL selected = drawing && ((NSInteger)i == (NSInteger)self.currentTool);
+        NSInteger code = button.tag;
+        BOOL drawing = STToolIsStyleTool((STTool)code);
+        BOOL selected = drawing && (code == (NSInteger)self.currentTool);
         BOOL enabled = YES;
-        if ((NSInteger)i == STToolUndo) enabled = self.undoStack.count > 0;
-        else if ((NSInteger)i == STToolRedo) enabled = self.redoStack.count > 0;
+        if (code == STToolUndo) enabled = self.undoStack.count > 0;
+        else if (code == STToolRedo) enabled = self.redoStack.count > 0;
         UIImage *icon = STIconNamedSized(items[i][1], 19.0) ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
             [toolButton setIcon:icon title:items[i][0] selected:selected enabled:enabled];
