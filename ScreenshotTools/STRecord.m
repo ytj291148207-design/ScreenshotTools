@@ -1480,7 +1480,7 @@ static UIWindow *gFrameWindow;
 
     NSString *tempDir = NSTemporaryDirectory();
     NSURL *videoOnlyURL = [NSURL fileURLWithPath:[tempDir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"STRecVideo_%@.mov", NSUUID.UUID.UUIDString]]];
+        [NSString stringWithFormat:@"STRecVideo_%@.mp4", NSUUID.UUID.UUIDString]]];
     [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
 
     NSError *error = nil;
@@ -1506,7 +1506,7 @@ static UIWindow *gFrameWindow;
     self.videoReader = reader;
     self.tempVideoURL = videoOnlyURL;
 
-    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeQuickTimeMovie error:&error];
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoOnlyURL fileType:AVFileTypeMPEG4 error:&error];
     if (!writer) { [self failWithMessage:@"无法创建录屏套壳文件。"]; return; }
     double sourceFPS = sourceVideo.nominalFrameRate;
     double minFrameFPS = 0.0;
@@ -2199,7 +2199,7 @@ static UIWindow *gFrameWindow;
         audioMix.inputParameters = mixParams;
     }
     NSString *finalPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"STRecFrame_%@.mov", NSUUID.UUID.UUIDString]];
+        [NSString stringWithFormat:@"STRecFrame_%@.mp4", NSUUID.UUID.UUIDString]];
     NSURL *finalURL = [NSURL fileURLWithPath:finalPath];
     [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
     self.tempFinalURL = finalURL;
@@ -2207,7 +2207,7 @@ static UIWindow *gFrameWindow;
     AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:preset];
     if (!exportSession) { [self failWithMessage:@"无法创建录屏套壳导出任务。"]; return; }
     exportSession.outputURL = finalURL;
-    exportSession.outputFileType = AVFileTypeQuickTimeMovie;
+    exportSession.outputFileType = AVFileTypeMPEG4;
     exportSession.shouldOptimizeForNetworkUse = NO;
     if (audioMix) exportSession.audioMix = audioMix;
     self.exportSession = exportSession;
