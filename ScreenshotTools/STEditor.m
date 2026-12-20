@@ -2434,6 +2434,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }
     // The editor has its own save prompt; when the global ask switch is off,
     // keep the original silently. Do not create a dead-end alert.
+    // 「图片编辑不保留原图」开启且未开询问 → 保存后直接静默删除原图。
+    if (STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO) && !STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) {
+        [self deleteOriginalScreenshotWithCompletion:^(BOOL ok, NSString *message) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!ok) {
+                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
+                    [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf finishEditor]; }]];
+                    [weakSelf presentViewController:fail animated:YES completion:nil];
+                } else {
+                    [weakSelf finishEditor];
+                }
+            });
+        }];
+        return;
+    }
     if (!STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) { [self finishEditor]; return; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"图片已保存" message:@"是否删除原图？" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {

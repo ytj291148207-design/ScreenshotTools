@@ -557,23 +557,8 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     } else [self finish:job result:ST_NO_ACCESS];
 }
 - (void)writeAsset:(UIImage *)image job:(NSUInteger)job {
-    // 拼接 / 长截图 的「询问删除原图」在这里处理（多张，指纹在内存中）。
-    // 套壳(action 0) 的删除决策不再在截图服务里判断（这里读 CFPreferences 不可靠），
-    // 保存成功后发 ST_*_SAVED 事件，由 SpringBoard 按真实开关弹询问或静默删除原图。
-    BOOL askPairDelete = self.action==1 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY);
-    BOOL askLongDelete = self.action==2 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
-    BOOL promptDeleteInfo = askPairDelete || askLongDelete;
-    BOOL needsDeleteInfo = promptDeleteInfo;
-    NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
-    if (needsDeleteInfo) {
-        for (UIImage *sourceImage in self.sourceImagesForDelete) {
-            NSData *fp = STSourceFingerprint(sourceImage);
-            if (fp) [deleteFingerprints addObject:fp];
-        }
-        // Also persist for the SpringBoard fallback path.
-        STWriteSourceFingerprints(self.sourceImagesForDelete);
-        NSLog(@"[ScreenshotTools] delete fingerprints in memory=%lu", (unsigned long)deleteFingerprints.count);
-    }
+    // 所有“是否询问/静默删除原图”的判断都交给 SpringBoard（那里读开关最可靠）：
+    // 保存成功后发已保存事件（拼接/长截图附带张数），由 SpringBoard 决定弹询问或静默删除。
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
@@ -581,25 +566,14 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                                 self.action == 1 ? ST_PAIR_SAVED :
                                 self.frameKind == STFrameCustom ? ST_CUSTOM_SAVED :
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
-            if (self.action == 0) {
-                [self finish:job result:success ? saved : ST_FAILED];
-                return;
-            }
-            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=2;
-            if (promptDeleteInfo && !deletePrompt) STClearSourceFingerprints();
-            if (deletePrompt) {
-                self.busy = NO;
-                gSTDeletePromptPresented = NO;
-                gSTDeletePromptFallbackPosted = NO;
-                [self presentDeletePromptWithFingerprints:[deleteFingerprints copy] savedKey:saved];
-                // 本进程弹窗 0.75 秒内没显示出来 → 交 SpringBoard 弹（读共享指纹）。
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (!gSTDeletePromptPresented && !gSTDeletePromptFallbackPosted) {
-                        gSTDeletePromptFallbackPosted = YES;
-                        STPost(ST_ASK_DELETE);
-                    }
-                });
-                return;
+            if (success && (self.action == 1 || self.action == 2)) {
+                NSUInteger count = self.sourceImagesForDelete.count;
+                if (count >= 2 && count <= 12) {
+                    NSString *name = [NSString stringWithFormat:@"com.netskao.screenshottools.saved.%@.%lu",
+                                      self.action == 1 ? @"pair" : @"long", (unsigned long)count];
+                    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                         (__bridge CFStringRef)name, NULL, NULL, YES);
+                }
             }
             [self finish:job result:success ? saved : ST_FAILED];
         });

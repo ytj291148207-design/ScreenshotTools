@@ -586,7 +586,7 @@ static NSArray<NSString *> *STScreenshotSmartAlbumIDs(void) {
     @try {
         PHFetchOptions *options = [PHFetchOptions new];
         options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-        options.fetchLimit = 12;
+        options.fetchLimit = 24;
         PHFetchResult<PHAssetCollection *> *albums = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum subtype:PHAssetCollectionSubtypeSmartAlbumScreenshots options:nil];
         for (PHAssetCollection *album in albums) {
             PHFetchResult<PHAsset *> *assets = [PHAsset fetchAssetsInAssetCollection:album options:options];
@@ -604,42 +604,60 @@ static BOOL STAssetIsRecentSource(PHAsset *asset, NSSet<NSString *> *outputIDs, 
     if (STAssetIsOurSavedOutput(asset)) return NO;
     return YES;
 }
-static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
+// 取最近的、最多 want 张原截图（系统「截屏」相簿优先，排除我们保存的输出）。
+static NSArray<NSString *> *STFetchRecentScreenshotAssetIDs(NSInteger want) {
+    if (want < 1) want = 1;
     @try {
-    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-900.0];
-    NSSet<NSString *> *outputIDs = STOutputAlbumAssetIDs();
-    // 1) The system "截屏" smart album contains only real screenshots.
-    for (NSString *identifier in STScreenshotSmartAlbumIDs()) {
-        PHFetchResult<PHAsset *> *known = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil];
-        PHAsset *asset = known.firstObject;
-        if (STAssetIsRecentSource(asset, outputIDs, cutoff)) return @[asset.localIdentifier];
-    }
-    // 2) Recent images carrying the PhotoScreenshot subtype.
-    PHFetchOptions *options = [PHFetchOptions new];
-    options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit = 40;
-    PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    for (PHAsset *asset in result) {
-        if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
-        if (!STAssetIsRecentSource(asset, outputIDs, cutoff)) continue;
-        if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) return @[asset.localIdentifier];
-    }
-    // 3) An exact ID resolved for this action (fingerprint resolver), provided it
-    //    still exists, is recent and is not one of our outputs.
-    NSArray<NSString *> *recorded = STReadSourceAssetIdentifiers();
-    if (recorded.count) {
-        PHFetchResult<PHAsset *> *known = [PHAsset fetchAssetsWithLocalIdentifiers:recorded options:nil];
-        for (PHAsset *asset in known) {
-            if (STAssetIsRecentSource(asset, outputIDs, cutoff)) return @[asset.localIdentifier];
+        NSMutableArray<NSString *> *found = [NSMutableArray array];
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-900.0];
+        NSSet<NSString *> *outputIDs = STOutputAlbumAssetIDs();
+        // 1) 系统「截屏」智能相簿（只有真截图）。
+        for (NSString *identifier in STScreenshotSmartAlbumIDs()) {
+            if ([found containsObject:identifier]) continue;
+            PHFetchResult<PHAsset *> *known = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil];
+            PHAsset *asset = known.firstObject;
+            if (STAssetIsRecentSource(asset, outputIDs, cutoff)) {
+                [found addObject:asset.localIdentifier];
+                if ((NSInteger)found.count >= want) return [found copy];
+            }
         }
-    }
-    // Never fall back to "some recent image": deleting a photo that is not a
-    // screenshot is worse than keeping the original.
-        return @[];
+        // 2) 最近图片里带 PhotoScreenshot 标记的。
+        PHFetchOptions *options = [PHFetchOptions new];
+        options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+        options.fetchLimit = 40;
+        PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+        for (PHAsset *asset in result) {
+            if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
+            if (!STAssetIsRecentSource(asset, outputIDs, cutoff)) continue;
+            if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
+            if ([found containsObject:asset.localIdentifier]) continue;
+            [found addObject:asset.localIdentifier];
+            if ((NSInteger)found.count >= want) return [found copy];
+        }
+        // 3) 指纹解析记录过的 ID（只用来补足数量）。
+        if ((NSInteger)found.count < want) {
+            NSArray<NSString *> *recorded = STReadSourceAssetIdentifiers();
+            if (recorded.count) {
+                PHFetchResult<PHAsset *> *known = [PHAsset fetchAssetsWithLocalIdentifiers:recorded options:nil];
+                for (PHAsset *asset in known) {
+                    if ([found containsObject:asset.localIdentifier]) continue;
+                    if (STAssetIsRecentSource(asset, outputIDs, cutoff)) {
+                        [found addObject:asset.localIdentifier];
+                        if ((NSInteger)found.count >= want) break;
+                    }
+                }
+            }
+        }
+        // Never fall back to "some recent image": deleting a photo that is not a
+        // screenshot is worse than keeping the original.
+        return [found copy];
     } @catch (NSException *exception) {
         NSLog(@"[ScreenshotTools] source scan failed: %@", exception.reason);
     }
     return @[];
+}
+static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
+    return STFetchRecentScreenshotAssetIDs(1);
 }
 
 static PHAuthorizationStatus STPhotosReadWriteStatus(void) {
@@ -668,44 +686,53 @@ static NSString *STShortAutoDeleteError(NSString *message, PHAuthorizationStatus
     if (!message.length) return @"删除失败";
     return message.length > 20 ? [[message substringToIndex:20] stringByAppendingString:@"…"] : message;
 }
-static void STShowAutoDeleteResult(BOOL ok, NSString *message) {
-    NSLog(@"[ScreenshotTools] auto-delete result ok=%@ detail=%@", ok ? @"YES" : @"NO", message ?: @"");
+static void STShowAutoDeleteResult(BOOL ok, NSInteger count, NSString *message) {
+    NSLog(@"[ScreenshotTools] auto-delete result ok=%@ count=%ld detail=%@", ok ? @"YES" : @"NO", (long)count, message ?: @"");
     CFPreferencesSetAppValue(CFSTR("STLastAutoDeleteResult"), (__bridge CFPropertyListRef)(ok ? @"OK" : (message ?: @"failed")), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    NSString *text = ok ? @"已自动删除原图" : [NSString stringWithFormat:@"原图未删：%@", message.length ? message : @"未知原因"];
+    NSString *text = ok
+        ? (count > 1 ? [NSString stringWithFormat:@"已自动删除 %ld 张原图", (long)count] : @"已自动删除原图")
+        : [NSString stringWithFormat:@"原图未删：%@", message.length ? message : @"未知原因"];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (controller) [controller toastResult:text ok:ok];
     });
 }
-static void STAutoDeleteAttempt(NSInteger retries, NSString *lastError) {
+static void STAutoDeleteAttempt(NSInteger retries, NSString *lastError, NSInteger want) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            NSArray<NSString *> *assetIDs = STFetchNewestScreenshotAssetIDs();
-            NSLog(@"[ScreenshotTools] auto-delete attempt left=%ld ids=%lu lastErr=%@", (long)retries, (unsigned long)assetIDs.count, lastError ?: @"");
-            if (assetIDs.count) {
+            NSArray<NSString *> *assetIDs = STFetchRecentScreenshotAssetIDs(want);
+            NSLog(@"[ScreenshotTools] auto-delete attempt left=%ld found=%lu want=%ld lastErr=%@", (long)retries, (unsigned long)assetIDs.count, (long)want, lastError ?: @"");
+            if ((NSInteger)assetIDs.count >= want) {
                 STWriteSourceAssetIdentifiers(assetIDs);
                 STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
                     NSLog(@"[ScreenshotTools] auto-delete originals ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
                     if (ok) {
-                        STShowAutoDeleteResult(YES, nil);
+                        STShowAutoDeleteResult(YES, want, nil);
                     } else if (retries > 0) {
-                        STAutoDeleteAttempt(retries - 1, message ?: lastError);
+                        STAutoDeleteAttempt(retries - 1, message ?: lastError, want);
                     } else {
-                        STShowAutoDeleteResult(NO, STShortAutoDeleteError(message ?: lastError, STPhotosReadWriteStatus()));
+                        STShowAutoDeleteResult(NO, want, STShortAutoDeleteError(message ?: lastError, STPhotosReadWriteStatus()));
                     }
                 });
                 return;
             }
-            if (retries > 0) { STAutoDeleteAttempt(retries - 1, lastError); return; }
+            if (retries > 0) { STAutoDeleteAttempt(retries - 1, lastError, want); return; }
             PHAuthorizationStatus status = STPhotosReadWriteStatus();
-            NSString *reason = (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited)
-                ? @"未找到原截图" : [NSString stringWithFormat:@"无相册权限(%ld)", (long)status];
-            STShowAutoDeleteResult(NO, reason);
+            NSString *reason;
+            if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
+                reason = want > 1 ? [NSString stringWithFormat:@"只找到 %lu/%ld 张原截图", (unsigned long)assetIDs.count, (long)want] : @"未找到原截图";
+            } else {
+                reason = [NSString stringWithFormat:@"无相册权限(%ld)", (long)status];
+            }
+            STShowAutoDeleteResult(NO, want, reason);
         }
     });
 }
+static void STAutoDeleteOriginals(NSInteger count, NSInteger retries) {
+    STAutoDeleteAttempt(retries, nil, count < 1 ? 1 : count);
+}
 static void STAutoDeleteRetry(NSInteger retries) {
-    STAutoDeleteAttempt(retries, nil);
+    STAutoDeleteOriginals(1, retries);
 }
 
 // SpringBoard 可以正常读 CFPreferences；把截图服务用到的开关镜像到共享
@@ -713,7 +740,8 @@ static void STAutoDeleteRetry(NSInteger retries) {
 static void STWriteSharedFlagsMirror(void) {
     NSArray<NSString *> *keys = @[@"STPluginEnabled", @"STDeviceFrameEnabled", @"STSideBySideEnabled",
                                   @"STLongScreenshotEnabled", @"STImageEditEnabled", @"STPairFrameEnabled",
-                                  @"STFrameNoKeepOriginal", @"STAskDeleteOriginalEnabled",
+                                  @"STFrameNoKeepOriginal", @"STPairNoKeepOriginal", @"STLongNoKeepOriginal",
+                                  @"STEditNoKeepOriginal", @"STRecNoKeepOriginalVideo", @"STAskDeleteOriginalEnabled",
                                   @"STAskDeleteFrameOriginal", @"STAskDeletePairOriginal",
                                   @"STAskDeleteLongOriginal", @"STAskDeleteEditOriginal",
                                   @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
@@ -733,11 +761,13 @@ static void STWriteSharedFlagsMirror(void) {
 
 // 套壳保存成功：由 SpringBoard 弹「是否删除这张原截图？」询问。
 // 截图服务进程里的 UIWindow 在本机弹不出来（present 成功但不可见），所以完全交给 SpringBoard。
-static void STShowFrameDeletePrompt(void) {
+static void STShowDeleteOriginalPrompt(NSInteger count) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
+            NSString *message = count == 1 ? @"是否删除这张原截图？"
+                : [NSString stringWithFormat:@"是否删除本次使用的 %ld 张原截图？", (long)count];
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
-                                                                           message:@"是否删除这张原截图？"
+                                                                           message:message
                                                                     preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
                 STDismissSystemAlert();
@@ -745,13 +775,27 @@ static void STShowFrameDeletePrompt(void) {
             }]];
             [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
                 STDismissSystemAlert();
-                STAutoDeleteRetry(12);
+                STAutoDeleteOriginals(count, 12);
             }]];
             STPresentSystemAlert(alert);
         } @catch (NSException *e) {
-            NSLog(@"[ScreenshotTools] frame delete prompt exception: %@", e.reason);
+            NSLog(@"[ScreenshotTools] delete prompt exception: %@", e.reason);
         }
     });
+}
+static void STShowFrameDeletePrompt(void) { STShowDeleteOriginalPrompt(1); }
+
+// 拼接 / 长截图 保存完成（张数来自通知名后缀）：
+// 对应功能的「询问删除原图」开 → 弹询问；否则对应「不保留原图」开 → 静默删除。
+static void STHandleMultiSaved(BOOL pair, NSInteger count) {
+    if (!STMasterEnabled() || count < 1) return;
+    BOOL ask = pair ? STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY) : STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
+    BOOL noKeep = pair ? STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO) : STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO);
+    if (ask) {
+        STShowDeleteOriginalPrompt(count);
+    } else if (noKeep) {
+        STAutoDeleteOriginals(count, 12);
+    }
 }
 
 // 套壳保存成功：SpringBoard 里读到的开关最可靠。
@@ -771,6 +815,14 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
+        // 拼接/长截图 保存完成事件（通知名里带类型和张数）：
+        // com.netskao.screenshottools.saved.pair.N / saved.long.N
+        if ([event hasPrefix:@"com.netskao.screenshottools.saved.pair."] || [event hasPrefix:@"com.netskao.screenshottools.saved.long."]) {
+            BOOL pair = [event rangeOfString:@".saved.pair."].location != NSNotFound;
+            NSInteger cnt = [[event lastPathComponent] integerValue];
+            STHandleMultiSaved(pair, cnt);
+            return;
+        }
         CFStringRef key = (__bridge CFStringRef)event;
         NSUInteger sourceCount = [payload[@"count"] unsignedIntegerValue];
         NSMutableArray<NSData *> *sourceFingerprints = [NSMutableArray array];
@@ -864,5 +916,15 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
 void STInstallScreenshotOverlayObservers(void) {
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
+    // 拼接/长截图 张数事件（2..12 张）
+    static NSMutableArray<NSString *> *countEventNames = nil;
+    if (!countEventNames) countEventNames = [NSMutableArray array];
+    for (NSInteger n = 2; n <= 12; n++) {
+        for (NSString *kind in @[@"pair", @"long"]) {
+            NSString *name = [NSString stringWithFormat:@"com.netskao.screenshottools.saved.%@.%ld", kind, (long)n];
+            [countEventNames addObject:name];
+            STListen((__bridge CFStringRef)name, STNotify);
+        }
+    }
     STWriteSharedFlagsMirror();
 }

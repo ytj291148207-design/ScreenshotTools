@@ -46,6 +46,10 @@
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
 @property(nonatomic, strong) UISwitch *watermarkSwitch;
 @property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *pairNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *longNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *editNoKeepSwitch;
+@property(nonatomic, strong) UISwitch *recNoKeepVideoSwitch;
 @property(nonatomic, strong) UIView *brandHeader;
 @end
 
@@ -56,6 +60,10 @@
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
     self.masterSwitch = [self makeSwitch:@"插件开启功能"];
     self.frameNoKeepSwitch = [self makeSwitch:@"套壳后不保留原图"];
+    self.pairNoKeepSwitch = [self makeSwitch:@"拼接不保留原图"];
+    self.longNoKeepSwitch = [self makeSwitch:@"长截图不保留原图"];
+    self.editNoKeepSwitch = [self makeSwitch:@"图片编辑不保留原图"];
+    self.recNoKeepVideoSwitch = [self makeSwitch:@"录屏套壳不保留原视频"];
     UITableView *table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     table.dataSource = self;
@@ -167,17 +175,26 @@
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.masterSwitch.on = STMasterEnabled();
     self.frameNoKeepSwitch.on = STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
+    self.pairNoKeepSwitch.on = STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO);
+    self.longNoKeepSwitch.on = STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO);
+    self.editNoKeepSwitch.on = STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO);
+    self.recNoKeepVideoSwitch.on = STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO);
     [self.toolsTable reloadData];
 }
 - (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = sender == self.masterSwitch ? ST_MASTER_KEY : ST_FRAME_NO_KEEP_ORIGINAL_KEY;
+    CFStringRef key = ST_FRAME_NO_KEEP_ORIGINAL_KEY;
+    if (sender == self.masterSwitch) key = ST_MASTER_KEY;
+    else if (sender == self.pairNoKeepSwitch) key = ST_PAIR_NO_KEEP_ORIGINAL_KEY;
+    else if (sender == self.longNoKeepSwitch) key = ST_LONG_NO_KEEP_ORIGINAL_KEY;
+    else if (sender == self.editNoKeepSwitch) key = ST_EDIT_NO_KEEP_ORIGINAL_KEY;
+    else if (sender == self.recNoKeepVideoSwitch) key = ST_REC_NO_KEEP_VIDEO_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 3;
+    if (section == 0) return 7;
     if (section == 4) return 2;
     return 1;
 }
@@ -190,7 +207,7 @@
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 0 && path.row == 2) {
+    if (path.section == 0 && path.row == 6) {
         STAskSettingsController *ask = [[STAskSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:ask animated:YES];
     } else if (path.section == 1) {
@@ -219,7 +236,8 @@
             ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
             ST_WATERMARK_ENABLED_KEY, ST_WATERMARK_MODE_KEY, ST_WATERMARK_OPACITY_KEY, ST_WATERMARK_SCALE_KEY,
             ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
-            ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY
+            ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
+            ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -294,6 +312,30 @@
             content.image = STIconNamedSized(@"danger", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
             cell.accessoryView = self.frameNoKeepSwitch;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (path.row == 2) {
+            content.text = @"拼接不保留原图";
+            content.image = STIconNamedSized(@"danger", 26.0);
+            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            cell.accessoryView = self.pairNoKeepSwitch;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (path.row == 3) {
+            content.text = @"长截图不保留原图";
+            content.image = STIconNamedSized(@"danger", 26.0);
+            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            cell.accessoryView = self.longNoKeepSwitch;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (path.row == 4) {
+            content.text = @"图片编辑不保留原图";
+            content.image = STIconNamedSized(@"danger", 26.0);
+            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            cell.accessoryView = self.editNoKeepSwitch;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (path.row == 5) {
+            content.text = @"录屏套壳不保留原视频";
+            content.image = STIconNamedSized(@"danger", 26.0);
+            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            cell.accessoryView = self.recNoKeepVideoSwitch;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else {
             content.text = @"询问功能";

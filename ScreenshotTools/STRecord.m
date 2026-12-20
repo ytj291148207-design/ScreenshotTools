@@ -530,6 +530,8 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic) BOOL recordPromptShown;
 @property (nonatomic, strong) NSURL *pendingDCIMURL;
 @property (nonatomic, strong) PHAsset *pendingPhotoAsset;
+@property (nonatomic, strong) NSDate *originalVideoStartDate;
+@property (nonatomic, copy) NSString *originalVideoAssetID;
 @property (nonatomic) BOOL bgmChoiceDone;
 @property (nonatomic) NSUInteger captureGeneration;
 @property (nonatomic) NSUInteger bgmPromptToken;
@@ -856,6 +858,29 @@ static UIWindow *gFrameWindow;
 - (void)presentAudioChooser:(void (^)(BOOL useBGM, NSURL *bgmURL))choice;
 @end
 
+// ---------------------------------------------------------------- original recording cleanup
+static NSSet<NSString *> *STLocalOutputAlbumAssetIDs(void) {
+    NSMutableSet<NSString *> *ids = [NSMutableSet set];
+    @try {
+        PHFetchOptions *options = [PHFetchOptions new];
+        options.predicate = [NSPredicate predicateWithFormat:@"title == %@", @"截屏工具"];
+        PHFetchResult<PHAssetCollection *> *albums = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum subtype:PHAssetCollectionSubtypeAny options:options];
+        for (PHAssetCollection *album in albums) {
+            PHFetchResult<PHAsset *> *assets = [PHAsset fetchAssetsInAssetCollection:album options:nil];
+            for (PHAsset *asset in assets) if (asset.localIdentifier.length) [ids addObject:asset.localIdentifier];
+        }
+    } @catch (__unused NSException *e) {}
+    return ids;
+}
+static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
+    NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:asset];
+    for (PHAssetResource *resource in resources) {
+        NSString *name = resource.originalFilename ?: @"";
+        if ([name hasPrefix:@"lptk-"]) return YES;
+    }
+    return NO;
+}
+
 @implementation STRecordManager
 
 
@@ -921,6 +946,8 @@ static UIWindow *gFrameWindow;
 
 - (void)resetRecordingSessionState {
     self.recordStartDate = [NSDate date];
+    self.originalVideoStartDate = nil;
+    self.originalVideoAssetID = nil;
     self.baselineVideoID = nil;
     self.cancelled = NO;
     self.waitingVideo = NO;
@@ -1269,6 +1296,7 @@ static UIWindow *gFrameWindow;
 - (void)startExportWithURL:(NSURL *)url {
     if (self.cancelled) return;
     if (!self.bgmChoiceDone) { self.pendingDCIMURL = url; return; }
+    if (!self.originalVideoStartDate) self.originalVideoStartDate = self.recordStartDate ?: [NSDate dateWithTimeIntervalSinceNow:-120];
     self.waitingVideo = NO;
     [self setRecordStatus:@"开始套壳"];
     [self processAssetURL:url useBGM:(self.chosenBGMURL != nil)];
@@ -1310,6 +1338,8 @@ static UIWindow *gFrameWindow;
         else fresh = (-[asset.creationDate timeIntervalSinceNow] <= 600);
     }
     if (fresh) {
+        self.originalVideoStartDate = self.recordStartDate ?: [NSDate dateWithTimeIntervalSinceNow:-60];
+        if (asset.localIdentifier.length) self.originalVideoAssetID = asset.localIdentifier;
         self.recordStartDate = nil;
         self.baselineVideoID = nil;
         [self ensureRecordUI];
@@ -1423,9 +1453,58 @@ static UIWindow *gFrameWindow;
             self.rasterizedTemplate = nil;
             [self releaseFastHoleBuffer];
             NSLog(@"[ScreenshotTools][Perf] photoSave completion success=%@", success ? @"YES" : @"NO");
-            if (success) [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
-            else [self failWithMessage:@"保存视频失败，请重试。"];
+            if (success) {
+                [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
+                [self deleteOriginalRecordingIfNeeded];
+            } else [self failWithMessage:@"保存视频失败，请重试。"];
         });
+    });
+}
+
+- (void)deleteOriginalRecordingIfNeeded {
+    if (!STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO)) return;
+    NSString *savedID = [self.originalVideoAssetID copy];
+    NSDate *start = [self.originalVideoStartDate copy] ?: [NSDate dateWithTimeIntervalSinceNow:-600];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSMutableArray<PHAsset *> *targets = [NSMutableArray array];
+        @try {
+            if (savedID.length) {
+                PHFetchResult<PHAsset *> *res = [PHAsset fetchAssetsWithLocalIdentifiers:@[savedID] options:nil];
+                for (PHAsset *asset in res) if (asset.mediaType == PHAssetMediaTypeVideo) [targets addObject:asset];
+            }
+            if (!targets.count) {
+                // DCIM 路径没有拿到 PHAsset：按录制开始时间找最新的一段视频（排除我们的 lptk- 输出）。
+                NSSet<NSString *> *outputIDs = STLocalOutputAlbumAssetIDs();
+                PHFetchOptions *options = [PHFetchOptions new];
+                options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+                options.fetchLimit = 30;
+                PHFetchResult<PHAsset *> *res = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeVideo options:options];
+                NSDate *cutoff = [start dateByAddingTimeInterval:-5.0];
+                for (PHAsset *asset in res) {
+                    if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
+                    if (!asset.localIdentifier.length) continue;
+                    if ([outputIDs containsObject:asset.localIdentifier]) continue;
+                    if (STVideoAssetIsOurOutput(asset)) continue;
+                    [targets addObject:asset];
+                    break;
+                }
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] original recording lookup failed: %@", e.reason);
+        }
+        if (!targets.count) {
+            NSLog(@"[ScreenshotTools] original recording video not found for deletion");
+            return;
+        }
+        @try {
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                [PHAssetChangeRequest deleteAssets:targets];
+            } completionHandler:^(BOOL ok, NSError *error) {
+                NSLog(@"[ScreenshotTools] original recording video delete ok=%@ err=%@", ok ? @"YES" : @"NO", error.localizedDescription ?: @"");
+            }];
+        } @catch (NSException *e) {
+            NSLog(@"[ScreenshotTools] original recording delete exception: %@", e.reason);
+        }
     });
 }
 
