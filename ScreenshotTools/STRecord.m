@@ -1,6 +1,7 @@
 #import "STRecord.h"
 #import "STWatermark.h"
 #import "STShared.h"
+#import "STAlbumSaver.h"
 #import "STFrame.h"
 #import "STIcons.h"
 #import <Photos/Photos.h>
@@ -1411,9 +1412,8 @@ static UIWindow *gFrameWindow;
 }
 
 - (void)writeVideoAtURL:(NSURL *)url {
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
-    } completionHandler:^(BOOL success, NSError *error) {
+    // 录屏套壳视频保存到「截屏工具」相簿，命名为 lptk-n.mp4。
+    STSaveVideoToAlbum(url, @"lptk", ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
             STHideHUD();

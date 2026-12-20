@@ -1,4 +1,5 @@
 #import "STShared.h"
+#import "STAlbumSaver.h"
 #import "STWatermark.h"
 #import "STFrame.h"
 #import "STLongStitch.h"
@@ -601,22 +602,10 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             [self finish:job result:success ? saved : ST_FAILED];
         });
     };
-    NSData *pngData = image ? UIImagePNGRepresentation(image) : nil;
-    NSString *pngPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"ST_%@.png", NSUUID.UUID.UUIDString]];
-    if (pngData.length && [pngData writeToFile:pngPath atomically:YES]) {
-        NSURL *fileURL = [NSURL fileURLWithPath:pngPath];
-        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
-        } completionHandler:^(BOOL success, NSError *error) {
-            [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
-            finish(success, error);
-        }];
-        return;
-    }
-    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest creationRequestForAssetFromImage:image];
-    } completionHandler:finish];
+    // Save into the 截屏工具 album with continuous kind-specific names:
+    // 套壳 tk-n.png / 左右拼图 pt-n.png / 长截图 cjt-n.png.
+    NSString *prefix = self.action == 2 ? @"cjt" : (self.action == 1 ? @"pt" : @"tk");
+    STSaveImageToAlbum(image, prefix, finish);
 }
 - (void)presentDeletePromptWithFingerprints:(NSArray<NSData *> *)fingerprints savedKey:(CFStringRef)savedKey {
     if (fingerprints.count < 2) return;

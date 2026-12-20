@@ -6,7 +6,7 @@ INSTALL_TARGET_PROCESSES = ScreenshotServicesService SpringBoard
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ScreenshotTools
-ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m
+ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m
 ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
 ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal

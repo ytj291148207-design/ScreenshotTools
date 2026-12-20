@@ -523,51 +523,51 @@ static void STOpenEditorFromPasteboard(NSInteger attempts) {
 // SnapFrame-Lite's reliable path: observe/fetch the newest PhotoKit screenshot,
 // retain its localIdentifier, then delete that exact asset. Do not compare the
 // framed output pixels against arbitrary album thumbnails.
+static BOOL STAssetIsOurSavedOutput(PHAsset *asset) {
+    NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:asset];
+    NSString *name = resources.firstObject.originalFilename ?: @"";
+    for (NSString *prefix in @[@"tk-", @"pt-", @"cjt-", @"lptk-"]) if ([name hasPrefix:prefix]) return YES;
+    return NO;
+}
 static NSArray<NSString *> *STFetchNewestScreenshotAssetIDs(void) {
     PHFetchOptions *options=[PHFetchOptions new];
     options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     options.fetchLimit=20;
     PHFetchResult<PHAsset *> *result=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
     NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-600.0];
+    NSString *fallback=nil;
     for(PHAsset *asset in result){
         if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        // Only track genuine screenshot assets. Do not guess the latest image,
-        // because it can be the newly saved framed output.
-        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0 && asset.localIdentifier.length) return @[asset.localIdentifier];
+        if(!asset.localIdentifier.length) continue;
+        if(STAssetIsOurSavedOutput(asset)) continue;
+        if((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) != 0) return @[asset.localIdentifier];
+        if(!fallback && -[asset.creationDate timeIntervalSinceNow] < 180.0) fallback=asset.localIdentifier;
     }
-    return @[];
+    // Some iOS builds don't mark preview-written screenshots with the subtype;
+    // the newest non-output image from the last 3 minutes is the source screenshot.
+    return fallback.length ? @[fallback] : @[];
 }
 static void STAutoDeleteRetry(NSInteger retries) {
     NSLog(@"[ScreenshotTools] auto-delete retry remaining=%ld", (long)retries);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSArray<NSString *> *assetIDs = STReadSourceAssetIdentifiers();
-        NSArray<NSData *> *fingerprints = STReadSourceFingerprints();
-        NSLog(@"[ScreenshotTools] auto-delete source IDs=%lu fingerprints=%lu", (unsigned long)assetIDs.count, (unsigned long)fingerprints.count);
-        if (!assetIDs.count && fingerprints.count) {
-            // The system only commits the preview screenshot to Photos when its
-            // preview closes. Resolve the saved source pixels after dismissal,
-            // not only before the generated frame asset is written.
-            STResolveSourceAssetIdentifiersFromFingerprints(1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Track from PhotoKit each attempt (SnapFrame's fetchLatestAndCheck):
+        // the original screenshot may only become visible after its preview closes.
+        // Our own saved results all have tk-/pt-/cjt-/lptk- names and are skipped.
+        NSArray<NSString *> *assetIDs = STFetchNewestScreenshotAssetIDs();
+        if (assetIDs.count) {
+            STWriteSourceAssetIdentifiers(assetIDs);
+            NSLog(@"[ScreenshotTools] auto-delete fresh source ID=%@", assetIDs.firstObject);
+        } else {
             assetIDs = STReadSourceAssetIdentifiers();
         }
         if (assetIDs.count) {
             STDeleteSourceAssetIdentifiers(assetIDs, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] exact source asset delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-                if (ok) return;
-                if (retries > 0) { STAutoDeleteRetry(retries - 1); return; }
-                if (fingerprints.count) STDeleteSourceFingerprints(fingerprints, ^(BOOL fpOK, NSString *fpMessage) {
-                    NSLog(@"[ScreenshotTools] fingerprint fallback ok=%@ msg=%@", fpOK ? @"YES" : @"NO", fpMessage ?: @"");
-                });
+                NSLog(@"[ScreenshotTools] source asset delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
+                if (!ok && retries > 0) STAutoDeleteRetry(retries - 1);
             });
-        } else if (fingerprints.count && retries > 0) {
-            STAutoDeleteRetry(retries - 1);
-        } else if (fingerprints.count) {
-            STDeleteSourceFingerprints(fingerprints, ^(BOOL ok, NSString *message) {
-                NSLog(@"[ScreenshotTools] final fingerprint delete ok=%@ msg=%@", ok ? @"YES" : @"NO", message ?: @"");
-            });
-        } else {
-            NSLog(@"[ScreenshotTools] no source identity; refusing broad album deletion");
+            return;
         }
+        if (retries > 0) STAutoDeleteRetry(retries - 1);
     });
 }
 static void STCaptureScreenshotAssetIDRetry(NSInteger attempts) {
