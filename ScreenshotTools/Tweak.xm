@@ -155,6 +155,8 @@ static void STRequest(SSSScreenshot *shot, void (^finish)(UIImage *)) {
 static UIWindow *gSTDeletePromptWindow = nil;
 static UIViewController *gSTDeletePromptRoot = nil;
 static UIAlertController *gSTDeletePromptAlert = nil;
+static BOOL gSTDeletePromptPresented = NO;        // 本进程询问弹窗已显示
+static BOOL gSTDeletePromptFallbackPosted = NO;   // 已交 SpringBoard 兜底弹窗
 
 static void STCloseDeletePromptWindow(UIAlertController *alert) {
     UIViewController *root = gSTDeletePromptRoot;
@@ -558,11 +560,13 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     // Fingerprints are computed from the in-memory source images before saving.
     // They are passed straight to the delete prompt inside this process, so the
     // prompt never depends on cross-process files or preferences being readable.
-    BOOL pairOrLongPrompt = self.sourceImagesForDelete.count>=2 && (self.action==1 || self.action==2);
-    // 套壳后不保留原图：改为保存后询问「是否删除这张原截图？」（询问删除原图开关
-    // 关闭时仍保持旧行为：静默交给 SpringBoard 删除）。
+    // 询问功能 → 套壳 / 拼接 / 长截图 各自独立的「询问删除原图」开关
+    // （未单独设置过的沿用旧统一开关，默认开）。「套壳后不保留原图」开启时也询问。
+    BOOL askFrameDelete = self.action==0 && self.sourceImagesForDelete.count>=1 && STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY);
+    BOOL askPairDelete = self.action==1 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY);
+    BOOL askLongDelete = self.action==2 && self.sourceImagesForDelete.count>=2 && STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
     BOOL frameNoKeep = self.action==0 && self.sourceImagesForDelete.count>=1 && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
-    BOOL promptDeleteInfo = pairOrLongPrompt || frameNoKeep;
+    BOOL promptDeleteInfo = askFrameDelete || askPairDelete || askLongDelete || frameNoKeep;
     BOOL needsDeleteInfo = promptDeleteInfo;
     NSMutableArray<NSData *> *deleteFingerprints = [NSMutableArray array];
     if (needsDeleteInfo) {
@@ -577,11 +581,8 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) NSLog(@"[ScreenshotTools] PhotoKit %@ %ld", error.domain, (long)error.code);
-            BOOL askDeleteOriginal = STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES);
             NSUInteger needCount = self.action == 0 ? 1 : 2;
-            // 套壳的单张原图询问始终弹出（只要开启「套壳后不保留原图」）；
-            // 拼图/长截图沿用「询问删除原图」开关。
-            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=needCount && (self.action == 0 || askDeleteOriginal);
+            BOOL deletePrompt = success && promptDeleteInfo && deleteFingerprints.count>=needCount;
             if (promptDeleteInfo && !deletePrompt) STClearSourceFingerprints();
             BOOL autoDelete = success && frameNoKeep && !deletePrompt && deleteFingerprints.count>=1;
             CFStringRef saved = self.action == 2 ? ST_LONG_SAVED :
@@ -590,7 +591,16 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                                 self.frameKind == STFrameBuiltin ? ST_BUILTIN_SAVED : ST_SAVED;
             if(deletePrompt){
                 self.busy = NO;
+                gSTDeletePromptPresented = NO;
+                gSTDeletePromptFallbackPosted = NO;
                 [self presentDeletePromptWithFingerprints:[deleteFingerprints copy] savedKey:saved];
+                // 本进程弹窗 0.75 秒内没显示出来 → 交 SpringBoard 弹（读共享指纹）。
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!gSTDeletePromptPresented && !gSTDeletePromptFallbackPosted) {
+                        gSTDeletePromptFallbackPosted = YES;
+                        STPost(ST_ASK_DELETE);
+                    }
+                });
                 return;
             }
             if (autoDelete) {
@@ -660,14 +670,18 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
             // by the system right after save and would take an alert attached to it
             // down with it before the user can answer.
             UIWindowScene *scene = nil;
-            UIWindowScene *anyScene = nil;
-            for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
-                if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-                UIWindowScene *windowScene = (UIWindowScene *)candidate;
-                if (!anyScene) anyScene = windowScene;
-                if (windowScene.activationState == UISceneActivationStateForegroundActive) { scene = windowScene; break; }
+            UIWindow *editorWindow = self.editor.viewIfLoaded.window;
+            if (editorWindow.windowScene) scene = editorWindow.windowScene;
+            if (!scene) {
+                UIWindowScene *anyScene = nil;
+                for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+                    if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+                    UIWindowScene *windowScene = (UIWindowScene *)candidate;
+                    if (!anyScene) anyScene = windowScene;
+                    if (windowScene.activationState == UISceneActivationStateForegroundActive) { scene = windowScene; break; }
+                }
+                if (!scene) scene = anyScene;
             }
-            if (!scene) scene = anyScene;
             if (scene) {
                 UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
                 window.frame = scene.coordinateSpace.bounds;
@@ -677,16 +691,20 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                 root.view.backgroundColor = UIColor.clearColor;
                 window.rootViewController = root;
                 window.hidden = NO;
+                [window makeKeyAndVisible];
                 gSTDeletePromptWindow = window;
                 gSTDeletePromptRoot = root;
                 gSTDeletePromptAlert = alert;
-                [root presentViewController:alert animated:YES completion:nil];
+                [root presentViewController:alert animated:YES completion:^{
+                    gSTDeletePromptPresented = YES;
+                }];
                 return;
             }
         } @catch (NSException *e) {
             NSLog(@"[ScreenshotTools] delete prompt window exception: %@", e.reason);
         }
         // Could not present here: hand over to SpringBoard (it reads the shared file).
+        gSTDeletePromptFallbackPosted = YES;
         finish();
         STPost(ST_ASK_DELETE);
     });

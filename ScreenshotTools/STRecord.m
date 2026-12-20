@@ -457,7 +457,7 @@ void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(B
 }
 
 void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
-    if (!STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) { STClearSourceFingerprints(); return; }
+    // 是否允许询问已由调用方（各功能的独立开关）决定，这里不再用旧统一开关拦截。
     // Prefer the set we were given; otherwise read the shared exchange file the
     // screenshot service wrote before saving.
     NSArray<NSData *> *fps = fingerprints.count ? [fingerprints copy] : STReadSourceFingerprints();

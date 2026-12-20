@@ -18,7 +18,10 @@
 
 @interface STAskSettingsController : UITableViewController
 @property(nonatomic, strong) UISwitch *askBGMSwitch;
-@property(nonatomic, strong) UISwitch *askDeleteSwitch;
+@property(nonatomic, strong) UISwitch *askFrameDeleteSwitch;
+@property(nonatomic, strong) UISwitch *askPairDeleteSwitch;
+@property(nonatomic, strong) UISwitch *askLongDeleteSwitch;
+@property(nonatomic, strong) UISwitch *askEditDeleteSwitch;
 @end
 
 @interface STFrameSettingsController : UITableViewController <UIDocumentPickerDelegate>
@@ -215,7 +218,8 @@
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
             ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
             ST_WATERMARK_ENABLED_KEY, ST_WATERMARK_MODE_KEY, ST_WATERMARK_OPACITY_KEY, ST_WATERMARK_SCALE_KEY,
-            ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY, ST_ASK_DELETE_ORIGINAL_KEY
+            ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
+            ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -243,7 +247,8 @@
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (STRawEnabled(ST_REC_ASK_KEY)) [parts addObject:@"询问 BGM"];
-    if (STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) [parts addObject:@"询问删除原图"];
+    if (STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY) || STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY) ||
+        STAskDeleteOption(ST_ASK_DELETE_LONG_KEY) || STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) [parts addObject:@"询问删除原图"];
     return parts.count ? [parts componentsJoinedByString:@" · "] : @"全部关闭";
 }
 - (NSString *)keyFeatureSummary {
@@ -464,7 +469,10 @@
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.askBGMSwitch = [self makeSwitch:@"套壳时询问 BGM"];
-    self.askDeleteSwitch = [self makeSwitch:@"询问删除原图"];
+    self.askFrameDeleteSwitch = [self makeSwitch:@"套壳询问删除原图"];
+    self.askPairDeleteSwitch = [self makeSwitch:@"拼接询问删除原图"];
+    self.askLongDeleteSwitch = [self makeSwitch:@"长截图询问删除原图"];
+    self.askEditDeleteSwitch = [self makeSwitch:@"图片编辑询问删除原图"];
     [self refreshSwitches];
 }
 - (UISwitch *)makeSwitch:(NSString *)label {
@@ -481,16 +489,23 @@
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.askBGMSwitch.on = STRawEnabled(ST_REC_ASK_KEY);
-    self.askDeleteSwitch.on = STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES);
+    self.askFrameDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY);
+    self.askPairDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY);
+    self.askLongDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
+    self.askEditDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY);
 }
 - (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = sender == self.askBGMSwitch ? ST_REC_ASK_KEY : ST_ASK_DELETE_ORIGINAL_KEY;
+    CFStringRef key = ST_REC_ASK_KEY;
+    if (sender == self.askFrameDeleteSwitch) key = ST_ASK_DELETE_FRAME_KEY;
+    else if (sender == self.askPairDeleteSwitch) key = ST_ASK_DELETE_PAIR_KEY;
+    else if (sender == self.askLongDeleteSwitch) key = ST_ASK_DELETE_LONG_KEY;
+    else if (sender == self.askEditDeleteSwitch) key = ST_ASK_DELETE_EDIT_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 5; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -500,11 +515,26 @@
         content.image = STIconNamedSized(@"music", 26.0);
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         cell.accessoryView = self.askBGMSwitch;
+    } else if (path.row == 1) {
+        content.text = @"套壳询问删除原图";
+        content.image = STIconNamedSized(@"frame", 26.0);
+        content.imageProperties.tintColor = UIColor.systemOrangeColor;
+        cell.accessoryView = self.askFrameDeleteSwitch;
+    } else if (path.row == 2) {
+        content.text = @"拼接询问删除原图";
+        content.image = STIconNamedSized(@"pair", 26.0);
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        cell.accessoryView = self.askPairDeleteSwitch;
+    } else if (path.row == 3) {
+        content.text = @"长截图询问删除原图";
+        content.image = STIconNamedSized(@"long", 26.0);
+        content.imageProperties.tintColor = UIColor.systemIndigoColor;
+        cell.accessoryView = self.askLongDeleteSwitch;
     } else {
-        content.text = @"询问删除原图";
-        content.image = STIconNamedSized(@"danger", 26.0);
-        content.imageProperties.tintColor = UIColor.systemRedColor;
-        cell.accessoryView = self.askDeleteSwitch;
+        content.text = @"图片编辑询问删除原图";
+        content.image = STIconNamedSized(@"edit", 26.0);
+        content.imageProperties.tintColor = UIColor.systemTealColor;
+        cell.accessoryView = self.askEditDeleteSwitch;
     }
     cell.contentConfiguration = content;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;

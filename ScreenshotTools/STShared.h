@@ -491,8 +491,22 @@ static inline NSString *STWatermarkPositionTitle(NSInteger pos) {
         default: return @"居中";
     }
 }
-// Ask before deleting the source screenshots after pair / long screenshot saves.
+// Ask before deleting the source screenshots after each feature's save.
+// ST_ASK_DELETE_ORIGINAL_KEY is the legacy single switch (kept as the default
+// for the per-feature switches below when they were never set).
 #define ST_ASK_DELETE_ORIGINAL_KEY CFSTR("STAskDeleteOriginalEnabled")
+#define ST_ASK_DELETE_FRAME_KEY CFSTR("STAskDeleteFrameOriginal")
+#define ST_ASK_DELETE_PAIR_KEY CFSTR("STAskDeletePairOriginal")
+#define ST_ASK_DELETE_LONG_KEY CFSTR("STAskDeleteLongOriginal")
+#define ST_ASK_DELETE_EDIT_KEY CFSTR("STAskDeleteEditOriginal")
+static inline BOOL STAskDeleteOption(CFStringRef key) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class]) return [value boolValue];
+    id legacy = CFBridgingRelease(CFPreferencesCopyAppValue(ST_ASK_DELETE_ORIGINAL_KEY, ST_DOMAIN));
+    if ([legacy isKindOfClass:NSNumber.class]) return [legacy boolValue];
+    return YES;
+}
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);

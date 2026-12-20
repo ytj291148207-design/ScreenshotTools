@@ -757,7 +757,12 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_FRAME_DENIED)) [controller receive:@"截图服务无法打开共享素材"];
         else if (CFEqual(key, ST_BAD_FRAME)) [controller receive:@"套壳素材无法读取或合成，请重新选择"];
         else if (CFEqual(key, ST_FAILED)) [controller receive:@"处理或保存失败，请重试"];
-        else if (CFEqual(key, ST_ASK_DELETE)) STAskDeleteScreenshotsWithInfo(0, nil);
+        else if (CFEqual(key, ST_ASK_DELETE)) {
+            // 稍等保存提示/预览收起后再弹 SpringBoard 侧的删除询问。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                STAskDeleteScreenshotsWithInfo(0, nil);
+            });
+        }
         else if (CFEqual(key, ST_PREPARE_AUTO_DELETE)) {
             // Resolve the selected original against PhotoKit before the result is
             // saved. Thumbnail requests are synchronous, so keep them off the main

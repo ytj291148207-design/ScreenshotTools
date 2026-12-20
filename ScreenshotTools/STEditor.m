@@ -2434,7 +2434,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }
     // The editor has its own save prompt; when the global ask switch is off,
     // keep the original silently. Do not create a dead-end alert.
-    if (!STFlag(ST_ASK_DELETE_ORIGINAL_KEY, YES)) { [self finishEditor]; return; }
+    if (!STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) { [self finishEditor]; return; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"图片已保存" message:@"是否删除原图？" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
         [weakSelf finishEditor];
