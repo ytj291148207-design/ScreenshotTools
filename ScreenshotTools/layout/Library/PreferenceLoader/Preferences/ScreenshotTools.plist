@@ -9,9 +9,7 @@
     <key>detail</key><string>ScreenshotToolsSettingsController</string>
     <key>isController</key><true/>
     <key>label</key><string>截图工具</string>
-    <key>icon</key><string>/var/jb/Library/PreferenceLoader/Preferences/ScreenshotTools.png</string>
-    <key>icon2</key><string>/var/jb/Library/PreferenceLoader/Preferences/ScreenshotTools@2x.png</string>
-    <key>icon3</key><string>/var/jb/Library/PreferenceLoader/Preferences/ScreenshotTools@3x.png</string>
+    <key>icon</key><string>icon.png</string>
   </dict>
 </dict>
 </plist>
