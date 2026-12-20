@@ -445,7 +445,7 @@ static inline void STClearSourceFingerprints(void) {
     [[NSFileManager defaultManager] removeItemAtPath:countPath error:nil];
 }
 static inline NSURL *STBGMFolder(void) {
-    return [NSURL fileURLWithPath:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" isDirectory:YES];
+    return [NSURL fileURLWithPath:[STAssetRootFolder() stringByAppendingPathComponent:@"BGM素材"] isDirectory:YES];
 }
 static inline NSArray<NSURL *> *STBGMURLs(void) {
     NSArray<NSURL *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:STBGMFolder()
@@ -511,6 +511,16 @@ static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
         if (![name.pathExtension.lowercaseString isEqualToString:@"png"]) continue;
         NSString *dst = [wmNew stringByAppendingPathComponent:name];
         if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldWm stringByAppendingPathComponent:name] toPath:dst error:nil];
+    }
+    // BGM 素材
+    NSString *bgmNew = [STAssetRootFolder() stringByAppendingPathComponent:@"BGM素材"];
+    if (![fm fileExistsAtPath:bgmNew]) [fm createDirectoryAtPath:bgmNew withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *oldBgm = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm";
+    NSArray<NSString *> *bgms = [fm contentsOfDirectoryAtPath:oldBgm error:nil];
+    for (NSString *name in bgms) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *dst = [bgmNew stringByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldBgm stringByAppendingPathComponent:name] toPath:dst error:nil];
     }
 }
 static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
