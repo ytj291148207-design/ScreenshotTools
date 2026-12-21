@@ -168,7 +168,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0";
     UILabel *badge = [[UILabel alloc] init];
     badge.text = [NSString stringWithFormat:@"v%@ · 精修版", version];
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
@@ -269,7 +269,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)showAbout {
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0";
     NSString *message = [NSString stringWithFormat:
         @"版本 %@ · 精修版\n\n"
         @"【快捷按键】截图预览旁悬浮按键：套壳、编辑、长截图、拼图；可调整排序、位置（垂直支持 -50%%～100%%）、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
@@ -376,7 +376,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.text = @"关于截图工具";
         content.image = STSettingIconNamed(@"info", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
-        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
+        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0";
         content.secondaryText = [@"v" stringByAppendingString:version];
         cell.accessoryView = STDisclosureAccessoryView();
     }
