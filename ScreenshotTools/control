@@ -8,4 +8,4 @@ Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0), firmware (<< 17.
 Recommends: com.opa334.ccsupport
 Architecture: iphoneos-arm64
 Icon: https://raw.githubusercontent.com/ytj291148207-design/ScreenshotTools/screenshot-sidebyside-test/ScreenshotTools/icon.png
-Version: 0.9.0-polish78
+Version: 0.9.0-polish79

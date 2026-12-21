@@ -118,18 +118,20 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         CGFloat actionHeight = MAX(44.0, ceil(actionFont.lineHeight) + 18.0);
         CGFloat titleHeight = ceil(titleFont.lineHeight);
         NSInteger entryCount = (NSInteger)list.bgms.count + 1;   // + "keep original"
-        CGFloat chrome = kSTBGMCardPadding + titleHeight + 10.0 + 24.0
-                       + kSTBGMRowHeight * (CGFloat)entryCount
-                       + 12.0 + actionHeight + kSTBGMCardPadding;
+        const CGFloat rowGap = 6.0;
+        const CGFloat actionGap = 16.0;   // 最后一行卡片与「确定并关闭」按钮之间的间距
+        // 固定高度：上边距 + 标题 + 小标题 + (间距-行间距) + 按钮 + 下边距
+        CGFloat fixedChrome = kSTBGMCardPadding + titleHeight + 10.0 + 24.0
+                            + (actionGap - rowGap) + actionHeight + kSTBGMCardPadding;
+        CGFloat chrome = fixedChrome + (kSTBGMRowHeight + rowGap) * (CGFloat)entryCount;
 
         CGFloat usable = screen.size.height - (landscape ? 40.0 : 120.0);
         CGFloat rowHeight = kSTBGMRowHeight;
         if (chrome > usable) {
             // Only when dozens of tracks are imported: squeeze row height evenly so
             // every entry is still on screen, never hidden behind a scroll view.
-            CGFloat fixed = chrome - kSTBGMRowHeight * (CGFloat)entryCount;
-            rowHeight = MAX(34.0, (usable - fixed) / (CGFloat)MAX(entryCount, 1));
-            chrome = fixed + rowHeight * (CGFloat)entryCount;
+            rowHeight = MAX(34.0, (usable - fixedChrome) / (CGFloat)MAX(entryCount, 1) - rowGap);
+            chrome = fixedChrome + (rowHeight + rowGap) * (CGFloat)entryCount;
         }
         CGFloat cardHeight = MIN(chrome, usable);
         CGFloat cardWidth = MIN(landscape ? 500.0 : 460.0, screen.size.width - 36.0);
@@ -228,13 +230,16 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
             [row addSubview:sub];
 
             UIImageView *chevron = [[UIImageView alloc] initWithFrame:CGRectMake(innerWidth - 26.0, (rowHeight - 16.0) / 2.0, 16.0, 16.0)];
-            if (@available(iOS 13.0, *)) chevron.image = [UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
+            chevron.image = STIconNamedSized(@"chevronRight", 15.0);
+            if (!chevron.image) {
+                if (@available(iOS 13.0, *)) chevron.image = [UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
+            }
             chevron.tintColor = UIColor.tertiaryLabelColor;
             chevron.contentMode = UIViewContentModeScaleAspectFit;
             [row addSubview:chevron];
 
             [card addSubview:row];
-            y += rowHeight + 6.0;
+            y += rowHeight + rowGap;
         };
 
         for (NSUInteger i = 0; i < list.bgms.count; i++) {
@@ -246,7 +251,7 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         // The "no BGM" choice lives in the same list, so it can never be missed.
         addRow(kSTBGMRowNoBGM, @"不使用 BGM（保留原声）", @"视频里的声音原样保留", @[@"volumeoff", @"speaker.slash.fill"], UIColor.secondaryLabelColor);
 
-        y += 2.0;
+        y += (actionGap - rowGap);   // 上一步已加 rowGap，这里补足到 actionGap
         UIButton *keep = [UIButton buttonWithType:UIButtonTypeSystem];
         keep.frame = CGRectMake(kSTBGMCardPadding, y, innerWidth, actionHeight);
         [keep setTitle:@"确定并关闭" forState:UIControlStateNormal];

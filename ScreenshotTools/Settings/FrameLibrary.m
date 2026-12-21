@@ -30,7 +30,7 @@
     STZipPair pair=catalog->pairs[indexPath.row];
     cell.textLabel.text=[NSString stringWithUTF8String:pair.title]?:@"自定义套壳";
     cell.detailTextLabel.text=@"PNG + CFG";
-    cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryView=STDisclosureAccessoryView();
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -86,7 +86,7 @@
         c.secondaryText=subtitles[path.row];
         NSArray<NSString *> *importIcons=@[@"crop",@"folder",@"filezip"]; c.image=STSettingIconNamed(importIcons[path.row], 26.0);
         c.imageProperties.tintColor=tints[path.row];
-        cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView=STDisclosureAccessoryView();
     } else {
         NSDictionary *item=path.row?self.items[path.row-1]:nil;
         BOOL on=item?[self.selection isEqual:item[@"id"]]:[self.selection isEqual:ST_BUILTIN_ID];
@@ -96,7 +96,7 @@
         c.imageProperties.tintColor=on?UIColor.systemBlueColor:UIColor.tertiaryLabelColor;
         c.textProperties.color=on?UIColor.systemBlueColor:UIColor.labelColor;
         if (on) cell.accessibilityTraits|=UIAccessibilityTraitSelected;
-        if (item) cell.accessoryType=UITableViewCellAccessoryDetailButton;
+        if (item) cell.accessoryView=STDetailAccessoryButton(self,@selector(frameDetailButtonTapped:));
     }
     cell.contentConfiguration=c; return cell;
 }
@@ -326,6 +326,13 @@
     (void)controller;
     [self releaseArchive];
     [self releaseInputURLs];
+}
+- (void)frameDetailButtonTapped:(UIButton *)sender {
+    UIView *view = sender;
+    while (view && ![view isKindOfClass:UITableViewCell.class]) view = view.superview;
+    UITableViewCell *cell = (UITableViewCell *)view;
+    NSIndexPath *path = cell ? [self.tableView indexPathForCell:cell] : nil;
+    if (path) [self tableView:self.tableView accessoryButtonTappedForRowWithIndexPath:path];
 }
 - (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)path {
     if (!path.section || !path.row) return;

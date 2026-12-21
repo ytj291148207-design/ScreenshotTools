@@ -171,7 +171,7 @@
             content.secondaryText = STOverlayAnimationStyleTitle(STOverlayAnimationStyleValue());
         }
         cell.contentConfiguration = content;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = STDisclosureAccessoryView();
         return cell;
     }
     content.text = @"恢复默认外观";

@@ -365,14 +365,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.image = STSettingIconNamed(@"keys", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
         }
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = STDisclosureAccessoryView();
     } else {
         content.text = @"关于截图工具";
         content.image = STSettingIconNamed(@"info", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
         content.secondaryText = [@"v" stringByAppendingString:version];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = STDisclosureAccessoryView();
     }
     cell.contentConfiguration = content;
     return cell;
@@ -462,7 +462,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.secondaryText = @"位置 · 颜色 · 动画";
     }
     cell.contentConfiguration = content;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryView = STDisclosureAccessoryView();
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -677,7 +677,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         NSData *text = uid && !builtin ? STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"name.txt"], 1024) : nil;
         content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" :
             ([[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] ?: @"自定义");
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = STDisclosureAccessoryView();
     } else if (path.row == 0) {
         content.text = @"启用录屏套壳";
         content.image = STSettingIconNamed(@"record", 26.0);
@@ -696,7 +696,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         NSArray<NSURL *> *bgms = STBGMURLs();
         content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = STDisclosureAccessoryView();
     }
     cell.contentConfiguration = content;
     return cell;
@@ -973,7 +973,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.image = STSettingIconNamed(@"watermarkPhoto", 26.0);
         content.imageProperties.tintColor = UIColor.systemTealColor;
         content.secondaryText = STWatermarkReady() ? @"用示例图预览水印" : @"未选择素材";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = STDisclosureAccessoryView();
         cell.contentConfiguration = content;
         return cell;
     }
@@ -1059,7 +1059,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     } else {
         content.secondaryText = @"未选择（点按进入素材库）";
     }
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryView = STDisclosureAccessoryView();
     cell.contentConfiguration = content;
     return cell;
 }
@@ -1273,7 +1273,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     content.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
     if (on) content.textProperties.color = UIColor.systemBlueColor;
     cell.contentConfiguration = content;
-    cell.accessoryType = UITableViewCellAccessoryDetailButton;
+    cell.accessoryView = STDetailAccessoryButton(self, @selector(watermarkDetailButtonTapped:));
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -1285,6 +1285,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
     if ((NSUInteger)path.row >= self.files.count) return;
     [self activateFile:self.files[(NSUInteger)path.row]];
+}
+- (void)watermarkDetailButtonTapped:(UIButton *)sender {
+    UIView *view = sender;
+    while (view && ![view isKindOfClass:UITableViewCell.class]) view = view.superview;
+    UITableViewCell *cell = (UITableViewCell *)view;
+    NSIndexPath *path = cell ? [self.tableView indexPathForCell:cell] : nil;
+    if (path) [self tableView:self.tableView accessoryButtonTappedForRowWithIndexPath:path];
 }
 - (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)path {
     if (path.section != 1 || (NSUInteger)path.row >= self.files.count) return;
