@@ -12,13 +12,18 @@
 #include <stdlib.h>
 
 static NSArray *gSTSavedPasteboardItems;
+static NSUInteger gSTPasteboardRestoreGen = 0;
+
+static void STRestorePasteboardItemsIfNeeded(void) {
+    if (!gSTSavedPasteboardItems) return;
+    NSArray *items = gSTSavedPasteboardItems;
+    gSTSavedPasteboardItems = nil;
+    @try { [UIPasteboard generalPasteboard].items = items; } @catch (__unused NSException *e) {}
+}
 
 static void STEditClosedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gSTSavedPasteboardItems) {
-            [UIPasteboard generalPasteboard].items = gSTSavedPasteboardItems;
-            gSTSavedPasteboardItems = nil;
-        }
+        STRestorePasteboardItemsIfNeeded();
     });
 }
 
@@ -185,6 +190,10 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
 - (void)finish:(NSUInteger)job result:(CFStringRef)result {
     if (job != self.job || !self.busy) return;
     self.busy = NO;
+    // 释放本次操作持有的截屏模型与原图：截图服务进程常驻，否则内存会一直残留。
+    self.actionScreenshots = nil;
+    self.sourceImagesForDelete = nil;
+    self.knownVisibleScreenshots = nil;
     STPost(result);
 }
 - (void)refreshScreenshotBinding:(SSSScreenshotsViewController *)editor {
@@ -316,6 +325,10 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             self.busy = NO;
                             [self presentEditorWithImage:images[0]];
+                            // 原图已写入 transfer 文件/剪贴板，这里不再保留原图与截屏模型。
+                            self.sourceImagesForDelete = nil;
+                            self.actionScreenshots = nil;
+                            self.knownVisibleScreenshots = nil;
                         });
                         return;
                     }
@@ -446,6 +459,11 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
     if (png.length) {
         gSTSavedPasteboardItems = [pasteboard.items copy];
+        NSUInteger gen = ++gSTPasteboardRestoreGen;
+        // 兜底：编辑器没打开/没收到关闭通知时，45 秒后也恢复并释放暂存的剪贴板内容。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gen == gSTPasteboardRestoreGen) STRestorePasteboardItemsIfNeeded();
+        });
         [pasteboard setData:png forPasteboardType:@"public.png"];
         STPost(ST_HIDE);
         STPost(ST_EDIT_SHOW);

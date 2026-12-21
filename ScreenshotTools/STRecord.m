@@ -570,6 +570,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
 @interface STHUDProgressView : UIView
 @property(nonatomic) float progress;
+- (void)stopWaveAnimation;
 @end
 @implementation STHUDProgressView {
     UIView *_fillClip;
@@ -677,6 +678,14 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)dealloc {
     [_waveDisplayLink invalidate];
     _waveDisplayLink = nil;
+}
+- (void)stopWaveAnimation {
+    [_waveDisplayLink invalidate];
+    _waveDisplayLink = nil;
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window == nil) [self stopWaveAnimation];
 }
 // Liquid "sea surface" geometry: the crest line stands up on its side, so a
 // travelling sine wave reads as a rolling water surface crossing the bar.
@@ -808,6 +817,8 @@ static STHUDProgressView *gHUDView;
 
 static void STHideHUD(void) {
     gHUDWindow.hitBox = nil;
+    [gHUDView stopWaveAnimation];          // 停掉 CADisplayLink，释放 HUD 视图
+    gHUDWindow.rootViewController = nil;
     gHUDWindow.hidden = YES;
     gHUDWindow = nil;
     gHUDView = nil;

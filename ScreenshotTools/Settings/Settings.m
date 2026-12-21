@@ -23,6 +23,25 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [fm copyItemAtPath:oldPath toPath:newPath error:nil];
 }
 
+// 带内边距的 UILabel：让版本徽标的蓝色圆角背景完整包住文字。
+@interface STPaddedLabel : UILabel
+@property(nonatomic) UIEdgeInsets contentInsets;
+@end
+@implementation STPaddedLabel
+- (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)numberOfLines {
+    UIEdgeInsets insets = self.contentInsets;
+    CGRect rect = [super textRectForBounds:UIEdgeInsetsInsetRect(bounds, insets) limitedToNumberOfLines:numberOfLines];
+    rect.origin.x -= insets.left;
+    rect.origin.y -= insets.top;
+    rect.size.width += insets.left + insets.right;
+    rect.size.height += insets.top + insets.bottom;
+    return rect;
+}
+- (void)drawTextInRect:(CGRect)rect {
+    [super drawTextInRect:UIEdgeInsetsInsetRect(rect, self.contentInsets)];
+}
+@end
+
 @interface STKeyFeaturesController : UITableViewController
 @property(nonatomic, strong) UISwitch *frameSwitch;
 @property(nonatomic, strong) UISwitch *pairSwitch;
@@ -168,16 +187,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0";
-    UILabel *badge = [[UILabel alloc] init];
-    badge.text = [NSString stringWithFormat:@"v%@ · 精修版", version];
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+    STPaddedLabel *badge = [[STPaddedLabel alloc] init];
+    badge.text = [NSString stringWithFormat:@"v%@", version];
+    badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;
     badge.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.12];
-    badge.layer.cornerRadius = 7;
+    badge.layer.cornerRadius = 8;
     badge.clipsToBounds = YES;
     badge.textAlignment = NSTextAlignmentCenter;
-    badge.layoutMargins = UIEdgeInsetsMake(2, 7, 2, 7);
     [meta addArrangedSubview:badge];
     [col addArrangedSubview:meta];
 
@@ -269,9 +288,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)showAbout {
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
     NSString *message = [NSString stringWithFormat:
-        @"版本 %@ · 精修版\n\n"
+        @"版本 %@\n\n"
         @"【快捷按键】截图预览旁悬浮按键：套壳、编辑、长截图、拼图；可调整排序、位置（垂直支持 -50%%～100%%）、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
         @"【套壳】内置极窄边框；支持自定义套壳（PNG 四点定位、JSON CFG、ZIP 素材包导入）；可按需保留或删除原图。\n\n"
         @"【水印】支持套壳 / 拼图 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
@@ -376,7 +395,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.text = @"关于截图工具";
         content.image = STSettingIconNamed(@"info", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
-        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0";
+        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
         content.secondaryText = [@"v" stringByAppendingString:version];
         cell.accessoryView = STDisclosureAccessoryView();
     }
