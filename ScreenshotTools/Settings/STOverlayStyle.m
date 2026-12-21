@@ -118,8 +118,8 @@
             content.text = @"垂直位置";
             content.image = STSettingIconNamed(@"movev", 26.0);
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
-            content.secondaryText = @"从底部到顶部";
-            slider = [self sliderMin:0 max:1 value:STFloatValue(ST_OVERLAY_Y_KEY, 0.0) tag:1];
+            content.secondaryText = @"-50% – 100%";
+            slider = [self sliderMin:-0.5 max:1 value:STFloatValue(ST_OVERLAY_Y_KEY, 0.0) tag:1];
         } else {
             content.text = @"按键大小";
             content.image = STSettingIconNamed(@"tuning", 26.0);

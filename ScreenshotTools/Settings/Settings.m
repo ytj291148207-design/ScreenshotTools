@@ -272,10 +272,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
     NSString *message = [NSString stringWithFormat:
         @"版本 %@ · 精修版\n\n"
-        @"截图预览旁快捷按键：套壳、编辑、长截图、拼图。\n"
-        @"图片编辑器：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、撤销/重做、复制、一键套壳。\n"
-        @"录屏套壳：GPU 加速合成，显示紧凑液态流光进度提示。\n\n"
-        @"在 设置 → 截图工具 中可自由开关功能与调整外观。", version];
+        @"【快捷按键】截图预览旁悬浮按键：套壳、编辑、长截图、拼图；可调整排序、位置（垂直支持 -50%%～100%%）、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
+        @"【套壳】内置极窄边框；支持自定义套壳（PNG 四点定位、JSON CFG、ZIP 素材包导入）；可按需保留或删除原图。\n\n"
+        @"【水印】支持套壳 / 拼图 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
+        @"【图片编辑】箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳；保存后可询问是否删除原图。\n\n"
+        @"【拼图】左右拼图，支持拼图套壳。\n\n"
+        @"【长截图】自动识别重叠区域，拼接为一张长图。\n\n"
+        @"【录屏套壳】GPU 加速合成，支持导入 BGM（可保留原声或替换），显示紧凑液态流光进度提示。\n\n"
+        @"【其他】控制中心拼图快捷开关；「保留原图功能选项」可自动删除原图；「询问功能」可设置保存后是否询问。\n\n"
+        @"在 设置 → 截图工具 中可自由开关功能与调整外观。\n"
+        @"作者 Ntonia 很懒，有问题反馈，有空再修复。", version];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];

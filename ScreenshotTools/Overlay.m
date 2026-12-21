@@ -212,17 +212,23 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     NSUInteger visibleCount = 0;
     for (UIButton *button in ordered) if (!button.hidden) visibleCount++;
     CGFloat xFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_X_KEY, 0.42)));
-    CGFloat yFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_Y_KEY, 0.0)));
+    CGFloat yFrac = MAX(-0.5, MIN(1.0, STFloatValue(ST_OVERLAY_Y_KEY, 0.0)));
     CGFloat availW = MAX(0.0, CGRectGetWidth(area) - width - 16);
     CGFloat x = CGRectGetMinX(area) + 8 + xFrac * availW;
     CGFloat step = height + 6.0;
     CGFloat stackSpan = visibleCount > 1 ? step * (visibleCount - 1) : 0;
-    CGFloat yMax = CGRectGetMaxY(area) - height - 12;
-    CGFloat yMin = CGRectGetMinY(area) + 8 + stackSpan;
+    CGFloat yMax = CGRectGetMaxY(area) - height - 12;            // 0%：安全区底部上方
+    CGFloat yMin = CGRectGetMinY(area) + 8 + stackSpan;          // 100%：安全区顶部下方
+    CGFloat yBottom = CGRectGetMaxY(self.view.bounds) - height;  // -50%：按键底部贴到屏幕最底端
     CGFloat y = yMax;
     if (visibleCount > 0) {
-        y = yMax - yFrac * MAX(0.0, yMax - yMin);
-        y = MAX(yMin, MIN(yMax, y));
+        if (yFrac >= 0.0) {
+            y = yMax - yFrac * MAX(0.0, yMax - yMin);
+        } else {
+            // 负值：在 0% 基础上继续向下，-50% 正好到达屏幕最底端（可进入底部安全区/Home 条）
+            y = yMax + (-yFrac / 0.5) * MAX(0.0, yBottom - yMax);
+        }
+        y = MAX(yMin, MIN(MAX(yMax, yBottom), y));
     }
     // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
     for (UIButton *button in ordered.reverseObjectEnumerator) {
