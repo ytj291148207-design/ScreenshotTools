@@ -272,7 +272,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0";
     NSString *message = [NSString stringWithFormat:
         @"版本 %@ · 精修版\n\n"
-        @"截图预览旁快捷按键：套壳、编辑、长截图、左右拼图。\n"
+        @"截图预览旁快捷按键：套壳、编辑、长截图、拼图。\n"
         @"图片编辑器：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、撤销/重做、复制、一键套壳。\n"
         @"录屏套壳：GPU 加速合成，显示紧凑液态流光进度提示。\n\n"
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。", version];
@@ -292,7 +292,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSMutableArray<NSString *> *on = [NSMutableArray array];
     if (STRawEnabled(ST_FRAME_KEY)) [on addObject:@"套壳"];
-    if (STRawEnabled(ST_PAIR_KEY)) [on addObject:@"左右拼图"];
+    if (STRawEnabled(ST_PAIR_KEY)) [on addObject:@"拼图"];
     if (STRawEnabled(ST_LONG_KEY)) [on addObject:@"长截图"];
     if (STRawEnabled(ST_EDIT_KEY)) [on addObject:@"图片编辑"];
     if (STRawEnabled(ST_PAIR_FRAME_KEY)) [on addObject:@"拼图套壳"];
@@ -387,7 +387,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.frameSwitch = [self makeSwitch:@"显示套壳按键"];
-    self.pairSwitch = [self makeSwitch:@"显示左右拼图按键"];
+    self.pairSwitch = [self makeSwitch:@"显示拼图按键"];
     self.longSwitch = [self makeSwitch:@"显示长截图按键"];
     self.editSwitch = [self makeSwitch:@"显示图片编辑按键"];
     self.pairFrameSwitch = [self makeSwitch:@"拼图套壳"];
@@ -429,7 +429,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
     NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : @[@"frame", @"edit", @"long", @"pair"];
-    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"左右拼图"};
+    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"拼图"};
     NSMutableArray *parts = [NSMutableArray array];
     for (id key in order) if (names[key]) [parts addObject:names[key]];
     return [parts componentsJoinedByString:@" › "];
@@ -438,7 +438,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.row < 5) {
-        NSArray<NSString *> *titles = @[@"拼图套壳", @"显示套壳按键", @"显示长截图按键", @"显示左右拼图按键", @"显示图片编辑按键"];
+        NSArray<NSString *> *titles = @[@"拼图套壳", @"显示套壳按键", @"显示长截图按键", @"显示拼图按键", @"显示图片编辑按键"];
         NSArray<NSString *> *icons = @[@"pairframe", @"frame", @"long", @"pair", @"edit"];
         NSArray<UIColor *> *colors = @[UIColor.systemPinkColor, UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemPurpleColor, UIColor.systemOrangeColor];
         NSArray<UISwitch *> *switches = @[self.pairFrameSwitch, self.frameSwitch, self.longSwitch, self.pairSwitch, self.editSwitch];

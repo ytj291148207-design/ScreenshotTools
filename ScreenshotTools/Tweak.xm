@@ -600,7 +600,7 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
         });
     };
     // Save into the 截屏工具 album with continuous kind-specific names:
-    // 套壳 tk-n.png / 左右拼图 pt-n.png / 长截图 cjt-n.png.
+    // 套壳 tk-n.png / 拼图 pt-n.png / 长截图 cjt-n.png.
     NSString *prefix = self.action == 2 ? @"cjt" : (self.action == 1 ? @"pt" : @"tk");
     STSaveImageToAlbum(image, prefix, finish);
 }

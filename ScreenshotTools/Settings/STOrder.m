@@ -36,7 +36,7 @@
     self.tableView.tableFooterView = reset;
 }
 - (NSString *)nameFor:(NSString *)key {
-    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"左右拼图"};
+    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"拼图"};
     return names[key] ?: key;
 }
 - (NSString *)iconFor:(NSString *)key {

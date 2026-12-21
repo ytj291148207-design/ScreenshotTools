@@ -1,6 +1,6 @@
 Package: com.netskao.screenshottools
 Name: 截图工具
-Description: 自定义套壳、PNG 四点定位、JSON CFG 与 ZIP 素材导入、左右拼图、长截图
+Description: 自定义套壳、PNG 四点定位、JSON CFG 与 ZIP 素材导入、拼图、长截图
 Maintainer: Ntonia
 Author: Ntonia
 Section: Tweaks
@@ -8,4 +8,4 @@ Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0), firmware (<< 17.
 Recommends: com.opa334.ccsupport
 Architecture: iphoneos-arm64
 Icon: https://raw.githubusercontent.com/ytj291148207-design/ScreenshotTools/screenshot-sidebyside-test/ScreenshotTools/icon.png
-Version: 0.9.0-polish79
+Version: 0.9.0-polish80

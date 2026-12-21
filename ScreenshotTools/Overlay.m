@@ -83,6 +83,15 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     style.contentInsets = NSDirectionalEdgeInsetsMake(6 * scale, 10 * scale, 6 * scale, 10 * scale);
     style.baseForegroundColor = STOverlayButtonTextColor();
     style.baseBackgroundColor = STOverlayButtonBackgroundColor();
+    // 按键图标使用 Solar Bold Duotone 彩色双色调（与设置页/按键排序页配色一致）。
+    UIColor *iconTint = nil;
+    if ([icon isEqualToString:@"frame"]) iconTint = UIColor.systemIndigoColor;
+    else if ([icon isEqualToString:@"mkEditCrop"]) iconTint = UIColor.systemOrangeColor;
+    else if ([icon isEqualToString:@"long"]) iconTint = UIColor.systemTealColor;
+    else if ([icon isEqualToString:@"pair"]) iconTint = UIColor.systemPurpleColor;
+    if (iconTint && @available(iOS 15.0, *)) {
+        style.imageColorTransformer = ^UIColor *(UIColor *color) { return iconTint; };
+    }
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 * scale weight:UIImageSymbolWeightSemibold];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
@@ -114,7 +123,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.frameButton = [self button:@"套壳" icon:@"frame" identifier:@"deviceframe"];
     self.editButton = [self button:@"编辑" icon:@"mkEditCrop" identifier:@"edit"];
     self.longButton = [self button:@"长截图" icon:@"long" identifier:@"longscreenshot"];
-    self.pairButton = [self button:@"左右拼图" icon:@"pair" identifier:@"sidebyside"];
+    self.pairButton = [self button:@"拼图" icon:@"pair" identifier:@"sidebyside"];
 
     // Animated status pill (spinner / success / error).
     self.statusPill = [[UIView alloc] init];
@@ -184,7 +193,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     BOOL scaleChanged = fabs(scale - self.appliedButtonScale) > 0.001;
     self.bgSignature = sig;
     self.appliedButtonScale = scale;
-    NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图", @"左右拼图"];
+    NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图", @"拼图"];
     NSArray<NSString *> *icons = @[@"frame", @"mkEditCrop", @"long", @"pair"];
     NSArray<UIButton *> *buttons = @[self.frameButton, self.editButton, self.longButton, self.pairButton];
     for (NSUInteger i = 0; i < buttons.count; i++) {
@@ -886,7 +895,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             STOpenEditorFromPasteboard(8);
         }
         else if (CFEqual(key, ST_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"已另存到照片"]; STHandleFrameSaved(); }
-        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"左右拼图已另存到照片"]; }
+        else if (CFEqual(key, ST_PAIR_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"拼图已另存到照片"]; }
         else if (CFEqual(key, ST_LONG_SAVED)) { STDismissSystemScreenshotPreviewWindow(); [controller receive:@"长截图已另存到照片"]; }
         else if (CFEqual(key, ST_NO_OVERLAP)) [controller receive:@"未找到重叠区，请滑动少一点重截"];
         else if (CFEqual(key, ST_NEED_TWO)) [controller receive:@"请连续截两张再拼图"];
