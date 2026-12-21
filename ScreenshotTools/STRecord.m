@@ -171,8 +171,8 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
         UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
         close.frame = CGRectMake(cardWidth - 42.0, kSTBGMCardPadding - 6.0, 34.0, 34.0);
         close.tintColor = UIColor.secondaryLabelColor;
-        UIImage *closeImage = nil;
-        if (@available(iOS 13.0, *)) closeImage = [UIImage systemImageNamed:@"xmark.circle.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]];
+        UIImage *closeImage = STIconNamedSized(@"mkCancel", 22.0);
+        if (!closeImage) closeImage = [UIImage systemImageNamed:@"xmark.circle.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]];
         if (closeImage) [close setImage:closeImage forState:UIControlStateNormal];
         else [close setTitle:@"✕" forState:UIControlStateNormal];
         [close addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
