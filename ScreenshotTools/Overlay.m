@@ -2,6 +2,9 @@
 #import "STRecord.h"
 #import "STEditor.h"
 #import "STIcons.h"
+#import "STFrame.h"
+#import "STWatermark.h"
+#import "STAlbumSaver.h"
 #import <Photos/Photos.h>
 
 @interface STOverlayController : UIViewController
@@ -497,28 +500,30 @@ static void STWaitForPreviewSettle(uint64_t previousSignature, NSInteger stableS
 }
 static void STShowAttempt(void) { STWaitForPreviewSettle(0,0,60); }
 static void STShow(void);
+static void STEnsureOverlayWindow(void) {
+    if (window && !(window.windowScene && window.windowScene.activationState == UISceneActivationStateUnattached)) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *s = (UIWindowScene *)candidate;
+        if (s.screen != UIScreen.mainScreen || s.activationState != UISceneActivationStateForegroundActive) continue;
+        scene = s;
+        if (s.keyWindow) break;
+    }
+    window = scene ? [[STOverlayWindow alloc] initWithWindowScene:scene] : [[STOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    window.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
+    window.backgroundColor = UIColor.clearColor;
+    window.opaque = NO;
+    window.windowLevel = UIWindowLevelAlert + 10000;
+    controller = [STOverlayController new];
+    window.rootViewController = controller;
+    [controller loadViewIfNeeded];
+    STExcludeFromSnapshotRecursive(window);
+}
 static void STShowStatePresent(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     if (!STEnabled(ST_PAIR_KEY) && !STEnabled(ST_FRAME_KEY) && !STEnabled(ST_LONG_KEY) && !STEnabled(ST_EDIT_KEY)) return;
-    if (!window || (window.windowScene && window.windowScene.activationState == UISceneActivationStateUnattached)) {
-        UIWindowScene *scene = nil;
-        for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
-            if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-            UIWindowScene *s = (UIWindowScene *)candidate;
-            if (s.screen != UIScreen.mainScreen || s.activationState != UISceneActivationStateForegroundActive) continue;
-            scene = s;
-            if (s.keyWindow) break;
-        }
-        window = scene ? [[STOverlayWindow alloc] initWithWindowScene:scene] : [[STOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        window.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-        window.backgroundColor = UIColor.clearColor;
-        window.opaque = NO;
-        window.windowLevel = UIWindowLevelAlert + 10000;
-        controller = [STOverlayController new];
-        window.rootViewController = controller;
-        [controller loadViewIfNeeded];
-        STExcludeFromSnapshotRecursive(window);
-    }
+    STEnsureOverlayWindow();
     controller.active = YES;
     [controller update];
     NSUInteger life = ++controller.lifetime;
@@ -835,6 +840,99 @@ static void STHandleFrameSaved(void) {
     }
 }
 
+// ---------------------------------------------------------------- URL 套壳 / URL 编辑
+// 由 ntoria:// 链接触达（URL 处理 App 发出 Darwin 通知）。
+// 截图预览还在屏上时等同点悬浮「套壳 / 编辑」按键；否则回退到相册里最近一张截图。
+static PHAsset *STURLLatestScreenshotAsset(void) {
+    @try {
+        PHFetchOptions *options = [PHFetchOptions new];
+        options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+        options.fetchLimit = 30;
+        PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-1800.0];
+        for (PHAsset *asset in result) {
+            if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
+            if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
+            if (STAssetIsOurSavedOutput(asset)) continue;
+            return asset;
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void STURLLoadImage(PHAsset *asset, void (^completion)(UIImage *image)) {
+    PHImageRequestOptions *req = [PHImageRequestOptions new];
+    req.version = PHImageRequestOptionsVersionCurrent;
+    req.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+    req.networkAccessAllowed = NO;
+    req.synchronous = NO;
+    __block BOOL done = NO;
+    [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:PHImageManagerMaximumSize contentMode:PHImageContentModeAspectFit options:req resultHandler:^(UIImage *result, NSDictionary *info) {
+        if (done) return;
+        if ([info[PHImageResultIsDegradedKey] boolValue] && result) return;   // 等高清版本
+        done = YES;
+        if (completion) completion(result);
+    }];
+}
+
+static void STShowURLToast(NSString *text, BOOL ok) {
+    STEnsureOverlayWindow();
+    [controller toastResult:text ok:ok];
+}
+
+static void STRunURLFrameAction(void) {
+    if (controller.active) { STPost(ST_FRAME); return; }
+    PHAsset *asset = STURLLatestScreenshotAsset();
+    if (!asset) { STShowURLToast(@"没找到最近一张截图", NO); return; }
+    STURLLoadImage(asset, ^(UIImage *image) {
+        if (!image || !image.CGImage) {
+            dispatch_async(dispatch_get_main_queue(), ^{ STShowURLToast(@"读取截图失败", NO); });
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                STActiveFrame *selection = [STActiveFrame openWithError:NULL];
+                if (!selection) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); selection = [STActiveFrame openWithError:NULL]; }
+                UIImage *current = image;
+                UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+                BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
+                if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
+                UIImage *output = nil;
+                if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
+                else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
+                if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
+                if (!output) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ STShowURLToast(@"套壳失败：素材不可用", NO); });
+                    return;
+                }
+                BOOL builtin = selection.kind == STFrameBuiltin;
+                NSString *assetID = asset.localIdentifier;
+                STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }
+                        STShowURLToast(builtin ? @"URL套壳：已套壳最近截图（内置）" : @"URL套壳：已套壳最近截图", YES);
+                        if (!STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY) && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO) && assetID.length) {
+                            STDeleteSourceAssetIdentifiers(@[assetID], ^(BOOL ok, NSString *message) {});
+                        }
+                    });
+                });
+            }
+        });
+    });
+}
+
+static void STRunURLEditAction(void) {
+    if (controller.active) { STPost(ST_EDIT); return; }
+    PHAsset *asset = STURLLatestScreenshotAsset();
+    if (!asset) { STShowURLToast(@"没找到最近一张截图", NO); return; }
+    STURLLoadImage(asset, ^(UIImage *image) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!image || !image.CGImage) { STShowURLToast(@"读取截图失败", NO); return; }
+            STShowEditorInWindow(image);
+        });
+    });
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -946,10 +1044,18 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             [controller clearStatus];
             [controller update];
         }
+        else if (CFEqual(key, ST_URL_FRAME)) {
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            if (STMasterEnabled() && STFlag(ST_URL_FRAME_KEY, NO)) STRunURLFrameAction();
+        }
+        else if (CFEqual(key, ST_URL_EDIT)) {
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            if (STMasterEnabled() && STFlag(ST_URL_EDIT_KEY, NO)) STRunURLEditAction();
+        }
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
-    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED};
+    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED, ST_URL_FRAME, ST_URL_EDIT};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
     // 拼接/长截图 张数事件（2..12 张）
     static NSMutableArray<NSString *> *countEventNames = nil;

@@ -69,6 +69,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @interface STFrameSettingsController : UITableViewController <UIDocumentPickerDelegate>
 @property(nonatomic, strong) UISwitch *recSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
+@property(nonatomic, strong) UISwitch *urlSwitch;
+@property(nonatomic, strong) UISwitch *urlEditSwitch;
 @end
 
 @interface STWatermarkSettingsController : UITableViewController
@@ -187,7 +189,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.2";
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
     badge.text = [NSString stringWithFormat:@"v%@", version];
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
@@ -275,7 +277,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY,
             ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
-            ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY
+            ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
+            ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -288,7 +291,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)showAbout {
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.2";
     NSString *message = [NSString stringWithFormat:
         @"版本 %@\n\n"
         @"【快捷按键】截图预览旁悬浮按键：套壳、编辑、长截图、拼图；可调整排序、位置（垂直支持 -50%%～100%%）、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
@@ -395,7 +398,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.text = @"关于截图工具";
         content.image = STSettingIconNamed(@"info", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
-        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.2";
         content.secondaryText = [@"v" stringByAppendingString:version];
         cell.accessoryView = STDisclosureAccessoryView();
     }
@@ -657,6 +660,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.estimatedRowHeight = 52;
     self.recSwitch = [self makeSwitch:@"启用录屏套壳"];
     self.bgmMuteSwitch = [self makeSwitch:@"导入 BGM 不保留原视频音频"];
+    self.urlSwitch = [self makeSwitch:@"URL套壳"];
+    self.urlEditSwitch = [self makeSwitch:@"URL编辑"];
     [self refreshSwitches];
 }
 - (UISwitch *)makeSwitch:(NSString *)label {
@@ -674,15 +679,34 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.recSwitch.on = STRawEnabled(ST_REC_KEY);
     self.bgmMuteSwitch.on = STFlag(ST_REC_BGM_MUTE_KEY, NO);
+    self.urlSwitch.on = STFlag(ST_URL_FRAME_KEY, NO);
+    self.urlEditSwitch.on = STFlag(ST_URL_EDIT_KEY, NO);
 }
 - (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = sender == self.recSwitch ? ST_REC_KEY : ST_REC_BGM_MUTE_KEY;
+    CFStringRef key = ST_REC_BGM_MUTE_KEY;
+    if (sender == self.recSwitch) key = ST_REC_KEY;
+    else if (sender == self.urlSwitch) key = ST_URL_FRAME_KEY;
+    else if (sender == self.urlEditSwitch) key = ST_URL_EDIT_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
+    if (sender == self.urlSwitch || sender == self.urlEditSwitch) [self.tableView reloadData];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return section == 0 ? 1 : 3; }
+- (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
+    if (section == 0) return @[@"frame", @"bgm"];
+    NSMutableArray<NSString *> *modes = [NSMutableArray array];
+    [modes addObject:@"url"];
+    if (STFlag(ST_URL_FRAME_KEY, NO)) [modes addObject:@"urlLink"];
+    [modes addObject:@"urlEdit"];
+    if (STFlag(ST_URL_EDIT_KEY, NO)) [modes addObject:@"urlEditLink"];
+    [modes addObject:@"rec"];
+    [modes addObject:@"mute"];
+    return modes;
+}
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[self rowModesForSection:section].count;
+}
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (void)showMessage:(NSString *)text {
@@ -693,7 +717,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.section == 0) {
+    NSString *mode = [self rowModesForSection:path.section][path.row];
+    if ([mode isEqualToString:@"frame"]) {
         content.text = @"套壳选择";
         content.image = STSettingIconNamed(@"gallery", 26.0);
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
@@ -703,40 +728,123 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" :
             ([[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] ?: @"自定义");
         cell.accessoryView = STDisclosureAccessoryView();
-    } else if (path.row == 0) {
-        content.text = @"启用录屏套壳";
-        content.image = STSettingIconNamed(@"record", 26.0);
-        content.imageProperties.tintColor = UIColor.systemRedColor;
-        cell.accessoryView = self.recSwitch;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (path.row == 1) {
-        content.text = @"导入 BGM 不保留原视频音频";
-        content.image = STSettingIconNamed(@"volumeoff", 26.0);
-        content.imageProperties.tintColor = UIColor.systemOrangeColor;
-        cell.accessoryView = self.bgmMuteSwitch;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else {
+    } else if ([mode isEqualToString:@"bgm"]) {
         content.text = @"导入 BGM";
         content.image = STSettingIconNamed(@"music", 26.0);
         content.imageProperties.tintColor = UIColor.systemGreenColor;
         NSArray<NSURL *> *bgms = STBGMURLs();
         content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
         cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"url"]) {
+        BOOL on = STFlag(ST_URL_FRAME_KEY, NO);
+        content.text = on ? @"URL套壳（开）" : @"URL套壳（关）";
+        content.image = STSettingIconNamed(@"url", 26.0);
+        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        content.secondaryText = @"打开链接即给当前截图套壳";
+        cell.accessoryView = self.urlSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if ([mode isEqualToString:@"urlLink"]) {
+        content.text = [NSString stringWithFormat:@"链接：%@", STURLFrameLink()];
+        content.image = STSettingIconNamed(@"url", 26.0);
+        content.imageProperties.tintColor = UIColor.systemTealColor;
+        content.secondaryText = @"点按修改（清空=恢复默认）";
+        cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"urlEdit"]) {
+        BOOL on = STFlag(ST_URL_EDIT_KEY, NO);
+        content.text = on ? @"URL编辑（开）" : @"URL编辑（关）";
+        content.image = STSettingIconNamed(@"url", 26.0);
+        content.imageProperties.tintColor = UIColor.systemOrangeColor;
+        content.secondaryText = @"打开链接即编辑当前截图";
+        cell.accessoryView = self.urlEditSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if ([mode isEqualToString:@"urlEditLink"]) {
+        content.text = [NSString stringWithFormat:@"链接：%@", STURLEditLink()];
+        content.image = STSettingIconNamed(@"url", 26.0);
+        content.imageProperties.tintColor = UIColor.systemTealColor;
+        content.secondaryText = @"点按修改（清空=恢复默认）";
+        cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"rec"]) {
+        content.text = @"启用录屏套壳";
+        content.image = STSettingIconNamed(@"record", 26.0);
+        content.imageProperties.tintColor = UIColor.systemRedColor;
+        cell.accessoryView = self.recSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        content.text = @"导入 BGM 不保留原视频音频";
+        content.image = STSettingIconNamed(@"volumeoff", 26.0);
+        content.imageProperties.tintColor = UIColor.systemOrangeColor;
+        cell.accessoryView = self.bgmMuteSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
     cell.contentConfiguration = content;
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 0) {
+    NSString *mode = [self rowModesForSection:path.section][path.row];
+    if ([mode isEqualToString:@"frame"]) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
-    } else if (path.row == 2) {
+    } else if ([mode isEqualToString:@"bgm"]) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeAudio] asCopy:NO];
         picker.delegate = self;
         picker.allowsMultipleSelection = YES;
         [self presentViewController:picker animated:YES completion:nil];
+    } else if ([mode isEqualToString:@"urlLink"]) {
+        [self editURLLinkForKey:ST_URL_FRAME_LINK_KEY editMode:NO];
+    } else if ([mode isEqualToString:@"urlEditLink"]) {
+        [self editURLLinkForKey:ST_URL_EDIT_LINK_KEY editMode:YES];
     }
+}
+- (void)editURLLinkForKey:(CFStringRef)key editMode:(BOOL)editMode {
+    NSString *defaultLink = editMode ? @"ntonia://bj" : @"ntonia://tk";
+    NSString *title = editMode ? @"URL编辑链接" : @"URL套壳链接";
+    NSString *hint = editMode
+        ? @"打开这个链接会直接进入当前截图的编辑界面。默认 ntoria://bj；可清空恢复默认，或自定义（需以 ntoria:// 开头且包含 bj，如 ntoria://bj2）。"
+        : @"打开这个链接就会给当前截图套壳（同点悬浮「套壳」按键）。默认 ntoria://tk；可清空恢复默认，或自定义（需以 ntoria:// 开头，不要包含 bj）。";
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    NSString *current = [stored isKindOfClass:NSString.class] && [(NSString *)stored length] ? stored : defaultLink;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:hint preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = current;
+        field.placeholder = defaultLink;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.keyboardType = UIKeyboardTypeURL;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        CFPreferencesSetAppValue(key, NULL, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!text.length || [text isEqualToString:defaultLink]) {
+            CFPreferencesSetAppValue(key, NULL, ST_DOMAIN);   // 清空或等于默认 → 恢复默认链接
+        } else if (![text.lowercaseString hasPrefix:@"ntonia://"]) {
+            [weakSelf showMessage:@"链接需要以 ntoria:// 开头（例如 ntoria://tk）。"];
+            return;
+        } else if (editMode && [text.lowercaseString rangeOfString:@"bj"].location == NSNotFound) {
+            [weakSelf showMessage:@"URL编辑链接需要包含 bj（例如 ntoria://bj）。"];
+            return;
+        } else if (!editMode && [text.lowercaseString rangeOfString:@"bj"].location != NSNotFound) {
+            [weakSelf showMessage:@"URL套壳链接不要包含 bj（含 bj 会被当成编辑链接）。"];
+            return;
+        } else {
+            CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)text, ST_DOMAIN);
+        }
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{ [alert.textFields.firstObject becomeFirstResponder]; });
+    }];
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (!urls.count) return;
@@ -1201,25 +1309,72 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @property(nonatomic,strong) UIButton *zipButton;
 @end
 
-@interface STWatermarkPreviewController : UIViewController
+@interface STWatermarkPreviewController : UIViewController <UIScrollViewDelegate>
 @property(nonatomic,strong) UIImage *image;
+@property(nonatomic,strong) UIScrollView *scrollView;
+@property(nonatomic,strong) UIImageView *imageView;
 @end
 
 @implementation STWatermarkPreviewController
+// 水印素材查看：支持双指缩放 + 双击放大/还原。
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
-    UIImageView *imageView = [[UIImageView alloc] initWithImage:self.image];
-    imageView.contentMode = UIViewContentModeScaleAspectFit;
-    imageView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:imageView];
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.delegate = self;
+    self.scrollView.minimumZoomScale = 1.0;
+    self.scrollView.maximumZoomScale = 8.0;
+    self.scrollView.bouncesZoom = YES;
+    self.scrollView.showsVerticalScrollIndicator = NO;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.scrollView];
+    self.imageView = [[UIImageView alloc] initWithImage:self.image];
+    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [self.scrollView addSubview:self.imageView];
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"双指缩放 · 双击放大/还原";
+    hint.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    hint.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:hint];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [imageView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
-        [imageView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-        [imageView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
-        [imageView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [hint.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-6],
+        [hint.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [hint.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:hint.topAnchor constant:-6],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
     ]];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [self.scrollView addGestureRecognizer:doubleTap];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.scrollView.zoomScale <= 1.001) {
+        self.imageView.frame = self.scrollView.bounds;
+        self.scrollView.contentSize = self.scrollView.bounds.size;
+    }
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView { return self.imageView; }
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    CGFloat w = scrollView.bounds.size.width, h = scrollView.bounds.size.height;
+    CGFloat cw = scrollView.contentSize.width, ch = scrollView.contentSize.height;
+    scrollView.contentInset = UIEdgeInsetsMake(MAX(0, (h - ch) / 2.0), MAX(0, (w - cw) / 2.0), 0, 0);
+}
+- (void)handleDoubleTap:(UITapGestureRecognizer *)recognizer {
+    if (self.scrollView.zoomScale > 1.001) {
+        [self.scrollView setZoomScale:1.0 animated:YES];
+    } else {
+        CGPoint location = [recognizer locationInView:self.imageView];
+        CGFloat scale = 2.5;
+        CGSize size = self.scrollView.bounds.size;
+        [self.scrollView zoomToRect:CGRectMake(location.x - size.width / (2 * scale), location.y - size.height / (2 * scale), size.width / scale, size.height / scale) animated:YES];
+    }
 }
 @end
 
@@ -1408,9 +1563,24 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)activateFile:(NSString *)file {
     NSData *data = [NSData dataWithContentsOfFile:[STWatermarkLibraryFolder() stringByAppendingPathComponent:file]];
     if (!data.length) { [self showMessage:@"读取水印素材失败。"]; return; }
-    NSString *activePath = STWatermarkPath();
-    [[NSFileManager defaultManager] createDirectoryAtPath:[activePath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![data writeToFile:activePath atomically:YES]) { [self showMessage:@"启用该水印素材失败。"]; return; }
+    // 无根环境：共享支持目录可能被沙盒挡住无法写入，依次尝试所有回退目录，至少保证有一个可读副本。
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    NSString *support = STSharedSupportFolder();
+    if (support.length) [dirs addObject:support];
+    for (NSString *dir in STWatermarkFallbackDirs()) if (dir.length && ![dirs containsObject:dir]) [dirs addObject:dir];
+    BOOL wrote = NO;
+    NSError *lastError = nil;
+    for (NSString *dir in dirs) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSError *error = nil;
+        if ([data writeToFile:[dir stringByAppendingPathComponent:@"watermark.png"] options:NSDataWritingAtomic error:&error]) { wrote = YES; }
+        else lastError = error;
+    }
+    if (!wrote) {
+        NSString *reason = lastError.localizedDescription ?: @"无法写入水印文件";
+        [self showMessage:[NSString stringWithFormat:@"启用该水印素材失败：%@\n目录：%@", reason, support ?: @"(空)"]];
+        return;
+    }
     CFPreferencesSetAppValue(ST_WATERMARK_ACTIVE_KEY, (__bridge CFPropertyListRef)file, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_WATERMARK_ENABLED_KEY, kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesSetAppValue(ST_WATERMARK_SHOT_KEY, kCFBooleanTrue, ST_DOMAIN);

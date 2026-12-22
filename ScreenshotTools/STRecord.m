@@ -551,6 +551,7 @@ void STAskDeleteScreenshots(NSUInteger count) {
 @property (nonatomic) NSUInteger captureGeneration;
 @property (nonatomic) NSUInteger bgmPromptToken;
 @property (nonatomic) BOOL recUIShown;
+@property (nonatomic) BOOL noFrameBGMOnly;   // 仅“询问 BGM”模式：录屏套壳关闭时不套壳，只处理 BGM
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -565,12 +566,14 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)finishRecordingAndBeginProcessing;
 - (void)ensureRecordUI;
 - (void)abortSilentNoRecording;
+- (void)finishBGMOnlyCancelled;
 @end
 // ---------------------------------------------------------------- progress HUD
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
 @interface STHUDProgressView : UIView
 @property(nonatomic) float progress;
 - (void)stopWaveAnimation;
+- (void)setTitleText:(NSString *)text;
 @end
 @implementation STHUDProgressView {
     UIView *_fillClip;
@@ -682,6 +685,9 @@ void STAskDeleteScreenshots(NSUInteger count) {
 - (void)stopWaveAnimation {
     [_waveDisplayLink invalidate];
     _waveDisplayLink = nil;
+}
+- (void)setTitleText:(NSString *)text {
+    _titleLabel.text = text;
 }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
@@ -827,6 +833,10 @@ static void STHideHUD(void) {
 static void STUpdateHUD(float progress) {
     if (!gHUDView) return;
     gHUDView.progress = MIN(1.0f, MAX(0.0f, progress));
+}
+static void STSetHUDTitle(NSString *title) {
+    if (!title.length) return;
+    if (gHUDView && [gHUDView respondsToSelector:@selector(setTitleText:)]) [gHUDView setTitleText:title];
 }
 
 static void STShowHUD(void) {
@@ -980,6 +990,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
     self.recUIShown = NO;
+    self.noFrameBGMOnly = NO;
     self.bgmPromptToken++;
     for (NSString *marker in STLiveMarkerPaths()) {
         [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
@@ -1021,7 +1032,10 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
         return;
     }
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    if (STEnabled(ST_REC_KEY) && !self.processing) {
+    // 录屏套壳关闭时，只要「询问 BGM」还开着且有 BGM 素材，录屏结束后仍然弹出 BGM 选择（只处理 BGM，不套壳）。
+    BOOL recFramed = STEnabled(ST_REC_KEY);
+    BOOL askBGM = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
+    if ((recFramed || askBGM) && !self.processing) {
         [self beginFastPostProcess];
     }
 }
@@ -1065,6 +1079,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     self.cancelled = YES;
     self.bgmPromptToken++;
     self.recUIShown = NO;
+    self.noFrameBGMOnly = NO;
     [self releaseFastHoleBuffer];
     self.processing = NO;
     self.waitingVideo = NO;
@@ -1134,14 +1149,22 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 
 - (void)beginFastPostProcess {
     if (self.processing || self.waitingVideo) return;
-    NSString *problem = nil;
-    if (![self hasUsableFrame:&problem]) { STShowResultAlert(@"录屏套壳", problem); return; }
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    BOOL recFramed = STEnabled(ST_REC_KEY);
+    BOOL askBGM = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
+    if (!recFramed && !askBGM) return;
+    self.noFrameBGMOnly = !recFramed;
+    if (recFramed) {
+        NSString *problem = nil;
+        if (![self hasUsableFrame:&problem]) { STShowResultAlert(@"录屏套壳", problem); return; }
+    }
     self.waitingVideo = YES;
     self.processing = NO;
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
     self.recUIShown = NO;
-    BOOL needAsk = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
+    // 套了壳：按「询问 BGM」开关决定是否询问；没套壳（仅 BGM 模式）：必然询问
+    BOOL needAsk = recFramed ? askBGM : YES;
     self.bgmChoiceDone = !needAsk;
     if (!needAsk) self.chosenBGMURL = nil;
     // Scan quietly first. A normal screen recording leaves a video in DCIM as
@@ -1158,6 +1181,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     [self setRecordStatus:@"准备处理录屏"];
     STShowHUD();
     STUpdateHUD(0.02f);
+    if (self.noFrameBGMOnly) STSetHUDTitle(@"处理 BGM 中 · 点按取消");
     if (!self.bgmChoiceDone) [self promptAudioBeforeScan];
 }
 
@@ -1332,8 +1356,44 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     STPresentBGMChooser(STBGMURLs(),choice);
 }
 
+- (void)finishBGMOnlyCancelled {
+    // 仅 BGM 模式下选择了「保留原声」/关闭卡片：不做任何处理，安静收尾。
+    self.waitingVideo = NO;
+    self.processing = NO;
+    self.pendingDCIMURL = nil;
+    self.pendingPhotoAsset = nil;
+    self.recUIShown = NO;
+    self.noFrameBGMOnly = NO;
+    self.bgmChoiceDone = NO;
+    self.chosenBGMURL = nil;
+    self.bgmPromptToken++;
+    [self.progressTimer invalidate];
+    self.progressTimer = nil;
+    STDismissSystemAlert();
+    STHideHUD();
+    [self setRecordStatus:@""];
+}
+
 - (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM {
     NSLog(@"[ScreenshotTools][Perf] userAudioChoice useBGM=%@", useBGM ? @"YES" : @"NO");
+    if (self.noFrameBGMOnly) {
+        // 仅 BGM 模式：保留原声 = 什么都不做；选了 BGM = 只把 BGM 混进原视频，不套壳。
+        if (!useBGM) { [self finishBGMOnlyCancelled]; return; }
+        if (self.processing) return;
+        self.processing = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!self.processing || self.cancelled) return;
+            @try {
+                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+                STUpdateHUD(0.05f);
+                [self st_finishAudioAndExport:fileURL sourceAsset:asset useBGM:YES];
+            } @catch (NSException *e) {
+                NSLog(@"[ScreenshotTools] processAssetURL exception: %@", e.reason);
+                [self failWithMessage:@"BGM 处理失败，请重试。"];
+            }
+        });
+        return;
+    }
     if (self.processing) return;
     self.processing = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1408,6 +1468,41 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)processAsset:(AVAsset *)asset useBGM:(BOOL)useBGM {
+    if (self.noFrameBGMOnly) {
+        if (!useBGM) { [self finishBGMOnlyCancelled]; return; }
+        if (self.processing) return;
+        self.processing = YES;
+        if ([asset isKindOfClass:AVURLAsset.class] && ((AVURLAsset *)asset).URL) {
+            STUpdateHUD(0.05f);
+            [self st_finishAudioAndExport:((AVURLAsset *)asset).URL sourceAsset:asset useBGM:YES];
+            return;
+        }
+        // 没有文件 URL：先 passthrough 导出到临时文件，再合并 BGM。
+        NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"STRecBGM_%@.mp4", NSUUID.UUID.UUIDString]];
+        NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+        [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
+        AVAssetExportSession *passthrough = [[AVAssetExportSession alloc] initWithAsset:asset presetName:AVAssetExportPresetPassthrough];
+        if (!passthrough) { self.processing = NO; [self finishBGMOnlyCancelled]; return; }
+        passthrough.outputURL = tmpURL;
+        passthrough.outputFileType = AVFileTypeMPEG4;
+        __weak typeof(self) weakSelf = self;
+        [passthrough exportAsynchronouslyWithCompletionHandler:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STRecordManager *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (passthrough.status == AVAssetExportSessionStatusCompleted) {
+                    [strongSelf st_finishAudioAndExport:tmpURL sourceAsset:asset useBGM:YES];
+                } else {
+                    strongSelf.processing = NO;
+                    strongSelf.noFrameBGMOnly = NO;
+                    STHideHUD();
+                    [strongSelf failWithMessage:@"无法读取录屏视频。"];
+                }
+            });
+        }];
+        return;
+    }
     if (self.processing) return;
     self.processing = YES;
     @try { [self exportAsset:asset useBGM:useBGM]; }
@@ -2320,7 +2415,8 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     if (audioMix) exportSession.audioMix = audioMix;
     self.exportSession = exportSession;
     self.progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
-        STUpdateHUD(0.72f + (float)exportSession.progress * 0.28f);
+        float base = self.noFrameBGMOnly ? 0.05f : 0.72f;
+        STUpdateHUD(base + (float)exportSession.progress * (1.0f - base));
     }];
     [exportSession exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2328,7 +2424,9 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                 if (self.cancelled) return;
                 [self.progressTimer invalidate];
                 self.progressTimer = nil;
-                [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
+                // 仅 BGM 模式传入的是原始录屏文件，不能删；临时副本（在 tmp 目录）才删。
+                BOOL isTempCopy = [videoOnlyURL.path hasPrefix:NSTemporaryDirectory()];
+                if (!self.noFrameBGMOnly || isTempCopy) [[NSFileManager defaultManager] removeItemAtURL:videoOnlyURL error:nil];
                 if (exportSession.status == AVAssetExportSessionStatusCompleted) {
                     STUpdateHUD(1.0f);
                     [self saveVideoAtURL:finalURL];

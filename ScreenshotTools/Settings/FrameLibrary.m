@@ -1,5 +1,12 @@
 #import "STFrameUI.h"
+#import "../STBuiltinFrame.h"
 #import "FrameZip.h"
+
+@interface STFramePreviewController : UIViewController <UIScrollViewDelegate>
+@property(nonatomic,strong) UIImage *image;
+@property(nonatomic,strong) UIScrollView *scrollView;
+@property(nonatomic,strong) UIImageView *imageView;
+@end
 #import "../STShared.h"
 #import "../STIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -91,9 +98,17 @@
         NSDictionary *item=path.row?self.items[path.row-1]:nil;
         BOOL on=item?[self.selection isEqual:item[@"id"]]:[self.selection isEqual:ST_BUILTIN_ID];
         c.text=item?item[@"name"]:@"内置极窄边框";
-        c.secondaryText=on?@"当前正在使用":(item?@"点击选用，右侧按钮可重新定位或导出":@"系统内置，无需导入");
-        c.image=STSettingIconNamed(on?@"check":@"circle", 26.0);
-        c.imageProperties.tintColor=on?UIColor.systemBlueColor:UIColor.tertiaryLabelColor;
+        c.secondaryText=on?@"当前正在使用":(item?@"点击选用，右侧 ⓘ 可查看 / 重新定位":@"系统内置，无需导入");
+        UIImage *thumb=[self thumbnailForFrameItem:item];
+        if (thumb) {
+            c.image=thumb;
+            c.imageProperties.maximumSize=CGSizeMake(48, 48);
+            c.imageProperties.reservedLayoutSize=CGSizeMake(48, 48);
+            c.imageProperties.cornerRadius=10.0;
+        } else {
+            c.image=STSettingIconNamed(on?@"check":@"circle", 26.0);
+            c.imageProperties.tintColor=on?UIColor.systemBlueColor:UIColor.tertiaryLabelColor;
+        }
         c.textProperties.color=on?UIColor.systemBlueColor:UIColor.labelColor;
         if (on) cell.accessibilityTraits|=UIAccessibilityTraitSelected;
         if (item) cell.accessoryView=STDetailAccessoryButton(self,@selector(frameDetailButtonTapped:));
@@ -334,13 +349,82 @@
     NSIndexPath *path = cell ? [self.tableView indexPathForCell:cell] : nil;
     if (path) [self tableView:self.tableView accessoryButtonTappedForRowWithIndexPath:path];
 }
-- (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)path {
-    if (!path.section || !path.row) return;
-    NSDictionary *item=self.items[path.row-1];
+- (UIImage *)fullFrameImageForItem:(NSDictionary *)item {
+    NSString *uid=item[@"id"];
+    NSData *png=uid?STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"frame.png"],ST_PNG_LIMIT):STBuiltinFramePNGData();
+    if (!png.length) return nil;
+    return STReadPNG(png,0) ?: [UIImage imageWithData:png];
+}
+- (UIImage *)thumbnailForFrameItem:(NSDictionary *)item {
+    NSString *uid=item[@"id"];
+    NSString *key=uid?:@"__builtin__";
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ cache=[NSCache new]; cache.countLimit=48; });
+    UIImage *cached=[cache objectForKey:key];
+    if (cached) return cached;
+    UIImage *image=[self fullFrameImageForItem:item];
+    if (!image || image.size.width<=0 || image.size.height<=0) return nil;
+    CGSize target=CGSizeMake(48, 48);
+    UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale=UIScreen.mainScreen.scale; fmt.opaque=NO;
+    UIImage *thumb=[[[UIGraphicsImageRenderer alloc] initWithSize:target format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [[UIColor colorWithWhite:0.5 alpha:0.12] setFill];
+        UIRectFill(CGRectMake(0, 0, target.width, target.height));
+        CGFloat sc=MIN(target.width/image.size.width, target.height/image.size.height);
+        CGFloat w=image.size.width*sc, h=image.size.height*sc;
+        [image drawInRect:CGRectMake((target.width-w)/2.0, (target.height-h)/2.0, w, h)];
+    }];
+    if (thumb) [cache setObject:thumb forKey:key];
+    return thumb;
+}
+- (void)viewFrameItem:(NSDictionary *)item {
+    UIImage *image=[self fullFrameImageForItem:item];
+    if (!image) { STAlert(self,@"读取素材失败。"); return; }
+    STFramePreviewController *preview=[STFramePreviewController new];
+    preview.image=image;
+    preview.title=item[@"name"]?:@"查看素材";
+    [self.navigationController pushViewController:preview animated:YES];
+}
+- (void)editFrameItem:(NSDictionary *)item {
     NSURL *dir=STFrameFolder(item[@"id"]);
     [self editPNG:STReadFile([dir URLByAppendingPathComponent:@"frame.png"],ST_PNG_LIMIT)
            config:STReadFile([dir URLByAppendingPathComponent:@"frame.cfg"],16384)
              name:item[@"name"] identifier:item[@"id"]];
+}
+- (void)confirmDeleteFrameItem:(NSDictionary *)item {
+    NSString *uid=item[@"id"];
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"删除这套素材？" message:[self.selection isEqual:uid]?@"将删除插件内的副本并切换至内置壳，原文件不受影响。":@"只删除插件内的副本，原始文件不受影响。" preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){
+        dispatch_block_t remove=^{
+            if ([NSFileManager.defaultManager removeItemAtURL:STFrameFolder(uid) error:nil]) {
+                [self.items removeObject:item]; [self.tableView reloadData];
+            } else STAlert(self,@"无法删除本地副本。");
+        };
+        if ([self.selection isEqual:uid]) [self choose:ST_BUILTIN_ID completion:remove];
+        else remove();
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)path {
+    if (!path.section || !path.row) return;
+    NSDictionary *item=self.items[path.row-1];
+    UIAlertController *sheet=[UIAlertController alertControllerWithTitle:item[@"name"]?:@"套壳素材" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf=self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看素材" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf viewFrameItem:item]; });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"重新定位 / 导出" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf editFrameItem:item]; });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"删除素材" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf confirmDeleteFrameItem:item]; });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView=table;
+    sheet.popoverPresentationController.sourceRect=[table rectForRowAtIndexPath:path];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 - (void)editPNG:(NSData *)png config:(NSData *)cfg name:(NSString *)name identifier:(NSString *)uid {
     UIImage *image=STReadPNG(png,0);
@@ -395,19 +479,69 @@
 }
 - (void)tableView:(UITableView *)table commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
     if (style!=UITableViewCellEditingStyleDelete || !path.section || !path.row) return;
-    NSDictionary *item=self.items[path.row-1];
-    NSString *uid=item[@"id"];
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"删除这套素材？" message:[self.selection isEqual:uid]?@"将删除插件内的副本并切换至内置壳，原文件不受影响。":@"只删除插件内的副本，原始文件不受影响。" preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){
-        dispatch_block_t remove=^{
-            if ([NSFileManager.defaultManager removeItemAtURL:STFrameFolder(uid) error:nil]) {
-                [self.items removeObject:item]; [table reloadData];
-            } else STAlert(self,@"无法删除本地副本。");
-        };
-        if ([self.selection isEqual:uid]) [self choose:ST_BUILTIN_ID completion:remove];
-        else remove();
-    }]];
-    [self presentViewController:a animated:YES completion:nil];
+    [self confirmDeleteFrameItem:self.items[path.row-1]];
+}
+@end
+
+// 套壳素材查看器：支持双指缩放 + 双击放大/还原。
+@implementation STFramePreviewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.delegate = self;
+    self.scrollView.minimumZoomScale = 1.0;
+    self.scrollView.maximumZoomScale = 8.0;
+    self.scrollView.bouncesZoom = YES;
+    self.scrollView.showsVerticalScrollIndicator = NO;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.scrollView];
+    self.imageView = [[UIImageView alloc] initWithImage:self.image];
+    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [self.scrollView addSubview:self.imageView];
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"双指缩放 · 双击放大/还原";
+    hint.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    hint.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:hint];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [hint.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-6],
+        [hint.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [hint.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:hint.topAnchor constant:-6],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+    ]];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [self.scrollView addGestureRecognizer:doubleTap];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.scrollView.zoomScale <= 1.001) {
+        self.imageView.frame = self.scrollView.bounds;
+        self.scrollView.contentSize = self.scrollView.bounds.size;
+    }
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView { return self.imageView; }
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    CGFloat w = scrollView.bounds.size.width, h = scrollView.bounds.size.height;
+    CGFloat cw = scrollView.contentSize.width, ch = scrollView.contentSize.height;
+    scrollView.contentInset = UIEdgeInsetsMake(MAX(0, (h - ch) / 2.0), MAX(0, (w - cw) / 2.0), 0, 0);
+}
+- (void)handleDoubleTap:(UITapGestureRecognizer *)recognizer {
+    if (self.scrollView.zoomScale > 1.001) {
+        [self.scrollView setZoomScale:1.0 animated:YES];
+    } else {
+        CGPoint location = [recognizer locationInView:self.imageView];
+        CGFloat scale = 2.5;
+        CGSize size = self.scrollView.bounds.size;
+        [self.scrollView zoomToRect:CGRectMake(location.x - size.width / (2 * scale), location.y - size.height / (2 * scale), size.width / scale, size.height / scale) animated:YES];
+    }
 }
 @end

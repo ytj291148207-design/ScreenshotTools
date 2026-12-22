@@ -48,6 +48,11 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
+// URL 快捷触发（由 ntoria:// 协议处理 App 发出 Darwin 通知）
+#define ST_URL_FRAME_KEY CFSTR("STURLFrameEnabled")
+#define ST_URL_FRAME_LINK_KEY CFSTR("STURLFrameLink")
+#define ST_URL_EDIT_KEY CFSTR("STURLEditEnabled")
+#define ST_URL_EDIT_LINK_KEY CFSTR("STURLEditLink")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_SOURCE_COUNT_KEY CFSTR("STSourceScreenshotCount")
 #define ST_SOURCE_ASSET_IDS_KEY CFSTR("STSourceAssetIdentifiers")
@@ -60,6 +65,8 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_HIDE CFSTR(ST_PREFIX "overlay.hide")
 #define ST_CAPTURE CFSTR(ST_PREFIX "overlay.capture")
 #define ST_FRAME CFSTR(ST_PREFIX "action.deviceframe.v2")
+#define ST_URL_FRAME CFSTR(ST_PREFIX "urlframe")   // URL 套壳触发（URL 处理 App 发出）
+#define ST_URL_EDIT CFSTR(ST_PREFIX "urledit")     // URL 编辑触发（URL 处理 App 发出）
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")
@@ -142,14 +149,29 @@ static inline id STPreferenceNumber(CFStringRef key) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     return [value isKindOfClass:NSNumber.class] ? value : nil;
 }
+static inline NSArray<NSString *> *STWatermarkFallbackDirs(void);
 static inline id STWatermarkConfigValue(NSString *name) {
-    NSString *dir = STSharedSupportFolder();
-    if (!dir.length) return nil;
-    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.cfg"]];
-    if (![cfg isKindOfClass:NSDictionary.class]) return nil;
-    id value = cfg[name];
-    return [value isKindOfClass:NSNumber.class] ? value : nil;
+    // 兼容无根环境：依次在共享支持目录 / Preferences frames / /var/tmp / 素材根目录查找 wm.cfg。
+    for (NSString *dir in STWatermarkFallbackDirs()) {
+        if (!dir.length) continue;
+        NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.cfg"]];
+        if (![cfg isKindOfClass:NSDictionary.class]) continue;
+        id value = cfg[name];
+        if ([value isKindOfClass:NSNumber.class]) return value;
+    }
+    return nil;
 }
+static inline NSString *STURLPreferenceLink(CFStringRef key, NSString *fallback) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    if ([v isKindOfClass:NSString.class]) {
+        NSString *text = [(NSString *)v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length) return text;
+    }
+    return fallback;
+}
+static inline NSString *STURLFrameLink(void) { return STURLPreferenceLink(ST_URL_FRAME_LINK_KEY, @"ntonia://tk"); }
+static inline NSString *STURLEditLink(void) { return STURLPreferenceLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj"); }
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     BOOL found = NO;
     BOOL value = STPreferenceBool(key, &found);
@@ -579,6 +601,8 @@ static inline NSArray<NSString *> *STWatermarkFallbackDirs(void) {
     if (sf.length) [dirs addObject:sf];
     [dirs addObject:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"];
     [dirs addObject:@"/var/tmp"];
+    NSString *assets = STAssetRootFolder();
+    if (assets.length && ![dirs containsObject:assets]) [dirs addObject:assets];
     return dirs;
 }
 static inline BOOL STWatermarkMarkerExistsAnywhere(CFStringRef key) {
@@ -666,7 +690,13 @@ static inline void STWatermarkSyncAllMarkers(void) {
             cfg[namesBool[i]] = @(on);
         }
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:cfg format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-        if (data.length) [data writeToFile:[dir stringByAppendingPathComponent:@"wm.cfg"] atomically:YES];
+        if (data.length) {
+            // 多目录写入：无根环境若共享目录不可写，截图服务/编辑器还能从其它回退目录读到。
+            for (NSString *candidate in STWatermarkFallbackDirs()) {
+                if (!candidate.length) continue;
+                [data writeToFile:[candidate stringByAppendingPathComponent:@"wm.cfg"] atomically:YES];
+            }
+        }
     }
 }
 static inline BOOL STWatermarkShotEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_SHOT_KEY); }

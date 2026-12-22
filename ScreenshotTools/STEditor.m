@@ -2591,7 +2591,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [strong.canvas commitExternalAnnotation:annotation];
         [strong haptic:UIImpactFeedbackStyleMedium];
     }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    // 让编辑器窗口成为 key window，并在弹窗出现后主动聚焦输入框，否则键盘呼不出来。
+    [self.view.window makeKeyWindow];
+    __weak typeof(alert) weakAlert = alert;
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITextField *field = weakAlert.textFields.firstObject;
+            if (field) [field becomeFirstResponder];
+        });
+    }];
 }
 
 #pragma mark rendering / actions
