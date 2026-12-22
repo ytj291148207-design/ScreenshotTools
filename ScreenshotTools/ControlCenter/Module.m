@@ -5,12 +5,12 @@
 #import <QuartzCore/QuartzCore.h>
 #import "../STIcons.h"
 
-static void STCCPreferencesChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                   const void *object, CFDictionaryRef userInfo);
+// 控制中心模块：不再有「截图拼图」开关，替换为「套壳」与「编辑」两个独立模块（同一个 bundle 内两个类，
+// 由两个 Info.plist 入口分别加载）。点按后给当前画面套壳 / 进入编辑（与 URL套壳 / URL编辑、悬浮按键同一条链路）。
 
 static CFStringRef const kSTDomain = CFSTR("com.netskao.screenshottools");
-static CFStringRef const kSTEnabledKey = CFSTR("STSideBySideEnabled");
-static CFStringRef const kSTChanged = CFSTR("com.netskao.screenshottools.settingschanged");
+static NSString *const kSTActionFrame = @"com.netskao.screenshottools.urlframe";
+static NSString *const kSTActionEdit  = @"com.netskao.screenshottools.urledit";
 
 @interface CCUIButtonModuleViewController : UIViewController <CCUIContentModuleContentViewController>
 @property (nonatomic, getter=isSelected) BOOL selected;
@@ -21,91 +21,111 @@ static CFStringRef const kSTChanged = CFSTR("com.netskao.screenshottools.setting
 - (void)buttonTapped:(id)button forEvent:(id)event;
 @end
 
-@interface STScreenshotToolsCCButtonController : CCUIButtonModuleViewController
-@end
-
-@interface STScreenshotToolsCCModule : NSObject <CCUIContentModule> {
-    STScreenshotToolsCCButtonController *_buttonController;
-}
-@end
-
-static BOOL STReadEnabled(void) {
-    CFPropertyListRef value = CFPreferencesCopyAppValue(kSTEnabledKey, kSTDomain);
-    if (!value) return YES;
-    BOOL enabled = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)value);
-    CFRelease(value);
-    return enabled;
-}
-
-static void STWriteEnabled(BOOL enabled) {
-    CFPreferencesSetAppValue(kSTEnabledKey, enabled ? kCFBooleanTrue : kCFBooleanFalse, kSTDomain);
-    CFPreferencesAppSynchronize(kSTDomain);
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), kSTChanged, NULL, NULL, YES);
-}
-
-static UIImage *STTileGlyph(void) {
-    UIImage *phosphor = STIconNamedSized(@"pair", 38.0);
-    if (phosphor) return [phosphor imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    UIImage *symbol = [UIImage systemImageNamed:@"rectangle.split.2x1"];
-    if (symbol) return [symbol imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(48, 48)];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        CGContextRef c = context.CGContext;
-        CGContextSetStrokeColorWithColor(c, UIColor.whiteColor.CGColor);
-        CGContextSetLineWidth(c, 3.0);
-        CGRect rect = CGRectMake(5, 7, 38, 34);
-        CGFloat minX = CGRectGetMinX(rect), minY = CGRectGetMinY(rect);
-        CGFloat maxX = CGRectGetMaxX(rect), maxY = CGRectGetMaxY(rect), r = 5.0;
-        CGMutablePathRef path = CGPathCreateMutable();
-        CGPathMoveToPoint(path, NULL, minX + r, minY);
-        CGPathAddLineToPoint(path, NULL, maxX - r, minY);
-        CGPathAddQuadCurveToPoint(path, NULL, maxX, minY, maxX, minY + r);
-        CGPathAddLineToPoint(path, NULL, maxX, maxY - r);
-        CGPathAddQuadCurveToPoint(path, NULL, maxX, maxY, maxX - r, maxY);
-        CGPathAddLineToPoint(path, NULL, minX + r, maxY);
-        CGPathAddQuadCurveToPoint(path, NULL, minX, maxY, minX, maxY - r);
-        CGPathAddLineToPoint(path, NULL, minX, minY + r);
-        CGPathAddQuadCurveToPoint(path, NULL, minX, minY, minX + r, minY);
-        CGContextAddPath(c, path); CGContextStrokePath(c); CGPathRelease(path);
-        CGContextMoveToPoint(c, 24, 8); CGContextAddLineToPoint(c, 24, 40); CGContextStrokePath(c);
+static UIImage *STCCGlyph(NSString *iconName, NSString *bundleIconName, UIColor *tint) {
+    UIImage *icon = STIconNamedSized(iconName, 44.0);
+    if (!icon) {
+        NSBundle *bundle = [NSBundle bundleForClass:NSClassFromString(@"STScreenshotToolsCCModule")];
+        UIImage *file = bundle ? [UIImage imageNamed:bundleIconName inBundle:bundle compatibleWithTraitCollection:nil] : nil;
+        if (file) icon = [file imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    }
+    if (!icon) icon = [UIImage systemImageNamed:@"rectangle.split.2x1" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:36 weight:UIImageSymbolWeightSemibold]];
+    if (!icon) return nil;
+    // 彩色双色调：Solar Bold Duotone 是 alpha 模板图，用图标自身的透明度层次叠上模块配色。
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = UIScreen.mainScreen.scale;
+    fmt.opaque = NO;
+    CGSize size = icon.size;
+    UIImage *colored = [[[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        [icon drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        CGContextSetBlendMode(cg, kCGBlendModeSourceIn);
+        CGContextSetFillColorWithColor(cg, tint.CGColor);
+        CGContextFillRect(cg, CGRectMake(0, 0, size.width, size.height));
     }];
+    return [colored imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
-@implementation STScreenshotToolsCCButtonController
+static void STCCHaptic(void) {
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [gen impactOccurred];
+}
+
+// 点按：发 Darwin 通知，由 SpringBoard 里的插件抓当前画面后套壳 / 进编辑（与 URL套壳/URL编辑 同一处理）。
+static void STCCPerform(NSString *notification) {
+    CFPreferencesAppSynchronize(kSTDomain);
+    BOOL master = YES;
+    id masterValue = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STPluginEnabled"), kSTDomain));
+    if ([masterValue isKindOfClass:NSNumber.class]) master = [masterValue boolValue];
+    if (!master) return;
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)notification, NULL, NULL, YES);
+}
+
+@interface STCCFrameButtonController : CCUIButtonModuleViewController
+@end
+@implementation STCCFrameButtonController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    UIImage *glyph = STTileGlyph();
+    UIImage *glyph = STCCGlyph(@"frame", @"cc_frame", UIColor.systemIndigoColor);
     self.glyphImage = glyph;
     self.selectedGlyphImage = glyph;
     self.glyphColor = UIColor.whiteColor;
     self.selectedGlyphColor = UIColor.whiteColor;
-    self.selected = STReadEnabled();
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge const void *)self,
-                                    (CFNotificationCallback)STCCPreferencesChanged,
-                                    kSTChanged, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    self.selected = NO;
 }
-
 - (void)buttonTapped:(id)button forEvent:(id)event {
-    BOOL enabled = !STReadEnabled();
-    STWriteEnabled(enabled);
-    self.selected = enabled;
+    STCCHaptic();
+    self.selected = YES;
+    STCCPerform(kSTActionFrame);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        weakSelf.selected = NO;
+    });
 }
-
-- (void)dealloc {
-    CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge const void *)self, NULL, NULL);
-}
+- (BOOL)shouldBeginTransitionToExpandedContentModule { return NO; }
 @end
 
-static void STCCPreferencesChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                   const void *object, CFDictionaryRef userInfo) {
-    STScreenshotToolsCCButtonController *controller = (__bridge STScreenshotToolsCCButtonController *)observer;
-    dispatch_async(dispatch_get_main_queue(), ^{ controller.selected = STReadEnabled(); });
+@interface STCCEditButtonController : CCUIButtonModuleViewController
+@end
+@implementation STCCEditButtonController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    UIImage *glyph = STCCGlyph(@"mkEditCrop", @"cc_edit", UIColor.systemOrangeColor);
+    self.glyphImage = glyph;
+    self.selectedGlyphImage = glyph;
+    self.glyphColor = UIColor.whiteColor;
+    self.selectedGlyphColor = UIColor.whiteColor;
+    self.selected = NO;
 }
+- (void)buttonTapped:(id)button forEvent:(id)event {
+    STCCHaptic();
+    self.selected = YES;
+    STCCPerform(kSTActionEdit);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        weakSelf.selected = NO;
+    });
+}
+- (BOOL)shouldBeginTransitionToExpandedContentModule { return NO; }
+@end
 
+@interface STScreenshotToolsCCModule : NSObject <CCUIContentModule>
+@end
 @implementation STScreenshotToolsCCModule
 - (UIViewController<CCUIContentModuleContentViewController> *)contentViewController {
-    if (!_buttonController) _buttonController = [STScreenshotToolsCCButtonController new];
-    return _buttonController;
+    static STCCFrameButtonController *controller;
+    if (!controller) controller = [STCCFrameButtonController new];
+    return controller;
+}
+- (UIViewController *)backgroundViewController { return nil; }
+@end
+
+@interface STScreenshotToolsEditCCModule : NSObject <CCUIContentModule>
+@end
+@implementation STScreenshotToolsEditCCModule
+- (UIViewController<CCUIContentModuleContentViewController> *)contentViewController {
+    static STCCEditButtonController *controller;
+    if (!controller) controller = [STCCEditButtonController new];
+    return controller;
 }
 - (UIViewController *)backgroundViewController { return nil; }
 @end

@@ -1,0 +1,6 @@
+#!/bin/sh
+# 旧版「截图拼图」控制中心模块已移除，升级时清掉旧的 ScreenshotToolsCC.bundle
+JB="${JBROOT:-}"
+if [ -z "$JB" ] && [ -d /var/jb ]; then JB=/var/jb; fi
+rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
+exit 0

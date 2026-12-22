@@ -5,7 +5,8 @@ def check(root):
     lib = Path(root)/'Library'
     tweak = lib/'MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib'
     prefs = lib/'PreferenceBundles/ScreenshotToolsSettings.bundle'
-    cc = lib/'ControlCenter/Bundles/ScreenshotToolsCC.bundle'
+    ccf = lib/'ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle'
+    cce = lib/'ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle'
     def plist(p): return plistlib.loads(p.read_bytes())
     filt = plist(tweak.with_suffix('.plist'))['Filter']
     targets = filt['Bundles']
@@ -15,11 +16,14 @@ def check(root):
     info = plist(prefs/'Info.plist')
     assert entry['bundle'] == info['CFBundleExecutable'] == 'ScreenshotToolsSettings'
     assert entry['detail'] == info['NSPrincipalClass'] == 'ScreenshotToolsSettingsController'
-    assert plist(cc/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsCCModule'
+    assert plist(ccf/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsCCModule'
+    assert plist(cce/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsEditCCModule'
+    assert (ccf/'cc_frame.png').is_file() and (cce/'cc_edit.png').is_file()
     assert (lib/'Application Support/ScreenshotTools').is_dir()
     for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.sidebyside','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '显示套壳按键','显示拼图按键','显示长截图按键','录屏套壳','导入 BGM','导入 BGM 不保留原视频音频']),
-                         (cc/'ScreenshotToolsCC',['STScreenshotToolsCCModule','STSideBySideEnabled'])]:
+                         (ccf/'ScreenshotToolsCCFrame',['STScreenshotToolsCCModule','STCCFrameButtonController']),
+                         (cce/'ScreenshotToolsCCEdit',['STScreenshotToolsEditCCModule','STCCEditButtonController'])]:
         data = file.read_bytes()
         for token in tokens:
             assert token.encode() in data or token.encode('utf-16le') in data, (file,token)

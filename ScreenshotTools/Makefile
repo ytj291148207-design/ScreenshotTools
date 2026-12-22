@@ -11,7 +11,7 @@ ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
 ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
 
-BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCC
+BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCCFrame ScreenshotToolsCCEdit
 ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/STOrder.m Settings/STOverlayStyle.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m STWatermark.m
 ScreenshotToolsSettings_INSTALL_PATH = /Library/PreferenceBundles
 ScreenshotToolsSettings_RESOURCE_DIRS = Settings/Resources
@@ -22,14 +22,23 @@ ScreenshotToolsSettings_FRAMEWORKS = Foundation UIKit CoreFoundation CoreGraphic
 ScreenshotToolsSettings_LIBRARIES = archive z
 ScreenshotToolsSettings_INSTALL = 1
 
-ScreenshotToolsCC_BUNDLE_NAME = ScreenshotToolsCC
-ScreenshotToolsCC_FILES = ControlCenter/Module.m STIcons.m
-ScreenshotToolsCC_INSTALL_PATH = /Library/ControlCenter/Bundles
-ScreenshotToolsCC_RESOURCE_DIRS = ControlCenter/Resources
-ScreenshotToolsCC_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-ScreenshotToolsCC_FRAMEWORKS = Foundation UIKit CoreFoundation
-ScreenshotToolsCC_LDFLAGS = -undefined dynamic_lookup
-ScreenshotToolsCC_INSTALL = 1
+ScreenshotToolsCCFrame_BUNDLE_NAME = ScreenshotToolsCCFrame
+ScreenshotToolsCCFrame_FILES = ControlCenter/Module.m STIcons.m
+ScreenshotToolsCCFrame_INSTALL_PATH = /Library/ControlCenter/Bundles
+ScreenshotToolsCCFrame_RESOURCE_DIRS = ControlCenter/ResourcesFrame
+ScreenshotToolsCCFrame_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+ScreenshotToolsCCFrame_FRAMEWORKS = Foundation UIKit CoreFoundation
+ScreenshotToolsCCFrame_LDFLAGS = -undefined dynamic_lookup
+ScreenshotToolsCCFrame_INSTALL = 1
+
+ScreenshotToolsCCEdit_BUNDLE_NAME = ScreenshotToolsCCEdit
+ScreenshotToolsCCEdit_FILES = ControlCenter/Module.m STIcons.m
+ScreenshotToolsCCEdit_INSTALL_PATH = /Library/ControlCenter/Bundles
+ScreenshotToolsCCEdit_RESOURCE_DIRS = ControlCenter/ResourcesEdit
+ScreenshotToolsCCEdit_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+ScreenshotToolsCCEdit_FRAMEWORKS = Foundation UIKit CoreFoundation
+ScreenshotToolsCCEdit_LDFLAGS = -undefined dynamic_lookup
+ScreenshotToolsCCEdit_INSTALL = 1
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/bundle.mk
