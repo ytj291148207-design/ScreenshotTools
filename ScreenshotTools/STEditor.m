@@ -1646,7 +1646,37 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) NSInteger cropRatioIndex;
 @property(nonatomic) CGFloat cropAspectRatio;
 @property(nonatomic) BOOL cropping;
+- (void)presentLocalTextAlertAtNormalizedPoint:(CGPoint)point;
+- (void)commitTextAnnotation:(NSString *)text atNormalizedPoint:(CGPoint)point;
 @end
+
+// 跨进程文字输入状态（SpringBoard 请求前台 App 弹输入框，结果经剪贴板 + Darwin 通知回传）
+static __weak STEditorViewController *gSTTextInputHost = nil;
+static CGPoint gSTTextInputPoint = {0.5, 0.5};
+static NSUInteger gSTTextInputToken = 0;
+static BOOL gSTTextInputPending = NO;
+static BOOL gSTTextInputAcked = NO;
+
+static void STTextInputShownCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; });
+}
+static void STTextInputResultCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gSTTextInputPending) return;
+        gSTTextInputPending = NO;
+        gSTTextInputToken++;
+        NSString *text = nil;
+        @try { text = UIPasteboard.generalPasteboard.string; } @catch (__unused NSException *e) {}
+        STEditorViewController *host = gSTTextInputHost;
+        if (host && text.length) [host commitTextAnnotation:text atNormalizedPoint:gSTTextInputPoint];
+    });
+}
+static void STTextInputCancelCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gSTTextInputPending = NO;
+        gSTTextInputToken++;
+    });
+}
 
 @implementation STEditorViewController {
     CGFloat _thicknessValues[7];
@@ -2626,6 +2656,30 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)canvas:(STCanvasView *)canvas requestTextAtNormalizedPoint:(CGPoint)point {
+    // 优先交给“当前前台的 App”在本进程内弹出输入框：键盘焦点属于前台 App 的 scene，
+    // SpringBoard 自己的窗口在别的 App 前台时唤不出系统键盘。没有 App 响应（例如在桌面）时再本进程直接弹。
+    gSTTextInputHost = self;
+    gSTTextInputPoint = point;
+    gSTTextInputPending = YES;
+    gSTTextInputAcked = NO;
+    NSUInteger token = ++gSTTextInputToken;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        STListen(ST_TEXTINPUT_SHOWN, STTextInputShownCallback);
+        STListen(ST_TEXTINPUT_RESULT, STTextInputResultCallback);
+        STListen(ST_TEXTINPUT_CANCEL, STTextInputCancelCallback);
+    });
+    STPost(ST_TEXTINPUT_REQUEST);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (token != gSTTextInputToken || !gSTTextInputPending || gSTTextInputAcked) return;
+        [weakSelf presentLocalTextAlertAtNormalizedPoint:point];
+    });
+}
+
+- (void)presentLocalTextAlertAtNormalizedPoint:(CGPoint)point {
+    gSTTextInputPending = NO;
+    gSTTextInputToken++;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"输入文字内容";
@@ -2637,20 +2691,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         NSString *text = alert.textFields.firstObject.text;
         if (!text.length) return;
-        STEditorViewController *strong = weakSelf;
-        if (!strong) return;
-        STEditorAnnotation *annotation = [[STEditorAnnotation alloc] init];
-        annotation.kind = STAnnotationKindText;
-        annotation.text = text;
-        annotation.color = [strong currentStrokeColor];
-        annotation.thicknessScale = [strong currentThicknessScale];
-        CGFloat minSide = MAX(1.0, MIN(strong.canvas.bounds.size.width, strong.canvas.bounds.size.height));
-        annotation.lineWidth = STEditorBaseFontSize(STToolText) * [strong currentThicknessScale] / minSide;
-        CGPoint clamped = CGPointMake(MIN(MAX(0.02, point.x), 0.78), MIN(MAX(0.04, point.y), 0.92));
-        annotation.start = clamped;
-        annotation.end = clamped;
-        [strong.canvas commitExternalAnnotation:annotation];
-        [strong haptic:UIImpactFeedbackStyleMedium];
+        [weakSelf commitTextAnnotation:text atNormalizedPoint:point];
     }]];
     // 让编辑器窗口成为 key window，并在弹窗出现后主动聚焦输入框，否则键盘呼不出来。
     UIWindow *editorWindow = self.view.window;
@@ -2667,6 +2708,22 @@ static UIImage *STEditorNormalize(UIImage *image) {
             if (weakAlert.presentingViewController && field && !field.isFirstResponder) [field becomeFirstResponder];
         });
     }];
+}
+
+- (void)commitTextAnnotation:(NSString *)text atNormalizedPoint:(CGPoint)point {
+    if (!text.length || !self.canvas) return;
+    STEditorAnnotation *annotation = [[STEditorAnnotation alloc] init];
+    annotation.kind = STAnnotationKindText;
+    annotation.text = text;
+    annotation.color = [self currentStrokeColor];
+    annotation.thicknessScale = [self currentThicknessScale];
+    CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width, self.canvas.bounds.size.height));
+    annotation.lineWidth = STEditorBaseFontSize(STToolText) * [self currentThicknessScale] / minSide;
+    CGPoint clamped = CGPointMake(MIN(MAX(0.02, point.x), 0.78), MIN(MAX(0.04, point.y), 0.92));
+    annotation.start = clamped;
+    annotation.end = clamped;
+    [self.canvas commitExternalAnnotation:annotation];
+    [self haptic:UIImpactFeedbackStyleMedium];
 }
 
 #pragma mark rendering / actions

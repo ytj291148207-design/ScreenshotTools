@@ -814,6 +814,79 @@ static void STSetupLiveRecordingHooks(void) {
     // offline AVAssetReader/Metal/AVAssetWriter path instead.
 }
 
+// ---------------------------------------------------------------- 跨进程文字输入
+// SpringBoard 的编辑器窗口在别的 App 前台时唤不出系统键盘（键盘焦点属于前台 App 的 scene）。
+// 所以让“当前前台 App”（同样注入了本 tweak）在自己的进程里弹输入框（窗口层级高于 SpringBoard 编辑器窗口），
+// 输入完成后把文字写入剪贴板 + 发 Darwin 通知回传 SpringBoard。
+static UIWindow *gSTTextInputWindow = nil;
+static UIViewController *gSTTextInputRoot = nil;
+
+static void STTextInputCloseWindow(void) {
+    UIWindow *w = gSTTextInputWindow;
+    gSTTextInputWindow = nil;
+    gSTTextInputRoot = nil;
+    if (w) {
+        [w.rootViewController dismissViewControllerAnimated:NO completion:nil];
+        w.hidden = YES;
+    }
+}
+
+static void STPresentTextInputInCurrentApp(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (app.applicationState != UIApplicationStateActive) return;   // 只有前台 App 响应
+    if (gSTTextInputWindow) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *candidate in app.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *s = (UIWindowScene *)candidate;
+        if (s.activationState != UISceneActivationStateForegroundActive) continue;
+        scene = s;
+        if (s.keyWindow) break;
+    }
+    if (!scene) return;
+    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+    w.frame = scene.coordinateSpace.bounds;
+    w.windowLevel = UIWindowLevelAlert + 15000;   // 盖过 SpringBoard 的编辑器 (Alert+9000) 与悬浮按键窗口 (Alert+10000)
+    w.backgroundColor = UIColor.clearColor;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    w.rootViewController = root;
+    gSTTextInputWindow = w;
+    gSTTextInputRoot = root;
+    w.hidden = NO;
+    STPost(ST_TEXTINPUT_SHOWN);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"输入文字内容";
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.returnKeyType = UIReturnKeyDone;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a) {
+        STPost(ST_TEXTINPUT_CANCEL);
+        dispatch_async(dispatch_get_main_queue(), ^{ STTextInputCloseWindow(); });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = alert.textFields.firstObject.text;
+        if (text.length) {
+            @try { [UIPasteboard generalPasteboard].string = text; } @catch (__unused NSException *e) {}
+            STPost(ST_TEXTINPUT_RESULT);
+        } else {
+            STPost(ST_TEXTINPUT_CANCEL);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ STTextInputCloseWindow(); });
+    }]];
+    [root presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITextField *field = alert.textFields.firstObject;
+            if (field) [field becomeFirstResponder];
+        });
+    }];
+}
+
+static void STTextInputRequestCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{ STPresentTextInputInCurrentApp(); });
+}
+
 // ---------------------------------------------------------------- 任意 App 内拦截 ntoria:// 链接
 // 参考冰蓝 SnapFrame-Lite：Filter 里加入 com.apple.UIKit，tweak 注入到所有加载 UIKit 的 App，
 // hook UIApplication / LSApplicationWorkspace 的 openURL：直接吞掉 ntoria:// URL 并通知 SpringBoard 处理，
@@ -901,7 +974,11 @@ static BOOL STURLIsOurs(NSURL *url) {
         } else if ([process isEqualToString:@"replayd"]) {
             STSetupLiveRecordingHooks();
             return;
-        } else if (![process isEqualToString:@"ScreenshotServicesService"]) return;
+        } else if (![process isEqualToString:@"ScreenshotServicesService"]) {
+            // 普通 App：只注册“跨进程文字输入”请求（前台 App 负责弹出输入框）
+            STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
+            return;
+        }
         STSetupHooks();
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { STSetupHooks(); }];

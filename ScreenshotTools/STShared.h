@@ -67,6 +67,10 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_FRAME CFSTR(ST_PREFIX "action.deviceframe.v2")
 #define ST_URL_FRAME CFSTR(ST_PREFIX "urlframe")   // URL 套壳触发（URL 处理 App 发出）
 #define ST_URL_EDIT CFSTR(ST_PREFIX "urledit")     // URL 编辑触发（URL 处理 App 发出）
+#define ST_TEXTINPUT_REQUEST CFSTR(ST_PREFIX "textinput.request")  // SpringBoard 请求前台 App 帮忙弹文字输入
+#define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 前台 App 已弹出输入框
+#define ST_TEXTINPUT_RESULT  CFSTR(ST_PREFIX "textinput.result")   // 前台 App 输入完成（文字写入剪贴板）
+#define ST_TEXTINPUT_CANCEL  CFSTR(ST_PREFIX "textinput.cancel")   // 前台 App 取消输入
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")
