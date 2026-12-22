@@ -1646,6 +1646,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) NSInteger cropRatioIndex;
 @property(nonatomic) CGFloat cropAspectRatio;
 @property(nonatomic) BOOL cropping;
+@property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
 - (void)presentLocalTextAlertAtNormalizedPoint:(CGPoint)point;
 - (void)commitTextAnnotation:(NSString *)text atNormalizedPoint:(CGPoint)point;
 @end
@@ -3063,6 +3064,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
 }
 
 - (void)promptDeleteOriginal {
+    if (self.capturedScreen) { [self finishEditor]; return; }   // URL/控制中心抓屏：不是相册截图，不询问也不删除
     __weak typeof(self) weakSelf = self;
     // "套壳后不保留原图" also applies to the editor's top 套壳 button.
     // Delete silently after a framed editor result; only show an error if the
@@ -3192,7 +3194,7 @@ static UIWindowScene *STEditorScene(void) {
     return fallback;
 }
 
-void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
+static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capturedScreen) {
     if (!image) return;
     if (!scene) scene = STEditorScene();
     gEditorPreviousKeyWindow = scene ? scene.keyWindow : nil;
@@ -3211,6 +3213,7 @@ void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
             STPost(ST_SHOW);
         }];
     }];
+    if (capturedScreen) gEditorVC.capturedScreen = YES;
     gEditorWindow.rootViewController = gEditorVC;
     gEditorWindow.alpha = 0;
     [gEditorWindow makeKeyAndVisible];
@@ -3218,6 +3221,14 @@ void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
     [UIView animateWithDuration:0.2 animations:^{ gEditorWindow.alpha = 1; }];
 }
 
+void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
+    STShowEditorInternal(image, scene, NO);
+}
+
 void STShowEditorInWindow(UIImage *image) {
-    STShowEditorInWindowWithScene(image, nil);
+    STShowEditorInternal(image, nil, NO);
+}
+
+void STShowEditorInWindowCaptured(UIImage *image) {
+    STShowEditorInternal(image, nil, YES);
 }

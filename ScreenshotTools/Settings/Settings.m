@@ -50,6 +50,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @property(nonatomic, strong) UISwitch *pairFrameSwitch;
 @end
 
+@interface STCCGlyphSettingsController : UITableViewController
+@end
+
 @interface STAskSettingsController : UITableViewController
 @property(nonatomic, strong) UISwitch *askBGMSwitch;
 @property(nonatomic, strong) UISwitch *askFrameDeleteSwitch;
@@ -239,7 +242,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 5;
+    if (section == 1) return 6;
     if (section == 2) return 1;
     return 1;
 }
@@ -259,6 +262,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 2) next = [[STAskSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 3) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 4) next = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 5) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -278,7 +282,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
             ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
-            ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY
+            ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY,
+            ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -388,10 +393,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.text = @"保留原图功能选项";
             content.image = STSettingIconNamed(@"danger", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
-        } else {
+        } else if (path.row == 4) {
             content.text = @"按键功能显示与调整";
             content.image = STSettingIconNamed(@"keys", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
+        } else {
+            content.text = @"控制中心图标";
+            content.image = STSettingIconNamed(@"editorFrame", 26.0);
+            content.imageProperties.tintColor = UIColor.systemPurpleColor;
+            content.secondaryText = @"套壳 / 编辑模块图标大小";
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -407,6 +417,74 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
+
+@implementation STCCGlyphSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"控制中心图标";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return @"调节控制中心里「套壳」「编辑」模块的图标大小（图标始终居中显示）。重新打开控制中心后生效。";
+}
+- (UISlider *)sliderWithValue:(CGFloat)value tag:(NSInteger)tag {
+    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 130, 32)];
+    slider.minimumValue = 0.5;
+    slider.maximumValue = 1.5;
+    slider.value = value;
+    slider.tag = tag;
+    [slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
+    return slider;
+}
+- (UIView *)sliderBox:(UISlider *)slider {
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 180, 32)];
+    [box addSubview:slider];
+    UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(134, 0, 46, 32)];
+    value.tag = 900;
+    value.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    value.textColor = UIColor.secondaryLabelColor;
+    value.textAlignment = NSTextAlignmentRight;
+    value.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
+    [box addSubview:value];
+    return box;
+}
+- (CGFloat)storedScaleForKey:(CFStringRef)key {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    CGFloat cur = [v isKindOfClass:NSNumber.class] && [v doubleValue] > 0.01 ? [v doubleValue] : 1.0;
+    return MAX(0.5, MIN(1.5, cur));
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    if (path.row == 0) {
+        content.text = @"套壳图标大小";
+        content.image = STSettingIconNamed(@"frame", 26.0);
+        content.imageProperties.tintColor = UIColor.systemIndigoColor;
+        cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_FRAME_GLYPH_SCALE_KEY] tag:0]];
+    } else {
+        content.text = @"编辑图标大小";
+        content.image = STSettingIconNamed(@"mkEditCrop", 26.0);
+        content.imageProperties.tintColor = UIColor.systemOrangeColor;
+        cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_EDIT_GLYPH_SCALE_KEY] tag:1]];
+    }
+    content.secondaryText = @"居中显示 · 50% – 150%";
+    cell.contentConfiguration = content;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+- (void)sliderChanged:(UISlider *)slider {
+    CFStringRef key = slider.tag == 0 ? ST_CC_FRAME_GLYPH_SCALE_KEY : ST_CC_EDIT_GLYPH_SCALE_KEY;
+    CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)@(slider.value), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
+    if (valueLabel) valueLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
+    STPost(ST_CHANGED);
+}
+@end
 
 @implementation STKeyFeaturesController
 - (void)viewDidLoad {

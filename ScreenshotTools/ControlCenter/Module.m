@@ -3,14 +3,18 @@
 #import <ControlCenterUIKit/CCUIContentModuleContentViewController-Protocol.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import "../STIcons.h"
 
-// 控制中心模块：不再有「截图拼图」开关，替换为「套壳」与「编辑」两个独立模块（同一个 bundle 内两个类，
-// 由两个 Info.plist 入口分别加载）。点按后给当前画面套壳 / 进入编辑（与 URL套壳 / URL编辑、悬浮按键同一条链路）。
+// 控制中心模块：「套壳」与「编辑」两个独立模块（ScreenshotToolsCCFrame.bundle / ScreenshotToolsCCEdit.bundle）。
+// 点按 → 立即收起控制中心 → 通知 SpringBoard 里的插件抓取“当前画面”后套壳 / 进编辑（与 URL套壳/URL编辑 同一链路）。
+// 图标：Solar Bold Duotone，画在固定 48pt 画布正中间，大小由 设置 → 控制中心图标 的滑杆控制（0.5x–1.5x）。
 
 static CFStringRef const kSTDomain = CFSTR("com.netskao.screenshottools");
 static NSString *const kSTActionFrame = @"com.netskao.screenshottools.urlframe";
 static NSString *const kSTActionEdit  = @"com.netskao.screenshottools.urledit";
+static CFStringRef const kSTFrameScaleKey = CFSTR("STCCFrameGlyphScale");
+static CFStringRef const kSTEditScaleKey  = CFSTR("STCCEditGlyphScale");
 
 @interface CCUIButtonModuleViewController : UIViewController <CCUIContentModuleContentViewController>
 @property (nonatomic, getter=isSelected) BOOL selected;
@@ -21,28 +25,37 @@ static NSString *const kSTActionEdit  = @"com.netskao.screenshottools.urledit";
 - (void)buttonTapped:(id)button forEvent:(id)event;
 @end
 
-static UIImage *STCCGlyph(NSString *iconName, NSString *bundleIconName, UIColor *tint) {
-    UIImage *icon = STIconNamedSized(iconName, 44.0);
-    if (!icon) {
-        NSBundle *bundle = [NSBundle bundleForClass:NSClassFromString(@"STScreenshotToolsCCModule")];
-        UIImage *file = bundle ? [UIImage imageNamed:bundleIconName inBundle:bundle compatibleWithTraitCollection:nil] : nil;
-        if (file) icon = [file imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    }
-    if (!icon) icon = [UIImage systemImageNamed:@"rectangle.split.2x1" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:36 weight:UIImageSymbolWeightSemibold]];
-    if (!icon) return nil;
-    // 彩色双色调：Solar Bold Duotone 是 alpha 模板图，用图标自身的透明度层次叠上模块配色。
+static CGFloat STCCGlyphScale(CFStringRef key) {
+    id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, kSTDomain));
+    CGFloat s = [v isKindOfClass:NSNumber.class] ? [v doubleValue] : 1.0;
+    if (s <= 0.01) s = 1.0;
+    return MAX(0.5, MIN(1.5, s));
+}
+
+static UIImage *STCCGlyph(NSString *iconName, NSString *bundleIconName, UIColor *tint, CFStringRef scaleKey) {
+    CGFloat scale = STCCGlyphScale(scaleKey);
+    CGFloat canvasSide = 48.0;
+    CGFloat glyphSide = MAX(8.0, MIN(canvasSide, 28.0 * scale));
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = UIScreen.mainScreen.scale;
     fmt.opaque = NO;
-    CGSize size = icon.size;
-    UIImage *colored = [[[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(canvasSide, canvasSide) format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGContextRef cg = ctx.CGContext;
-        [icon drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        UIImage *icon = STIconNamedSized(iconName, glyphSide);
+        if (!icon) {
+            NSBundle *bundle = [NSBundle bundleForClass:NSClassFromString(@"STScreenshotToolsCCModule")];
+            UIImage *file = bundle ? [UIImage imageNamed:bundleIconName inBundle:bundle compatibleWithTraitCollection:nil] : nil;
+            if (file) icon = [file imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        }
+        if (!icon) return;
+        // 居中绘制在固定画布上（调节大小不会偏移）
+        CGRect rect = CGRectMake((canvasSide - glyphSide) / 2.0, (canvasSide - glyphSide) / 2.0, glyphSide, glyphSide);
+        [icon drawInRect:rect];
+        // 用图标自身的透明度层次叠上模块配色（Solar Bold Duotone 双色保留）
         CGContextSetBlendMode(cg, kCGBlendModeSourceIn);
         CGContextSetFillColorWithColor(cg, tint.CGColor);
-        CGContextFillRect(cg, CGRectMake(0, 0, size.width, size.height));
+        CGContextFillRect(cg, CGRectMake(0, 0, canvasSide, canvasSide));
     }];
-    return [colored imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
 static void STCCHaptic(void) {
@@ -60,24 +73,66 @@ static void STCCPerform(NSString *notification) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)notification, NULL, NULL, YES);
 }
 
+// 让控制中心立即收起：点按后先收控制中心、再抓当前画面，避免把控制中心界面本身当成“当前画面”。
+static void STCCDismissControlCenter(void (^completion)(void)) {
+    __block BOOL finished = NO;
+    void (^finish)(void) = ^{
+        if (finished) return;
+        finished = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(); });
+    };
+    Class ccClass = NSClassFromString(@"SBControlCenterController");
+    id cc = nil;
+    if (ccClass) {
+        for (NSString *name in @[@"sharedInstanceIfExists", @"sharedInstance", @"sharedInstanceIfNecessary"]) {
+            SEL sel = NSSelectorFromString(name);
+            if ([ccClass respondsToSelector:sel]) {
+                cc = ((id (*)(id, SEL))objc_msgSend)(ccClass, sel);
+                if (cc) break;
+            }
+        }
+    }
+    BOOL called = NO;
+    if (cc) {
+        SEL withCompletion = NSSelectorFromString(@"dismissAnimated:completion:");
+        SEL simple = NSSelectorFromString(@"dismissAnimated:");
+        if ([cc respondsToSelector:withCompletion]) {
+            ((void (*)(id, SEL, BOOL, id))objc_msgSend)(cc, withCompletion, YES, ^{ finish(); });
+            called = YES;
+        } else if ([cc respondsToSelector:simple]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(cc, simple, YES);
+            called = YES;
+        }
+    }
+    // 收起动画兜底：调用过 dismissed 最长等 0.6s，没有可用的收起接口则 0.35s 后继续
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((called ? 0.6 : 0.35) * NSEC_PER_SEC)), dispatch_get_main_queue(), finish);
+}
+
 @interface STCCFrameButtonController : CCUIButtonModuleViewController
 @end
 @implementation STCCFrameButtonController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    UIImage *glyph = STCCGlyph(@"frame", @"cc_frame", UIColor.systemIndigoColor);
+- (void)applyGlyph {
+    UIImage *glyph = STCCGlyph(@"frame", @"cc_frame", UIColor.systemIndigoColor, kSTFrameScaleKey);
     self.glyphImage = glyph;
     self.selectedGlyphImage = glyph;
     self.glyphColor = UIColor.whiteColor;
     self.selectedGlyphColor = UIColor.whiteColor;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
     self.selected = NO;
+    [self applyGlyph];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyGlyph];   // 每次打开控制中心都按最新大小设置刷新图标
 }
 - (void)buttonTapped:(id)button forEvent:(id)event {
     STCCHaptic();
     self.selected = YES;
-    STCCPerform(kSTActionFrame);
+    STCCDismissControlCenter(^{ STCCPerform(kSTActionFrame); });
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         weakSelf.selected = NO;
     });
 }
@@ -87,21 +142,28 @@ static void STCCPerform(NSString *notification) {
 @interface STCCEditButtonController : CCUIButtonModuleViewController
 @end
 @implementation STCCEditButtonController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    UIImage *glyph = STCCGlyph(@"mkEditCrop", @"cc_edit", UIColor.systemOrangeColor);
+- (void)applyGlyph {
+    UIImage *glyph = STCCGlyph(@"mkEditCrop", @"cc_edit", UIColor.systemOrangeColor, kSTEditScaleKey);
     self.glyphImage = glyph;
     self.selectedGlyphImage = glyph;
     self.glyphColor = UIColor.whiteColor;
     self.selectedGlyphColor = UIColor.whiteColor;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
     self.selected = NO;
+    [self applyGlyph];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyGlyph];
 }
 - (void)buttonTapped:(id)button forEvent:(id)event {
     STCCHaptic();
     self.selected = YES;
-    STCCPerform(kSTActionEdit);
+    STCCDismissControlCenter(^{ STCCPerform(kSTActionEdit); });
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         weakSelf.selected = NO;
     });
 }

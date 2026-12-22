@@ -915,7 +915,7 @@ static void STRunURLEditAction(void) {
     if (controller.active) { STPost(ST_EDIT); return; }    // 截图预览正在显示：直接走正常编辑
     UIImage *image = STURLCreateScreenImage();
     if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
-    STShowEditorInWindow(image);
+    STShowEditorInWindowCaptured(image);   // 抓屏图片：没有相册原图可删
 }
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {

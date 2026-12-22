@@ -71,6 +71,9 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 前台 App 已弹出输入框
 #define ST_TEXTINPUT_RESULT  CFSTR(ST_PREFIX "textinput.result")   // 前台 App 输入完成（文字写入剪贴板）
 #define ST_TEXTINPUT_CANCEL  CFSTR(ST_PREFIX "textinput.cancel")   // 前台 App 取消输入
+// 控制中心「套壳」「编辑」模块的图标大小（0.5 – 1.5，默认 1.0，固定 48pt 画布居中绘制）
+#define ST_CC_FRAME_GLYPH_SCALE_KEY CFSTR("STCCFrameGlyphScale")
+#define ST_CC_EDIT_GLYPH_SCALE_KEY CFSTR("STCCEditGlyphScale")
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")

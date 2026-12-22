@@ -820,6 +820,11 @@ static void STSetupLiveRecordingHooks(void) {
 // 输入完成后把文字写入剪贴板 + 发 Darwin 通知回传 SpringBoard。
 static UIWindow *gSTTextInputWindow = nil;
 static UIViewController *gSTTextInputRoot = nil;
+static BOOL gSTTextInputShownFlag = NO;
+
+static void STTextInputShownNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputShownFlag = YES; });
+}
 
 static void STTextInputCloseWindow(void) {
     UIWindow *w = gSTTextInputWindow;
@@ -843,17 +848,18 @@ static void STTextInputCloseWindow(void) {
 
 static void STPresentTextInputInCurrentApp(void) {
     UIApplication *app = UIApplication.sharedApplication;
-    if (app.applicationState != UIApplicationStateActive) return;   // 只有前台 App 响应
+    BOOL isSpringBoard = [NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"];
     if (gSTTextInputWindow) return;
+    // 只有前台/可见的 App 响应（控制中心打开时 App 是 Inactive，也要算）
+    if (!isSpringBoard && app.applicationState == UIApplicationStateBackground) return;
     UIWindowScene *scene = nil;
     UIWindowScene *fallback = nil;
     for (UIScene *candidate in app.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *s = (UIWindowScene *)candidate;
+        if (s.activationState == UISceneActivationStateBackground || s.activationState == UISceneActivationStateUnattached) continue;
         if (!fallback) fallback = s;
-        if (s.activationState != UISceneActivationStateForegroundActive) continue;
-        scene = s;
-        if (s.keyWindow) break;
+        if (s.activationState == UISceneActivationStateForegroundActive) { scene = s; if (s.keyWindow) break; }
     }
     if (!scene) scene = fallback;
     if (!scene) return;
@@ -866,6 +872,7 @@ static void STPresentTextInputInCurrentApp(void) {
     w.rootViewController = root;
     gSTTextInputWindow = w;
     gSTTextInputRoot = root;
+    gSTTextInputShownFlag = YES;
     [w makeKeyAndVisible];
     STPost(ST_TEXTINPUT_SHOWN);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -897,7 +904,18 @@ static void STPresentTextInputInCurrentApp(void) {
 }
 
 static void STTextInputRequestCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{ STPresentTextInputInCurrentApp(); });
+    BOOL isSpringBoard = [NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (isSpringBoard) {
+            // SpringBoard 只做兜底：先给前台 App 时间响应（App 收到同一请求会立即弹窗并回 SHOWN）
+            gSTTextInputShownFlag = NO;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!gSTTextInputShownFlag) STPresentTextInputInCurrentApp();
+            });
+            return;
+        }
+        STPresentTextInputInCurrentApp();
+    });
 }
 
 // ---------------------------------------------------------------- 任意 App 内拦截 ntoria:// 链接
@@ -980,6 +998,7 @@ static BOOL STURLIsOurs(NSURL *url) {
     @autoreleasepool {
         if (NSClassFromString(@"UIApplication")) %init(URLSchemeHooks);
         if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
+        STListen(ST_TEXTINPUT_SHOWN, STTextInputShownNotify);
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();
