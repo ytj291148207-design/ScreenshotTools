@@ -129,8 +129,13 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
     if ((self = [super init])) {
         CGImageRef cg = image.CGImage;
         if (!cg) return self;
-        _pixelWidth = CGImageGetWidth(cg);
-        _pixelHeight = CGImageGetHeight(cg);
+        // 降采样：取色只需平均值，不再为整张全尺寸图分配 w*h*4 裸像素缓冲（1290x2796 约 14.4MB）。
+        size_t srcW = CGImageGetWidth(cg), srcH = CGImageGetHeight(cg);
+        if (!srcW || !srcH) return self;
+        const size_t kSTSamplerMaxSide = 512;
+        double factor = MIN(1.0, (double)kSTSamplerMaxSide / (double)MAX(srcW, srcH));
+        _pixelWidth = MAX((size_t)1, (size_t)lround(srcW * factor));
+        _pixelHeight = MAX((size_t)1, (size_t)lround(srcH * factor));
         _bytesPerRow = _pixelWidth * 4;
         if (!_pixelWidth || !_pixelHeight) return self;
         _pixelData = calloc(_pixelHeight, _bytesPerRow);
@@ -2615,9 +2620,12 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     [canvas setNeedsDisplay];
 }
 
+// 撤销/重做步数上限：每个快照可能持有全尺寸原图引用（套壳/裁切后），40 步会累积上 GB 内存。
+static const NSInteger kSTEditorUndoLimit = 8;
+
 - (void)pushUndoState {
     [self.undoStack addObject:[self makeSnapshot]];
-    if (self.undoStack.count > 40) [self.undoStack removeObjectAtIndex:0];
+    while (self.undoStack.count > kSTEditorUndoLimit) [self.undoStack removeObjectAtIndex:0];
     [self.redoStack removeAllObjects];
     [self refreshToolButtons];
 }
@@ -2629,7 +2637,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     STEditorSnapshot *snapshot = self.undoStack.lastObject;
     [self.undoStack removeLastObject];
     [self.redoStack addObject:current];
-    if (self.redoStack.count > 40) [self.redoStack removeObjectAtIndex:0];
+    while (self.redoStack.count > kSTEditorUndoLimit) [self.redoStack removeObjectAtIndex:0];
     [self restoreSnapshot:snapshot];
     self.canvas.alpha = 0.55;
     [UIView animateWithDuration:0.18 animations:^{ self.canvas.alpha = 1.0; }];
@@ -2642,7 +2650,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     STEditorSnapshot *snapshot = self.redoStack.lastObject;
     [self.redoStack removeLastObject];
     [self.undoStack addObject:current];
-    if (self.undoStack.count > 40) [self.undoStack removeObjectAtIndex:0];
+    while (self.undoStack.count > kSTEditorUndoLimit) [self.undoStack removeObjectAtIndex:0];
     [self restoreSnapshot:snapshot];
     self.canvas.alpha = 0.55;
     [UIView animateWithDuration:0.18 animations:^{ self.canvas.alpha = 1.0; }];
@@ -3140,13 +3148,32 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     });
 }
 
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // 内存告警：只保留最近 1 步撤销、丢弃重做栈与套壳前快照，尽快把全尺寸原图还回去。
+    while (self.undoStack.count > 1) [self.undoStack removeObjectAtIndex:0];
+    [self.redoStack removeAllObjects];
+    self.preFrameSnapshot = nil;
+}
+
+- (void)releaseHeavyState {
+    [self.undoStack removeAllObjects];
+    [self.redoStack removeAllObjects];
+    self.preFrameSnapshot = nil;
+    self.sampler = nil;
+    self.canvas.sampler = nil;
+}
+
 - (void)finishEditor {
     if (self.finished) return;
     self.finished = YES;
+    __weak typeof(self) weakSelf = self;
     void (^done)(void) = ^{
-        if (self.completion) {
-            void (^callback)(void) = self.completion;
-            self.completion = nil;
+        [weakSelf releaseHeavyState];   // 编辑器关闭：释放撤销栈/快照/取色缓冲
+        STEditorViewController *strong = weakSelf;
+        if (strong.completion) {
+            void (^callback)(void) = strong.completion;
+            strong.completion = nil;
             callback();
         }
     };
@@ -3196,6 +3223,8 @@ static UIWindowScene *STEditorScene(void) {
 
 static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capturedScreen) {
     if (!image) return;
+    // 重入保护：编辑器已打开时忽略新的打开请求，避免重复创建编辑器窗口叠加全尺寸图片。
+    if (gEditorWindow && !gEditorWindow.hidden && gEditorVC) return;
     if (!scene) scene = STEditorScene();
     gEditorPreviousKeyWindow = scene ? scene.keyWindow : nil;
     gEditorWindow = scene ? [[STEditorWindow alloc] initWithWindowScene:scene] : [[STEditorWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
