@@ -828,6 +828,16 @@ static void STTextInputCloseWindow(void) {
     if (w) {
         [w.rootViewController dismissViewControllerAnimated:NO completion:nil];
         w.hidden = YES;
+        // 把 key window 还给 App 原来的窗口
+        for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+            if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *other in ((UIWindowScene *)candidate).windows) {
+                if (other != w && !other.hidden && other.windowLevel < UIWindowLevelAlert) {
+                    [other makeKeyWindow];
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -836,13 +846,16 @@ static void STPresentTextInputInCurrentApp(void) {
     if (app.applicationState != UIApplicationStateActive) return;   // 只有前台 App 响应
     if (gSTTextInputWindow) return;
     UIWindowScene *scene = nil;
+    UIWindowScene *fallback = nil;
     for (UIScene *candidate in app.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *s = (UIWindowScene *)candidate;
+        if (!fallback) fallback = s;
         if (s.activationState != UISceneActivationStateForegroundActive) continue;
         scene = s;
         if (s.keyWindow) break;
     }
+    if (!scene) scene = fallback;
     if (!scene) return;
     UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
     w.frame = scene.coordinateSpace.bounds;
@@ -853,7 +866,7 @@ static void STPresentTextInputInCurrentApp(void) {
     w.rootViewController = root;
     gSTTextInputWindow = w;
     gSTTextInputRoot = root;
-    w.hidden = NO;
+    [w makeKeyAndVisible];
     STPost(ST_TEXTINPUT_SHOWN);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
@@ -971,6 +984,7 @@ static BOOL STURLIsOurs(NSURL *url) {
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
+            STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
         } else if ([process isEqualToString:@"replayd"]) {
             STSetupLiveRecordingHooks();
             return;

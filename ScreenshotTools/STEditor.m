@@ -2656,8 +2656,9 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
 }
 
 - (void)canvas:(STCanvasView *)canvas requestTextAtNormalizedPoint:(CGPoint)point {
-    // 优先交给“当前前台的 App”在本进程内弹出输入框：键盘焦点属于前台 App 的 scene，
-    // SpringBoard 自己的窗口在别的 App 前台时唤不出系统键盘。没有 App 响应（例如在桌面）时再本进程直接弹。
+    // 键盘焦点属于“前台 App 的 scene”：SpringBoard 里的编辑器窗口直接弹 UIAlertController 是收不到键盘的。
+    // 所以发一个全局请求 ST_TEXTINPUT_REQUEST：当前前台进程（前台 App，或在桌面时 SpringBoard 自己）
+    // 收到后在它自己的窗口里弹出同一个输入框，键盘正常出现；结果通过剪贴板 + Darwin 通知回传。
     gSTTextInputHost = self;
     gSTTextInputPoint = point;
     gSTTextInputPending = YES;
@@ -2671,8 +2672,9 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     });
     STPost(ST_TEXTINPUT_REQUEST);
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token != gSTTextInputToken || !gSTTextInputPending || gSTTextInputAcked) return;
+        // 没有任何进程响应（极少见）：本进程兜底弹窗
         [weakSelf presentLocalTextAlertAtNormalizedPoint:point];
     });
 }
