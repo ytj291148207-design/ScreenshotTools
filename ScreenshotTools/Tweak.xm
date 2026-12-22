@@ -818,17 +818,42 @@ static void STSetupLiveRecordingHooks(void) {
 // 参考冰蓝 SnapFrame-Lite：Filter 里加入 com.apple.UIKit，tweak 注入到所有加载 UIKit 的 App，
 // hook UIApplication / LSApplicationWorkspace 的 openURL：直接吞掉 ntoria:// URL 并通知 SpringBoard 处理，
 // 不拉起任何 App、不切换前台，因此“当前画面”保持原样。
-static BOOL STURLHandleIfNeeded(NSURL *url) {
-    if (![url isKindOfClass:NSURL.class]) return NO;
+static NSString *STURLConfiguredLink(CFStringRef key, NSString *fallback) {
+    // 读用户自定义链接；读不到（异常/无偏好）时用默认值。
+    @try {
+        id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+        if ([v isKindOfClass:NSString.class]) {
+            NSString *text = [(NSString *)v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (text.length) return text.lowercaseString;
+        }
+    } @catch (__unused NSException *e) {}
+    return fallback;
+}
+// 0 = 不是我们的链接；1 = URL套壳；2 = URL编辑
+static NSInteger STURLMatchKind(NSURL *url) {
+    if (![url isKindOfClass:NSURL.class]) return 0;
     NSString *text = url.absoluteString.lowercaseString;
-    if (![text hasPrefix:@"ntonia://"]) return NO;
-    BOOL edit = ([text rangeOfString:@"bj"].location != NSNotFound) || ([text rangeOfString:@"edit"].location != NSNotFound);
+    if (!text.length) return 0;
+    NSString *frameLink = STURLConfiguredLink(ST_URL_FRAME_LINK_KEY, @"ntonia://tk");
+    NSString *editLink = STURLConfiguredLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj");
+    if ([text isEqualToString:editLink] || [text hasPrefix:[editLink stringByAppendingString:@"/"]]) return 2;
+    if ([text isEqualToString:frameLink] || [text hasPrefix:[frameLink stringByAppendingString:@"/"]]) return 1;
+    // 兼容：默认 ntoria:// 前缀（自定义未生效或读不到偏好时的兜底）
+    if ([text hasPrefix:@"ntonia://"]) {
+        if ([text rangeOfString:@"bj"].location != NSNotFound || [text rangeOfString:@"edit"].location != NSNotFound) return 2;
+        return 1;
+    }
+    return 0;
+}
+static BOOL STURLHandleIfNeeded(NSURL *url) {
+    NSInteger kind = STURLMatchKind(url);
+    if (kind == 0) return NO;
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-        edit ? CFSTR("com.netskao.screenshottools.urledit") : CFSTR("com.netskao.screenshottools.urlframe"), NULL, NULL, YES);
+        kind == 2 ? CFSTR("com.netskao.screenshottools.urledit") : CFSTR("com.netskao.screenshottools.urlframe"), NULL, NULL, YES);
     return YES;
 }
 static BOOL STURLIsOurs(NSURL *url) {
-    return [url isKindOfClass:NSURL.class] && [url.absoluteString.lowercaseString hasPrefix:@"ntonia://"];
+    return STURLMatchKind(url) != 0;
 }
 
 %group URLSchemeHooks

@@ -253,7 +253,8 @@ static BOOL STAnnotationIsEditable(STEditorAnnotation *annotation) {
            annotation.kind == STAnnotationKindRectangle ||
            annotation.kind == STAnnotationKindHighlight ||
            annotation.kind == STAnnotationKindMosaic ||
-           annotation.kind == STAnnotationKindMagnifier;
+           annotation.kind == STAnnotationKindMagnifier ||
+           annotation.kind == STAnnotationKindText;
 }
 
 static CGFloat STHighlightAlphaForAnnotations(NSArray<STEditorAnnotation *> *annotations) {
@@ -661,8 +662,27 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
 #pragma mark hit testing
 
+- (CGRect)canvasRectForTextAnnotation:(STEditorAnnotation *)annotation {
+    CGSize size = self.bounds.size;
+    if (!annotation.text.length || size.width <= 0 || size.height <= 0) return CGRectZero;
+    CGFloat minSide = MIN(size.width, size.height);
+    CGFloat fontSize = MAX(10.0, annotation.lineWidth * minSide);
+    UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
+    CGSize textSize = [annotation.text sizeWithAttributes:@{NSFontAttributeName: font}];
+    CGPoint origin = STPointToCanvas(annotation.start, size);
+    origin.x = MIN(MAX(4.0, origin.x), MAX(4.0, size.width - textSize.width - 4.0));
+    origin.y = MIN(MAX(4.0, origin.y), MAX(4.0, size.height - textSize.height - 4.0));
+    return CGRectMake(origin.x, origin.y, MAX(1.0, textSize.width), MAX(1.0, textSize.height));
+}
+
 - (NSArray<NSValue *> *)handlesForAnnotation:(STEditorAnnotation *)annotation {
     CGSize size = self.bounds.size;
+    if (annotation.kind == STAnnotationKindText) {
+        // 单个把手在文字右下角：拖动实时放大/缩小字号
+        CGRect r = [self canvasRectForTextAnnotation:annotation];
+        if (CGRectIsEmpty(r)) return @[];
+        return @[[NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r))]];
+    }
     if (annotation.kind == STAnnotationKindArrow) {
         return @[[NSValue valueWithCGPoint:STPointToCanvas(annotation.start, size)],
                  [NSValue valueWithCGPoint:STPointToCanvas(annotation.end, size)]];
@@ -714,6 +734,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGPoint center = STPointToCanvas(annotation.start, size);
         CGFloat radius = MAX(10.0, annotation.radius * minSide);
         return hypot(point.x - center.x, point.y - center.y) <= radius + 4.0;
+    }
+    if (annotation.kind == STAnnotationKindText) {
+        CGRect r = [self canvasRectForTextAnnotation:annotation];
+        return !CGRectIsEmpty(r) && CGRectContainsPoint(CGRectInset(r, -8.0, -8.0), point);
     }
     return NO;
 }
@@ -916,6 +940,33 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             annotation.start = CGPointMake(_editOriginalStart.x + dx, _editOriginalStart.y + dy);
             annotation.end = CGPointMake(_editOriginalEnd.x + dx, _editOriginalEnd.y + dy);
         }
+        return;
+    }
+
+    if (annotation.kind == STAnnotationKindText) {
+        CGFloat minSide = MAX(1.0, MIN(size.width, size.height));
+        CGRect original = [self canvasRectForTextAnnotation:annotation];
+        if (CGRectIsEmpty(original)) return;
+        if (_editHandle == 0) {
+            // 拖右下角把手：实时缩放字号（取宽/高较大的一边跟随手指）
+            CGFloat oldFont = MAX(10.0, annotation.lineWidth * minSide);
+            CGFloat wRatio = MAX(8.0, p.x - original.origin.x) / MAX(1.0, original.size.width);
+            CGFloat hRatio = MAX(8.0, p.y - original.origin.y) / MAX(1.0, original.size.height);
+            CGFloat factor = MAX(0.15, MAX(wRatio, hRatio));
+            CGFloat newFont = MAX(10.0, MIN(minSide * 0.55, oldFont * factor));
+            annotation.lineWidth = newFont / minSide;
+            annotation.thicknessScale = newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
+            return;
+        }
+        // 拖文字主体：移动（限制在画布内）
+        CGRect origNorm = STRectToNormalized(original, size);
+        CGFloat dx = (p.x - _gestureStartCanvas.x) / MAX(1.0, size.width);
+        CGFloat dy = (p.y - _gestureStartCanvas.y) / MAX(1.0, size.height);
+        dx = MIN(MAX(dx, -origNorm.origin.x), MAX(0.0, 1.0 - CGRectGetMaxX(origNorm)));
+        dy = MIN(MAX(dy, -origNorm.origin.y), MAX(0.0, 1.0 - CGRectGetMaxY(origNorm)));
+        annotation.start = CGPointMake(MIN(MAX(0.0, _editOriginalStart.x + dx), 1.0),
+                                       MIN(MAX(0.0, _editOriginalStart.y + dy), 1.0));
+        annotation.end = annotation.start;
         return;
     }
 
@@ -2351,6 +2402,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
         }
     } else if ([key isEqualToString:@"font"]) {
         _thicknessValues[STToolText] = slider.value;
+        if (selected && selected.kind == STAnnotationKindText) {
+            selected.lineWidth = STEditorBaseFontSize(STToolText) * slider.value / minSide;
+            selected.thicknessScale = slider.value;
+            redraw = YES;
+        }
     } else if ([key isEqualToString:@"hlDepth"]) {
         self.highlightStrength = slider.value;
         if (selected && selected.kind == STAnnotationKindHighlight) {
@@ -2508,6 +2564,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.magnifierSize = MAX(28.0, MIN(80.0, annotation.radius * minSide));
         self.magnifierZoom = MAX(1.5, MIN(4.0, annotation.strength > 0 ? annotation.strength : 2.2));
         if (annotation.color) self.toolColors[STToolMagnifier] = annotation.color;
+    } else if (annotation.kind == STAnnotationKindText) {
+        target = STToolText;
+        CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
+        _thicknessValues[STToolText] = MAX(0.5, MIN(2.0, value));
+        if (annotation.color) self.toolColors[STToolText] = annotation.color;
     } else {
         return;
     }

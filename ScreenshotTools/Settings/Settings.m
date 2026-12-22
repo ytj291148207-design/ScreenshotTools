@@ -798,8 +798,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSString *defaultLink = editMode ? @"ntonia://bj" : @"ntonia://tk";
     NSString *title = editMode ? @"URL编辑链接" : @"URL套壳链接";
     NSString *hint = editMode
-        ? @"打开这个链接会直接进入当前截图的编辑界面。默认 ntoria://bj；可清空恢复默认，或自定义（需以 ntoria:// 开头且包含 bj，如 ntoria://bj2）。"
-        : @"打开这个链接就会给当前截图套壳（同点悬浮「套壳」按键）。默认 ntoria://tk；可清空恢复默认，或自定义（需以 ntoria:// 开头，不要包含 bj）。";
+        ? @"打开这个链接会直接进入当前截图的编辑界面。默认 ntoria://bj；可清空恢复默认，也可自定义任意链接（如 myscheme://edit）。"
+        : @"打开这个链接就会给当前截图套壳（同点悬浮「套壳」按键）。默认 ntoria://tk；可清空恢复默认，也可自定义任意链接（如 myscheme://tk）。";
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     NSString *current = [stored isKindOfClass:NSString.class] && [(NSString *)stored length] ? stored : defaultLink;
@@ -822,18 +822,23 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
         NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!text.length || [text isEqualToString:defaultLink]) {
+        NSRange schemeSep = [text rangeOfString:@"://"];
+        BOOL validLink = schemeSep.location != NSNotFound && schemeSep.location > 0 && text.length > schemeSep.location + 3;
+        if (!text.length || [text.lowercaseString isEqualToString:defaultLink.lowercaseString]) {
             CFPreferencesSetAppValue(key, NULL, ST_DOMAIN);   // 清空或等于默认 → 恢复默认链接
-        } else if (![text.lowercaseString hasPrefix:@"ntonia://"]) {
-            [weakSelf showMessage:@"链接需要以 ntoria:// 开头（例如 ntoria://tk）。"];
-            return;
-        } else if (editMode && [text.lowercaseString rangeOfString:@"bj"].location == NSNotFound) {
-            [weakSelf showMessage:@"URL编辑链接需要包含 bj（例如 ntoria://bj）。"];
-            return;
-        } else if (!editMode && [text.lowercaseString rangeOfString:@"bj"].location != NSNotFound) {
-            [weakSelf showMessage:@"URL套壳链接不要包含 bj（含 bj 会被当成编辑链接）。"];
+        } else if (!validLink) {
+            [weakSelf showMessage:@"请输入完整链接（包含 :// 且协议名非空），例如 ntoria://tk 或 myscheme://tk。"];
             return;
         } else {
+            // 不能与另一条链接相同（否则无法区分套壳/编辑）
+            CFStringRef otherKey = editMode ? ST_URL_FRAME_LINK_KEY : ST_URL_EDIT_LINK_KEY;
+            NSString *otherDefault = editMode ? @"ntonia://tk" : @"ntonia://bj";
+            id otherStored = CFBridgingRelease(CFPreferencesCopyAppValue(otherKey, ST_DOMAIN));
+            NSString *otherLink = [otherStored isKindOfClass:NSString.class] && [(NSString *)otherStored length] ? otherStored : otherDefault;
+            if ([text.lowercaseString isEqualToString:[otherLink lowercaseString]]) {
+                [weakSelf showMessage:@"这条链接和另一条（URL套壳/URL编辑）相同了，请换一个。"];
+                return;
+            }
             CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)text, ST_DOMAIN);
         }
         CFPreferencesAppSynchronize(ST_DOMAIN);
