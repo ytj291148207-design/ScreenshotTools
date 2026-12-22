@@ -6,6 +6,7 @@
 #import "STWatermark.h"
 #import "STAlbumSaver.h"
 #import <Photos/Photos.h>
+#include <dlfcn.h>
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
@@ -38,6 +39,7 @@
 @interface STOverlayWindow : UIWindow
 @end
 @implementation STOverlayWindow
+- (BOOL)canBecomeKeyWindow { return NO; }   // 不抢键盘焦点（避免影响编辑器文字输入）
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *view = [super hitTest:point withEvent:event];
     STOverlayController *controller = (STOverlayController *)self.rootViewController;
@@ -841,38 +843,36 @@ static void STHandleFrameSaved(void) {
 }
 
 // ---------------------------------------------------------------- URL 套壳 / URL 编辑
-// 由 ntoria:// 链接触达（URL 处理 App 发出 Darwin 通知）。
-// 截图预览还在屏上时等同点悬浮「套壳 / 编辑」按键；否则回退到相册里最近一张截图。
-static PHAsset *STURLLatestScreenshotAsset(void) {
-    @try {
-        PHFetchOptions *options = [PHFetchOptions new];
-        options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-        options.fetchLimit = 30;
-        PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-1800.0];
-        for (PHAsset *asset in result) {
-            if (asset.creationDate && [asset.creationDate compare:cutoff] == NSOrderedAscending) break;
-            if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0) continue;
-            if (STAssetIsOurSavedOutput(asset)) continue;
-            return asset;
+// 由 ntoria:// 链接触发（任意 App 内的 UIApplication / LSApplicationWorkspace openURL hook 发出 Darwin 通知）。
+// 截图预览还在屏上时等同点悬浮「套壳 / 编辑」按键；否则直接抓取当前屏幕画面（UICreateScreenUIImage，同冰蓝 SnapFrame 的做法）。
+static UIImage *STURLCreateScreenImage(void) {
+    static UIImage *(*createScreenImage)(void) = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *sym = dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
+        if (!sym) {
+            void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_LAZY);
+            if (uikit) sym = dlsym(uikit, "UICreateScreenUIImage");
         }
-    } @catch (__unused NSException *e) {}
-    return nil;
-}
-
-static void STURLLoadImage(PHAsset *asset, void (^completion)(UIImage *image)) {
-    PHImageRequestOptions *req = [PHImageRequestOptions new];
-    req.version = PHImageRequestOptionsVersionCurrent;
-    req.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
-    req.networkAccessAllowed = NO;
-    req.synchronous = NO;
-    __block BOOL done = NO;
-    [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:PHImageManagerMaximumSize contentMode:PHImageContentModeAspectFit options:req resultHandler:^(UIImage *result, NSDictionary *info) {
-        if (done) return;
-        if ([info[PHImageResultIsDegradedKey] boolValue] && result) return;   // 等高清版本
-        done = YES;
-        if (completion) completion(result);
-    }];
+        createScreenImage = (UIImage *(*)(void))sym;
+    });
+    UIImage *image = nil;
+    if (createScreenImage) {
+        @try { image = createScreenImage(); } @catch (__unused NSException *e) {}
+    }
+    if (!image || !image.CGImage) {
+        // 兜底：用 UIScreen 快照视图离屏渲染当前画面
+        UIView *snap = [UIScreen.mainScreen snapshotViewAfterScreenUpdates:NO];
+        if (snap) {
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = UIScreen.mainScreen.scale;
+            fmt.opaque = YES;
+            image = [[[UIGraphicsImageRenderer alloc] initWithSize:UIScreen.mainScreen.bounds.size format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                [snap drawViewHierarchyInRect:snap.bounds afterScreenUpdates:YES];
+            }];
+        }
+    }
+    return image;
 }
 
 static void STShowURLToast(NSString *text, BOOL ok) {
@@ -881,56 +881,41 @@ static void STShowURLToast(NSString *text, BOOL ok) {
 }
 
 static void STRunURLFrameAction(void) {
-    if (controller.active) { STPost(ST_FRAME); return; }
-    PHAsset *asset = STURLLatestScreenshotAsset();
-    if (!asset) { STShowURLToast(@"没找到最近一张截图", NO); return; }
-    STURLLoadImage(asset, ^(UIImage *image) {
-        if (!image || !image.CGImage) {
-            dispatch_async(dispatch_get_main_queue(), ^{ STShowURLToast(@"读取截图失败", NO); });
-            return;
-        }
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                STActiveFrame *selection = [STActiveFrame openWithError:NULL];
-                if (!selection) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); selection = [STActiveFrame openWithError:NULL]; }
-                UIImage *current = image;
-                UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
-                BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
-                if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
-                UIImage *output = nil;
-                if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
-                else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
-                if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
-                if (!output) {
-                    dispatch_async(dispatch_get_main_queue(), ^{ STShowURLToast(@"套壳失败：素材不可用", NO); });
-                    return;
-                }
-                BOOL builtin = selection.kind == STFrameBuiltin;
-                NSString *assetID = asset.localIdentifier;
-                STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }
-                        STShowURLToast(builtin ? @"URL套壳：已套壳最近截图（内置）" : @"URL套壳：已套壳最近截图", YES);
-                        if (!STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY) && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO) && assetID.length) {
-                            STDeleteSourceAssetIdentifiers(@[assetID], ^(BOOL ok, NSString *message) {});
-                        }
-                    });
-                });
+    if (controller.active) { STPost(ST_FRAME); return; }   // 截图预览正在显示：直接走正常套壳
+    UIImage *image = STURLCreateScreenImage();
+    if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            STActiveFrame *selection = [STActiveFrame openWithError:NULL];
+            if (!selection) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); selection = [STActiveFrame openWithError:NULL]; }
+            UIImage *current = image;
+            UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+            BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
+            if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
+            UIImage *output = nil;
+            if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
+            else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
+            if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
+            if (!output) {
+                dispatch_async(dispatch_get_main_queue(), ^{ STShowURLToast(@"套壳失败：素材不可用", NO); });
+                return;
             }
-        });
+            BOOL builtin = selection.kind == STFrameBuiltin;
+            STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }
+                    STShowURLToast(builtin ? @"URL套壳：已套壳当前画面（内置）" : @"URL套壳：已套壳当前画面", YES);
+                });
+            });
+        }
     });
 }
 
 static void STRunURLEditAction(void) {
-    if (controller.active) { STPost(ST_EDIT); return; }
-    PHAsset *asset = STURLLatestScreenshotAsset();
-    if (!asset) { STShowURLToast(@"没找到最近一张截图", NO); return; }
-    STURLLoadImage(asset, ^(UIImage *image) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!image || !image.CGImage) { STShowURLToast(@"读取截图失败", NO); return; }
-            STShowEditorInWindow(image);
-        });
-    });
+    if (controller.active) { STPost(ST_EDIT); return; }    // 截图预览正在显示：直接走正常编辑
+    UIImage *image = STURLCreateScreenImage();
+    if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
+    STShowEditorInWindow(image);
 }
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {

@@ -2592,12 +2592,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [strong haptic:UIImpactFeedbackStyleMedium];
     }]];
     // 让编辑器窗口成为 key window，并在弹窗出现后主动聚焦输入框，否则键盘呼不出来。
-    [self.view.window makeKeyWindow];
+    UIWindow *editorWindow = self.view.window;
+    [editorWindow makeKeyWindow];
     __weak typeof(alert) weakAlert = alert;
     [self presentViewController:alert animated:YES completion:^{
         dispatch_async(dispatch_get_main_queue(), ^{
+            [editorWindow makeKeyWindow];
             UITextField *field = weakAlert.textFields.firstObject;
-            if (field) [field becomeFirstResponder];
+            if (field && !field.isFirstResponder) [field becomeFirstResponder];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UITextField *field = weakAlert.textFields.firstObject;
+            if (weakAlert.presentingViewController && field && !field.isFirstResponder) [field becomeFirstResponder];
         });
     }];
 }
@@ -3030,8 +3036,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 #pragma mark - SpringBoard editor window
 
+// 编辑器窗口需要能成为 key window，否则弹窗里的输入框即使 becomeFirstResponder 也呼不出键盘。
+@interface STEditorWindow : UIWindow
+@end
+@implementation STEditorWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+@end
+
 static UIWindow *gEditorWindow;
 static STEditorViewController *gEditorVC;
+static __weak UIWindow *gEditorPreviousKeyWindow;
 
 static void STEditorIncludeInSnapshot(UIView *view) {
     static NSString *const key = @"disableUpdateMask";
@@ -3061,7 +3075,8 @@ static UIWindowScene *STEditorScene(void) {
 void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
     if (!image) return;
     if (!scene) scene = STEditorScene();
-    gEditorWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    gEditorPreviousKeyWindow = scene ? scene.keyWindow : nil;
+    gEditorWindow = scene ? [[STEditorWindow alloc] initWithWindowScene:scene] : [[STEditorWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     gEditorWindow.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     gEditorWindow.windowLevel = UIWindowLevelAlert + 9000;
     gEditorWindow.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
@@ -3069,6 +3084,8 @@ void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
         UIWindow *closing = gEditorWindow;
         [UIView animateWithDuration:0.18 animations:^{ closing.alpha = 0; } completion:^(BOOL finished) {
             closing.hidden = YES;
+            if (gEditorPreviousKeyWindow && !gEditorPreviousKeyWindow.hidden) [gEditorPreviousKeyWindow makeKeyWindow];
+            gEditorPreviousKeyWindow = nil;
             if (gEditorWindow == closing) { gEditorWindow = nil; gEditorVC = nil; }
             STPost(ST_EDIT_CLOSED);
             STPost(ST_SHOW);

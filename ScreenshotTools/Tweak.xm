@@ -814,8 +814,61 @@ static void STSetupLiveRecordingHooks(void) {
     // offline AVAssetReader/Metal/AVAssetWriter path instead.
 }
 
+// ---------------------------------------------------------------- 任意 App 内拦截 ntoria:// 链接
+// 参考冰蓝 SnapFrame-Lite：Filter 里加入 com.apple.UIKit，tweak 注入到所有加载 UIKit 的 App，
+// hook UIApplication / LSApplicationWorkspace 的 openURL：直接吞掉 ntoria:// URL 并通知 SpringBoard 处理，
+// 不拉起任何 App、不切换前台，因此“当前画面”保持原样。
+static BOOL STURLHandleIfNeeded(NSURL *url) {
+    if (![url isKindOfClass:NSURL.class]) return NO;
+    NSString *text = url.absoluteString.lowercaseString;
+    if (![text hasPrefix:@"ntonia://"]) return NO;
+    BOOL edit = ([text rangeOfString:@"bj"].location != NSNotFound) || ([text rangeOfString:@"edit"].location != NSNotFound);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        edit ? CFSTR("com.netskao.screenshottools.urledit") : CFSTR("com.netskao.screenshottools.urlframe"), NULL, NULL, YES);
+    return YES;
+}
+static BOOL STURLIsOurs(NSURL *url) {
+    return [url isKindOfClass:NSURL.class] && [url.absoluteString.lowercaseString hasPrefix:@"ntonia://"];
+}
+
+%group URLSchemeHooks
+%hook UIApplication
+- (void)openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options completionHandler:(void (^)(BOOL success))completion {
+    if (STURLHandleIfNeeded(url)) { if (completion) completion(YES); return; }
+    %orig;
+}
+- (BOOL)openURL:(NSURL *)url {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return %orig;
+}
+- (BOOL)canOpenURL:(NSURL *)url {
+    if (STURLIsOurs(url)) return YES;
+    return %orig;
+}
+%end
+%end
+
+%group URLWorkspaceHooks
+%hook LSApplicationWorkspace
+- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return %orig;
+}
+- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options configuration:(id)configuration error:(NSError **)error {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return %orig;
+}
+- (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return %orig;
+}
+%end
+%end
+
 %ctor {
     @autoreleasepool {
+        if (NSClassFromString(@"UIApplication")) %init(URLSchemeHooks);
+        if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();

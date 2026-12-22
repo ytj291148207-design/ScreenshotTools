@@ -31,12 +31,5 @@ ScreenshotToolsCC_FRAMEWORKS = Foundation UIKit CoreFoundation
 ScreenshotToolsCC_LDFLAGS = -undefined dynamic_lookup
 ScreenshotToolsCC_INSTALL = 1
 
-TOOL_NAME = NtoniaURL
-NtoniaURL_FILES = URLHandler.m
-NtoniaURL_INSTALL_PATH = /Applications/NtoniaURL.app
-NtoniaURL_CFLAGS = -fobjc-arc
-NtoniaURL_FRAMEWORKS = Foundation UIKit CoreFoundation
-
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/bundle.mk
-include $(THEOS_MAKE_PATH)/tool.mk

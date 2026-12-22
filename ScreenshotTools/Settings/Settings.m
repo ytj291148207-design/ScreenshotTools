@@ -736,8 +736,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"url"]) {
-        BOOL on = STFlag(ST_URL_FRAME_KEY, NO);
-        content.text = on ? @"URL套壳（开）" : @"URL套壳（关）";
+        content.text = @"URL套壳（开/关）";
         content.image = STSettingIconNamed(@"url", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"打开链接即给当前截图套壳";
@@ -750,8 +749,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.secondaryText = @"点按修改（清空=恢复默认）";
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"urlEdit"]) {
-        BOOL on = STFlag(ST_URL_EDIT_KEY, NO);
-        content.text = on ? @"URL编辑（开）" : @"URL编辑（关）";
+        content.text = @"URL编辑（开/关）";
         content.image = STSettingIconNamed(@"url", 26.0);
         content.imageProperties.tintColor = UIColor.systemOrangeColor;
         content.secondaryText = @"打开链接即编辑当前截图";

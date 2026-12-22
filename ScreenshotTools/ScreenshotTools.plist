@@ -8,6 +8,7 @@
     <array>
       <string>com.apple.springboard</string>
       <string>com.apple.ScreenshotServicesService</string>
+      <string>com.apple.UIKit</string>
     </array>
     <key>Executables</key>
     <array>

@@ -9,7 +9,7 @@ def check(root):
     def plist(p): return plistlib.loads(p.read_bytes())
     filt = plist(tweak.with_suffix('.plist'))['Filter']
     targets = filt['Bundles']
-    assert set(targets) == {'com.apple.springboard','com.apple.ScreenshotServicesService'}, targets
+    assert set(targets) == {'com.apple.springboard','com.apple.ScreenshotServicesService','com.apple.UIKit'}, targets
     assert 'replayd' in filt.get('Executables', []), filt
     entry = plist(lib/'PreferenceLoader/Preferences/ScreenshotTools.plist')['entry']
     info = plist(prefs/'Info.plist')
