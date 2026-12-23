@@ -3259,7 +3259,11 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
     if (capturedScreen) gEditorVC.capturedScreen = YES;
     gEditorWindow.rootViewController = gEditorVC;
     gEditorWindow.alpha = 0;
-    [gEditorWindow makeKeyAndVisible];
+    // 注意：这里只显示窗口，不调用 makeKeyAndVisible。
+    // 若让 SpringBoard 的编辑器窗口成为 key window，前台 App 会被系统判为 Inactive，
+    // 于是前台 App 进程里弹出的“添加文字”输入框即使 becomeFirstResponder 也不会弹出系统键盘。
+    // 保持前台 App 的窗口仍是 key window，键盘才能正常出现（触摸事件不受影响，不依赖 key window）。
+    gEditorWindow.hidden = NO;
     STEditorIncludeInSnapshot(gEditorWindow);
     [UIView animateWithDuration:0.2 animations:^{ gEditorWindow.alpha = 1; }];
 }
