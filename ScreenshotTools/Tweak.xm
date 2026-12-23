@@ -7,6 +7,7 @@
 #import "STEditor.h"
 #import "STLiveRecord.h"
 #import <CoreMedia/CoreMedia.h>
+#import <objc/message.h>
 #import <Photos/Photos.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -821,6 +822,8 @@ static void STSetupLiveRecordingHooks(void) {
 static UIWindow *gSTTextInputWindow = nil;
 static UIViewController *gSTTextInputRoot = nil;
 static BOOL gSTTextInputShownFlag = NO;
+static __weak UITextField *gSTTextInputField = nil;
+static id gSTKeyboardDidShowObserver = nil;
 static BOOL gSTForceActiveState = NO;   // 仅文字输入窗口显示期间：让 SpringBoard 的 applicationState 表现为 Active（键盘需要）
 
 %group STForcedActiveStateHooks
@@ -847,6 +850,12 @@ static void STTextInputCloseWindow(void) {
     UIWindow *w = gSTTextInputWindow;
     gSTTextInputWindow = nil;
     gSTTextInputRoot = nil;
+    gSTTextInputField = nil;
+    gSTTextInputShownFlag = NO;
+    if (gSTKeyboardDidShowObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:gSTKeyboardDidShowObserver];
+        gSTKeyboardDidShowObserver = nil;
+    }
     gSTForceActiveState = NO;
     if (w) {
         [w.rootViewController dismissViewControllerAnimated:NO completion:nil];
@@ -864,12 +873,21 @@ static void STTextInputCloseWindow(void) {
 // 在 alert 弹出后反复确认：窗口是 key window + 输入框是 first responder —— 两者缺一键盘都不会出来。
 static void STTextInputFocusAttempt(UITextField *field, UIWindow *w, NSInteger attempt) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gSTTextInputWindow || gSTTextInputWindow != w) return;
+        if (!gSTTextInputWindow || gSTTextInputWindow != w || !field) return;
         [w makeKeyWindow];
-        if (field && !field.isFirstResponder) [field becomeFirstResponder];
-        STDiagLog([NSString stringWithFormat:@"focus attempt=%ld keyWindow=%d fieldFR=%d", (long)attempt, w.isKeyWindow, field.isFirstResponder]);
-        if (attempt < 4 && field && !field.isFirstResponder) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 先让输入控件激活标准 UIKit input session。不要直接触碰私有 UIKeyboardImpl.showKeyboard，
+        // 否则键盘虽可见，但输入法/候选栏/文本代理状态不一定建立。
+        if (!field.isFirstResponder) [field becomeFirstResponder];
+        if (field.isFirstResponder) {
+            [field reloadInputViews];
+            SEL showIfNeeded = NSSelectorFromString(@"_showKeyboardIfNeeded");
+            if ([field respondsToSelector:showIfNeeded]) {
+                @try { ((void (*)(id, SEL))objc_msgSend)(field, showIfNeeded); } @catch (__unused NSException *e) {}
+            }
+        }
+        STDiagLog([NSString stringWithFormat:@"focus attempt=%ld keyWindow=%d fieldFR=%d appState=%ld", (long)attempt, w.isKeyWindow, field.isFirstResponder, (long)UIApplication.sharedApplication.applicationState]);
+        if (attempt < 8 && !field.isFirstResponder) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 STTextInputFocusAttempt(field, w, attempt + 1);
             });
         }
@@ -880,10 +898,12 @@ static void STPresentTextInputInCurrentApp(void) {
     UIApplication *app = UIApplication.sharedApplication;
     NSString *process = NSProcessInfo.processInfo.processName;
     BOOL isSpringBoard = [process isEqualToString:@"SpringBoard"];
+    BOOL isScreenshotService = [process isEqualToString:@"ScreenshotServicesService"];
     if (gSTTextInputWindow) return;
-    // 只有“真正在前台”的进程能弹键盘：App 必须是 Active（Inactive 的 App 弹出来也不会有键盘，会抢走响应！）
-    if (!isSpringBoard && app.applicationState != UIApplicationStateActive) {
-        STDiagLog([NSString stringWithFormat:@"skip state=%ld", (long)app.applicationState]);
+    // 截图预览实际由 ScreenshotServicesService 承载；它有时会报告 Inactive，但仍是可见预览的窗口宿主，
+    // 因此允许它响应并临时呈现 Active。其他普通 App 仍必须 Active，避免后台/被遮挡 App 抢答而没有键盘。
+    if (!isSpringBoard && !isScreenshotService && app.applicationState != UIApplicationStateActive) {
+        STDiagLog([NSString stringWithFormat:@"skip non-active process=%@ state=%ld", process, (long)app.applicationState]);
         return;
     }
     UIWindowScene *scene = nil;
@@ -908,7 +928,7 @@ static void STPresentTextInputInCurrentApp(void) {
                    (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count]);
         return;
     }
-    if (isSpringBoard) gSTForceActiveState = YES;   // SpringBoard 本身可能不算 Active，键盘会因此不弹
+    gSTForceActiveState = YES;   // 当前键盘宿主（SpringBoard 或 ScreenshotServicesService）必须报告 Active；关闭输入窗时立即复位
     UIWindow *w = [[STTextInputWindow alloc] initWithWindowScene:scene];
     w.frame = scene.coordinateSpace.bounds;
     w.windowLevel = UIWindowLevelAlert + 15000;   // 盖过编辑器 (Alert+9000) 与悬浮按键窗口 (Alert+10000)
@@ -918,11 +938,9 @@ static void STPresentTextInputInCurrentApp(void) {
     w.rootViewController = root;
     gSTTextInputWindow = w;
     gSTTextInputRoot = root;
-    gSTTextInputShownFlag = YES;
     [w makeKeyAndVisible];
     [w makeKeyWindow];
     STDiagLog([NSString stringWithFormat:@"present state=%ld scene=%ld key=%d level=%.0f", (long)app.applicationState, (long)scene.activationState, w.isKeyWindow, w.windowLevel]);
-    STPost(ST_TEXTINPUT_SHOWN);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"输入文字内容";
@@ -946,7 +964,20 @@ static void STPresentTextInputInCurrentApp(void) {
     [root presentViewController:alert animated:YES completion:^{
         UITextField *field = alert.textFields.firstObject;
         STDiagLog([NSString stringWithFormat:@"presented field=%@", field ? @"yes" : @"no"]);
+        gSTTextInputField = field;
         STTextInputFocusAttempt(field, w, 0);
+        // 只有系统键盘真的显示后才 ACK；“弹出了 Alert / firstResponder=YES”不等于键盘已出现。
+        if (gSTKeyboardDidShowObserver) [NSNotificationCenter.defaultCenter removeObserver:gSTKeyboardDidShowObserver];
+        gSTKeyboardDidShowObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardDidShowNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if (gSTTextInputWindow != w || gSTTextInputField != field || !field.isFirstResponder || field.window != w) return;
+            gSTTextInputShownFlag = YES;
+            STDiagLog([NSString stringWithFormat:@"keyboard did show host=%@ active=%d key=%d", NSProcessInfo.processInfo.processName, UIApplication.sharedApplication.applicationState == UIApplicationStateActive, w.isKeyWindow]);
+            STPost(ST_TEXTINPUT_SHOWN);
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gSTTextInputWindow == w && !gSTTextInputShownFlag)
+                STDiagLog([NSString stringWithFormat:@"keyboard still not shown host=%@ state=%ld key=%d fr=%d", NSProcessInfo.processInfo.processName, (long)UIApplication.sharedApplication.applicationState, w.isKeyWindow, field.isFirstResponder]);
+        });
     }];
 }
 
@@ -954,9 +985,9 @@ static void STTextInputRequestCallback(CFNotificationCenterRef center, void *obs
     BOOL isSpringBoard = [NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (isSpringBoard) {
-            // SpringBoard 只做兜底：先给前台 App 时间响应（App 收到同一请求会立即弹窗并回 SHOWN）
+            // SpringBoard 只做兜底：给真实前台 App 足够时间弹出输入框并完成首轮焦点请求。
             gSTTextInputShownFlag = NO;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (!gSTTextInputShownFlag) STPresentTextInputInCurrentApp();
             });
             return;
@@ -1043,12 +1074,14 @@ static BOOL STURLIsOurs(NSURL *url) {
 
 %ctor {
     @autoreleasepool {
-        if (NSClassFromString(@"UIApplication")) %init(URLSchemeHooks);
+        if (NSClassFromString(@"UIApplication")) {
+            %init(URLSchemeHooks);
+            %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
+        }
         if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
         STListen(ST_TEXTINPUT_SHOWN, STTextInputShownNotify);
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
-            %init(STForcedActiveStateHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
             STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
@@ -1061,7 +1094,7 @@ static BOOL STURLIsOurs(NSURL *url) {
             return;
         }
         if ([process isEqualToString:@"ScreenshotServicesService"]) {
-            // 系统截图预览界面（ScreenshotServicesService 前台）时也由它来弹输入框
+            // 截图预览前台时由真正显示截图预览的 ScreenshotServicesService 自己弹输入框，键盘归属正确。
             STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
         }
         STSetupHooks();

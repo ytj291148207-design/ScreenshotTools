@@ -2682,7 +2682,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     STDiagLog([NSString stringWithFormat:@"request token=%lu", (unsigned long)token]);
     STPost(ST_TEXTINPUT_REQUEST);
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         STDiagLog([NSString stringWithFormat:@"fallback check token=%lu/%lu pending=%d acked=%d", (unsigned long)token, (unsigned long)gSTTextInputToken, gSTTextInputPending, gSTTextInputAcked]);
         if (token != gSTTextInputToken || !gSTTextInputPending || gSTTextInputAcked) return;
         // 没有任何进程响应（极少见）：本进程兜底弹窗
