@@ -11,6 +11,9 @@
 #import "STOrder.h"
 #import "STOverlayStyle.h"
 
+static inline NSString *STSettingsDiagLogPath(void) { return @"/var/tmp/screenshottools_diag.log"; }
+static inline void STSettingsDiagLogClear(void) { [[NSFileManager defaultManager] removeItemAtPath:STSettingsDiagLogPath() error:nil]; }
+
 // 旧版本水印在 /var/mobile/Library/Preferences/...frames/watermark.png，
 // 截图服务进程读不到那个目录；迁移到与 active.stf 同目录的共享支持目录。
 static void STMigrateLegacyWatermarkIfNeeded(void) {
@@ -51,6 +54,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @end
 
 @interface STCCGlyphSettingsController : UITableViewController
+@end
+@interface STKeyboardDiagnosticsController : UITableViewController
+@property(nonatomic,strong) UITextView *logView;
+@property(nonatomic,strong) UILabel *statusLabel;
+@property(nonatomic,strong) NSTimer *refreshTimer;
 @end
 
 @interface STAskSettingsController : UITableViewController
@@ -242,7 +250,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 6;
+    if (section == 1) return 7;
     if (section == 2) return 1;
     return 1;
 }
@@ -263,6 +271,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 3) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 4) next = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 5) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 6) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -397,11 +406,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.text = @"按键功能显示与调整";
             content.image = STSettingIconNamed(@"keys", 26.0);
             content.imageProperties.tintColor = UIColor.systemBlueColor;
-        } else {
+        } else if (path.row == 5) {
             content.text = @"控制中心图标";
             content.image = STSettingIconNamed(@"editorFrame", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"套壳 / 编辑模块图标大小";
+        } else {
+            content.text = @"调试与诊断";
+            content.image = STSettingIconNamed(@"chart", 26.0);
+            content.imageProperties.tintColor = UIColor.systemTealColor;
+            content.secondaryText = @"查看 / 复制添加文字键盘日志";
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -488,6 +502,93 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
     if (valueLabel) valueLabel.text = [NSString stringWithFormat:@"%d%%", (int)round(slider.value * 100)];
     STPost(ST_CHANGED);
+}
+@end
+
+@implementation STKeyboardDiagnosticsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"调试与诊断";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 58;
+    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:0.8 target:self selector:@selector(refreshLog) userInfo:nil repeats:YES];
+    [self refreshLog];
+    STDiagLog(@"diagnostics page opened");
+}
+- (void)dealloc { [self.refreshTimer invalidate]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return section == 0 ? 4 : 1; }
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return section == 0 ? @"键盘诊断" : @"实时诊断日志"; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return section == 0 ? @"先点「开始新一轮诊断」，返回编辑器点「文字」复现一次，再回这里点刷新/复制/分享日志。日志只记录进程、scene、窗口、first responder 和键盘是否显示，不记录输入文字。" : @"多个进程会写入同一日志，最大约 64 KB。可长按下方日志文字选择复制。";
+}
+- (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path { return path.section == 1 ? 420.0 : UITableViewAutomaticDimension; }
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 0) {
+        NSArray<NSString *> *titles = @[@"开始新一轮诊断（清空旧日志）", @"刷新日志", @"复制日志", @"分享 / 导出日志"];
+        NSArray<NSString *> *icons = @[@"record", @"reset", @"copy", @"download"];
+        NSArray<UIColor *> *colors = @[UIColor.systemRedColor, UIColor.systemBlueColor, UIColor.systemTealColor, UIColor.systemIndigoColor];
+        UIListContentConfiguration *c = [cell defaultContentConfiguration];
+        c.text = titles[path.row]; c.image = STSettingIconNamed(icons[path.row], 24.0); c.imageProperties.tintColor = colors[path.row];
+        cell.contentConfiguration = c; cell.accessoryView = STDisclosureAccessoryView();
+        return cell;
+    }
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0,0,table.bounds.size.width,420)];
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12,4,box.bounds.size.width-24,20)];
+    self.statusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    self.statusLabel.textColor = UIColor.secondaryLabelColor;
+    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [box addSubview:self.statusLabel];
+    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(8,28,box.bounds.size.width-16,384)];
+    self.logView.editable = NO; self.logView.selectable = YES;
+    self.logView.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+    self.logView.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    self.logView.layer.cornerRadius = 10;
+    self.logView.textContainerInset = UIEdgeInsetsMake(8,8,8,8);
+    [box addSubview:self.logView];
+    [cell.contentView addSubview:box];
+    [self refreshLog];
+    return cell;
+}
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self refreshLog]; }
+- (void)refreshLog {
+    NSData *data = [NSData dataWithContentsOfFile:STSettingsDiagLogPath() options:0 error:nil];
+    NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"（暂无日志。点「开始新一轮诊断」，再去编辑器复现一次。）";
+    if (self.statusLabel) self.statusLabel.text = [NSString stringWithFormat:@"%@ · %@", data.length ? @"监控中" : @"等待事件", STSettingsDiagLogPath()];
+    if (self.logView && ![self.logView.text isEqualToString:text]) {
+        BOOL bottom = self.logView.contentOffset.y + self.logView.bounds.size.height >= self.logView.contentSize.height - 24;
+        self.logView.text = text;
+        if (bottom) [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length,0)];
+    }
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.section != 0) return;
+    if (path.row == 0) {
+        STSettingsDiagLogClear();
+        NSString *line = [NSString stringWithFormat:@"[%@][Settings] === keyboard diagnostics started ===\n", [NSDate date]];
+        [line writeToFile:STSettingsDiagLogPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [self refreshLog];
+    } else if (path.row == 1) {
+        [self refreshLog];
+    } else {
+        NSString *pathString = STSettingsDiagLogPath();
+        NSData *data = [NSData dataWithContentsOfFile:pathString options:0 error:nil];
+        NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"（暂无诊断日志）";
+        if (path.row == 2) {
+            UIPasteboard.generalPasteboard.string = text;
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"诊断日志已复制" message:@"请回到编辑器点「文字」复现一次，再回此页复制日志并发送给开发者。" preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+        } else {
+            if (!data.length) { [text writeToFile:pathString atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:pathString]] applicationActivities:nil];
+            if (share.popoverPresentationController) share.popoverPresentationController.sourceView = self.view;
+            [self presentViewController:share animated:YES completion:nil];
+        }
+    }
 }
 @end
 
