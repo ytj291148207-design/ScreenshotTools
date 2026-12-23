@@ -824,6 +824,7 @@ static UIViewController *gSTTextInputRoot = nil;
 static BOOL gSTTextInputShownFlag = NO;
 static __weak UITextField *gSTTextInputField = nil;
 static id gSTKeyboardDidShowObserver = nil;
+static BOOL gSTKeyboardDidShowForWindow = NO;
 static BOOL gSTForceActiveState = NO;   // 仅文字输入窗口显示期间：让 SpringBoard 的 applicationState 表现为 Active（键盘需要）
 
 %group STForcedActiveStateHooks
@@ -852,6 +853,7 @@ static void STTextInputCloseWindow(void) {
     gSTTextInputRoot = nil;
     gSTTextInputField = nil;
     gSTTextInputShownFlag = NO;
+    gSTKeyboardDidShowForWindow = NO;
     if (gSTKeyboardDidShowObserver) {
         [NSNotificationCenter.defaultCenter removeObserver:gSTKeyboardDidShowObserver];
         gSTKeyboardDidShowObserver = nil;
@@ -871,22 +873,40 @@ static void STTextInputCloseWindow(void) {
 }
 
 // 在 alert 弹出后反复确认：窗口是 key window + 输入框是 first responder —— 两者缺一键盘都不会出来。
+static void STTextInputForceKeyboardShow(void) {
+    // 先通过标准 first-responder/input-view 路径请求键盘；若 UIKit 没有主动显示，
+    // 再让 UIKeyboardImpl 补发 showKeyboardIfNeeded/showKeyboard（都做 selector 检查，兼容不同 iOS）。
+    Class cls = NSClassFromString(@"UIKeyboardImpl");
+    id keyboard = nil;
+    SEL active = NSSelectorFromString(@"activeInstance");
+    SEL shared = NSSelectorFromString(@"sharedInstance");
+    if (cls && [cls respondsToSelector:active]) {
+        @try { keyboard = ((id (*)(id, SEL))objc_msgSend)(cls, active); } @catch (__unused NSException *e) {}
+    }
+    if (!keyboard && cls && [cls respondsToSelector:shared]) {
+        @try { keyboard = ((id (*)(id, SEL))objc_msgSend)(cls, shared); } @catch (__unused NSException *e) {}
+    }
+    for (NSString *name in @[@"showKeyboardIfNeeded", @"showKeyboard"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (keyboard && [keyboard respondsToSelector:sel]) {
+            @try { ((void (*)(id, SEL))objc_msgSend)(keyboard, sel); } @catch (__unused NSException *e) {}
+            break;
+        }
+    }
+}
+
 static void STTextInputFocusAttempt(UITextField *field, UIWindow *w, NSInteger attempt) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gSTTextInputWindow || gSTTextInputWindow != w || !field) return;
         [w makeKeyWindow];
-        // 先让输入控件激活标准 UIKit input session。不要直接触碰私有 UIKeyboardImpl.showKeyboard，
-        // 否则键盘虽可见，但输入法/候选栏/文本代理状态不一定建立。
         if (!field.isFirstResponder) [field becomeFirstResponder];
         if (field.isFirstResponder) {
             [field reloadInputViews];
-            SEL showIfNeeded = NSSelectorFromString(@"_showKeyboardIfNeeded");
-            if ([field respondsToSelector:showIfNeeded]) {
-                @try { ((void (*)(id, SEL))objc_msgSend)(field, showIfNeeded); } @catch (__unused NSException *e) {}
-            }
+            STTextInputForceKeyboardShow();
         }
-        STDiagLog([NSString stringWithFormat:@"focus attempt=%ld keyWindow=%d fieldFR=%d appState=%ld", (long)attempt, w.isKeyWindow, field.isFirstResponder, (long)UIApplication.sharedApplication.applicationState]);
-        if (attempt < 8 && !field.isFirstResponder) {
+        STDiagLog([NSString stringWithFormat:@"focus attempt=%ld keyWindow=%d fieldFR=%d keyboardShown=%d appState=%ld", (long)attempt, w.isKeyWindow, field.isFirstResponder, gSTKeyboardDidShowForWindow, (long)UIApplication.sharedApplication.applicationState]);
+        // 不以 firstResponder 为成功条件；一直重试到系统真的发出 UIKeyboardDidShowNotification。
+        if (attempt < 12 && !gSTKeyboardDidShowForWindow) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 STTextInputFocusAttempt(field, w, attempt + 1);
             });
@@ -938,6 +958,7 @@ static void STPresentTextInputInCurrentApp(void) {
     w.rootViewController = root;
     gSTTextInputWindow = w;
     gSTTextInputRoot = root;
+    gSTKeyboardDidShowForWindow = NO;
     [w makeKeyAndVisible];
     [w makeKeyWindow];
     STDiagLog([NSString stringWithFormat:@"present state=%ld scene=%ld key=%d level=%.0f", (long)app.applicationState, (long)scene.activationState, w.isKeyWindow, w.windowLevel]);
@@ -970,6 +991,7 @@ static void STPresentTextInputInCurrentApp(void) {
         if (gSTKeyboardDidShowObserver) [NSNotificationCenter.defaultCenter removeObserver:gSTKeyboardDidShowObserver];
         gSTKeyboardDidShowObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardDidShowNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if (gSTTextInputWindow != w || gSTTextInputField != field || !field.isFirstResponder || field.window != w) return;
+            gSTKeyboardDidShowForWindow = YES;
             gSTTextInputShownFlag = YES;
             STDiagLog([NSString stringWithFormat:@"keyboard did show host=%@ active=%d key=%d", NSProcessInfo.processInfo.processName, UIApplication.sharedApplication.applicationState == UIApplicationStateActive, w.isKeyWindow]);
             STPost(ST_TEXTINPUT_SHOWN);
