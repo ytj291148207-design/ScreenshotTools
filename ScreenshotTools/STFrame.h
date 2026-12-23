@@ -14,6 +14,11 @@ extern "C" {
 FOUNDATION_EXPORT NSString *STSelectedFrame(void);
 FOUNDATION_EXPORT BOOL STSetSelectedFrame(NSString *identifier, NSError **error);
 FOUNDATION_EXPORT NSURL *STFrameFolder(NSString *identifier);
+// 套壳素材目录：文件夹名就是素材名（不再用随机 UUID 文件夹）。
+// active.stf 里仍存 UUID：由文件夹名 MD5 派生（若文件夹名本身就是 UUID（旧版素材），直接沿用该 UUID）。
+FOUNDATION_EXPORT NSString *STFrameIdentifierForFolderName(NSString *folderName);
+// 读取素材文件夹里的 PNG + CFG：优先 frame.png/frame.cfg，否则任意同名 png+cfg，再否则首个 png + 首个 cfg。
+FOUNDATION_EXPORT BOOL STReadFrameFolder(NSURL *folder, NSData **outPNG, NSData **outCFG);
 // 与 active.stf 同目录（Library/Application Support/ScreenshotTools）：
 // 截图服务进程可读写的共享目录（/var/mobile/Library/Preferences 下的文件它读不到）。
 FOUNDATION_EXPORT NSString *STSharedSupportFolder(void);

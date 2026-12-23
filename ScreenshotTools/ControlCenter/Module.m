@@ -5,6 +5,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import "../STIcons.h"
+#import <Preferences/PSListController.h>
+#import <Preferences/PSSpecifier.h>
 
 // 控制中心模块：「套壳」与「编辑」两个独立模块（ScreenshotToolsCCFrame.bundle / ScreenshotToolsCCEdit.bundle）。
 // 点按 → 立即收起控制中心 → 通知 SpringBoard 里的插件抓取“当前画面”后套壳 / 进编辑（与 URL套壳/URL编辑 同一链路）。
@@ -190,4 +192,58 @@ static void STCCDismissControlCenter(void (^completion)(void)) {
     return controller;
 }
 - (UIViewController *)backgroundViewController { return nil; }
+@end
+
+// ---------------------------------------------------------------- 设置 → 控制中心 → 套壳/编辑 的图标大小页面
+// 通过 CCSupport 的 CCSPreferencesRootListController 机制挂到 设置-控制中心 列表行右侧的「>」。
+@interface STCCGlyphPrefsController : PSListController
+@end
+@implementation STCCGlyphPrefsController
+- (NSString *)st_moduleTitle {
+    NSBundle *bundle = [NSBundle bundleForClass:self.class];
+    NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+    return name.length ? [name stringByAppendingString:@"图标"] : @"控制中心图标";
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = [self st_moduleTitle];
+}
+- (PSSpecifier *)st_sliderSpecifierNamed:(NSString *)name key:(CFStringRef)key {
+    PSSpecifier *spec = [PSSpecifier preferenceSpecifierNamed:name target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:nil cell:PSSliderCell edit:nil];
+    [spec setProperty:(__bridge NSString *)key forKey:@"key"];
+    [spec setProperty:@0.5 forKey:@"min"];
+    [spec setProperty:@1.5 forKey:@"max"];
+    [spec setProperty:@1.0 forKey:@"default"];
+    return spec;
+}
+- (NSArray *)specifiers {
+    if (!_specifiers) {
+        NSMutableArray *specs = [NSMutableArray array];
+        PSSpecifier *group = [PSSpecifier emptyGroupSpecifier];
+        [group setProperty:@"调节控制中心里「套壳」「编辑」模块的图标大小（50% – 150%）。图标始终居中绘制，重新打开控制中心后生效。" forKey:@"footerText"];
+        [specs addObject:group];
+        NSString *bundleID = [[NSBundle bundleForClass:self.class] bundleIdentifier] ?: @"";
+        if ([bundleID containsString:@".edit"]) {
+            [specs addObject:[self st_sliderSpecifierNamed:@"编辑图标大小" key:CFSTR("STCCEditGlyphScale")]];
+        } else {
+            [specs addObject:[self st_sliderSpecifierNamed:@"套壳图标大小" key:CFSTR("STCCFrameGlyphScale")]];
+        }
+        _specifiers = specs;
+    }
+    return _specifiers;
+}
+- (id)readPreferenceValue:(PSSpecifier *)spec {
+    CFStringRef key = (__bridge CFStringRef)[spec propertyForKey:@"key"];
+    CFPreferencesAppSynchronize(CFSTR("com.netskao.screenshottools"));
+    id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, CFSTR("com.netskao.screenshottools")));
+    return [v isKindOfClass:NSNumber.class] && [v doubleValue] > 0.01 ? v : @1.0;
+}
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)spec {
+    CFStringRef key = (__bridge CFStringRef)[spec propertyForKey:@"key"];
+    double v = [value doubleValue];
+    if (v < 0.5) v = 0.5;
+    if (v > 1.5) v = 1.5;
+    CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)@(v), CFSTR("com.netskao.screenshottools"));
+    CFPreferencesAppSynchronize(CFSTR("com.netskao.screenshottools"));
+}
 @end

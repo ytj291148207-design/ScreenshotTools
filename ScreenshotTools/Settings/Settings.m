@@ -338,8 +338,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
     NSString *name = !uid ? @"未选择" : builtin ? @"内置极窄边框" : @"自定义";
     if (!builtin && uid) {
-        NSData *text = STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"name.txt"], 1024);
-        if (text.length) name = [[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] ?: name;
+        NSString *folderName = STFrameFolder(uid).lastPathComponent;
+        if (folderName.length) name = folderName;   // 套壳素材：文件夹名就是素材名
     }
     NSString *rec = STRawEnabled(ST_REC_KEY) ? @"录屏套壳开启" : @"录屏套壳关闭";
     return [NSString stringWithFormat:@"%@ · %@", name, rec];
@@ -802,9 +802,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
         NSString *uid = STSelectedFrame();
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
-        NSData *text = uid && !builtin ? STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"name.txt"], 1024) : nil;
-        content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" :
-            ([[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] ?: @"自定义");
+        NSString *folderName = uid && !builtin ? STFrameFolder(uid).lastPathComponent : nil;
+        content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" : (folderName.length ? folderName : @"自定义");
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"bgm"]) {
         content.text = @"导入 BGM";
@@ -814,7 +813,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"url"]) {
-        content.text = @"URL套壳（开/关）";
+        content.text = @"URL套壳";
         content.image = STSettingIconNamed(@"url", 26.0);
         content.imageProperties.tintColor = UIColor.systemBlueColor;
         content.secondaryText = @"打开链接即给当前截图套壳";
@@ -827,7 +826,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.secondaryText = @"点按修改（清空=恢复默认）";
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"urlEdit"]) {
-        content.text = @"URL编辑（开/关）";
+        content.text = @"URL编辑";
         content.image = STSettingIconNamed(@"url", 26.0);
         content.imageProperties.tintColor = UIColor.systemOrangeColor;
         content.secondaryText = @"打开链接即编辑当前截图";

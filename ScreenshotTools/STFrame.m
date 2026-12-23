@@ -92,6 +92,51 @@ NSString *STSharedSupportFolder(void) {
 }
 @end
 
+NSString *STFrameIdentifierForFolderName(NSString *folderName) {
+    if (!folderName.length) return nil;
+    NSString *upper = folderName.uppercaseString;
+    if ([[NSUUID alloc] initWithUUIDString:upper]) return upper;   // 旧版素材：文件夹名就是 UUID
+    NSData *utf8 = [folderName dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8.length) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);   // 只用于生成稳定 ID（非安全用途），取前 16 字节拼成 UUID 形式
+    return [NSString stringWithFormat:@"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]];
+}
+
+BOOL STReadFrameFolder(NSURL *folder, NSData **outPNG, NSData **outCFG) {
+    if (!folder.isFileURL) return NO;
+    NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder.path error:nil];
+    if (!names.count) return NO;
+    NSMutableArray<NSString *> *pngs = [NSMutableArray array], *cfgs = [NSMutableArray array];
+    for (NSString *name in names) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *ext = name.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"png"]) [pngs addObject:name];
+        else if ([ext isEqualToString:@"cfg"]) [cfgs addObject:name];
+    }
+    if (!pngs.count || !cfgs.count) return NO;
+    NSString *pngName = nil, *cfgName = nil;
+    if ([pngs containsObject:@"frame.png"] && [cfgs containsObject:@"frame.cfg"]) { pngName = @"frame.png"; cfgName = @"frame.cfg"; }
+    if (!pngName) {
+        for (NSString *p in pngs) {
+            NSString *base = p.stringByDeletingPathExtension;
+            for (NSString *c in cfgs) {
+                if ([c.stringByDeletingPathExtension isEqualToString:base]) { pngName = p; cfgName = c; break; }
+            }
+            if (pngName) break;
+        }
+    }
+    if (!pngName) { pngName = pngs.firstObject; cfgName = cfgs.firstObject; }
+    NSData *png = STReadFile([folder URLByAppendingPathComponent:pngName], ST_PNG_LIMIT);
+    NSData *cfg = STReadFile([folder URLByAppendingPathComponent:cfgName], ST_ACTIVE_CFG_MAX);
+    if (!png.length || !cfg.length) return NO;
+    if (outPNG) *outPNG = png;
+    if (outCFG) *outCFG = cfg;
+    return YES;
+}
+
 NSString *STSelectedFrame(void) {
     return [STActiveFrame openWithError:NULL].identifier;
 }
@@ -107,8 +152,8 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
         uuid=identifier?[[NSUUID alloc] initWithUUIDString:identifier].UUIDString:nil;
         if (!uuid) return STSelectError(error,1,@"请选择一套有效素材。");
         NSURL *folder=STFrameFolder(uuid);
-        png=STReadFile([folder URLByAppendingPathComponent:@"frame.png"],ST_PNG_LIMIT);
-        cfg=STReadFile([folder URLByAppendingPathComponent:@"frame.cfg"],ST_ACTIVE_CFG_MAX);
+        if (!folder || !STReadFrameFolder(folder,&png,&cfg))
+            return STSelectError(error,2,@"这套素材文件夹里缺少 PNG 或 CFG，未切换。");
         UIImage *shell=STReadPNG(png,0);
         STQuad quad;
         if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL))
@@ -129,7 +174,21 @@ NSURL *STFrameFolder(NSString *identifier) {
     NSURL *url = [NSURL fileURLWithPath:STFrameLibraryFolder() isDirectory:YES];
     if (!identifier) return url;
     NSString *uuid = [[NSUUID alloc] initWithUUIDString:identifier].UUIDString;
-    return uuid ? [url URLByAppendingPathComponent:uuid isDirectory:YES] : nil;
+    if (!uuid) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDir = NO;
+    // 旧版素材：文件夹名就是 UUID
+    NSURL *direct = [url URLByAppendingPathComponent:uuid isDirectory:YES];
+    if ([fm fileExistsAtPath:direct.path isDirectory:&isDir] && isDir) return direct;
+    // 新版素材：文件夹名 = 素材名，identifier 由文件夹名派生
+    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:url includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                     options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    for (NSURL *entry in entries) {
+        NSNumber *dirFlag = nil;
+        if (![entry getResourceValue:&dirFlag forKey:NSURLIsDirectoryKey error:nil] || !dirFlag.boolValue) continue;
+        if ([STFrameIdentifierForFolderName(entry.lastPathComponent) isEqualToString:uuid]) return entry;
+    }
+    return nil;
 }
 NSData *STReadFile(NSURL *url, NSUInteger maximum) {
     if (!url.isFileURL) return nil;

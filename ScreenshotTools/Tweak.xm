@@ -854,7 +854,14 @@ static void STPresentTextInputInCurrentApp(void) {
     if (!isSpringBoard && app.applicationState == UIApplicationStateBackground) return;
     UIWindowScene *scene = nil;
     UIWindowScene *fallback = nil;
-    for (UIScene *candidate in app.connectedScenes) {
+    // 先从现有窗口拿 windowScene：SpringBoard / ScreenshotServicesService 的 connectedScenes 可能并不完整。
+    for (UIWindow *existing in app.windows) {
+        UIWindowScene *s = existing.windowScene;
+        if (!s || s.screen != UIScreen.mainScreen) continue;
+        if (s.activationState == UISceneActivationStateForegroundActive) { scene = s; break; }
+        if (!fallback && s.activationState != UISceneActivationStateBackground && s.activationState != UISceneActivationStateUnattached) fallback = s;
+    }
+    if (!scene) for (UIScene *candidate in app.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *s = (UIWindowScene *)candidate;
         if (s.activationState == UISceneActivationStateBackground || s.activationState == UISceneActivationStateUnattached) continue;
@@ -1011,6 +1018,10 @@ static BOOL STURLIsOurs(NSURL *url) {
             // 普通 App：只注册“跨进程文字输入”请求（前台 App 负责弹出输入框）
             STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
             return;
+        }
+        if ([process isEqualToString:@"ScreenshotServicesService"]) {
+            // 系统截图预览界面（ScreenshotServicesService 前台）时也由它来弹输入框
+            STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
         }
         STSetupHooks();
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification

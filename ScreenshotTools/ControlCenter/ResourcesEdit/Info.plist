@@ -21,6 +21,8 @@
 			<integer>1</integer>
 		</dict>
 	</dict>
+	<key>CCSPreferencesRootListController</key>
+	<string>STCCGlyphPrefsController</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>Chinese</string>
 	<key>CFBundleDisplayName</key>

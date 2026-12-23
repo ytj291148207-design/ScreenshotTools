@@ -3206,19 +3206,24 @@ static void STEditorIncludeInSnapshot(UIView *view) {
 }
 
 static UIWindowScene *STEditorScene(void) {
-    UIWindowScene *fallback = nil;
-    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
-        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *scene = (UIWindowScene *)candidate;
-        if (scene.screen != UIScreen.mainScreen || scene.activationState != UISceneActivationStateForegroundActive) continue;
-        if (!fallback) fallback = scene;
-        for (UIWindow *w in scene.windows) {
-            NSString *cls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
-            if ([cls containsString:@"Screenshot"]) continue;
-            if (!w.hidden) return scene;
-        }
+    UIWindowScene *active = nil, *other = nil;
+    // 先看现有窗口的 windowScene（SpringBoard 的 connectedScenes 不一定包含它的窗口场景）。
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        UIWindowScene *s = w.windowScene;
+        if (!s || s.screen != UIScreen.mainScreen) continue;
+        NSString *cls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
+        if ([cls containsString:@"Screenshot"]) continue;
+        if (s.activationState == UISceneActivationStateForegroundActive) { active = s; break; }
+        if (!other && s.activationState != UISceneActivationStateBackground && s.activationState != UISceneActivationStateUnattached) other = s;
     }
-    return fallback;
+    if (!active) for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *s = (UIWindowScene *)candidate;
+        if (s.screen != UIScreen.mainScreen) continue;
+        if (s.activationState == UISceneActivationStateForegroundActive) { active = s; break; }
+        if (!other && s.activationState != UISceneActivationStateBackground && s.activationState != UISceneActivationStateUnattached) other = s;
+    }
+    return active ?: other;
 }
 
 static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capturedScreen) {

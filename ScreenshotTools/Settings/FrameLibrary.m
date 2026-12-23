@@ -12,6 +12,56 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
 
+// 素材文件夹名清洗：去掉 / : 等非法字符、限制长度；不能是 UUID（避免与旧版素材/UUID 目录混淆）。
+static NSString *STSanitizeFrameFolderName(NSString *name) {
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|\n\r\t"];
+    trimmed = [[trimmed componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+    if (trimmed.length > 64) trimmed = [trimmed substringToIndex:64];
+    if (!trimmed.length || [trimmed hasPrefix:@"."]) trimmed = @"未命名套壳";
+    if ([[NSUUID alloc] initWithUUIDString:trimmed.uppercaseString]) trimmed = [@"套壳 " stringByAppendingString:trimmed];
+    return trimmed;
+}
+// 文件夹里只要同时有 .png 和 .cfg（文件名随意，同名配对优先）就算一套可用素材。
+static BOOL STFrameFolderHasAssets(NSURL *folder) {
+    NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder.path error:nil];
+    BOOL png = NO, cfg = NO;
+    for (NSString *n in names) {
+        if ([n hasPrefix:@"."]) continue;
+        NSString *ext = n.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"png"]) png = YES;
+        else if ([ext isEqualToString:@"cfg"]) cfg = YES;
+    }
+    return png && cfg;
+}
+// 旧版素材文件夹名是 UUID、名字存在 name.txt 里：迁移成“文件夹名 = 素材名”，与手动放进 Filza 的方式一致。
+static void STMigrateLegacyFrameFolders(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *root = STFrameFolder(nil);
+    NSArray<NSURL *> *urls = [fm contentsOfDirectoryAtURL:root includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                  options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    for (NSURL *url in urls) {
+        NSNumber *isDir = nil;
+        if (![url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil] || !isDir.boolValue) continue;
+        NSString *folderName = url.lastPathComponent;
+        if (![[NSUUID alloc] initWithUUIDString:folderName.uppercaseString]) continue;   // 不是旧版 UUID 文件夹
+        NSData *text = STReadFile([url URLByAppendingPathComponent:@"name.txt"], 1024);
+        NSString *display = text.length ? [[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] : nil;
+        display = STSanitizeFrameFolderName(display.length ? display : @"未命名套壳");
+        NSString *candidate = display;
+        NSInteger suffix = 2;
+        while ([fm fileExistsAtPath:[root URLByAppendingPathComponent:candidate].path]) {
+            candidate = [NSString stringWithFormat:@"%@ %ld", display, (long)suffix++];
+        }
+        NSURL *target = [root URLByAppendingPathComponent:candidate isDirectory:YES];
+        NSString *oldID = [[NSUUID alloc] initWithUUIDString:folderName.uppercaseString].UUIDString;
+        if (![fm moveItemAtURL:url toURL:target error:nil]) continue;
+        [fm removeItemAtURL:[target URLByAppendingPathComponent:@"name.txt"] error:nil];
+        if ([[STSelectedFrame() uppercaseString] isEqualToString:oldID])
+            STSetSelectedFrame(STFrameIdentifierForFolderName(candidate), NULL);
+    }
+}
+
 @interface STZipSetPicker : UITableViewController
 @property(nonatomic,strong) NSData *catalogData;
 @property(nonatomic,copy) void (^selectionHandler)(STZipPair pair);
@@ -64,15 +114,24 @@
     self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
     self.scopedInputURLs=[NSMutableArray array];
+    STMigrateLegacyFrameFolders();
     self.selection=STSelectedFrame();
     if(!self.selection){ STSetSelectedFrame(ST_BUILTIN_ID,NULL); self.selection=STSelectedFrame(); }
-    NSArray *urls=[NSFileManager.defaultManager contentsOfDirectoryAtURL:STFrameFolder(nil) includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    [self reloadItems];
+}
+// 扫描素材文件夹：文件夹名 = 素材名；只要文件夹里有 png + cfg 就是一套素材（可直接在 Filza 里丢文件夹进来）。
+- (void)reloadItems {
+    [self.items removeAllObjects];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *root = STFrameFolder(nil);
+    NSArray<NSURL *> *urls = [fm contentsOfDirectoryAtURL:root includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                  options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
     for (NSURL *url in urls) {
-        NSString *uid=[[NSUUID alloc] initWithUUIDString:url.lastPathComponent].UUIDString;
-        if (!uid) continue;
-        NSData *text=STReadFile([url URLByAppendingPathComponent:@"name.txt"],1024);
-        NSString *name=[[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding];
-        if (name.length) [self.items addObject:@{@"id":uid,@"name":name}];
+        NSNumber *isDir = nil;
+        if (![url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil] || !isDir.boolValue) continue;
+        if (!STFrameFolderHasAssets(url)) continue;
+        NSString *name = url.lastPathComponent;
+        [self.items addObject:@{@"id": STFrameIdentifierForFolderName(name), @"name": name}];
     }
     [self.items sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES]]];
 }
@@ -351,8 +410,13 @@
 }
 - (UIImage *)fullFrameImageForItem:(NSDictionary *)item {
     NSString *uid=item[@"id"];
-    NSData *png=uid?STReadFile([STFrameFolder(uid) URLByAppendingPathComponent:@"frame.png"],ST_PNG_LIMIT):STBuiltinFramePNGData();
-    if (!png.length) return nil;
+    if (!uid) {
+        NSData *png=STBuiltinFramePNGData();
+        return png.length ? (STReadPNG(png,0) ?: [UIImage imageWithData:png]) : nil;
+    }
+    NSURL *folder=STFrameFolder(uid);
+    NSData *png=nil;
+    if (!folder || !STReadFrameFolder(folder,&png,NULL) || !png.length) return nil;
     return STReadPNG(png,0) ?: [UIImage imageWithData:png];
 }
 - (UIImage *)thumbnailForFrameItem:(NSDictionary *)item {
@@ -388,9 +452,9 @@
 }
 - (void)editFrameItem:(NSDictionary *)item {
     NSURL *dir=STFrameFolder(item[@"id"]);
-    [self editPNG:STReadFile([dir URLByAppendingPathComponent:@"frame.png"],ST_PNG_LIMIT)
-           config:STReadFile([dir URLByAppendingPathComponent:@"frame.cfg"],16384)
-             name:item[@"name"] identifier:item[@"id"]];
+    NSData *png=nil,*cfg=nil;
+    if (!dir || !STReadFrameFolder(dir,&png,&cfg)) { STAlert(self,@"读取素材失败。"); return; }
+    [self editPNG:png config:cfg name:item[@"name"] identifier:item[@"id"]];
 }
 - (void)confirmDeleteFrameItem:(NSDictionary *)item {
     NSString *uid=item[@"id"];
@@ -417,6 +481,9 @@
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"重新定位 / 导出" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf editFrameItem:item]; });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"重命名" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf renameFrameItem:item]; });
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"删除素材" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a){
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf confirmDeleteFrameItem:item]; });
@@ -451,28 +518,82 @@
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (void)storePNG:(NSData *)png config:(NSData *)cfg name:(NSString *)name replacing:(NSString *)old {
-    NSString *uid=NSUUID.UUID.UUIDString;
+- (void)renameFrameItem:(NSDictionary *)item {
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"重命名素材" message:@"套壳素材的文件夹名就是素材名，改名即重命名文件夹。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text=item[@"name"];
+        field.clearButtonMode=UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf=self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        [weakSelf commitRenameFrameItem:item newName:alert.textFields.firstObject.text];
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{ [alert.textFields.firstObject becomeFirstResponder]; });
+    }];
+}
+- (void)commitRenameFrameItem:(NSDictionary *)item newName:(NSString *)rawName {
+    NSString *uid=item[@"id"];
     NSURL *dir=STFrameFolder(uid);
+    if (!dir) { STAlert(self,@"找不到这套素材的文件夹。"); return; }
+    NSString *newName=STSanitizeFrameFolderName(rawName);
+    NSString *current=dir.lastPathComponent;
+    if ([newName isEqualToString:current]) return;
+    NSURL *target=[STFrameFolder(nil) URLByAppendingPathComponent:newName isDirectory:YES];
+    if ([NSFileManager.defaultManager fileExistsAtPath:target.path]) { STAlert(self,@"已有一套同名素材，请换一个名字。"); return; }
+    NSError *error=nil;
+    if (![NSFileManager.defaultManager moveItemAtURL:dir toURL:target error:&error]) {
+        STAlert(self,[NSString stringWithFormat:@"重命名失败：%@", error.localizedDescription ?: @"无法移动文件夹"]);
+        return;
+    }
+    BOOL wasSelected=[self.selection isEqualToString:uid];
+    if (wasSelected) STSetSelectedFrame(STFrameIdentifierForFolderName(newName),NULL);
+    self.selection=STSelectedFrame();
+    [self reloadItems];
+    [self.tableView reloadData];
+    STPost(ST_CHANGED);
+}
+- (void)storePNG:(NSData *)png config:(NSData *)cfg name:(NSString *)name replacing:(NSString *)old {
     NSFileManager *fm=NSFileManager.defaultManager;
-    BOOL ok=[fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil] &&
-        [png writeToURL:[dir URLByAppendingPathComponent:@"frame.png"] atomically:YES] &&
-        [cfg writeToURL:[dir URLByAppendingPathComponent:@"frame.cfg"] atomically:YES] &&
-        [name writeToURL:[dir URLByAppendingPathComponent:@"name.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSURL *root=STFrameFolder(nil);
+    NSString *folderName=STSanitizeFrameFolderName(name);
+    NSURL *dir=old?STFrameFolder(old):nil;
+    if (!dir) {
+        // 新素材：文件夹名 = 素材名（重名自动加序号）
+        NSString *candidate=folderName; NSInteger suffix=2;
+        while ([fm fileExistsAtPath:[root URLByAppendingPathComponent:candidate].path])
+            candidate=[NSString stringWithFormat:@"%@ %ld", folderName, (long)suffix++];
+        dir=[root URLByAppendingPathComponent:candidate isDirectory:YES];
+        if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ STAlert(self.navigationController.topViewController,@"保存失败，请检查存储空间和素材目录权限。"); });
+            return;
+        }
+    } else if (folderName.length && ![folderName isEqualToString:dir.lastPathComponent]) {
+        // 编辑已有素材且改了名字：直接改文件夹名
+        NSString *candidate=folderName; NSInteger suffix=2;
+        while ([fm fileExistsAtPath:[root URLByAppendingPathComponent:candidate].path])
+            candidate=[NSString stringWithFormat:@"%@ %ld", folderName, (long)suffix++];
+        NSURL *target=[root URLByAppendingPathComponent:candidate isDirectory:YES];
+        if ([fm moveItemAtURL:dir toURL:target error:nil]) dir=target;
+    }
+    // 统一文件名：清掉文件夹里原有的 png/cfg（可能是用户手放的任意名字），写入 frame.png + frame.cfg
+    for (NSString *n in [fm contentsOfDirectoryAtPath:dir.path error:nil]) {
+        NSString *ext=n.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"png"] || [ext isEqualToString:@"cfg"])
+            [fm removeItemAtURL:[dir URLByAppendingPathComponent:n] error:nil];
+    }
+    BOOL ok=[png writeToURL:[dir URLByAppendingPathComponent:@"frame.png"] atomically:YES] &&
+            [cfg writeToURL:[dir URLByAppendingPathComponent:@"frame.cfg"] atomically:YES];
     if (!ok) {
-        [fm removeItemAtURL:dir error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{ STAlert(self.navigationController.topViewController,@"保存失败，请检查存储空间和素材目录权限。"); });
         return;
     }
+    NSString *newID=STFrameIdentifierForFolderName(dir.lastPathComponent);
     [self.navigationController popToViewController:self animated:YES];
-    [self.items insertObject:@{@"id":uid,@"name":name} atIndex:0];
+    [self reloadItems];
     [self.tableView reloadData];
-    [self choose:uid completion:^{
-        if (old) {
-            for (NSDictionary *item in self.items.copy) if ([old isEqual:item[@"id"]] &&
-                [fm removeItemAtURL:STFrameFolder(old) error:nil]) [self.items removeObject:item];
-        }
-    }];
+    [self choose:newID completion:nil];
 }
 - (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)path {
     return path.section==1 && path.row>0;
