@@ -821,7 +821,8 @@ static void STSetupLiveRecordingHooks(void) {
 // 输入完成后把文字写入剪贴板 + 发 Darwin 通知回传 SpringBoard。
 static UIWindow *gSTTextInputWindow = nil;
 static UIViewController *gSTTextInputRoot = nil;
-static BOOL gSTTextInputShownFlag = NO;
+static BOOL gSTTextInputShownFlag = NO;              // 当前宿主窗口存在/已经弹出输入 UI
+static BOOL gSTTextInputKeyboardReadyFlag = NO;      // 仅收到 UIKeyboardDidShow 才为 YES
 static __weak UITextField *gSTTextInputField = nil;
 static id gSTKeyboardDidShowObserver = nil;
 static BOOL gSTKeyboardDidShowForWindow = NO;
@@ -853,6 +854,7 @@ static void STTextInputCloseWindow(void) {
     gSTTextInputRoot = nil;
     gSTTextInputField = nil;
     gSTTextInputShownFlag = NO;
+    gSTTextInputKeyboardReadyFlag = NO;
     gSTKeyboardDidShowForWindow = NO;
     if (gSTKeyboardDidShowObserver) {
         [NSNotificationCenter.defaultCenter removeObserver:gSTKeyboardDidShowObserver];
@@ -961,6 +963,8 @@ static void STPresentTextInputInCurrentApp(void) {
     gSTKeyboardDidShowForWindow = NO;
     [w makeKeyAndVisible];
     [w makeKeyWindow];
+    gSTTextInputShownFlag = YES;   // 先通知“当前 App 已接手输入 UI”；键盘成功会由 UIKeyboardDidShow 再单独确认
+    STPost(ST_TEXTINPUT_SHOWN);
     STDiagLog([NSString stringWithFormat:@"present state=%ld scene=%ld key=%d level=%.0f", (long)app.applicationState, (long)scene.activationState, w.isKeyWindow, w.windowLevel]);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
@@ -992,6 +996,7 @@ static void STPresentTextInputInCurrentApp(void) {
         gSTKeyboardDidShowObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardDidShowNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if (gSTTextInputWindow != w || gSTTextInputField != field || !field.isFirstResponder || field.window != w) return;
             gSTKeyboardDidShowForWindow = YES;
+            gSTTextInputKeyboardReadyFlag = YES;
             gSTTextInputShownFlag = YES;
             STDiagLog([NSString stringWithFormat:@"keyboard did show host=%@ active=%d key=%d", NSProcessInfo.processInfo.processName, UIApplication.sharedApplication.applicationState == UIApplicationStateActive, w.isKeyWindow]);
             STPost(ST_TEXTINPUT_SHOWN);
