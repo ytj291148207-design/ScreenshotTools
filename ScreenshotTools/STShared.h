@@ -503,6 +503,27 @@ static inline NSURL *STBGMFileURL(void) {
 #define ST_EDIT_NO_KEEP_ORIGINAL_KEY CFSTR("STEditNoKeepOriginal")
 #define ST_REC_NO_KEEP_VIDEO_KEY CFSTR("STRecNoKeepOriginalVideo")
 
+// 轻量诊断日志（排查键盘等问题用）：写到 /var/tmp/screenshottools_diag.log，最多保留 ~64KB。
+static inline void STDiagLog(NSString *message) {
+    static NSString *const path = @"/var/tmp/screenshottools_diag.log";
+    @try {
+        NSDateFormatter *fmt = [NSDateFormatter new];
+        fmt.dateFormat = @"HH:mm:ss.SSS";
+        NSString *line = [NSString stringWithFormat:@"[%@][%@] %@\n", [fmt stringFromDate:[NSDate date]],
+                          NSProcessInfo.processInfo.processName, message];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) {
+            unsigned long long size = [fh seekToEndOfFile];
+            if (size > 65536) { [fh truncateFileAtOffset:0]; [fh seekToFileOffset:0]; }
+            [fh writeData:data];
+            [fh closeAndReturnError:nil];
+        }
+    } @catch (__unused NSException *e) {}
+}
+
 // ---------------------------------------------------------------- watermark
 #define ST_WATERMARK_ENABLED_KEY CFSTR("STWatermarkEnabled")
 #define ST_WATERMARK_MODE_KEY CFSTR("STWatermarkMode")

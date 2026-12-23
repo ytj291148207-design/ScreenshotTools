@@ -821,6 +821,23 @@ static void STSetupLiveRecordingHooks(void) {
 static UIWindow *gSTTextInputWindow = nil;
 static UIViewController *gSTTextInputRoot = nil;
 static BOOL gSTTextInputShownFlag = NO;
+static BOOL gSTForceActiveState = NO;   // 仅文字输入窗口显示期间：让 SpringBoard 的 applicationState 表现为 Active（键盘需要）
+
+%group STForcedActiveStateHooks
+%hook UIApplication
+- (UIApplicationState)applicationState {
+    if (gSTForceActiveState) return UIApplicationStateActive;
+    return %orig;
+}
+%end
+%end
+
+// 能成为 key window 的输入窗口（默认 UIWindow.canBecomeKeyWindow = YES，这里显式声明确保）。
+@interface STTextInputWindow : UIWindow
+@end
+@implementation STTextInputWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+@end
 
 static void STTextInputShownNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputShownFlag = YES; });
@@ -830,28 +847,45 @@ static void STTextInputCloseWindow(void) {
     UIWindow *w = gSTTextInputWindow;
     gSTTextInputWindow = nil;
     gSTTextInputRoot = nil;
+    gSTForceActiveState = NO;
     if (w) {
         [w.rootViewController dismissViewControllerAnimated:NO completion:nil];
         w.hidden = YES;
         // 把 key window 还给 App 原来的窗口
-        for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
-            if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *other in ((UIWindowScene *)candidate).windows) {
-                if (other != w && !other.hidden && other.windowLevel < UIWindowLevelAlert) {
-                    [other makeKeyWindow];
-                    return;
-                }
+        for (UIWindow *other in UIApplication.sharedApplication.windows) {
+            if (other != w && !other.hidden && other.windowLevel < UIWindowLevelAlert) {
+                [other makeKeyWindow];
+                return;
             }
         }
     }
 }
 
+// 在 alert 弹出后反复确认：窗口是 key window + 输入框是 first responder —— 两者缺一键盘都不会出来。
+static void STTextInputFocusAttempt(UITextField *field, UIWindow *w, NSInteger attempt) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gSTTextInputWindow || gSTTextInputWindow != w) return;
+        [w makeKeyWindow];
+        if (field && !field.isFirstResponder) [field becomeFirstResponder];
+        STDiagLog([NSString stringWithFormat:@"focus attempt=%ld keyWindow=%d fieldFR=%d", (long)attempt, w.isKeyWindow, field.isFirstResponder]);
+        if (attempt < 4 && field && !field.isFirstResponder) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                STTextInputFocusAttempt(field, w, attempt + 1);
+            });
+        }
+    });
+}
+
 static void STPresentTextInputInCurrentApp(void) {
     UIApplication *app = UIApplication.sharedApplication;
-    BOOL isSpringBoard = [NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"];
+    NSString *process = NSProcessInfo.processInfo.processName;
+    BOOL isSpringBoard = [process isEqualToString:@"SpringBoard"];
     if (gSTTextInputWindow) return;
-    // 只有前台/可见的 App 响应（控制中心打开时 App 是 Inactive，也要算）
-    if (!isSpringBoard && app.applicationState == UIApplicationStateBackground) return;
+    // 只有“真正在前台”的进程能弹键盘：App 必须是 Active（Inactive 的 App 弹出来也不会有键盘，会抢走响应！）
+    if (!isSpringBoard && app.applicationState != UIApplicationStateActive) {
+        STDiagLog([NSString stringWithFormat:@"skip state=%ld", (long)app.applicationState]);
+        return;
+    }
     UIWindowScene *scene = nil;
     UIWindowScene *fallback = nil;
     // 先从现有窗口拿 windowScene：SpringBoard / ScreenshotServicesService 的 connectedScenes 可能并不完整。
@@ -864,15 +898,20 @@ static void STPresentTextInputInCurrentApp(void) {
     if (!scene) for (UIScene *candidate in app.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *s = (UIWindowScene *)candidate;
-        if (s.activationState == UISceneActivationStateBackground || s.activationState == UISceneActivationStateUnattached) continue;
-        if (!fallback) fallback = s;
-        if (s.activationState == UISceneActivationStateForegroundActive) { scene = s; if (s.keyWindow) break; }
+        if (s.screen != UIScreen.mainScreen) continue;
+        if (s.activationState == UISceneActivationStateForegroundActive) { scene = s; break; }
+        if (!fallback && s.activationState != UISceneActivationStateBackground && s.activationState != UISceneActivationStateUnattached) fallback = s;
     }
     if (!scene) scene = fallback;
-    if (!scene) return;
-    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+    if (!scene) {
+        STDiagLog([NSString stringWithFormat:@"no scene state=%ld scenes=%lu windows=%lu", (long)app.applicationState,
+                   (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count]);
+        return;
+    }
+    if (isSpringBoard) gSTForceActiveState = YES;   // SpringBoard 本身可能不算 Active，键盘会因此不弹
+    UIWindow *w = [[STTextInputWindow alloc] initWithWindowScene:scene];
     w.frame = scene.coordinateSpace.bounds;
-    w.windowLevel = UIWindowLevelAlert + 15000;   // 盖过 SpringBoard 的编辑器 (Alert+9000) 与悬浮按键窗口 (Alert+10000)
+    w.windowLevel = UIWindowLevelAlert + 15000;   // 盖过编辑器 (Alert+9000) 与悬浮按键窗口 (Alert+10000)
     w.backgroundColor = UIColor.clearColor;
     UIViewController *root = [UIViewController new];
     root.view.backgroundColor = UIColor.clearColor;
@@ -881,6 +920,8 @@ static void STPresentTextInputInCurrentApp(void) {
     gSTTextInputRoot = root;
     gSTTextInputShownFlag = YES;
     [w makeKeyAndVisible];
+    [w makeKeyWindow];
+    STDiagLog([NSString stringWithFormat:@"present state=%ld scene=%ld key=%d level=%.0f", (long)app.applicationState, (long)scene.activationState, w.isKeyWindow, w.windowLevel]);
     STPost(ST_TEXTINPUT_SHOWN);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
@@ -903,10 +944,9 @@ static void STPresentTextInputInCurrentApp(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ STTextInputCloseWindow(); });
     }]];
     [root presentViewController:alert animated:YES completion:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            UITextField *field = alert.textFields.firstObject;
-            if (field) [field becomeFirstResponder];
-        });
+        UITextField *field = alert.textFields.firstObject;
+        STDiagLog([NSString stringWithFormat:@"presented field=%@", field ? @"yes" : @"no"]);
+        STTextInputFocusAttempt(field, w, 0);
     }];
 }
 
@@ -1008,6 +1048,7 @@ static BOOL STURLIsOurs(NSURL *url) {
         STListen(ST_TEXTINPUT_SHOWN, STTextInputShownNotify);
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
+            %init(STForcedActiveStateHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
             STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);

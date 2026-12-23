@@ -1664,7 +1664,7 @@ static BOOL gSTTextInputPending = NO;
 static BOOL gSTTextInputAcked = NO;
 
 static void STTextInputShownCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; });
+    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; STDiagLog(@"acked shown"); });
 }
 static void STTextInputResultCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2679,9 +2679,11 @@ static const NSInteger kSTEditorUndoLimit = 8;
         STListen(ST_TEXTINPUT_RESULT, STTextInputResultCallback);
         STListen(ST_TEXTINPUT_CANCEL, STTextInputCancelCallback);
     });
+    STDiagLog([NSString stringWithFormat:@"request token=%lu", (unsigned long)token]);
     STPost(ST_TEXTINPUT_REQUEST);
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        STDiagLog([NSString stringWithFormat:@"fallback check token=%lu/%lu pending=%d acked=%d", (unsigned long)token, (unsigned long)gSTTextInputToken, gSTTextInputPending, gSTTextInputAcked]);
         if (token != gSTTextInputToken || !gSTTextInputPending || gSTTextInputAcked) return;
         // 没有任何进程响应（极少见）：本进程兜底弹窗
         [weakSelf presentLocalTextAlertAtNormalizedPoint:point];
@@ -2707,17 +2709,24 @@ static const NSInteger kSTEditorUndoLimit = 8;
     // 让编辑器窗口成为 key window，并在弹窗出现后主动聚焦输入框，否则键盘呼不出来。
     UIWindow *editorWindow = self.view.window;
     [editorWindow makeKeyWindow];
+    STDiagLog([NSString stringWithFormat:@"local alert window=%@ key=%d level=%.0f scene=%@", editorWindow ? @"yes" : @"no", editorWindow.isKeyWindow, editorWindow.windowLevel, editorWindow.windowScene ? @"yes" : @"no"]);
     __weak typeof(alert) weakAlert = alert;
+    __weak typeof(self) weakSelf2 = self;
     [self presentViewController:alert animated:YES completion:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             [editorWindow makeKeyWindow];
             UITextField *field = weakAlert.textFields.firstObject;
             if (field && !field.isFirstResponder) [field becomeFirstResponder];
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UITextField *field = weakAlert.textFields.firstObject;
-            if (weakAlert.presentingViewController && field && !field.isFirstResponder) [field becomeFirstResponder];
-        });
+        for (NSNumber *delay in @[@0.18, @0.5, @1.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIWindow *win = weakSelf2.view.window;
+                [win makeKeyWindow];
+                UITextField *field = weakAlert.textFields.firstObject;
+                if (weakAlert.presentingViewController && field && !field.isFirstResponder) [field becomeFirstResponder];
+                STDiagLog([NSString stringWithFormat:@"local focus t=%@ key=%d fr=%d", delay, win.isKeyWindow, field.isFirstResponder]);
+            });
+        }
     }];
 }
 
