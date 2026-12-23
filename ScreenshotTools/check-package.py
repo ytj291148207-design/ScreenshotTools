@@ -7,6 +7,7 @@ def check(root):
     prefs = lib/'PreferenceBundles/ScreenshotToolsSettings.bundle'
     ccf = lib/'ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle'
     cce = lib/'ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle'
+    ccl = lib/'ControlCenter/Bundles/ScreenshotToolsCCLong.bundle'
     def plist(p): return plistlib.loads(p.read_bytes())
     filt = plist(tweak.with_suffix('.plist'))['Filter']
     targets = filt['Bundles']
@@ -18,12 +19,14 @@ def check(root):
     assert entry['detail'] == info['NSPrincipalClass'] == 'ScreenshotToolsSettingsController'
     assert plist(ccf/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsCCModule'
     assert plist(cce/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsEditCCModule'
-    assert (ccf/'cc_frame.png').is_file() and (cce/'cc_edit.png').is_file()
+    assert plist(ccl/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsLongCCModule'
+    assert (ccf/'cc_frame.png').is_file() and (cce/'cc_edit.png').is_file() and (ccl/'cc_long.png').is_file()
     assert (lib/'Application Support/ScreenshotTools').is_dir()
-    for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.sidebyside','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform']),
+    for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.sidebyside','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform','STScrollStitcher','scroll.start']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '显示套壳按键','显示拼图按键','显示长截图按键','录屏套壳','导入 BGM','导入 BGM 不保留原视频音频']),
                          (ccf/'ScreenshotToolsCCFrame',['STScreenshotToolsCCModule','STCCFrameButtonController']),
-                         (cce/'ScreenshotToolsCCEdit',['STScreenshotToolsEditCCModule','STCCEditButtonController'])]:
+                         (cce/'ScreenshotToolsCCEdit',['STScreenshotToolsEditCCModule','STCCEditButtonController']),
+                         (ccl/'ScreenshotToolsCCLong',['STScreenshotToolsLongCCModule','STCCLongButtonController','com.netskao.screenshottools.scroll.start'])]:
         data = file.read_bytes()
         for token in tokens:
             assert token.encode() in data or token.encode('utf-16le') in data, (file,token)

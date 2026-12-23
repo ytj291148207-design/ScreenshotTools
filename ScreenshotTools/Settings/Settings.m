@@ -283,7 +283,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
             ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
             ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY,
-            ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY
+            ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY, ST_CC_LONG_GLYPH_SCALE_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -304,7 +304,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         @"【水印】支持套壳 / 拼图 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
         @"【图片编辑】箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳；保存后可询问是否删除原图。\n\n"
         @"【拼图】左右拼图，支持拼图套壳。\n\n"
-        @"【长截图】自动识别重叠区域，拼接为一张长图。\n\n"
+        @"【长截图】自动识别重叠区域，拼接为一张长图；控制中心「长截图」模块可开始滚动长截图：边滑边拼，左侧监控窗实时预览，停止滑动自动完成，可继续 / 保留 / 删除。\n\n"
         @"【录屏套壳】GPU 加速合成，支持导入 BGM（可保留原声或替换），显示紧凑液态流光进度提示。\n\n"
         @"【其他】控制中心拼图快捷开关；「保留原图功能选项」可自动删除原图；「询问功能」可设置保存后是否询问。\n\n"
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。\n"
@@ -426,9 +426,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.estimatedRowHeight = 52;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"调节控制中心里「套壳」「编辑」模块的图标大小（图标始终居中显示）。重新打开控制中心后生效。";
+    return @"调节控制中心里「套壳」「编辑」「长截图」模块的图标大小（图标始终居中显示）。重新打开控制中心后生效。";
 }
 - (UISlider *)sliderWithValue:(CGFloat)value tag:(NSInteger)tag {
     UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 130, 32)];
@@ -465,11 +465,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.image = STSettingIconNamed(@"frame", 26.0);
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
         cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_FRAME_GLYPH_SCALE_KEY] tag:0]];
-    } else {
+    } else if (path.row == 1) {
         content.text = @"编辑图标大小";
         content.image = STSettingIconNamed(@"mkEditCrop", 26.0);
         content.imageProperties.tintColor = UIColor.systemOrangeColor;
         cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_EDIT_GLYPH_SCALE_KEY] tag:1]];
+    } else {
+        content.text = @"长截图图标大小";
+        content.image = STSettingIconNamed(@"long", 26.0);
+        content.imageProperties.tintColor = UIColor.systemTealColor;
+        cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_LONG_GLYPH_SCALE_KEY] tag:2]];
     }
     content.secondaryText = @"居中显示 · 50% – 150%";
     cell.contentConfiguration = content;
@@ -477,7 +482,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     return cell;
 }
 - (void)sliderChanged:(UISlider *)slider {
-    CFStringRef key = slider.tag == 0 ? ST_CC_FRAME_GLYPH_SCALE_KEY : ST_CC_EDIT_GLYPH_SCALE_KEY;
+    CFStringRef key = slider.tag == 0 ? ST_CC_FRAME_GLYPH_SCALE_KEY : (slider.tag == 1 ? ST_CC_EDIT_GLYPH_SCALE_KEY : ST_CC_LONG_GLYPH_SCALE_KEY);
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)@(slider.value), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];

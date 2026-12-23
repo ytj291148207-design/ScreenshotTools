@@ -17,7 +17,8 @@ DYLIB="$PAYLOAD/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib"
 PREFS="$PAYLOAD/Library/PreferenceBundles/ScreenshotToolsSettings.bundle/ScreenshotToolsSettings"
 CCF="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle/ScreenshotToolsCCFrame"
 CCE="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle/ScreenshotToolsCCEdit"
-[ -f "$DYLIB" ] && [ -f "$PREFS" ] && [ -f "$CCF" ] && [ -f "$CCE" ] || { echo "missing tweak/settings/Control Center binary"; exit 1; }
+CCL="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle/ScreenshotToolsCCLong"
+[ -f "$DYLIB" ] && [ -f "$PREFS" ] && [ -f "$CCF" ] && [ -f "$CCE" ] && [ -f "$CCL" ] || { echo "missing tweak/settings/Control Center binary"; exit 1; }
 rewrite_deps() {
   local bin="$1" dep
   while IFS= read -r dep; do
@@ -30,7 +31,7 @@ rewrite_deps() {
     esac
   done < <(otool -L "$bin" | tail -n +2 | awk '{print $1}')
 }
-rewrite_deps "$DYLIB"; rewrite_deps "$PREFS"; rewrite_deps "$CCF"; rewrite_deps "$CCE"
+rewrite_deps "$DYLIB"; rewrite_deps "$PREFS"; rewrite_deps "$CCF"; rewrite_deps "$CCE"; rewrite_deps "$CCL"
 DYLIB_ID="$(otool -D "$DYLIB" | tail -n +2 | head -n 1 || true)"
 if [ -n "$DYLIB_ID" ]; then install_name_tool -id '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib' "$DYLIB"; fi
 PREFS_ID="$(otool -D "$PREFS" | tail -n +2 | head -n 1 || true)"
@@ -39,7 +40,9 @@ CCF_ID="$(otool -D "$CCF" | tail -n +2 | head -n 1 || true)"
 if [ -n "$CCF_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle/ScreenshotToolsCCFrame' "$CCF"; fi
 CCE_ID="$(otool -D "$CCE" | tail -n +2 | head -n 1 || true)"
 if [ -n "$CCE_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle/ScreenshotToolsCCEdit' "$CCE"; fi
-"$LDID" -S "$DYLIB"; "$LDID" -S "$PREFS"; "$LDID" -S "$CCF"; "$LDID" -S "$CCE"
+CCL_ID="$(otool -D "$CCL" | tail -n +2 | head -n 1 || true)"
+if [ -n "$CCL_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle/ScreenshotToolsCCLong' "$CCL"; fi
+"$LDID" -S "$DYLIB"; "$LDID" -S "$PREFS"; "$LDID" -S "$CCF"; "$LDID" -S "$CCE"; "$LDID" -S "$CCL"
 python3 - "$PAYLOAD/DEBIAN/control" <<'PY'
 import pathlib,re,sys
 p=pathlib.Path(sys.argv[1]); s=p.read_text()

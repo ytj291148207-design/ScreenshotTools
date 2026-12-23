@@ -6,12 +6,12 @@ INSTALL_TARGET_PROCESSES = ScreenshotServicesService SpringBoard
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ScreenshotTools
-ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m
+ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m STScrollCapture.m
 ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
 ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
 
-BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCCFrame ScreenshotToolsCCEdit
+BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCCFrame ScreenshotToolsCCEdit ScreenshotToolsCCLong
 ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/STOrder.m Settings/STOverlayStyle.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m STWatermark.m
 ScreenshotToolsSettings_INSTALL_PATH = /Library/PreferenceBundles
 ScreenshotToolsSettings_RESOURCE_DIRS = Settings/Resources
@@ -39,6 +39,15 @@ ScreenshotToolsCCEdit_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
 ScreenshotToolsCCEdit_FRAMEWORKS = Foundation UIKit CoreFoundation
 ScreenshotToolsCCEdit_LDFLAGS = -undefined dynamic_lookup
 ScreenshotToolsCCEdit_INSTALL = 1
+
+ScreenshotToolsCCLong_BUNDLE_NAME = ScreenshotToolsCCLong
+ScreenshotToolsCCLong_FILES = ControlCenter/Module.m STIcons.m
+ScreenshotToolsCCLong_INSTALL_PATH = /Library/ControlCenter/Bundles
+ScreenshotToolsCCLong_RESOURCE_DIRS = ControlCenter/ResourcesLong
+ScreenshotToolsCCLong_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+ScreenshotToolsCCLong_FRAMEWORKS = Foundation UIKit CoreFoundation
+ScreenshotToolsCCLong_LDFLAGS = -undefined dynamic_lookup
+ScreenshotToolsCCLong_INSTALL = 1
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/bundle.mk

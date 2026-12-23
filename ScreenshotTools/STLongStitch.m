@@ -446,3 +446,275 @@ done:
     free(ablur); free(bblur);
     return result;
 }
+
+#pragma mark - 滚动长截图（增量拼接）
+
+// 把 CGImage 的 [y0, y0+rows) 行转成灰度（与 STGrayCreate 同样的内存约定：第 0 行 = 图像最上方）。
+static uint8_t *STScrollGrayRows(CGImageRef cg, size_t y0, size_t rows, size_t *outW) {
+    if (!cg || rows == 0) return NULL;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w < 8 || y0 > h || rows > h - y0) return NULL;
+    CGImageRef sub = CGImageCreateWithImageInRect(cg, CGRectMake(0, (CGFloat)y0, (CGFloat)w, (CGFloat)rows));
+    if (!sub) return NULL;
+    size_t stride = w * 4;
+    uint8_t *rgba = malloc(rows * stride);
+    if (!rgba) { CGImageRelease(sub); return NULL; }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, w, rows, 8, stride, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) { free(rgba); CGImageRelease(sub); return NULL; }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)rows), sub);
+    CGContextRelease(ctx);
+    CGImageRelease(sub);
+    uint8_t *gray = malloc(w * rows);
+    if (!gray) { free(rgba); return NULL; }
+    for (size_t i = 0, n = w * rows; i < n; i++) {
+        const uint8_t *p = rgba + i * 4;
+        gray[i] = (uint8_t)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
+    }
+    free(rgba);
+    if (outW) *outW = w;
+    return gray;
+}
+
+static uint8_t *STScrollBoxDownscale(const uint8_t *g, size_t w, size_t h, int factor) {
+    if (!g || factor < 1) return NULL;
+    size_t dw = w / (size_t)factor, dh = h / (size_t)factor;
+    if (!dw || !dh) return NULL;
+    uint8_t *dst = malloc(dw * dh);
+    if (!dst) return NULL;
+    unsigned area = (unsigned)(factor * factor);
+    for (size_t y = 0; y < dh; y++) {
+        for (size_t x = 0; x < dw; x++) {
+            unsigned sum = 0;
+            for (int fy = 0; fy < factor; fy++) {
+                const uint8_t *row = g + (y * (size_t)factor + (size_t)fy) * w + x * (size_t)factor;
+                for (int fx = 0; fx < factor; fx++) sum += row[fx];
+            }
+            dst[y * dw + x] = (uint8_t)(sum / area);
+        }
+    }
+    return dst;
+}
+
+// 全分辨率细化：粗偏移 center 附近 ±(factor+2) 行内逐行比对未模糊灰度。
+static int STScrollRefineOffset(const uint8_t *tailGray, const uint8_t *frameGray, size_t w,
+                                size_t viewH, int center, int factor) {
+    size_t x0 = w / 50;
+    size_t x1 = (size_t)(w * 0.95);
+    size_t sb0 = 0, sb1 = 0;
+    STScrollbarExcludedColumns(frameGray, w, viewH, &sb0, &sb1);
+    if (sb1 > sb0 && sb0 > x0 && sb1 < x1) x1 = sb0;
+    if (x1 <= x0 + 16) { x0 = 0; x1 = w; }
+    size_t xStride = (x1 - x0) / 300;
+    if (xStride < 1) xStride = 1;
+    int loD = center - factor - 2, hiD = center + factor + 2;
+    if (loD < 1) loD = 1;
+    int limit = (int)viewH - 4;
+    if (hiD > limit) hiD = limit;
+    double best = -1.0, second = -1.0;
+    int bestD = -1;
+    for (int d = loD; d <= hiD; d++) {
+        int rows = (int)viewH - d;
+        if (rows < 8) continue;
+        double frac = STMatchFraction(tailGray, frameGray, w, 0, 0, d, rows, x0, x1, xStride, 8, 0.02f);
+        if (frac > best) { second = best; best = frac; bestD = d; }
+        else if (frac > second) second = frac;
+    }
+    if (bestD < 1 || best < 0.90) return -1;
+    if (second > 0 && best < 0.985 && second > best - 0.012) return -1;
+    return bestD;
+}
+
+// 复制子矩形到独立位图（不复用原帧的像素内存，避免把每帧 12MB 都留在长图里）。
+static UIImage *STScrollCopiedSubimage(CGImageRef cg, size_t x0, size_t y0, size_t cw, size_t ch) {
+    if (!cg || !cw || !ch) return nil;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (x0 > w || cw > w - x0 || y0 > h || ch > h - y0) return nil;
+    CGImageRef sub = CGImageCreateWithImageInRect(cg, CGRectMake((CGFloat)x0, (CGFloat)y0, (CGFloat)cw, (CGFloat)ch));
+    if (!sub) return nil;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, cw, ch, 8, cw * 4, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) { CGImageRelease(sub); return nil; }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)cw, (CGFloat)ch), sub);
+    CGImageRelease(sub);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!out) return nil;
+    UIImage *image = [UIImage imageWithCGImage:out scale:1 orientation:UIImageOrientationUp];
+    CGImageRelease(out);
+    return image;
+}
+
+@interface STScrollStitcher () {
+    NSMutableArray<UIImage *> *_chunks;   // 每块都是独立拷贝的行片段
+    UIImage *_firstFrame;
+    uint8_t *_tailGray;                   // 当前长图最后 viewH 行的灰度（用于下一帧匹配）
+    size_t _width, _hdr, _ftr, _viewH;
+    NSUInteger _totalHeight;
+    NSUInteger _missCount;
+    BOOL _ready, _reachedLimit;
+}
+@end
+
+@implementation STScrollStitcher
+- (void)dealloc {
+    free(_tailGray);
+}
+- (BOOL)hasFirstFrame { return _firstFrame != nil || _ready; }
+- (BOOL)ready { return _ready; }
+- (BOOL)reachedLimit { return _reachedLimit; }
+- (NSUInteger)pixelWidth { return _width; }
+- (NSUInteger)pixelHeight { return _totalHeight; }
+- (void)reset {
+    _chunks = nil;
+    _firstFrame = nil;
+    free(_tailGray);
+    _tailGray = NULL;
+    _width = _hdr = _ftr = _viewH = 0;
+    _totalHeight = 0;
+    _missCount = 0;
+    _ready = NO;
+    _reachedLimit = NO;
+}
+
+- (BOOL)appendFrame:(UIImage *)frame {
+    CGImageRef fcg = frame.CGImage;
+    if (!fcg || _reachedLimit) return NO;
+    if (!_ready) {
+        if (!_firstFrame) { _firstFrame = frame; return NO; }
+        CGImageRef acg = _firstFrame.CGImage;
+        if (!acg || CGImageGetWidth(acg) != CGImageGetWidth(fcg) || CGImageGetHeight(acg) != CGImageGetHeight(fcg)) return NO;
+        STResetLongStitchState();
+        UIImage *acc = STStitchLongScreenshot(_firstFrame, frame);
+        if (!acc || !acc.CGImage) {
+            // 连续多次对不上（例如一开始就快速滑动导致两帧无重叠）：改用当前帧作为新的起点，
+            // 至少能从当前页面继续截取，避免整段会话一直无法开始。
+            _missCount += 1;
+            if (_missCount >= 12) { _firstFrame = frame; _missCount = 0; }
+            return NO;
+        }
+        _missCount = 0;
+        size_t w = CGImageGetWidth(acc.CGImage), h = CGImageGetHeight(acc.CGImage);
+        size_t viewH = gLongStitchViewHeight;
+        if (w < 64 || h < 128 || viewH < 128 || viewH > h) return NO;
+        UIImage *chunk = STScrollCopiedSubimage(acc.CGImage, 0, 0, w, h);
+        if (!chunk) return NO;
+        uint8_t *tail = STScrollGrayRows(chunk.CGImage, h - viewH, viewH, NULL);
+        if (!tail) return NO;
+        _chunks = [NSMutableArray arrayWithObject:chunk];
+        _width = w;
+        _hdr = gLongStitchFixedTopCrop;
+        _ftr = gLongStitchFixedBottomCrop;
+        _viewH = viewH;
+        _totalHeight = h;
+        _tailGray = tail;
+        _ready = YES;
+        _firstFrame = nil;
+        return YES;
+    }
+    size_t w = CGImageGetWidth(fcg), fh = CGImageGetHeight(fcg);
+    if (w != _width || fh < _hdr + _viewH) return NO;
+    uint8_t *fgray = STScrollGrayRows(fcg, _hdr, _viewH, NULL);
+    if (!fgray) return NO;
+    int factor = (int)lround((double)w / 220.0);
+    if (factor < 1) factor = 1;
+    if (factor > 8) factor = 8;
+    int offset = -1;
+    {
+        size_t dw = w / (size_t)factor, dh = _viewH / (size_t)factor;
+        if (dw >= 32 && dh >= 24) {
+            uint8_t *dtail = STScrollBoxDownscale(_tailGray, w, _viewH, factor);
+            uint8_t *dframe = STScrollBoxDownscale(fgray, w, _viewH, factor);
+            if (dtail && dframe) {
+                int coarse = STFindScrollOffset(dtail, dframe, dw, 0, 0, dh, 0, 0);
+                if (coarse >= 1) offset = STScrollRefineOffset(_tailGray, fgray, w, _viewH, coarse * factor, factor);
+            }
+            free(dtail);
+            free(dframe);
+        }
+    }
+    if (offset < 1) { free(fgray); return NO; }
+    size_t scroll = (size_t)offset;
+    if (scroll >= _viewH) { free(fgray); return NO; }
+    if (_totalHeight + scroll > 16000 || (uint64_t)w * (uint64_t)(_totalHeight + scroll) > 24000000ull) {
+        _reachedLimit = YES;
+        free(fgray);
+        return NO;
+    }
+    // 新帧里要追加的行：viewport 底部 scroll 行（等价于 STCompositeLongScreenshot 的 cutTop 之后）。
+    size_t cutTop = _hdr + _viewH - scroll;
+    UIImage *chunk = STScrollCopiedSubimage(fcg, 0, cutTop, w, scroll);
+    if (!chunk) { free(fgray); return NO; }
+    [_chunks addObject:chunk];
+    _totalHeight += scroll;
+    if (scroll >= _viewH) {
+        memcpy(_tailGray, fgray, w * _viewH);
+    } else {
+        memmove(_tailGray, _tailGray + scroll * w, (_viewH - scroll) * w);
+        memcpy(_tailGray + (_viewH - scroll) * w, fgray, scroll * w);
+    }
+    free(fgray);
+    return YES;
+}
+
+- (UIImage *)previewImageFittingSize:(CGSize)size {
+    if (size.width <= 0 || size.height <= 0) return nil;
+    if (!_chunks.count && _firstFrame && _firstFrame.CGImage) {
+        CGFloat fw = CGImageGetWidth(_firstFrame.CGImage), fh = CGImageGetHeight(_firstFrame.CGImage);
+        if (fw <= 0 || fh <= 0) return nil;
+        CGFloat s = MIN(size.width / fw, size.height / fh);
+        CGSize outSize = CGSizeMake(MAX(1.0, ceil(fw * s)), MAX(1.0, ceil(fh * s)));
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = 1; fmt.opaque = NO;
+        return [[[UIGraphicsImageRenderer alloc] initWithSize:outSize format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [_firstFrame drawInRect:CGRectMake(0, 0, outSize.width, outSize.height)];
+        }];
+    }
+    if (!_chunks.count || _width == 0 || _totalHeight == 0) return nil;
+    CGFloat scale = MIN(size.width / (CGFloat)_width, size.height / (CGFloat)_totalHeight);
+    if (scale <= 0) return nil;
+    CGSize outSize = CGSizeMake(MAX(1.0, ceil((CGFloat)_width * scale)), MAX(1.0, ceil((CGFloat)_totalHeight * scale)));
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1; fmt.opaque = NO; fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    NSArray<UIImage *> *chunks = _chunks;
+    size_t width = _width;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:outSize format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        CGContextSetInterpolationQuality(cg, kCGInterpolationLow);
+        CGContextScaleCTM(cg, scale, scale);
+        CGFloat y = 0;
+        for (UIImage *chunk in chunks) {
+            CGFloat h = chunk.size.height;
+            [chunk drawInRect:CGRectMake(0, y, (CGFloat)width, h)];
+            y += h;
+        }
+    }];
+}
+
+- (UIImage *)renderedImage {
+    if (!_chunks.count || _width == 0 || _totalHeight == 0) return nil;
+    if (_totalHeight > 16000 || (uint64_t)_width * (uint64_t)_totalHeight > 24000000ull) return nil;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1; fmt.opaque = YES; fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    NSArray<UIImage *> *chunks = _chunks;
+    size_t width = _width, height = _totalHeight;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake((CGFloat)width, (CGFloat)height) format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
+        [[UIColor whiteColor] setFill];
+        CGContextFillRect(cg, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height));
+        CGFloat y = 0;
+        for (UIImage *chunk in chunks) {
+            CGFloat h = chunk.size.height;
+            [chunk drawInRect:CGRectMake(0, y, (CGFloat)width, h)];
+            y += h;
+        }
+    }];
+}
+@end

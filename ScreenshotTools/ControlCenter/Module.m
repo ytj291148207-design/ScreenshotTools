@@ -15,8 +15,10 @@
 static CFStringRef const kSTDomain = CFSTR("com.netskao.screenshottools");
 static NSString *const kSTActionFrame = @"com.netskao.screenshottools.urlframe";
 static NSString *const kSTActionEdit  = @"com.netskao.screenshottools.urledit";
+static NSString *const kSTActionScroll = @"com.netskao.screenshottools.scroll.start";
 static CFStringRef const kSTFrameScaleKey = CFSTR("STCCFrameGlyphScale");
 static CFStringRef const kSTEditScaleKey  = CFSTR("STCCEditGlyphScale");
+static CFStringRef const kSTLongScaleKey  = CFSTR("STCCLongGlyphScale");
 
 @interface CCUIButtonModuleViewController : UIViewController <CCUIContentModuleContentViewController>
 @property (nonatomic, getter=isSelected) BOOL selected;
@@ -172,6 +174,38 @@ static void STCCDismissControlCenter(void (^completion)(void)) {
 - (BOOL)shouldBeginTransitionToExpandedContentModule { return NO; }
 @end
 
+// 控制中心「长截图」模块：点按收起控制中心 → 开始滚动长截图（ST_SCROLL_START）。
+@interface STCCLongButtonController : CCUIButtonModuleViewController
+@end
+@implementation STCCLongButtonController
+- (void)applyGlyph {
+    UIImage *glyph = STCCGlyph(@"long", @"cc_long", UIColor.systemTealColor, kSTLongScaleKey);
+    self.glyphImage = glyph;
+    self.selectedGlyphImage = glyph;
+    self.glyphColor = UIColor.whiteColor;
+    self.selectedGlyphColor = UIColor.whiteColor;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.selected = NO;
+    [self applyGlyph];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyGlyph];
+}
+- (void)buttonTapped:(id)button forEvent:(id)event {
+    STCCHaptic();
+    self.selected = YES;
+    STCCDismissControlCenter(^{ STCCPerform(kSTActionScroll); });
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        weakSelf.selected = NO;
+    });
+}
+- (BOOL)shouldBeginTransitionToExpandedContentModule { return NO; }
+@end
+
 @interface STScreenshotToolsCCModule : NSObject <CCUIContentModule>
 @end
 @implementation STScreenshotToolsCCModule
@@ -189,6 +223,17 @@ static void STCCDismissControlCenter(void (^completion)(void)) {
 - (UIViewController<CCUIContentModuleContentViewController> *)contentViewController {
     static STCCEditButtonController *controller;
     if (!controller) controller = [STCCEditButtonController new];
+    return controller;
+}
+- (UIViewController *)backgroundViewController { return nil; }
+@end
+
+@interface STScreenshotToolsLongCCModule : NSObject <CCUIContentModule>
+@end
+@implementation STScreenshotToolsLongCCModule
+- (UIViewController<CCUIContentModuleContentViewController> *)contentViewController {
+    static STCCLongButtonController *controller;
+    if (!controller) controller = [STCCLongButtonController new];
     return controller;
 }
 - (UIViewController *)backgroundViewController { return nil; }
@@ -220,11 +265,13 @@ static void STCCDismissControlCenter(void (^completion)(void)) {
     if (!_specifiers) {
         NSMutableArray *specs = [NSMutableArray array];
         PSSpecifier *group = [PSSpecifier emptyGroupSpecifier];
-        [group setProperty:@"调节控制中心里「套壳」「编辑」模块的图标大小（50% – 150%）。图标始终居中绘制，重新打开控制中心后生效。" forKey:@"footerText"];
+        [group setProperty:@"调节控制中心里「套壳」「编辑」「长截图」模块的图标大小（50% – 150%）。图标始终居中绘制，重新打开控制中心后生效。" forKey:@"footerText"];
         [specs addObject:group];
         NSString *bundleID = [[NSBundle bundleForClass:self.class] bundleIdentifier] ?: @"";
         if ([bundleID containsString:@".edit"]) {
             [specs addObject:[self st_sliderSpecifierNamed:@"编辑图标大小" key:CFSTR("STCCEditGlyphScale")]];
+        } else if ([bundleID containsString:@".long"]) {
+            [specs addObject:[self st_sliderSpecifierNamed:@"长截图图标大小" key:CFSTR("STCCLongGlyphScale")]];
         } else {
             [specs addObject:[self st_sliderSpecifierNamed:@"套壳图标大小" key:CFSTR("STCCFrameGlyphScale")]];
         }
