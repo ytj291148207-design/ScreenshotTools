@@ -1662,9 +1662,13 @@ static CGPoint gSTTextInputPoint = {0.5, 0.5};
 static NSUInteger gSTTextInputToken = 0;
 static BOOL gSTTextInputPending = NO;
 static BOOL gSTTextInputAcked = NO;
+static BOOL gSTTextInputAlertPresented = NO;
 
+static void STTextInputPresentedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAlertPresented = YES; STDiagLog(@"host alert presented"); });
+}
 static void STTextInputShownCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; STDiagLog(@"acked shown"); });
+    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; STDiagLog(@"acked keyboard did show"); });
 }
 static void STTextInputResultCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2672,9 +2676,11 @@ static const NSInteger kSTEditorUndoLimit = 8;
     gSTTextInputPoint = point;
     gSTTextInputPending = YES;
     gSTTextInputAcked = NO;
+    gSTTextInputAlertPresented = NO;
     NSUInteger token = ++gSTTextInputToken;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        STListen(ST_TEXTINPUT_PRESENTED, STTextInputPresentedCallback);
         STListen(ST_TEXTINPUT_SHOWN, STTextInputShownCallback);
         STListen(ST_TEXTINPUT_RESULT, STTextInputResultCallback);
         STListen(ST_TEXTINPUT_CANCEL, STTextInputCancelCallback);
@@ -2683,10 +2689,10 @@ static const NSInteger kSTEditorUndoLimit = 8;
     STPost(ST_TEXTINPUT_REQUEST);
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        STDiagLog([NSString stringWithFormat:@"fallback check token=%lu/%lu pending=%d acked=%d", (unsigned long)token, (unsigned long)gSTTextInputToken, gSTTextInputPending, gSTTextInputAcked]);
-        if (token != gSTTextInputToken || !gSTTextInputPending || gSTTextInputAcked) return;
-        // 没有任何进程响应（极少见）：本进程兜底弹窗
-        [weakSelf presentLocalTextAlertAtNormalizedPoint:point];
+        STDiagLog([NSString stringWithFormat:@"fallback check token=%lu/%lu pending=%d presented=%d keyboard=%d", (unsigned long)token, (unsigned long)gSTTextInputToken, gSTTextInputPending, gSTTextInputAlertPresented, gSTTextInputAcked]);
+        if (token != gSTTextInputToken || !gSTTextInputPending) return;
+        // 仅当没有任何正确宿主弹出输入 UI 才显示本地回退；已有宿主时绝不重复弹第二个没有键盘的 alert。
+        if (!gSTTextInputAlertPresented) [weakSelf presentLocalTextAlertAtNormalizedPoint:point];
     });
 }
 

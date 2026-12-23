@@ -1,5 +1,9 @@
 #import <UIKit/UIKit.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <sys/file.h>
+#import <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <string.h>
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
@@ -69,7 +73,8 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_URL_EDIT CFSTR(ST_PREFIX "urledit")     // URL 编辑触发（URL 处理 App 发出）
 #define ST_SCROLL_START CFSTR(ST_PREFIX "scroll.start")   // 控制中心「长截图」模块 → 开始滚动长截图
 #define ST_TEXTINPUT_REQUEST CFSTR(ST_PREFIX "textinput.request")  // SpringBoard 请求前台 App 帮忙弹文字输入
-#define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 前台 App 已弹出输入框
+#define ST_TEXTINPUT_PRESENTED CFSTR(ST_PREFIX "textinput.presented") // 前台宿主的输入弹窗已真正显示（不代表键盘已显示）
+#define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 系统键盘已实际显示
 #define ST_TEXTINPUT_RESULT  CFSTR(ST_PREFIX "textinput.result")   // 前台 App 输入完成（文字写入剪贴板）
 #define ST_TEXTINPUT_CANCEL  CFSTR(ST_PREFIX "textinput.cancel")   // 前台 App 取消输入
 // 控制中心「套壳」「编辑」模块的图标大小（0.5 – 1.5，默认 1.0，固定 48pt 画布居中绘制）
@@ -505,24 +510,41 @@ static inline NSURL *STBGMFileURL(void) {
 #define ST_EDIT_NO_KEEP_ORIGINAL_KEY CFSTR("STEditNoKeepOriginal")
 #define ST_REC_NO_KEEP_VIDEO_KEY CFSTR("STRecNoKeepOriginalVideo")
 
-// 轻量诊断日志（排查键盘等问题用）：写到 /var/tmp/screenshottools_diag.log，最多保留 ~64KB。
+// 轻量跨进程诊断日志：放在 active.stf 同一共享目录（App/SpringBoard/ScreenshotServicesService 均可读写），
+// 并用 flock 保护多进程并发追加。设置→截图工具→调试与诊断 可查看/复制/分享。
+static inline NSString *STDiagLogFilePath(void) {
+    NSString *dir = STSharedSupportFolder();
+    if (dir.length) return [dir stringByAppendingPathComponent:@"screenshottools_diag.log"];
+    return @"/var/tmp/screenshottools_diag.log";
+}
+static inline void STDiagLogClear(void) {
+    @try {
+        NSString *path = STDiagLogFilePath();
+        int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+        if (fd >= 0) { flock(fd, LOCK_EX); fsync(fd); flock(fd, LOCK_UN); close(fd); }
+    } @catch (__unused NSException *e) {}
+}
 static inline void STDiagLog(NSString *message) {
-    static NSString *const path = @"/var/tmp/screenshottools_diag.log";
     @try {
         NSDateFormatter *fmt = [NSDateFormatter new];
         fmt.dateFormat = @"HH:mm:ss.SSS";
         NSString *line = [NSString stringWithFormat:@"[%@][%@] %@\n", [fmt stringFromDate:[NSDate date]],
-                          NSProcessInfo.processInfo.processName, message];
+                          NSProcessInfo.processInfo.processName, message ?: @""];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSFileManager *fm = NSFileManager.defaultManager;
-        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (fh) {
-            unsigned long long size = [fh seekToEndOfFile];
-            if (size > 65536) { [fh truncateFileAtOffset:0]; [fh seekToFileOffset:0]; }
-            [fh writeData:data];
-            [fh closeAndReturnError:nil];
+        NSString *path = STDiagLogFilePath();
+        NSString *dir = path.stringByDeletingLastPathComponent;
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0666);
+        if (fd < 0) return;
+        if (flock(fd, LOCK_EX) == 0) {
+            struct stat st = {0};
+            if (fstat(fd, &st) == 0 && st.st_size > 65536) { ftruncate(fd, 0); lseek(fd, 0, SEEK_SET); }
+            const uint8_t *bytes = (const uint8_t *)data.bytes; size_t left = data.length;
+            while (left) { ssize_t n = write(fd, bytes, left); if (n <= 0) break; bytes += n; left -= (size_t)n; }
+            fsync(fd);
+            flock(fd, LOCK_UN);
         }
+        close(fd);
     } @catch (__unused NSException *e) {}
 }
 

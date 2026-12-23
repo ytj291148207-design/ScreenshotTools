@@ -821,7 +821,8 @@ static void STSetupLiveRecordingHooks(void) {
 // 输入完成后把文字写入剪贴板 + 发 Darwin 通知回传 SpringBoard。
 static UIWindow *gSTTextInputWindow = nil;
 static UIViewController *gSTTextInputRoot = nil;
-static BOOL gSTTextInputShownFlag = NO;              // 当前宿主窗口存在/已经弹出输入 UI
+static BOOL gSTTextInputShownFlag = NO;              // 系统键盘已实际显示
+static BOOL gSTTextInputPresentedFlag = NO;          // Alert 已显示，不代表键盘已显示
 static BOOL gSTTextInputKeyboardReadyFlag = NO;      // 仅收到 UIKeyboardDidShow 才为 YES
 static __weak UITextField *gSTTextInputField = nil;
 static id gSTKeyboardDidShowObserver = nil;
@@ -854,6 +855,7 @@ static void STTextInputCloseWindow(void) {
     gSTTextInputRoot = nil;
     gSTTextInputField = nil;
     gSTTextInputShownFlag = NO;
+    gSTTextInputPresentedFlag = NO;
     gSTTextInputKeyboardReadyFlag = NO;
     gSTKeyboardDidShowForWindow = NO;
     if (gSTKeyboardDidShowObserver) {
@@ -963,8 +965,8 @@ static void STPresentTextInputInCurrentApp(void) {
     gSTKeyboardDidShowForWindow = NO;
     [w makeKeyAndVisible];
     [w makeKeyWindow];
-    gSTTextInputShownFlag = YES;   // 先通知“当前 App 已接手输入 UI”；键盘成功会由 UIKeyboardDidShow 再单独确认
-    STPost(ST_TEXTINPUT_SHOWN);
+    gSTTextInputPresentedFlag = YES;
+    STPost(ST_TEXTINPUT_PRESENTED);   // 输入 UI 已显示；不代表系统键盘已显示
     STDiagLog([NSString stringWithFormat:@"present state=%ld scene=%ld key=%d level=%.0f", (long)app.applicationState, (long)scene.activationState, w.isKeyWindow, w.windowLevel]);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
@@ -1012,10 +1014,11 @@ static void STTextInputRequestCallback(CFNotificationCenterRef center, void *obs
     BOOL isSpringBoard = [NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (isSpringBoard) {
-            // SpringBoard 只做兜底：给真实前台 App 足够时间弹出输入框并完成首轮焦点请求。
+            // SpringBoard 只做兜底：若正确宿主已显示输入 UI 就不再弹第二个 alert；真正键盘显示另由 SHOWN ACK 确认。
             gSTTextInputShownFlag = NO;
+            gSTTextInputPresentedFlag = NO;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (!gSTTextInputShownFlag) STPresentTextInputInCurrentApp();
+                if (!gSTTextInputPresentedFlag) STPresentTextInputInCurrentApp();
             });
             return;
         }
