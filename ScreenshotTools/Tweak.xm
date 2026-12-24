@@ -1011,6 +1011,12 @@ static void STPresentTextInputInCurrentApp(void) {
             gSTTextInputKeyboardReadyFlag = YES;
             gSTTextInputShownFlag = YES;
             STDiagLog([NSString stringWithFormat:@"keyboard did show host=%@ active=%d key=%d", NSProcessInfo.processInfo.processName, UIApplication.sharedApplication.applicationState == UIApplicationStateActive, w.isKeyWindow]);
+            for (UIWindow *win in UIApplication.sharedApplication.windows) {
+                NSString *cls = NSStringFromClass(win.class);
+                if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] || win.windowLevel > 10000) {
+                    STDiagLog([NSString stringWithFormat:@"window %@ level=%.0f hidden=%d alpha=%.2f", cls, win.windowLevel, win.hidden, win.alpha]);
+                }
+            }
             STPost(ST_TEXTINPUT_SHOWN);
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

@@ -1663,9 +1663,20 @@ static NSUInteger gSTTextInputToken = 0;
 static BOOL gSTTextInputPending = NO;
 static BOOL gSTTextInputAcked = NO;
 static BOOL gSTTextInputAlertPresented = NO;
+static BOOL gSTTextInputEditorSuspended = NO;
+
+// 前台 App 的键盘是那个 App 的窗口；SpringBoard 里盖在最上面的编辑器窗口（Alert+9000）会遮住它：
+// 日志里 Preferences 已收到 UIKeyboardDidShow，但画面上看不到键盘。宿主输入框存在期间暂时隐藏
+// SpringBoard 编辑器窗口，让宿主 App 的输入框和系统键盘真正显示；输入完成/取消后立即恢复编辑器。
+static void STTextInputSuspendEditorWindow(void);
+static void STTextInputResumeEditorWindow(void);
 
 static void STTextInputPresentedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAlertPresented = YES; STDiagLog(@"host alert presented"); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gSTTextInputAlertPresented = YES;
+        STDiagLog(@"host alert presented");
+        if (gSTTextInputPending) STTextInputSuspendEditorWindow();
+    });
 }
 static void STTextInputShownCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; STDiagLog(@"acked keyboard did show"); });
@@ -1677,6 +1688,7 @@ static void STTextInputResultCallback(CFNotificationCenterRef center, void *obse
         gSTTextInputToken++;
         NSString *text = nil;
         @try { text = UIPasteboard.generalPasteboard.string; } @catch (__unused NSException *e) {}
+        STTextInputResumeEditorWindow();
         STEditorViewController *host = gSTTextInputHost;
         if (host && text.length) [host commitTextAnnotation:text atNormalizedPoint:gSTTextInputPoint];
     });
@@ -1685,6 +1697,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     dispatch_async(dispatch_get_main_queue(), ^{
         gSTTextInputPending = NO;
         gSTTextInputToken++;
+        STTextInputResumeEditorWindow();
     });
 }
 
@@ -3210,6 +3223,22 @@ static const NSInteger kSTEditorUndoLimit = 8;
 static UIWindow *gEditorWindow;
 static STEditorViewController *gEditorVC;
 static __weak UIWindow *gEditorPreviousKeyWindow;
+
+static void STTextInputSuspendEditorWindow(void) {
+    if (gSTTextInputEditorSuspended || !gEditorWindow || gEditorWindow.hidden) return;
+    gSTTextInputEditorSuspended = YES;
+    gEditorWindow.hidden = YES;
+    STDiagLog(@"editor window suspended for host input keyboard");
+}
+
+static void STTextInputResumeEditorWindow(void) {
+    if (!gSTTextInputEditorSuspended) return;
+    gSTTextInputEditorSuspended = NO;
+    if (gEditorWindow) {
+        gEditorWindow.hidden = NO;
+        STDiagLog(@"editor window resumed after text input");
+    }
+}
 
 static void STEditorIncludeInSnapshot(UIView *view) {
     static NSString *const key = @"disableUpdateMask";
