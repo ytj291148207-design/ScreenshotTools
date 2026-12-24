@@ -845,8 +845,18 @@ static BOOL gSTForceActiveState = NO;   // 仅文字输入窗口显示期间：�
 - (BOOL)canBecomeKeyWindow { return YES; }
 @end
 
+static void STTextInputPresentedNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gSTTextInputPresentedFlag = YES;
+        STDiagLog([NSString stringWithFormat:@"input alert presented ACK in %@", NSProcessInfo.processInfo.processName]);
+    });
+}
 static void STTextInputShownNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputShownFlag = YES; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gSTTextInputShownFlag = YES;
+        gSTTextInputKeyboardReadyFlag = YES;
+        STDiagLog([NSString stringWithFormat:@"keyboard shown ACK in %@", NSProcessInfo.processInfo.processName]);
+    });
 }
 
 static void STTextInputCloseWindow(void) {
@@ -1109,6 +1119,7 @@ static BOOL STURLIsOurs(NSURL *url) {
             %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
         }
         if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
+        STListen(ST_TEXTINPUT_PRESENTED, STTextInputPresentedNotify);
         STListen(ST_TEXTINPUT_SHOWN, STTextInputShownNotify);
         NSString *process = NSProcessInfo.processInfo.processName;
         if ([process isEqualToString:@"SpringBoard"]) {
