@@ -1296,6 +1296,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIImageView *iconView;
 @property(nonatomic,strong) UILabel *captionLabel;
 @property(nonatomic,strong) UIView *selectionBackground;
+@property(nonatomic) BOOL lightForeground;   // 冻结模式：未选中的图标/文字也用白色（背景已压暗）
 @end
 @implementation STToolButton
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -1337,7 +1338,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.captionLabel.frame = CGRectMake(0, top + iconSize + 1.0, w, labelHeight);
 }
 - (void)setIcon:(UIImage *)icon title:(NSString *)title selected:(BOOL)selected enabled:(BOOL)enabled {
-    UIColor *fg = selected ? UIColor.whiteColor : UIColor.labelColor;
+    UIColor *fg = (selected || self.lightForeground) ? UIColor.whiteColor : UIColor.labelColor;
     self.iconView.image = icon;
     self.iconView.tintColor = fg;
     self.captionLabel.text = title;
@@ -1604,6 +1605,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
 @property(nonatomic,copy) void (^completion)(void);
 @property(nonatomic) BOOL freezeMode;   // 冻结模式：冻结当前画面铺满整屏 + 立即显示编辑工具条（不进入带边框的编辑页）
+@property(nonatomic,strong) UIView *freezeDimView;   // 冻结压暗层：模拟屏幕定格变暗（类似 Clippa 冻结效果）
 @property(nonatomic,strong) UIImageView *backdropImageView;
 @property(nonatomic,strong) UIView *tintOverlay;
 @property(nonatomic,strong) UIVisualEffectView *blurView;
@@ -1918,6 +1920,15 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     self.canvas.layer.cornerRadius = 14;
     self.canvas.clipsToBounds = YES;
     [self.stageView addSubview:self.canvas];
+    if (self.freezeMode) {
+        // 参考 Clippa 的冻结效果：定格画面整体压暗，标注画布仍在上层保持明亮可画。
+        UIView *dim = [[UIView alloc] initWithFrame:self.stageView.bounds];
+        dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+        dim.userInteractionEnabled = NO;
+        dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.stageView insertSubview:dim belowSubview:self.canvas];
+        self.freezeDimView = dim;
+    }
 
     self.zoomBadge = [[UILabel alloc] init];
     self.zoomBadge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
@@ -2041,6 +2052,16 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     [self.cropBar addSubview:self.cropSizeLabel];
     [self.view addSubview:self.cropBar];
 
+    if (self.freezeMode) {
+        // 冻结模式工具条：去掉外层磨砂卡片背景，只留图标 + 文字（按钮自身的选中/白色小背景保留）。
+        self.toolBar.backgroundColor = UIColor.clearColor;
+        self.toolBarBlur.hidden = YES;
+        self.toolBar.layer.cornerRadius = 0;
+        self.toolBar.layer.borderWidth = 0;
+        self.toolBar.layer.shadowOpacity = 0;
+        self.toolBar.clipsToBounds = NO;
+    }
+
     [self applyCanvasStyle];
     [self rebuildStylePanel];
     [self refreshToolButtons];
@@ -2108,6 +2129,8 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         self.imageView.layer.shadowOpacity = freeze ? 0.0 : 0.22;
         self.imageView.layer.masksToBounds = YES;
         self.canvas.frame = imageRect;
+        self.canvas.layer.cornerRadius = freeze ? 0.0 : 14.0;
+        if (self.freezeDimView) self.freezeDimView.frame = self.stageView.bounds;
         [self clampZoomOffset];
         [self applyZoomTransform];
     }
@@ -2221,6 +2244,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         else if (code == STToolRedo) enabled = self.redoStack.count > 0;
         UIImage *icon = STIconNamedSized(items[i][1], 19.0) ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
+            toolButton.lightForeground = self.freezeMode;
             [toolButton setIcon:icon title:items[i][0] selected:selected enabled:enabled];
         } else {
             UIButtonConfiguration *style = [UIButtonConfiguration plainButtonConfiguration];
@@ -2261,7 +2285,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     CGFloat labelWidth = ceil([label sizeWithAttributes:@{NSFontAttributeName: labelFont}].width);
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(x, 8, labelWidth, 20)];
     title.font = labelFont;
-    title.textColor = UIColor.secondaryLabelColor;
+    title.textColor = self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.88] : UIColor.secondaryLabelColor;
     title.text = label;
     title.userInteractionEnabled = NO;
     [self.stylePanel addSubview:title];
@@ -2271,7 +2295,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     slider.maximumValue = max;
     slider.value = value;
     slider.minimumTrackTintColor = UIColor.systemBlueColor;
-    slider.maximumTrackTintColor = [UIColor.labelColor colorWithAlphaComponent:0.16];
+    slider.maximumTrackTintColor = self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.32] : [UIColor.labelColor colorWithAlphaComponent:0.16];
     slider.accessibilityIdentifier = key;
     slider.accessibilityLabel = label;
     [slider addTarget:self action:@selector(styleSliderChanged:) forControlEvents:UIControlEventValueChanged];
@@ -2280,7 +2304,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     x += sliderWidth + 2.0;
     UILabel *valueLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, 8, 30, 20)];
     valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightBold];
-    valueLabel.textColor = UIColor.labelColor;
+    valueLabel.textColor = self.freezeMode ? UIColor.whiteColor : UIColor.labelColor;
     valueLabel.textAlignment = NSTextAlignmentLeft;
     valueLabel.userInteractionEnabled = NO;
     [self.stylePanel addSubview:valueLabel];
@@ -2352,10 +2376,10 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         colorButton.frame = CGRectMake(x, centerY - 13.0, 26.0, 26.0);
         colorButton.layer.cornerRadius = 13.0;
         colorButton.layer.borderWidth = 2.0;
-        colorButton.layer.borderColor = [UIColor.labelColor colorWithAlphaComponent:0.20].CGColor;
+        colorButton.layer.borderColor = (self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.45] : [UIColor.labelColor colorWithAlphaComponent:0.20]).CGColor;
         UIColor *current = [self currentStrokeColor];
         if (CGColorGetAlpha(current.CGColor) < 0.02) {
-            colorButton.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.08];
+            colorButton.backgroundColor = self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.18] : [UIColor.labelColor colorWithAlphaComponent:0.08];
         } else {
             colorButton.backgroundColor = current;
         }
@@ -2376,7 +2400,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         sequence.frame = CGRectMake(x, centerY - 14.0, 28.0, 28.0);
         sequence.layer.cornerRadius = 8.0;
         [sequence setTitle:@"#" forState:UIControlStateNormal];
-        [sequence setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+        [sequence setTitleColor:(self.freezeMode ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
         sequence.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
         sequence.accessibilityLabel = @"箭头编号";
         [sequence addTarget:self action:@selector(sequenceButtonPressed:) forControlEvents:UIControlEventTouchUpInside];

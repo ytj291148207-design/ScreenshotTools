@@ -979,6 +979,27 @@ static BOOL STTextInputProcessAllowedToHost(void) {
     return NO;
 }
 
+// SpringBoard 里用 LaunchServices 的私有接口拿当前最前台 App 的 bundle id（拿不到返回 nil）。
+static NSString *STTextInputFrontmostBundleID(void) {
+    @try {
+        Class wsClass = NSClassFromString(@"LSApplicationWorkspace");
+        if (!wsClass) return nil;
+        SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+        id ws = [wsClass respondsToSelector:defSel] ? ((id (*)(id, SEL))objc_msgSend)(wsClass, defSel) : nil;
+        for (NSString *name in @[@"frontmostApplication", @"_frontmostApplication"]) {
+            SEL s = NSSelectorFromString(name);
+            if (!ws || ![ws respondsToSelector:s]) continue;
+            id application = ((id (*)(id, SEL))objc_msgSend)(ws, s);
+            SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+            if (application && [application respondsToSelector:bidSel]) {
+                id bid = ((id (*)(id, SEL))objc_msgSend)(application, bidSel);
+                if ([bid isKindOfClass:NSString.class] && [(NSString *)bid length]) return bid;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
 static void STPresentTextInputInCurrentApp(void) {
     UIApplication *app = UIApplication.sharedApplication;
     NSString *process = NSProcessInfo.processInfo.processName;
@@ -1020,6 +1041,22 @@ static void STPresentTextInputInCurrentApp(void) {
         if (!fallback && s.activationState != UISceneActivationStateBackground && s.activationState != UISceneActivationStateUnattached) fallback = s;
     }
     if (!scene) scene = fallback;
+    if (!scene) {
+        // SpringBoard（桌面/锁屏）里窗口的 scene 可能不是 ForegroundActive（甚至 Unattached）：
+        // 只要有主屏的 UIWindowScene 就兜底使用，否则桌面上点「文字」根本弹不出输入框。
+        for (UIScene *candidate in app.connectedScenes) {
+            if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *s = (UIWindowScene *)candidate;
+            if (s.screen != UIScreen.mainScreen) continue;
+            scene = s;
+            break;
+        }
+        if (!scene) for (UIWindow *existing in app.windows) {
+            UIWindowScene *s = existing.windowScene;
+            if (s && s.screen == UIScreen.mainScreen) { scene = s; break; }
+        }
+        if (scene) STDiagLog([NSString stringWithFormat:@"using fallback scene state=%ld", (long)scene.activationState]);
+    }
     if (!scene) {
         STDiagLog([NSString stringWithFormat:@"no scene state=%ld scenes=%lu windows=%lu", (long)app.applicationState,
                    (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count]);
@@ -1093,10 +1130,15 @@ static void STTextInputRequestCallback(CFNotificationCenterRef center, void *obs
         // 除正在持有输入窗口的进程外，收到新请求时一律清掉遗留的“强制 Active”，避免后台 App 之后误判自己在前台。
         if (!gSTTextInputWindow) gSTForceActiveState = NO;
         if (isSpringBoard) {
-            // SpringBoard 只做兜底：若正确宿主已显示输入 UI 就不再弹第二个 alert；真正键盘显示另由 SHOWN ACK 确认。
+            // SpringBoard 是兜底宿主：有真实 App 在前台时等它先弹（避免两个输入框）；
+            // 桌面/锁屏（SpringBoard 自己在前台）没有 App 会响应，直接自己弹，不必干等。
             gSTTextInputShownFlag = NO;
             gSTTextInputPresentedFlag = NO;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *front = STTextInputFrontmostBundleID();
+            BOOL springBoardFrontmost = [front isEqualToString:@"com.apple.springboard"];
+            NSTimeInterval delay = springBoardFrontmost ? 0.05 : 1.2;
+            STDiagLog([NSString stringWithFormat:@"springboard request front=%@ delay=%.2f", front ?: @"nil", delay]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (!gSTTextInputPresentedFlag) STPresentTextInputInCurrentApp();
             });
             return;
@@ -1139,13 +1181,10 @@ static NSInteger STURLMatchKind(NSURL *url) {
     if (!text.length) return 0;
     NSString *frameLink = STURLConfiguredLink(ST_URL_FRAME_LINK_KEY, @"ntonia://tk");
     NSString *editLink = STURLConfiguredLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj");
-    if ([text isEqualToString:editLink] || [text hasPrefix:[editLink stringByAppendingString:@"/"]]) return 2;
-    if ([text isEqualToString:frameLink] || [text hasPrefix:[frameLink stringByAppendingString:@"/"]]) return 1;
-    // 兼容：默认 ntoria:// 前缀（自定义未生效或读不到偏好时的兜底）
-    if ([text hasPrefix:@"ntonia://"]) {
-        if ([text rangeOfString:@"bj"].location != NSNotFound || [text rangeOfString:@"edit"].location != NSNotFound) return 2;
-        return 1;
-    }
+    // 只做完整精确匹配：自定义 URL 只要有一个字母/数字/符号不对就不触发。
+    // （不再接受尾部路径，也不再用 ntoria:// 前缀做兜底匹配）
+    if (editLink.length && [text isEqualToString:editLink]) return 2;
+    if (frameLink.length && [text isEqualToString:frameLink]) return 1;
     return 0;
 }
 static BOOL STURLHandleIfNeeded(NSURL *url) {
