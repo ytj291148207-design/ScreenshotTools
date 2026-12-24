@@ -512,17 +512,41 @@ static inline NSURL *STBGMFileURL(void) {
 
 // 轻量跨进程诊断日志：放在 active.stf 同一共享目录（App/SpringBoard/ScreenshotServicesService 均可读写），
 // 并用 flock 保护多进程并发追加。设置→截图工具→调试与诊断 可查看/复制/分享。
-static inline NSString *STDiagLogFilePath(void) {
+static inline NSArray<NSString *> *STDiagLogCandidatePaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    // SpringBoard 沙盒对 /var/tmp 与 /var/jb 下的自定义目录可能不可写；/var/mobile/Library/Preferences 是 SpringBoard 与设置 App 都可写的共享位置。
+    [paths addObject:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.diag.log"];
     NSString *dir = STSharedSupportFolder();
-    if (dir.length) return [dir stringByAppendingPathComponent:@"screenshottools_diag.log"];
-    return @"/var/tmp/screenshottools_diag.log";
+    if (dir.length) [paths addObject:[dir stringByAppendingPathComponent:@"screenshottools_diag.log"]];
+    [paths addObject:@"/var/tmp/screenshottools_diag.log"];
+    return paths;
+}
+static inline NSString *STDiagLogFilePath(void) {
+    return STDiagLogCandidatePaths().firstObject;
 }
 static inline void STDiagLogClear(void) {
-    @try {
-        NSString *path = STDiagLogFilePath();
-        int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0666);
-        if (fd >= 0) { flock(fd, LOCK_EX); fsync(fd); flock(fd, LOCK_UN); close(fd); }
-    } @catch (__unused NSException *e) {}
+    for (NSString *path in STDiagLogCandidatePaths()) {
+        @try {
+            int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+            if (fd >= 0) { flock(fd, LOCK_EX); fsync(fd); flock(fd, LOCK_UN); close(fd); }
+        } @catch (__unused NSException *e) {}
+    }
+}
+static inline NSString *STDiagReadAllLogs(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSMutableArray<NSString *> *sections = [NSMutableArray array];
+    for (NSString *path in STDiagLogCandidatePaths()) {
+        @try {
+            NSData *data = [NSData dataWithContentsOfFile:path options:0 error:nil];
+            if (!data.length) continue;
+            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (!text.length) continue;
+            [sections addObject:[NSString stringWithFormat:@"===== %@ =====\n%@", path, text]];
+        } @catch (__unused NSException *e) {}
+    }
+    if (sections.count == 1) return sections.firstObject;
+    [out appendString:[sections componentsJoinedByString:@"\n"]];
+    return out;
 }
 static inline void STDiagLog(NSString *message) {
     @try {
@@ -531,20 +555,24 @@ static inline void STDiagLog(NSString *message) {
         NSString *line = [NSString stringWithFormat:@"[%@][%@] %@\n", [fmt stringFromDate:[NSDate date]],
                           NSProcessInfo.processInfo.processName, message ?: @""];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSString *path = STDiagLogFilePath();
-        NSString *dir = path.stringByDeletingLastPathComponent;
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0666);
-        if (fd < 0) return;
-        if (flock(fd, LOCK_EX) == 0) {
-            struct stat st = {0};
-            if (fstat(fd, &st) == 0 && st.st_size > 65536) { ftruncate(fd, 0); lseek(fd, 0, SEEK_SET); }
-            const uint8_t *bytes = (const uint8_t *)data.bytes; size_t left = data.length;
-            while (left) { ssize_t n = write(fd, bytes, left); if (n <= 0) break; bytes += n; left -= (size_t)n; }
-            fsync(fd);
-            flock(fd, LOCK_UN);
+        for (NSString *path in STDiagLogCandidatePaths()) {
+            NSString *dir = path.stringByDeletingLastPathComponent;
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0666);
+            if (fd < 0) continue;
+            BOOL wrote = NO;
+            if (flock(fd, LOCK_EX) == 0) {
+                struct stat st = {0};
+                if (fstat(fd, &st) == 0 && st.st_size > 65536) { ftruncate(fd, 0); lseek(fd, 0, SEEK_SET); }
+                const uint8_t *bytes = (const uint8_t *)data.bytes; size_t left = data.length;
+                while (left) { ssize_t n = write(fd, bytes, left); if (n <= 0) break; bytes += n; left -= (size_t)n; }
+                fsync(fd);
+                flock(fd, LOCK_UN);
+                wrote = YES;
+            }
+            close(fd);
+            if (wrote) break;   // 每个进程写到自己第一个可写路径；设置页合并读取所有候选路径
         }
-        close(fd);
     } @catch (__unused NSException *e) {}
 }
 

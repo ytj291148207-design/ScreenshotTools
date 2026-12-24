@@ -845,6 +845,40 @@ static BOOL gSTForceActiveState = NO;   // 仅文字输入窗口显示期间：�
 - (BOOL)canBecomeKeyWindow { return YES; }
 @end
 
+static BOOL STTextInputHasForegroundActiveScene(UIApplication *app) {
+    for (UIScene *candidate in app.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *scene = (UIWindowScene *)candidate;
+        if (scene.screen != UIScreen.mainScreen) continue;
+        if (scene.activationState == UISceneActivationStateForegroundActive) return YES;
+    }
+    for (UIWindow *win in app.windows) {
+        UIWindowScene *scene = win.windowScene;
+        if (scene && scene.screen == UIScreen.mainScreen && scene.activationState == UISceneActivationStateForegroundActive) return YES;
+    }
+    return NO;
+}
+static BOOL STTextInputHasVisibleWindow(UIApplication *app) {
+    for (UIWindow *win in app.windows) {
+        if (win.hidden || win.alpha < 0.05) continue;
+        if (!win.windowScene || win.windowScene.screen != UIScreen.mainScreen) continue;
+        if (win.bounds.size.width < 1 || win.bounds.size.height < 1) continue;
+        return YES;
+    }
+    return NO;
+}
+
+static void STTextInputLogWindows(NSString *tag) {
+    @try {
+        for (UIWindow *win in UIApplication.sharedApplication.windows) {
+            NSString *cls = NSStringFromClass(win.class);
+            if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] || win.windowLevel >= 10000) {
+                STDiagLog([NSString stringWithFormat:@"%@ window %@ level=%.0f hidden=%d alpha=%.2f", tag, cls, win.windowLevel, win.hidden, win.alpha]);
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
 static void STTextInputPresentedNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{
         gSTTextInputPresentedFlag = YES;
@@ -934,11 +968,19 @@ static void STPresentTextInputInCurrentApp(void) {
     BOOL isSpringBoard = [process isEqualToString:@"SpringBoard"];
     BOOL isScreenshotService = [process isEqualToString:@"ScreenshotServicesService"];
     if (gSTTextInputWindow) return;
-    // 截图预览实际由 ScreenshotServicesService 承载；它有时会报告 Inactive，但仍是可见预览的窗口宿主，
-    // 因此允许它响应并临时呈现 Active。其他普通 App 仍必须 Active，避免后台/被遮挡 App 抢答而没有键盘。
-    if (!isSpringBoard && !isScreenshotService && app.applicationState != UIApplicationStateActive) {
-        STDiagLog([NSString stringWithFormat:@"skip non-active process=%@ state=%ld", process, (long)app.applicationState]);
-        return;
+    // 普通 App 必须真的有 ForegroundActive 场景（不要用被 hook 过的 applicationState 判断，防止误判后台 App）。
+    // ScreenshotServicesService 仅在它确实持有可见窗口（截图预览正在显示）时才允许作为特殊宿主；
+    // 没有预览时它可能仍有进程/隐藏窗口，若让它抢答会弹出无键盘的输入框。
+    if (!isSpringBoard) {
+        if (isScreenshotService) {
+            if (!STTextInputHasVisibleWindow(app)) {
+                STDiagLog([NSString stringWithFormat:@"skip screenshot service without visible window windows=%lu", (unsigned long)app.windows.count]);
+                return;
+            }
+        } else if (!STTextInputHasForegroundActiveScene(app)) {
+            STDiagLog([NSString stringWithFormat:@"skip non-foreground process=%@ state=%ld", process, (long)app.applicationState]);
+            return;
+        }
     }
     UIWindowScene *scene = nil;
     UIWindowScene *fallback = nil;
@@ -978,6 +1020,7 @@ static void STPresentTextInputInCurrentApp(void) {
     gSTTextInputPresentedFlag = YES;
     STPost(ST_TEXTINPUT_PRESENTED);   // 输入 UI 已显示；不代表系统键盘已显示
     STDiagLog([NSString stringWithFormat:@"present state=%ld scene=%ld key=%d level=%.0f", (long)app.applicationState, (long)scene.activationState, w.isKeyWindow, w.windowLevel]);
+    STTextInputLogWindows(@"present");
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"输入文字内容";
@@ -1011,17 +1054,14 @@ static void STPresentTextInputInCurrentApp(void) {
             gSTTextInputKeyboardReadyFlag = YES;
             gSTTextInputShownFlag = YES;
             STDiagLog([NSString stringWithFormat:@"keyboard did show host=%@ active=%d key=%d", NSProcessInfo.processInfo.processName, UIApplication.sharedApplication.applicationState == UIApplicationStateActive, w.isKeyWindow]);
-            for (UIWindow *win in UIApplication.sharedApplication.windows) {
-                NSString *cls = NSStringFromClass(win.class);
-                if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] || win.windowLevel > 10000) {
-                    STDiagLog([NSString stringWithFormat:@"window %@ level=%.0f hidden=%d alpha=%.2f", cls, win.windowLevel, win.hidden, win.alpha]);
-                }
-            }
+            STTextInputLogWindows(@"shown");
             STPost(ST_TEXTINPUT_SHOWN);
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (gSTTextInputWindow == w && !gSTTextInputShownFlag)
+            if (gSTTextInputWindow == w && !gSTTextInputShownFlag) {
                 STDiagLog([NSString stringWithFormat:@"keyboard still not shown host=%@ state=%ld key=%d fr=%d", NSProcessInfo.processInfo.processName, (long)UIApplication.sharedApplication.applicationState, w.isKeyWindow, field.isFirstResponder]);
+                STTextInputLogWindows(@"not-shown");
+            }
         });
     }];
 }
@@ -1029,6 +1069,8 @@ static void STPresentTextInputInCurrentApp(void) {
 static void STTextInputRequestCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     BOOL isSpringBoard = [NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"];
     dispatch_async(dispatch_get_main_queue(), ^{
+        // 除正在持有输入窗口的进程外，收到新请求时一律清掉遗留的“强制 Active”，避免后台 App 之后误判自己在前台。
+        if (!gSTTextInputWindow) gSTForceActiveState = NO;
         if (isSpringBoard) {
             // SpringBoard 只做兜底：若正确宿主已显示输入 UI 就不再弹第二个 alert；真正键盘显示另由 SHOWN ACK 确认。
             gSTTextInputShownFlag = NO;

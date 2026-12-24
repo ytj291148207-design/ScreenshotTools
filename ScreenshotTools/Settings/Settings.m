@@ -13,6 +13,7 @@
 
 static inline NSString *STSettingsDiagLogPath(void) { return STDiagLogFilePath(); }
 static inline void STSettingsDiagLogClear(void) { STDiagLogClear(); }
+static inline NSString *STSettingsDiagLogText(void) { return STDiagReadAllLogs() ?: @""; }
 
 // 旧版本水印在 /var/mobile/Library/Preferences/...frames/watermark.png，
 // 截图服务进程读不到那个目录；迁移到与 active.stf 同目录的共享支持目录。
@@ -554,9 +555,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self refreshLog]; }
 - (void)refreshLog {
-    NSData *data = [NSData dataWithContentsOfFile:STSettingsDiagLogPath() options:0 error:nil];
-    NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"（暂无日志。点「开始新一轮诊断」，再去编辑器复现一次。）";
-    if (self.statusLabel) self.statusLabel.text = [NSString stringWithFormat:@"%@ · %@", data.length ? @"监控中" : @"等待事件", STSettingsDiagLogPath()];
+    NSString *combined = STSettingsDiagLogText();
+    BOOL hasLog = combined.length > 0;
+    NSString *text = hasLog ? combined : @"（暂无日志。点「开始新一轮诊断」，再去编辑器复现一次。）";
+    if (self.statusLabel) self.statusLabel.text = [NSString stringWithFormat:@"%@ · %@", hasLog ? @"监控中" : @"等待事件", STSettingsDiagLogPath()];
     if (self.logView && ![self.logView.text isEqualToString:text]) {
         BOOL bottom = self.logView.contentOffset.y + self.logView.bounds.size.height >= self.logView.contentSize.height - 24;
         self.logView.text = text;
@@ -568,23 +570,22 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (path.section != 0) return;
     if (path.row == 0) {
         STSettingsDiagLogClear();
-        NSString *line = [NSString stringWithFormat:@"[%@][Settings] === keyboard diagnostics started ===\n", [NSDate date]];
-        [line writeToFile:STSettingsDiagLogPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        STDiagLog(@"=== keyboard diagnostics started ===");
         [self refreshLog];
     } else if (path.row == 1) {
         [self refreshLog];
     } else {
-        NSString *pathString = STSettingsDiagLogPath();
-        NSData *data = [NSData dataWithContentsOfFile:pathString options:0 error:nil];
-        NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"（暂无诊断日志）";
+        NSString *text = STSettingsDiagLogText();
+        if (!text.length) text = @"（暂无诊断日志）";
         if (path.row == 2) {
             UIPasteboard.generalPasteboard.string = text;
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"诊断日志已复制" message:@"请回到编辑器点「文字」复现一次，再回此页复制日志并发送给开发者。" preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:alert animated:YES completion:nil];
         } else {
-            if (!data.length) { [text writeToFile:pathString atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
-            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:pathString]] applicationActivities:nil];
+            NSString *exportPath = @"/tmp/screenshottools_diag_export.log";
+            [text writeToFile:exportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:exportPath]] applicationActivities:nil];
             if (share.popoverPresentationController) share.popoverPresentationController.sourceView = self.view;
             [self presentViewController:share animated:YES completion:nil];
         }
