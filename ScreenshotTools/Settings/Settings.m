@@ -11,8 +11,8 @@
 #import "STOrder.h"
 #import "STOverlayStyle.h"
 
-static inline NSString *STSettingsDiagLogPath(void) { return @"/var/tmp/screenshottools_diag.log"; }
-static inline void STSettingsDiagLogClear(void) { [[NSFileManager defaultManager] removeItemAtPath:STSettingsDiagLogPath() error:nil]; }
+static inline NSString *STSettingsDiagLogPath(void) { return STDiagLogFilePath(); }
+static inline void STSettingsDiagLogClear(void) { STDiagLogClear(); }
 
 // 旧版本水印在 /var/mobile/Library/Preferences/...frames/watermark.png，
 // 截图服务进程读不到那个目录；迁移到与 active.stf 同目录的共享支持目录。
@@ -415,7 +415,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.text = @"调试与诊断";
             content.image = STSettingIconNamed(@"chart", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
-            content.secondaryText = @"查看 / 复制添加文字键盘日志";
+            content.secondaryText = @"查看 / 复制添加文字键盘诊断日志";
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
