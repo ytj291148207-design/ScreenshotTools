@@ -907,6 +907,7 @@ static void STTextInputCloseWindow(void) {
         gSTKeyboardDidShowObserver = nil;
     }
     gSTForceActiveState = NO;
+    STDiagLog([NSString stringWithFormat:@"close input window host=%@ existed=%d", NSProcessInfo.processInfo.processName, w != nil]);
     if (w) {
         [w.rootViewController dismissViewControllerAnimated:NO completion:nil];
         w.hidden = YES;
@@ -962,12 +963,33 @@ static void STTextInputFocusAttempt(UITextField *field, UIWindow *w, NSInteger a
     });
 }
 
+// 只有“真正的用户 App”（以及 SpringBoard / 截图预览服务这两个特殊宿主）才允许响应跨进程文字输入请求。
+// 诊断日志显示 AccessibilityUIServer 也会收到广播并在自己进程里弹输入框（它的窗口层级最高 10000002，
+// 而且它拿不到系统键盘 keyboardShown=0），把真正宿主（如设置 App）已经弹出的键盘盖住 →
+// 用户只看到“桌面 + 输入框”，看不到键盘。系统守护进程的 bundle 都在 /System 或 /usr 下，
+// 普通 App 都在 /Applications 或 /var/containers/Bundle/Application（越狱环境在 /var/jb 等，统一以 /var 判断）。
+static BOOL STTextInputProcessAllowedToHost(void) {
+    NSString *process = NSProcessInfo.processInfo.processName ?: @"";
+    if ([process isEqualToString:@"AccessibilityUIServer"]) return NO;
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    if ([bundleID isEqualToString:@"com.apple.AccessibilityUIServer"] ||
+        [bundleID isEqualToString:@"com.apple.accessibility.AccessibilityUIServer"]) return NO;
+    if ([process isEqualToString:@"SpringBoard"] || [process isEqualToString:@"ScreenshotServicesService"]) return YES;
+    NSString *path = NSBundle.mainBundle.bundlePath ?: @"";
+    if ([path hasPrefix:@"/Applications/"] || [path hasPrefix:@"/var/"] || [path hasPrefix:@"/private/var/"]) return YES;
+    return NO;
+}
+
 static void STPresentTextInputInCurrentApp(void) {
     UIApplication *app = UIApplication.sharedApplication;
     NSString *process = NSProcessInfo.processInfo.processName;
     BOOL isSpringBoard = [process isEqualToString:@"SpringBoard"];
     BOOL isScreenshotService = [process isEqualToString:@"ScreenshotServicesService"];
     if (gSTTextInputWindow) return;
+    if (!STTextInputProcessAllowedToHost()) {
+        STDiagLog([NSString stringWithFormat:@"skip disallowed host process=%@ bundle=%@ path=%@", process, NSBundle.mainBundle.bundleIdentifier, NSBundle.mainBundle.bundlePath]);
+        return;
+    }
     // 普通 App 必须真的有 ForegroundActive 场景（不要用被 hook 过的 applicationState 判断，防止误判后台 App）。
     // ScreenshotServicesService 仅在它确实持有可见窗口（截图预览正在显示）时才允许作为特殊宿主；
     // 没有预览时它可能仍有进程/隐藏窗口，若让它抢答会弹出无键盘的输入框。
@@ -1080,6 +1102,18 @@ static void STTextInputRequestCallback(CFNotificationCenterRef center, void *obs
             });
             return;
         }
+        if (!STTextInputProcessAllowedToHost()) {
+            STDiagLog([NSString stringWithFormat:@"skip disallowed request process=%@ bundle=%@ path=%@", NSProcessInfo.processInfo.processName, NSBundle.mainBundle.bundleIdentifier, NSBundle.mainBundle.bundlePath]);
+            return;
+        }
+        // 上一轮输入框可能因为“屏幕上显示的是别的进程的输入框，用户点的也是别人的按钮”而没被关闭：
+        // 此时 gSTTextInputWindow 仍非 nil，若不先清掉，下面 STPresentTextInputInCurrentApp 会直接 return，
+        // 本次就没有任何宿主响应（日志 token=3 时 Preferences 收不到 present 就是这个原因）。
+        if (gSTTextInputWindow) {
+            STDiagLog(@"closing stale input window before new request");
+            STTextInputCloseWindow();
+        }
+        STDiagLog([NSString stringWithFormat:@"request accepted host=%@ state=%ld windows=%lu", NSProcessInfo.processInfo.processName, (long)UIApplication.sharedApplication.applicationState, (unsigned long)UIApplication.sharedApplication.windows.count]);
         STPresentTextInputInCurrentApp();
     });
 }
@@ -1167,9 +1201,12 @@ static BOOL STURLIsOurs(NSURL *url) {
             %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
         }
         if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
-        STListen(ST_TEXTINPUT_PRESENTED, STTextInputPresentedNotify);
-        STListen(ST_TEXTINPUT_SHOWN, STTextInputShownNotify);
         NSString *process = NSProcessInfo.processInfo.processName;
+        // 系统守护进程（AccessibilityUIServer 等）不是输入宿主：不监听输入相关 ACK 通知，也不注册请求。
+        if (STTextInputProcessAllowedToHost()) {
+            STListen(ST_TEXTINPUT_PRESENTED, STTextInputPresentedNotify);
+            STListen(ST_TEXTINPUT_SHOWN, STTextInputShownNotify);
+        }
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
@@ -1178,8 +1215,13 @@ static BOOL STURLIsOurs(NSURL *url) {
             STSetupLiveRecordingHooks();
             return;
         } else if (![process isEqualToString:@"ScreenshotServicesService"]) {
-            // 普通 App：只注册“跨进程文字输入”请求（前台 App 负责弹出输入框）
-            STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
+            // 普通 App：只注册“跨进程文字输入”请求（前台 App 负责弹出输入框）；
+            // 守护进程（/System、/usr 下的可执行文件）直接跳过，免得它们弹出的输入框盖住真实宿主的键盘。
+            if (STTextInputProcessAllowedToHost()) {
+                STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
+            } else {
+                STDiagLog([NSString stringWithFormat:@"textinput disabled in %@ bundle=%@", process, NSBundle.mainBundle.bundleIdentifier]);
+            }
             return;
         }
         if ([process isEqualToString:@"ScreenshotServicesService"]) {
