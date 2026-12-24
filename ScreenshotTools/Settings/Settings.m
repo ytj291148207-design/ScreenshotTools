@@ -309,14 +309,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.2";
     NSString *message = [NSString stringWithFormat:
         @"版本 %@\n\n"
-        @"【快捷按键】截图预览旁悬浮按键：套壳、编辑、长截图、拼图；可调整排序、位置（垂直支持 -50%%～100%%）、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
+        @"【快捷按键】截图预览旁悬浮按键（横排）：套壳、编辑、长截图；可调整排序、位置、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
         @"【套壳】内置极窄边框；支持自定义套壳（PNG 四点定位、JSON CFG、ZIP 素材包导入）；可按需保留或删除原图。\n\n"
-        @"【水印】支持套壳 / 拼图 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
-        @"【图片编辑】箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳；保存后可询问是否删除原图。\n\n"
-        @"【拼图】左右拼图，支持拼图套壳。\n\n"
+        @"【水印】支持套壳 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
+        @"【图片编辑（冻结模式）】点「编辑」立即冻结当前画面并显示编辑工具条：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳；保存后可询问是否删除原图。\n\n"
         @"【长截图】自动识别重叠区域，拼接为一张长图；控制中心「长截图」模块可开始滚动长截图：边滑边拼，左侧监控窗实时预览，停止滑动自动完成，可继续 / 保留 / 删除。\n\n"
         @"【录屏套壳】GPU 加速合成，支持导入 BGM（可保留原声或替换），显示紧凑液态流光进度提示。\n\n"
-        @"【其他】控制中心拼图快捷开关；「保留原图功能选项」可自动删除原图；「询问功能」可设置保存后是否询问。\n\n"
+        @"【其他】「保留原图功能选项」可自动删除原图；「询问功能」可设置保存后是否询问。\n\n"
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。\n"
         @"作者 Ntonia 很懒，有问题反馈，有空再修复。", version];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -327,7 +326,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (STRawEnabled(ST_REC_ASK_KEY)) [parts addObject:@"询问 BGM"];
-    if (STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY) || STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY) ||
+    if (STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY) ||
         STAskDeleteOption(ST_ASK_DELETE_LONG_KEY) || STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) [parts addObject:@"询问删除原图"];
     return parts.count ? [parts componentsJoinedByString:@" · "] : @"全部关闭";
 }
@@ -335,10 +334,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSMutableArray<NSString *> *on = [NSMutableArray array];
     if (STRawEnabled(ST_FRAME_KEY)) [on addObject:@"套壳"];
-    if (STRawEnabled(ST_PAIR_KEY)) [on addObject:@"拼图"];
     if (STRawEnabled(ST_LONG_KEY)) [on addObject:@"长截图"];
     if (STRawEnabled(ST_EDIT_KEY)) [on addObject:@"图片编辑"];
-    if (STRawEnabled(ST_PAIR_FRAME_KEY)) [on addObject:@"拼图套壳"];
     if (!on.count) return @"全部关闭";
     return [on componentsJoinedByString:@" · "];
 }
@@ -358,7 +355,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSMutableArray<NSString *> *on = [NSMutableArray array];
     if (STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"套壳"];
-    if (STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"拼接"];
     if (STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"长截图"];
     if (STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO)) [on addObject:@"图片编辑"];
     if (STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO)) [on addObject:@"录屏套壳"];
@@ -369,7 +365,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSMutableArray<NSString *> *on = [NSMutableArray array];
     if (STWatermarkShotEnabled()) {
         if (STWatermarkFrameEnabled()) [on addObject:@"套壳"];
-        if (STWatermarkPairEnabled()) [on addObject:@"拼图"];
         if (STWatermarkLongEnabled()) [on addObject:@"长截图"];
     }
     if (STWatermarkRecEnabled()) [on addObject:@"录屏"];
@@ -600,10 +595,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.frameSwitch = [self makeSwitch:@"显示套壳按键"];
-    self.pairSwitch = [self makeSwitch:@"显示拼图按键"];
     self.longSwitch = [self makeSwitch:@"显示长截图按键"];
     self.editSwitch = [self makeSwitch:@"显示图片编辑按键"];
-    self.pairFrameSwitch = [self makeSwitch:@"拼图套壳"];
     [self refreshSwitches];
 }
 - (UISwitch *)makeSwitch:(NSString *)label {
@@ -620,29 +613,25 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.frameSwitch.on = STRawEnabled(ST_FRAME_KEY);
-    self.pairSwitch.on = STRawEnabled(ST_PAIR_KEY);
     self.longSwitch.on = STRawEnabled(ST_LONG_KEY);
     self.editSwitch.on = STRawEnabled(ST_EDIT_KEY);
-    self.pairFrameSwitch.on = STRawEnabled(ST_PAIR_FRAME_KEY);
 }
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_FRAME_KEY;
-    if (sender == self.pairSwitch) key = ST_PAIR_KEY;
-    else if (sender == self.longSwitch) key = ST_LONG_KEY;
+    if (sender == self.longSwitch) key = ST_LONG_KEY;
     else if (sender == self.editSwitch) key = ST_EDIT_KEY;
-    else if (sender == self.pairFrameSwitch) key = ST_PAIR_FRAME_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 7; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 5; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (NSString *)orderSummary {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
-    NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : @[@"frame", @"edit", @"long", @"pair"];
-    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图", @"pair": @"拼图"};
+    NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : @[@"frame", @"edit", @"long"];
+    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图"};
     NSMutableArray *parts = [NSMutableArray array];
     for (id key in order) if (names[key]) [parts addObject:names[key]];
     return [parts componentsJoinedByString:@" › "];
@@ -650,11 +639,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.row < 5) {
-        NSArray<NSString *> *titles = @[@"拼图套壳", @"显示套壳按键", @"显示长截图按键", @"显示拼图按键", @"显示图片编辑按键"];
-        NSArray<NSString *> *icons = @[@"pairframe", @"frame", @"long", @"pair", @"edit"];
-        NSArray<UIColor *> *colors = @[UIColor.systemPinkColor, UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemPurpleColor, UIColor.systemOrangeColor];
-        NSArray<UISwitch *> *switches = @[self.pairFrameSwitch, self.frameSwitch, self.longSwitch, self.pairSwitch, self.editSwitch];
+    if (path.row < 3) {
+        NSArray<NSString *> *titles = @[@"显示套壳按键", @"显示长截图按键", @"显示图片编辑按键"];
+        NSArray<NSString *> *icons = @[@"frame", @"long", @"edit"];
+        NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemOrangeColor];
+        NSArray<UISwitch *> *switches = @[self.frameSwitch, self.longSwitch, self.editSwitch];
         content.text = titles[(NSUInteger)path.row];
         content.image = STSettingIconNamed(icons[(NSUInteger)path.row], 26.0);
         content.imageProperties.tintColor = colors[(NSUInteger)path.row];
@@ -663,7 +652,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.accessoryView = switches[(NSUInteger)path.row];
         return cell;
     }
-    if (path.row == 5) {
+    if (path.row == 3) {
         content.text = @"按键排序";
         content.image = STSettingIconNamed(@"sort", 26.0);
         content.imageProperties.tintColor = UIColor.systemGrayColor;
@@ -680,10 +669,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.row == 5) {
+    if (path.row == 3) {
         STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:order animated:YES];
-    } else if (path.row == 6) {
+    } else if (path.row == 4) {
         STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:style animated:YES];
     }
@@ -699,7 +688,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.estimatedRowHeight = 52;
     self.askBGMSwitch = [self makeSwitch:@"套壳时询问 BGM"];
     self.askFrameDeleteSwitch = [self makeSwitch:@"套壳询问删除原图"];
-    self.askPairDeleteSwitch = [self makeSwitch:@"拼接询问删除原图"];
     self.askLongDeleteSwitch = [self makeSwitch:@"长截图询问删除原图"];
     self.askEditDeleteSwitch = [self makeSwitch:@"图片编辑询问删除原图"];
     [self refreshSwitches];
@@ -719,14 +707,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.askBGMSwitch.on = STRawEnabled(ST_REC_ASK_KEY);
     self.askFrameDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY);
-    self.askPairDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY);
     self.askLongDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
     self.askEditDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY);
 }
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_REC_ASK_KEY;
     if (sender == self.askFrameDeleteSwitch) key = ST_ASK_DELETE_FRAME_KEY;
-    else if (sender == self.askPairDeleteSwitch) key = ST_ASK_DELETE_PAIR_KEY;
     else if (sender == self.askLongDeleteSwitch) key = ST_ASK_DELETE_LONG_KEY;
     else if (sender == self.askEditDeleteSwitch) key = ST_ASK_DELETE_EDIT_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
@@ -734,7 +720,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 5; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -750,11 +736,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.imageProperties.tintColor = UIColor.systemOrangeColor;
         cell.accessoryView = self.askFrameDeleteSwitch;
     } else if (path.row == 2) {
-        content.text = @"拼接询问删除原图";
-        content.image = STSettingIconNamed(@"pair", 26.0);
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
-        cell.accessoryView = self.askPairDeleteSwitch;
-    } else if (path.row == 3) {
         content.text = @"长截图询问删除原图";
         content.image = STSettingIconNamed(@"long", 26.0);
         content.imageProperties.tintColor = UIColor.systemIndigoColor;
@@ -779,7 +760,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.frameNoKeepSwitch = [self makeSwitch:@"套壳不保留原图"];
-    self.pairNoKeepSwitch = [self makeSwitch:@"拼接不保留原图"];
     self.longNoKeepSwitch = [self makeSwitch:@"长截图不保留原图"];
     self.editNoKeepSwitch = [self makeSwitch:@"图片编辑不保留原图"];
     self.recNoKeepVideoSwitch = [self makeSwitch:@"录屏套壳不保留原视频"];
@@ -799,15 +779,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.frameNoKeepSwitch.on = STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
-    self.pairNoKeepSwitch.on = STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO);
     self.longNoKeepSwitch.on = STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO);
     self.editNoKeepSwitch.on = STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO);
     self.recNoKeepVideoSwitch.on = STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO);
 }
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_FRAME_NO_KEEP_ORIGINAL_KEY;
-    if (sender == self.pairNoKeepSwitch) key = ST_PAIR_NO_KEEP_ORIGINAL_KEY;
-    else if (sender == self.longNoKeepSwitch) key = ST_LONG_NO_KEEP_ORIGINAL_KEY;
+    if (sender == self.longNoKeepSwitch) key = ST_LONG_NO_KEEP_ORIGINAL_KEY;
     else if (sender == self.editNoKeepSwitch) key = ST_EDIT_NO_KEEP_ORIGINAL_KEY;
     else if (sender == self.recNoKeepVideoSwitch) key = ST_REC_NO_KEEP_VIDEO_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
@@ -815,17 +793,17 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 5; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    NSArray<NSString *> *titles = @[@"套壳不保留原图", @"拼接不保留原图", @"长截图不保留原图", @"图片编辑不保留原图", @"录屏套壳不保留原视频"];
-    NSArray<NSString *> *icons = @[@"frame", @"pair", @"long", @"edit", @"record"];
-    NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor, UIColor.systemOrangeColor, UIColor.systemRedColor];
-    NSArray<UISwitch *> *switches = @[self.frameNoKeepSwitch, self.pairNoKeepSwitch, self.longNoKeepSwitch, self.editNoKeepSwitch, self.recNoKeepVideoSwitch];
-    NSInteger row = MIN((NSInteger)path.row, (NSInteger)4);
+    NSArray<NSString *> *titles = @[@"套壳不保留原图", @"长截图不保留原图", @"图片编辑不保留原图", @"录屏套壳不保留原视频"];
+    NSArray<NSString *> *icons = @[@"frame", @"long", @"edit", @"record"];
+    NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemOrangeColor, UIColor.systemRedColor];
+    NSArray<UISwitch *> *switches = @[self.frameNoKeepSwitch, self.longNoKeepSwitch, self.editNoKeepSwitch, self.recNoKeepVideoSwitch];
+    NSInteger row = MIN((NSInteger)path.row, (NSInteger)3);
     content.text = titles[(NSUInteger)row];
     content.image = STSettingIconNamed(icons[(NSUInteger)row], 26.0);
     content.imageProperties.tintColor = colors[(NSUInteger)row];
@@ -1184,7 +1162,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.estimatedRowHeight = 52;
     self.shotWatermarkSwitch = [self makeSwitch:@"截图水印"];
     self.frameWatermarkSwitch = [self makeSwitch:@"套壳水印"];
-    self.pairWatermarkSwitch = [self makeSwitch:@"拼图水印"];
     self.longWatermarkSwitch = [self makeSwitch:@"长截图水印"];
     self.recWatermarkSwitch = [self makeSwitch:@"录屏套壳水印"];
     [self refreshSwitches];
@@ -1207,14 +1184,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.shotWatermarkSwitch.on = STWatermarkShotEnabled();
     self.frameWatermarkSwitch.on = STWatermarkFrameEnabled();
-    self.pairWatermarkSwitch.on = STWatermarkPairEnabled();
     self.longWatermarkSwitch.on = STWatermarkLongEnabled();
     self.recWatermarkSwitch.on = STWatermarkRecEnabled();
 }
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_WATERMARK_FRAME_KEY;
     if (sender == self.shotWatermarkSwitch) key = ST_WATERMARK_SHOT_KEY;
-    else if (sender == self.pairWatermarkSwitch) key = ST_WATERMARK_PAIR_KEY;
     else if (sender == self.longWatermarkSwitch) key = ST_WATERMARK_LONG_KEY;
     else if (sender == self.recWatermarkSwitch) key = ST_WATERMARK_REC_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
@@ -1223,7 +1198,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 11; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 10; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     // 上次截图处理时的水印诊断（截图服务写）。
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -1238,7 +1213,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     return debug.length ? [@"上次截图水印诊断：" stringByAppendingString:debug] : nil;
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
-    if (path.row == 5 || path.row == 6) return 92.0;
+    if (path.row == 4 || path.row == 5) return 92.0;
     return UITableViewAutomaticDimension;
 }
 - (void)showMessage:(NSString *)text {
@@ -1286,7 +1261,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    if (path.row == 10) {
+    if (path.row == 9) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"预览水印效果";
@@ -1297,13 +1272,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.row < 5) {
+    if (path.row < 4) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        NSArray<NSString *> *titles = @[@"截图水印", @"套壳水印", @"拼图水印", @"长截图水印", @"录屏套壳水印"];
-        NSArray<NSString *> *icons = @[@"gallery", @"frame", @"pair", @"long", @"record"];
-        NSArray<UIColor *> *colors = @[UIColor.systemBlueColor, UIColor.systemIndigoColor, UIColor.systemPurpleColor, UIColor.systemTealColor, UIColor.systemRedColor];
-        NSArray<UISwitch *> *switches = @[self.shotWatermarkSwitch, self.frameWatermarkSwitch, self.pairWatermarkSwitch, self.longWatermarkSwitch, self.recWatermarkSwitch];
+        NSArray<NSString *> *titles = @[@"截图水印", @"套壳水印", @"长截图水印", @"录屏套壳水印"];
+        NSArray<NSString *> *icons = @[@"gallery", @"frame", @"long", @"record"];
+        NSArray<UIColor *> *colors = @[UIColor.systemBlueColor, UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemRedColor];
+        NSArray<UISwitch *> *switches = @[self.shotWatermarkSwitch, self.frameWatermarkSwitch, self.longWatermarkSwitch, self.recWatermarkSwitch];
         NSUInteger row = (NSUInteger)path.row;
         content.text = titles[row];
         content.image = STSettingIconNamed(icons[row], 26.0);
@@ -1313,10 +1288,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.row == 5 || path.row == 6) {
+    if (path.row == 4 || path.row == 5) {
         STWatermarkSegmentedCell *cell = [table dequeueReusableCellWithIdentifier:@"seg"];
         if (!cell) cell = [[STWatermarkSegmentedCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"seg"];
-        if (path.row == 5) {
+        if (path.row == 4) {
             cell.titleLabel.text = @"水印模式";
             if (cell.segmented.numberOfSegments != 2) {
                 [cell.segmented removeAllSegments];
@@ -1339,10 +1314,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         }
         return cell;
     }
-    if (path.row == 7 || path.row == 8) {
+    if (path.row == 6 || path.row == 7) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        BOOL isOpacity = path.row == 7;
+        BOOL isOpacity = path.row == 6;
         content.text = isOpacity ? @"水印不透明度" : @"高斯模糊强度";
         content.image = STSettingIconNamed(isOpacity ? @"watermarkOpacity" : @"watermarkBlur", 26.0);
         content.imageProperties.tintColor = isOpacity ? UIColor.systemPurpleColor : UIColor.systemIndigoColor;
@@ -1385,10 +1360,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.row == 9) {
+    if (path.row == 8) {
         STWatermarkLibraryController *library = [[STWatermarkLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
-    } else if (path.row == 10) {
+    } else if (path.row == 9) {
         [self showWatermarkPreview];
     }
 }

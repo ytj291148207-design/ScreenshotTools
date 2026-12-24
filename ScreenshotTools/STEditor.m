@@ -1603,6 +1603,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *redoStack;
 @property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
 @property(nonatomic,copy) void (^completion)(void);
+@property(nonatomic) BOOL freezeMode;   // 冻结模式：冻结当前画面铺满整屏 + 立即显示编辑工具条（不进入带边框的编辑页）
 @property(nonatomic,strong) UIImageView *backdropImageView;
 @property(nonatomic,strong) UIView *tintOverlay;
 @property(nonatomic,strong) UIVisualEffectView *blurView;
@@ -1880,6 +1881,12 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:tint];
     self.tintOverlay = tint;
+    if (self.freezeMode) {
+        // 冻结模式：静态画面铺满整屏，不需要背景虚化层。
+        self.backdropImageView.hidden = YES;
+        self.blurView.hidden = YES;
+        self.tintOverlay.hidden = YES;
+    }
 
     // Clipped stage that hosts the zoomable/pan-able image + canvas.
     self.stageClip = [[UIView alloc] initWithFrame:CGRectZero];
@@ -2073,13 +2080,14 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         button.frame = CGRectMake(idx * itemW, 0, itemW, toolsH);
     }];
 
-    CGFloat imageTop = topY + topH + 6;
-    CGFloat imageBottom = CGRectGetMinY(self.toolBar.frame) - 8;
+    BOOL freeze = self.freezeMode;
+    CGFloat imageTop = freeze ? 0.0 : topY + topH + 6;
+    CGFloat imageBottom = freeze ? bounds.size.height : CGRectGetMinY(self.toolBar.frame) - 8;
     CGFloat clipH = MAX(0.0, imageBottom - imageTop);
     self.stageClip.frame = CGRectMake(0, imageTop, bounds.size.width, clipH);
     if (self.backdropImageView.image != self.baseImage) self.backdropImageView.image = self.baseImage;
-    CGFloat availW = bounds.size.width - 12;
-    CGFloat availH = clipH;
+    CGFloat availW = freeze ? bounds.size.width : bounds.size.width - 12;
+    CGFloat availH = freeze ? bounds.size.height : clipH;
     CGSize img = self.baseImage.size;
     if (img.width > 0 && img.height > 0 && availW > 0 && availH > 0) {
         if (!CGSizeEqualToSize(self.lastImageSize, img)) {
@@ -2096,7 +2104,8 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         self.imageView.image = self.baseImage;
         CGRect imageRect = CGRectMake((bounds.size.width-dw)/2.0,(clipH-dh)/2.0,dw,dh);
         self.imageView.frame = imageRect;
-        self.imageView.layer.cornerRadius = 14.0;
+        self.imageView.layer.cornerRadius = freeze ? 0.0 : 14.0;
+        self.imageView.layer.shadowOpacity = freeze ? 0.0 : 0.22;
         self.imageView.layer.masksToBounds = YES;
         self.canvas.frame = imageRect;
         [self clampZoomOffset];
@@ -3292,6 +3301,10 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
         }];
     }];
     if (capturedScreen) gEditorVC.capturedScreen = YES;
+    // 冻结模式：点击「编辑」后直接把当前画面冻结铺满整屏并立即显示编辑工具条，
+    // 不再进入带虚化背景/圆角卡片的独立编辑页（保留套壳、文字等全部编辑功能）。
+    gEditorVC.freezeMode = YES;
+    gEditorWindow.backgroundColor = UIColor.blackColor;
     gEditorWindow.rootViewController = gEditorVC;
     gEditorWindow.alpha = 0;
     // 注意：这里只显示窗口，不调用 makeKeyAndVisible。

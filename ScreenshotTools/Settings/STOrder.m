@@ -8,7 +8,7 @@
 
 @implementation STButtonOrderController
 - (NSArray<NSString *> *)defaultOrder {
-    return @[@"frame", @"edit", @"long", @"pair"];
+    return @[@"frame", @"edit", @"long"];
 }
 - (void)viewDidLoad {
     [super viewDidLoad];

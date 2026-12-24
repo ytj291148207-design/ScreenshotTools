@@ -28,26 +28,6 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>拼图</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>显示拼图按键</string>
-			<key>key</key>
-			<string>STSideBySideEnabled</string>
-			<key>defaults</key>
-			<string>com.netskao.screenshottools</string>
-			<key>default</key>
-			<true/>
-			<key>PostNotification</key>
-			<string>com.netskao.screenshottools.settingschanged</string>
-		</dict>
-		<dict>
-			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
 			<string>显示长截图按键</string>

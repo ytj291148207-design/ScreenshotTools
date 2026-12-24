@@ -224,7 +224,7 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     BOOL frame = action == 0;
     BOOL edit = action == 3;
-    CFStringRef key = frame ? ST_FRAME_KEY : action == 1 ? ST_PAIR_KEY : action == 2 ? ST_LONG_KEY : ST_EDIT_KEY;
+    CFStringRef key = frame ? ST_FRAME_KEY : action == 2 ? ST_LONG_KEY : ST_EDIT_KEY;
     if (!STEnabled(key)) return;
     SSSScreenshotsViewController *editor = self.editor;
     if (!editor || !editor.viewIfLoaded.window) { STPost(ST_NO_IMAGE); return; }
@@ -716,7 +716,7 @@ static void STCloseDeletePromptWindow(UIAlertController *alert) {
 @end
 
 static void STAction(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_PAIR) ? 1 : CFEqual(name, ST_LONG) ? 2 : 3;
+    NSInteger action = CFEqual(name, ST_FRAME) ? 0 : CFEqual(name, ST_LONG) ? 2 : 3;
     // Resolve the tap immediately; STBind keeps the newest model refreshed asynchronously.
     dispatch_async(dispatch_get_main_queue(), ^{ [[STScreenshotManager shared] performAction:action]; });
 }
@@ -787,7 +787,6 @@ static void STSetupHooks(void) {
     if (!board && !editorInstalled && editor) {
         editorInstalled = YES;
         STListen(ST_FRAME, STAction);
-        STListen(ST_PAIR, STAction);
         STListen(ST_LONG, STAction);
         STListen(ST_EDIT, STAction);
         STListen(ST_EDIT_CLOSED, STEditClosedCallback);

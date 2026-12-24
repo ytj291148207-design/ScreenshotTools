@@ -13,7 +13,6 @@
 @property(nonatomic, strong) UIButton *frameButton;
 @property(nonatomic, strong) UIButton *editButton;
 @property(nonatomic, strong) UIButton *longButton;
-@property(nonatomic, strong) UIButton *pairButton;
 @property(nonatomic, strong) UIView *statusPill;
 @property(nonatomic, strong) UIVisualEffectView *statusBlur;
 @property(nonatomic, strong) UIImageView *statusIcon;
@@ -45,7 +44,7 @@
     UIView *view = [super hitTest:point withEvent:event];
     STOverlayController *controller = (STOverlayController *)self.rootViewController;
     if ([view isDescendantOfView:controller.frameButton] || [view isDescendantOfView:controller.editButton] ||
-        [view isDescendantOfView:controller.longButton] || [view isDescendantOfView:controller.pairButton]) return view;
+        [view isDescendantOfView:controller.longButton]) return view;
     return nil;
 }
 @end
@@ -129,7 +128,6 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.frameButton = [self button:@"套壳" icon:@"frame" identifier:@"deviceframe"];
     self.editButton = [self button:@"编辑" icon:@"mkEditCrop" identifier:@"edit"];
     self.longButton = [self button:@"长截图" icon:@"long" identifier:@"longscreenshot"];
-    self.pairButton = [self button:@"拼图" icon:@"pair" identifier:@"sidebyside"];
 
     // Animated status pill (spinner / success / error).
     self.statusPill = [[UIView alloc] init];
@@ -173,7 +171,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 }
 - (NSArray<UIButton *> *)orderedButtons {
     NSDictionary<NSString *, UIButton *> *map = @{@"frame": self.frameButton, @"edit": self.editButton,
-                                                   @"long": self.longButton, @"pair": self.pairButton};
+                                                   @"long": self.longButton};
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
     NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : nil;
@@ -183,7 +181,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         if (![key isKindOfClass:NSString.class] || !map[key] || [seen containsObject:key]) continue;
         [result addObject:map[key]]; [seen addObject:key];
     }
-    for (NSString *key in @[@"frame", @"edit", @"long", @"pair"]) {
+    for (NSString *key in @[@"frame", @"edit", @"long"]) {
         if (![seen containsObject:key]) [result addObject:map[key]];
     }
     return result;
@@ -199,9 +197,9 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     BOOL scaleChanged = fabs(scale - self.appliedButtonScale) > 0.001;
     self.bgSignature = sig;
     self.appliedButtonScale = scale;
-    NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图", @"拼图"];
-    NSArray<NSString *> *icons = @[@"frame", @"mkEditCrop", @"long", @"pair"];
-    NSArray<UIButton *> *buttons = @[self.frameButton, self.editButton, self.longButton, self.pairButton];
+    NSArray<NSString *> *titles = @[@"套壳", @"编辑", @"长截图"];
+    NSArray<NSString *> *icons = @[@"frame", @"mkEditCrop", @"long"];
+    NSArray<UIButton *> *buttons = @[self.frameButton, self.editButton, self.longButton];
     for (NSUInteger i = 0; i < buttons.count; i++) {
         UIButton *button = buttons[i];
         if (scaleChanged) [self applyConfigurationToButton:button title:titles[i] icon:icons[i] scale:scale];
@@ -213,18 +211,21 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
     CGFloat scale = STOverlayButtonScale();
     CGFloat height = 38.0 * scale;
-    CGFloat width = MIN(108.0 * scale, CGRectGetWidth(area) - 16);
     NSArray<UIButton *> *ordered = [self orderedButtons];
     NSUInteger visibleCount = 0;
     for (UIButton *button in ordered) if (!button.hidden) visibleCount++;
+    // 按键横排（类似 Clippa 的底部悬浮条）：所有可见按键排成一行，从左到右按用户自定义顺序。
+    CGFloat gap = 6.0;
+    CGFloat maxRowW = MAX(0.0, CGRectGetWidth(area) - 16.0);
+    CGFloat width = MIN(104.0 * scale, visibleCount > 0 ? (maxRowW - gap * (visibleCount - 1)) / (CGFloat)visibleCount : 104.0 * scale);
+    width = MAX(48.0, width);
+    CGFloat rowW = visibleCount > 0 ? width * visibleCount + gap * (visibleCount - 1) : 0.0;
     CGFloat xFrac = MAX(0.0, MIN(1.0, STFloatValue(ST_OVERLAY_X_KEY, 0.42)));
     CGFloat yFrac = MAX(-0.5, MIN(1.0, STFloatValue(ST_OVERLAY_Y_KEY, 0.0)));
-    CGFloat availW = MAX(0.0, CGRectGetWidth(area) - width - 16);
-    CGFloat x = CGRectGetMinX(area) + 8 + xFrac * availW;
-    CGFloat step = height + 6.0;
-    CGFloat stackSpan = visibleCount > 1 ? step * (visibleCount - 1) : 0;
+    CGFloat availW = MAX(0.0, CGRectGetWidth(area) - rowW - 16.0);
+    CGFloat rowX = CGRectGetMinX(area) + 8 + xFrac * availW;
     CGFloat yMax = CGRectGetMaxY(area) - height - 12;            // 0%：安全区底部上方
-    CGFloat yMin = CGRectGetMinY(area) + 8 + stackSpan;          // 100%：安全区顶部下方
+    CGFloat yMin = CGRectGetMinY(area) + 8;                      // 100%：安全区顶部下方
     CGFloat yBottom = CGRectGetMaxY(self.view.bounds) - height;  // -50%：按键底部贴到屏幕最底端
     CGFloat y = yMax;
     if (visibleCount > 0) {
@@ -236,11 +237,11 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         }
         y = MAX(yMin, MIN(MAX(yMax, yBottom), y));
     }
-    // Stored order is top -> bottom; place from bottom up so hidden buttons collapse.
-    for (UIButton *button in ordered.reverseObjectEnumerator) {
+    CGFloat x = rowX;
+    for (UIButton *button in ordered) {
         if (button.hidden) continue;
         button.frame = CGRectMake(x, y, width, height);
-        y -= step;
+        x += width + gap;
     }
     CGFloat pillWidth = self.statusPillWidth > 0 ? self.statusPillWidth : 132;
     pillWidth = MIN(pillWidth, CGRectGetWidth(area) - 24);
@@ -335,11 +336,10 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.frameButton.hidden = !self.active || !STEnabled(ST_FRAME_KEY);
     self.editButton.hidden = !self.active || !STEnabled(ST_EDIT_KEY);
     self.longButton.hidden = !self.active || !STEnabled(ST_LONG_KEY);
-    self.pairButton.hidden = !self.active || !STEnabled(ST_PAIR_KEY);
-    self.frameButton.enabled = self.editButton.enabled = self.longButton.enabled = self.pairButton.enabled = !self.busy;
+    self.frameButton.enabled = self.editButton.enabled = self.longButton.enabled = !self.busy;
     [self refreshButtonBackgrounds];
     [self.view setNeedsLayout];
-    BOOL anyVisible = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.pairButton.hidden && self.statusPill.hidden;
+    BOOL anyVisible = self.frameButton.hidden && self.editButton.hidden && self.longButton.hidden && self.statusPill.hidden;
     BOOL shouldHide = anyVisible;
     if (self.active && !self.wasActive && !shouldHide) {
         self.wasActive = YES;
@@ -380,7 +380,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     self.statusPill.alpha = 0.0;
     [self.view setNeedsLayout];
     // Buttons vanish immediately on tap; no 7s linger and no waiting for auto-hide.
-    for (UIButton *b in @[self.frameButton, self.editButton, self.longButton, self.pairButton]) {
+    for (UIButton *b in @[self.frameButton, self.editButton, self.longButton]) {
         b.hidden = YES;
         b.transform = CGAffineTransformIdentity;
         b.alpha = 1.0;
@@ -389,7 +389,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     window.hidden = YES;
     // Keep the screenshot model attached while the screenshot-service action
     // reads its backing image. The preview is dismissed after save completion.
-    STPost(button == self.frameButton ? ST_FRAME : button == self.pairButton ? ST_PAIR : button == self.longButton ? ST_LONG : ST_EDIT);
+    STPost(button == self.frameButton ? ST_FRAME : button == self.longButton ? ST_LONG : ST_EDIT);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];
     });
@@ -525,7 +525,7 @@ static void STEnsureOverlayWindow(void) {
 }
 static void STShowStatePresent(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    if (!STEnabled(ST_PAIR_KEY) && !STEnabled(ST_FRAME_KEY) && !STEnabled(ST_LONG_KEY) && !STEnabled(ST_EDIT_KEY)) return;
+    if (!STEnabled(ST_FRAME_KEY) && !STEnabled(ST_LONG_KEY) && !STEnabled(ST_EDIT_KEY)) return;
     STEnsureOverlayWindow();
     controller.active = YES;
     [controller update];
