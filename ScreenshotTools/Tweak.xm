@@ -823,6 +823,7 @@ static UIViewController *gSTTextInputRoot = nil;
 static BOOL gSTTextInputShownFlag = NO;              // 系统键盘已实际显示
 static BOOL gSTTextInputPresentedFlag = NO;          // Alert 已显示，不代表键盘已显示
 static BOOL gSTTextInputKeyboardReadyFlag = NO;      // 仅收到 UIKeyboardDidShow 才为 YES
+static NSUInteger gSTTextInputRequestGeneration = 0; // 丢弃旧请求的延迟兜底，避免旧 timer 弹出重复窗口
 static __weak UITextField *gSTTextInputField = nil;
 static id gSTKeyboardDidShowObserver = nil;
 static BOOL gSTKeyboardDidShowForWindow = NO;
@@ -908,15 +909,18 @@ static void STTextInputCloseWindow(void) {
     gSTForceActiveState = NO;
     STDiagLog([NSString stringWithFormat:@"close input window host=%@ existed=%d", NSProcessInfo.processInfo.processName, w != nil]);
     if (w) {
-        [w.rootViewController dismissViewControllerAnimated:NO completion:nil];
+        UIViewController *root = w.rootViewController;
+        [root dismissViewControllerAnimated:NO completion:nil];
         w.hidden = YES;
-        // 把 key window 还给 App 原来的窗口
+        // 先把 key window 还给 App，再把隐藏输入窗彻底从 scene 脱离。
         for (UIWindow *other in UIApplication.sharedApplication.windows) {
             if (other != w && !other.hidden && other.windowLevel < UIWindowLevelAlert) {
                 [other makeKeyWindow];
-                return;
+                break;
             }
         }
+        w.rootViewController = nil;
+        if (@available(iOS 13.0, *)) w.windowScene = nil;
     }
 }
 
@@ -1130,6 +1134,8 @@ static void STTextInputRequestCallback(CFNotificationCenterRef center, void *obs
         // 除正在持有输入窗口的进程外，收到新请求时一律清掉遗留的“强制 Active”，避免后台 App 之后误判自己在前台。
         if (!gSTTextInputWindow) gSTForceActiveState = NO;
         if (isSpringBoard) {
+            // 每次新请求让旧的延迟兜底失效；否则用户连续点「文字」会排队弹出一串旧输入框。
+            NSUInteger requestGeneration = ++gSTTextInputRequestGeneration;
             // SpringBoard 是兜底宿主：有真实 App 在前台时等它先弹（避免两个输入框）；
             // 桌面/锁屏（SpringBoard 自己在前台）没有 App 会响应，直接自己弹，不必干等。
             gSTTextInputShownFlag = NO;
@@ -1139,6 +1145,10 @@ static void STTextInputRequestCallback(CFNotificationCenterRef center, void *obs
             NSTimeInterval delay = springBoardFrontmost ? 0.05 : 1.2;
             STDiagLog([NSString stringWithFormat:@"springboard request front=%@ delay=%.2f", front ?: @"nil", delay]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (requestGeneration != gSTTextInputRequestGeneration) {
+                    STDiagLog([NSString stringWithFormat:@"skip stale springboard fallback gen=%lu current=%lu", (unsigned long)requestGeneration, (unsigned long)gSTTextInputRequestGeneration]);
+                    return;
+                }
                 if (!gSTTextInputPresentedFlag) STPresentTextInputInCurrentApp();
             });
             return;

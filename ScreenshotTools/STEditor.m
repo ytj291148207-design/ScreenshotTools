@@ -7,8 +7,44 @@
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #include <stdlib.h>
 #include <math.h>
+
+// Editor-only preview cap. The source and final save remain full resolution; only the
+// in-memory canvas/undo working copy is reduced to keep SpringBoard memory bounded.
+static const size_t kSTEditorPreviewMaxSide = 1600;
+static UIImage *STEditorPreviewImage(UIImage *image) {
+    CGImageRef cg = image.CGImage;
+    if (!cg) return image;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    size_t longest = MAX(w, h);
+    if (!longest || longest <= kSTEditorPreviewMaxSide) return image;
+    CGFloat factor = (CGFloat)kSTEditorPreviewMaxSide / (CGFloat)longest;
+    CGSize target = CGSizeMake(MAX(1.0, floor((CGFloat)w * factor)), MAX(1.0, floor((CGFloat)h * factor)));
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0; format.opaque = YES; format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor blackColor] setFill];
+        CGContextFillRect(context.CGContext, CGRectMake(0, 0, target.width, target.height));
+        [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    }];
+}
+
+static NSString *STEditorWriteTempPNG(UIImage *image) {
+    if (!image.CGImage) return nil;
+    NSData *data = UIImagePNGRepresentation(image);
+    if (!data.length) return nil;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"STEditorFull_%@.png", NSUUID.UUID.UUIDString]];
+    return [data writeToFile:path atomically:YES] ? path : nil;
+}
+
+static UIImage *STEditorLoadFullImage(NSString *path, UIImage *fallback) {
+    UIImage *image = path.length ? [UIImage imageWithContentsOfFile:path] : nil;
+    return image.CGImage ? image : fallback;
+}
 
 // ---------------------------------------------------------------- palette & geometry
 // Tool identifiers follow StayShot Edit 1.6.1's markup editor:
@@ -1251,6 +1287,8 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
 // ---------------------------------------------------------------- editor state
 @interface STEditorSnapshot : NSObject
 @property(nonatomic,strong) UIImage *image;
+@property(nonatomic,copy) NSString *fullResolutionBaseImagePath;
+@property(nonatomic) BOOL baseImageIsSourcePreview;
 @property(nonatomic,copy) NSArray<STEditorAnnotation *> *annotations;
 @property(nonatomic) BOOL framed;
 @property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
@@ -1603,6 +1641,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *undoStack;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *redoStack;
 @property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
+@property(nonatomic,copy) NSString *fullResolutionBaseImagePath; // 当前 baseImage 的全分辨率临时源
+@property(nonatomic,copy) NSString *originalSourceImagePath; // 原截图全分辨率临时源（删除原图匹配使用）
+@property(nonatomic,strong) NSMutableSet<NSString *> *temporaryImagePaths; // 关闭编辑器时统一清理，撤销/重做仍可读取
+@property(nonatomic) BOOL baseImageIsSourcePreview; // baseImage 是 originalSourceImage 的低清工作预览
 @property(nonatomic,copy) void (^completion)(void);
 @property(nonatomic) BOOL freezeMode;   // 冻结模式：冻结当前画面铺满整屏 + 立即显示编辑工具条（不进入带边框的编辑页）
 @property(nonatomic,strong) UIView *freezeDimView;   // 冻结压暗层：模拟屏幕定格变暗（类似 Clippa 冻结效果）
@@ -1710,8 +1752,13 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
 
 - (instancetype)initWithImage:(UIImage *)image completion:(void (^)(void))completion {
     if ((self = [super initWithNibName:nil bundle:nil])) {
-        _originalSourceImage = STEditorNormalize(image);
+        UIImage *normalizedSource = STEditorNormalize(image);
+        _temporaryImagePaths = [NSMutableSet set];
+        _originalSourceImagePath = STEditorWriteTempPNG(normalizedSource);
+        if (_originalSourceImagePath.length) [_temporaryImagePaths addObject:_originalSourceImagePath];
+        _originalSourceImage = STEditorPreviewImage(normalizedSource);
         _baseImage = _originalSourceImage;
+        _baseImageIsSourcePreview = (_baseImage != normalizedSource);
         _sampler = [[STEditorImageSampler alloc] initWithImage:_baseImage];
         _undoStack = [NSMutableArray array];
         _redoStack = [NSMutableArray array];
@@ -1926,7 +1973,8 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
         dim.userInteractionEnabled = NO;
         dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [self.stageView insertSubview:dim belowSubview:self.canvas];
+        // 放在画布之上：马赛克也随冻结层一起压暗，编辑预览视觉与冻结画面一致；保存渲染不经过此 UI 层。
+        [self.stageView addSubview:dim];
         self.freezeDimView = dim;
     }
 
@@ -2130,7 +2178,10 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         self.imageView.layer.masksToBounds = YES;
         self.canvas.frame = imageRect;
         self.canvas.layer.cornerRadius = freeze ? 0.0 : 14.0;
-        if (self.freezeDimView) self.freezeDimView.frame = self.stageView.bounds;
+        if (self.freezeDimView) {
+            self.freezeDimView.frame = self.stageView.bounds;
+            [self.stageView bringSubviewToFront:self.freezeDimView];
+        }
         [self clampZoomOffset];
         [self applyZoomTransform];
     }
@@ -2552,7 +2603,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     if (sel >= 0 && sel < (NSInteger)self.canvas.annotations.count) {
         STEditorAnnotation *annotation = self.canvas.annotations[(NSUInteger)sel];
         if (annotation.kind == STAnnotationKindArrow || annotation.kind == STAnnotationKindRectangle ||
-            annotation.kind == STAnnotationKindMagnifier) {
+            annotation.kind == STAnnotationKindMagnifier || annotation.kind == STAnnotationKindText) {
             annotation.color = color;
             [self.canvas setNeedsDisplay];
         }
@@ -2603,6 +2654,8 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
 - (STEditorSnapshot *)makeSnapshot {
     STEditorSnapshot *snapshot = [STEditorSnapshot new];
     snapshot.image = self.baseImage;
+    snapshot.fullResolutionBaseImagePath = self.fullResolutionBaseImagePath;
+    snapshot.baseImageIsSourcePreview = self.baseImageIsSourcePreview;
     snapshot.annotations = STCopyAnnotations(self.canvas.annotations);
     snapshot.framed = self.framed;
     snapshot.preFrameSnapshot = self.preFrameSnapshot;
@@ -2612,6 +2665,8 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
 - (void)restoreSnapshot:(STEditorSnapshot *)snapshot {
     if (!snapshot) return;
     self.baseImage = snapshot.image;
+    self.fullResolutionBaseImagePath = snapshot.fullResolutionBaseImagePath;
+    self.baseImageIsSourcePreview = snapshot.baseImageIsSourcePreview;
     self.framed = snapshot.framed;
     self.preFrameSnapshot = snapshot.preFrameSnapshot;
     self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
@@ -2715,6 +2770,11 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)canvas:(STCanvasView *)canvas requestTextAtNormalizedPoint:(CGPoint)point {
+    // 一个输入框尚未完成时不再重复发请求；连续点按「文字」会令多个宿主窗口/键盘互相覆盖。
+    if (gSTTextInputPending) {
+        STDiagLog(@"ignore duplicate text request while input pending");
+        return;
+    }
     // 键盘焦点属于“前台 App 的 scene”：SpringBoard 里的编辑器窗口直接弹 UIAlertController 是收不到键盘的。
     // 所以发一个全局请求 ST_TEXTINPUT_REQUEST：当前前台进程（前台 App，或在桌面时 SpringBoard 自己）
     // 收到后在它自己的窗口里弹出同一个输入框，键盘正常出现；结果通过剪贴板 + Darwin 通知回传。
@@ -2801,7 +2861,14 @@ static const NSInteger kSTEditorUndoLimit = 8;
 #pragma mark rendering / actions
 
 - (UIImage *)renderedImage {
-    return STEditorRenderImage(self.baseImage, [self.canvas.annotations copy]) ?: self.baseImage;
+    UIImage *fullBase = self.fullResolutionBaseImagePath.length
+        ? STEditorLoadFullImage(self.fullResolutionBaseImagePath, self.baseImage)
+        : ((self.baseImageIsSourcePreview && !self.framed)
+           ? STEditorLoadFullImage(self.originalSourceImagePath, self.originalSourceImage)
+           : self.baseImage);
+    if (!fullBase.CGImage) fullBase = self.baseImage;
+    // 未套壳、未裁切时保留输入截图原始像素；套壳预览则从磁盘临时 PNG 读回原分辨率再合成。
+    return STEditorRenderImage(fullBase, [self.canvas.annotations copy]) ?: fullBase;
 }
 
 - (void)copyPressed {
@@ -2834,7 +2901,14 @@ static const NSInteger kSTEditorUndoLimit = 8;
         [self showAlertTitle:@"套壳" message:@"请先在 设置 → 截图工具 → 套壳选择 中选用素材。"];
         return;
     }
-    UIImage *current = [self renderedImage];
+    // 编辑工具条只持有低清预览；套壳时从原图/临时全分辨率源重新合成，避免保存降像素。
+    UIImage *fullInput = self.fullResolutionBaseImagePath.length
+        ? STEditorLoadFullImage(self.fullResolutionBaseImagePath, self.baseImage)
+        : ((self.baseImageIsSourcePreview && !self.framed)
+           ? STEditorLoadFullImage(self.originalSourceImagePath, self.originalSourceImage)
+           : self.baseImage);
+    if (!fullInput.CGImage) fullInput = self.baseImage;
+    UIImage *current = STEditorRenderImage(fullInput, [self.canvas.annotations copy]) ?: fullInput;
     // 水印：编辑器「套壳」同样按 截图水印 + 套壳水印 开关与模式处理。
     UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
     BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
@@ -2851,13 +2925,19 @@ static const NSInteger kSTEditorUndoLimit = 8;
     [self pushUndoState];
     [self haptic:UIImpactFeedbackStyleMedium];
     self.preFrameSnapshot = before;
-    self.baseImage = output;
-    self.sampler = [[STEditorImageSampler alloc] initWithImage:output];
+    // Keep a full-resolution result on disk; show only a bounded preview in SpringBoard.
+    NSString *fullPath = STEditorWriteTempPNG(output);
+    self.fullResolutionBaseImagePath = fullPath;
+    if (fullPath.length) [self.temporaryImagePaths addObject:fullPath];
+    // 若磁盘暂存失败，宁可短暂保留全分辨率内存图，也不能让最终保存意外降像素。
+    self.baseImage = fullPath.length ? STEditorPreviewImage(output) : output;
+    self.baseImageIsSourcePreview = NO;
+    self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
     self.canvas.sampler = self.sampler;
-    self.canvas.baseImage = output;
+    self.canvas.baseImage = self.baseImage;
     [self.canvas.annotations removeAllObjects];
     self.canvas.selectedIndex = -1;
-    self.imageView.image = output;
+    self.imageView.image = self.baseImage;
     self.framed = YES;
     [self.view setNeedsLayout];
     [self.canvas setNeedsDisplay];
@@ -3011,15 +3091,19 @@ static const NSInteger kSTEditorUndoLimit = 8;
     if (!result) { [self showToast:@"裁切失败"]; return; }
     [self pushUndoState];
     [self haptic:UIImpactFeedbackStyleMedium];
-    self.baseImage = result;
+    NSString *fullPath = STEditorWriteTempPNG(result);
+    self.fullResolutionBaseImagePath = fullPath;
+    if (fullPath.length) [self.temporaryImagePaths addObject:fullPath];
+    self.baseImage = fullPath.length ? STEditorPreviewImage(result) : result;
+    self.baseImageIsSourcePreview = NO;
     self.framed = NO;
     self.preFrameSnapshot = nil;
-    self.sampler = [[STEditorImageSampler alloc] initWithImage:result];
+    self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
     self.canvas.sampler = self.sampler;
-    self.canvas.baseImage = result;
+    self.canvas.baseImage = self.baseImage;
     [self.canvas.annotations removeAllObjects];
     self.canvas.selectedIndex = -1;
-    self.imageView.image = result;
+    self.imageView.image = self.baseImage;
     [self exitCropModeAnimated:NO];
     [self.view setNeedsLayout];
     [self.canvas setNeedsDisplay];
@@ -3033,6 +3117,14 @@ static const NSInteger kSTEditorUndoLimit = 8;
     self.tintOverlay.backgroundColor = dark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
     self.toolBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
     self.toolBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
+    if (self.freezeMode) {
+        self.toolBar.backgroundColor = UIColor.clearColor;
+        self.toolBarBlur.hidden = YES;
+        self.toolBar.layer.cornerRadius = 0;
+        self.toolBar.layer.borderWidth = 0;
+        self.toolBar.layer.shadowOpacity = 0;
+        self.toolBar.clipsToBounds = NO;
+    }
     self.cropBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
     self.cropBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
     [self applyPillStyleToButton:self.cancelButton title:@"取消" primary:NO];
@@ -3193,7 +3285,8 @@ static const NSInteger kSTEditorUndoLimit = 8;
     // from that image and match that one asset only.
     // 排除刚保存的编辑结果本身（否则指纹相同/相近时会把编辑后的图片删掉）。
     NSArray<NSString *> *excluded = self.savedEditedAssetID.length ? @[self.savedEditedAssetID] : nil;
-    NSData *fingerprint = STSourceFingerprint(self.originalSourceImage ?: self.baseImage);
+    UIImage *deleteSource = STEditorLoadFullImage(self.originalSourceImagePath, self.originalSourceImage ?: self.baseImage);
+    NSData *fingerprint = STSourceFingerprint(deleteSource);
     if (!fingerprint) {
         STDeleteNewestScreenshotWithinExcluding(180.0, excluded, completion);
         return;
@@ -3221,6 +3314,14 @@ static const NSInteger kSTEditorUndoLimit = 8;
     [self.undoStack removeAllObjects];
     [self.redoStack removeAllObjects];
     self.preFrameSnapshot = nil;
+    for (NSString *path in self.temporaryImagePaths) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }
+    [self.temporaryImagePaths removeAllObjects];
+    self.fullResolutionBaseImagePath = nil;
+    self.originalSourceImagePath = nil;
+    self.originalSourceImage = nil;
+    self.baseImage = nil;
     self.sampler = nil;
     self.canvas.sampler = nil;
 }
