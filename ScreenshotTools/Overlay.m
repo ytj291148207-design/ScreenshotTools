@@ -973,7 +973,19 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
                 controller.busy = NO;
                 [controller clearStatus];
             }
-            if (newCapture) STShow();
+            if (newCapture) {
+                NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
+                if (triggerMode >= 1) {
+                    // 标准/即时/冻结：系统截屏后直接进入冻结画面框选（即时=松手贴图）。
+                    STDismissSystemScreenshotPreviewWindow();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.28 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        UIImage *shot = STURLCreateScreenImage();
+                        if (shot && shot.CGImage) [STFreezeSelectController beginWithImage:shot pinImmediately:(triggerMode == 2)];
+                    });
+                    return;
+                }
+                STShow();
+            }
         }
         else if (CFEqual(key, ST_SHOW)) {
             CFTimeInterval now = CACurrentMediaTime();
