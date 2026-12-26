@@ -56,7 +56,26 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 
 @interface STTriggerModeController : UITableViewController
 @end
+@interface STOCRSettingsController : UITableViewController
+@end
+@interface STTranslateSettingsController : UITableViewController
+@end
+// 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : UITableViewController
+@property(nonatomic, strong) NSMutableArray<NSNumber *> *order; // 按键 id 排列，与顺序偏好一致
+@property(nonatomic, strong) UIView *dragSnapshot;
+@property(nonatomic, strong) NSIndexPath *draggingPath;
+@property(nonatomic, assign) CGFloat dragTouchOffsetY; // 触点与被拖行中心的纵向差
+- (NSString *)barTitle;
+- (NSArray<NSString *> *)actionTitles;
+- (NSInteger)buttonCount;
+- (NSUInteger)hiddenMask;
+- (CFStringRef)hiddenKey;
+- (NSArray<NSNumber *> *)savedOrder;
+- (void)saveOrder:(NSArray<NSNumber *> *)order;
+- (NSString *)footerText;
+@end
+@interface STBottomBarSettingsController : STActionBarSettingsController
 @end
 @interface STCCGlyphSettingsController : UITableViewController
 @end
@@ -255,7 +274,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 9;
+    if (section == 1) return 12;
     if (section == 2) return 1;
     return 1;
 }
@@ -279,6 +298,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 6) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 7) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 8) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 9) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 10) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 11) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -300,7 +322,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
             ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY,
             ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY, ST_CC_LONG_GLYPH_SCALE_KEY,
-            ST_ACTION_BAR_HIDDEN_KEY
+            ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_ORDER_KEY,
+            ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_ORDER_KEY,
+            ST_OCR_SERVICE_KEY, ST_OCR_LANGUAGE_KEY,
+            ST_OCR_BAIDU_API_KEY, ST_OCR_BAIDU_SECRET_KEY,
+            ST_OCR_TENCENT_SECRET_ID_KEY, ST_OCR_TENCENT_SECRET_KEY_KEY,
+            ST_TRANSLATE_SERVICE_KEY, ST_TRANSLATE_TARGET_KEY,
+            ST_TRANSLATE_YOUDAO_APP_KEY, ST_TRANSLATE_YOUDAO_APP_SECRET_KEY,
+            ST_TRANSLATE_BAIDU_APP_ID_KEY, ST_TRANSLATE_BAIDU_SECRET_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -426,7 +455,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
             NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
             content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
-        } else {
+        } else if (path.row == 8) {
             content.text = @"动作条按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.3.group"];
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
@@ -437,6 +466,34 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
                  (unsigned long)shown, ST_ACTION_BAR_COUNT];
+        } else if (path.row == 9) {
+            content.text = @"底部按键选择";
+            content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.bottomthird.inset.filled"];
+            content.imageProperties.tintColor = UIColor.systemTealColor;
+            NSUInteger hidden = STBottomBarHiddenMask();
+            NSUInteger shown = 0;
+            for (NSUInteger i = 0; i < ST_BOTTOM_BAR_COUNT; i++)
+                if (!(hidden & (1u << i))) shown++;
+            content.secondaryText =
+                [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
+                 (unsigned long)shown, ST_BOTTOM_BAR_COUNT];
+        } else if (path.row == 10) {
+            content.text = @"OCR 服务";
+            content.image = [UIImage systemImageNamed:@"text.viewfinder"];
+            content.imageProperties.tintColor = UIColor.systemBlueColor;
+            content.secondaryText = [NSString stringWithFormat:@"%@ · %@",
+                STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()],
+                STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()]];
+        } else {
+            content.text = @"翻译服务";
+            content.image = [UIImage systemImageNamed:@"character.bubble"];
+            content.imageProperties.tintColor = UIColor.systemGreenColor;
+            STTranslateService service = STTranslateServiceValue();
+            content.secondaryText = service == STTranslateServiceOff
+                ? @"关闭"
+                : [NSString stringWithFormat:@"%@ · 译为%@",
+                   STTranslateServiceTitles()[(NSUInteger)service],
+                   STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -1908,53 +1965,85 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 
 
 @implementation STActionBarSettingsController
+- (NSString *)barTitle { return @"动作条按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
              @"套壳", @"OCR", @"扫码", @"历史", @"关闭"];
 }
+- (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
+- (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
+- (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
+- (NSArray<NSNumber *> *)savedOrder { return STActionBarOrder(); }
+- (void)saveOrder:(NSArray<NSNumber *> *)order { STActionBarSaveOrder(order); }
+- (NSString *)footerText {
+    return @"选择框选动作条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。关闭「关闭」按键后，仍可点选区外取消框选。";
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"动作条按键选择";
+    self.title = [self barTitle];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
+    self.order = [[self savedOrder] mutableCopy];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (!self.dragSnapshot) self.order = [[self savedOrder] mutableCopy];
     [self.tableView reloadData];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return ST_ACTION_BAR_COUNT;
+    return [self buttonCount];
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"选择框选动作条上显示的按键，至少保留一个。关闭「关闭」按键后，仍可点选区外取消框选。";
+    return [self footerText];
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = [self actionTitles][(NSUInteger)path.row];
+    content.text = [self actionTitles][(NSUInteger)action];
     cell.contentConfiguration = content;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    // 右侧：开关 + 拖动排序条（≡），两者触摸区域分开、互不误触。
     UISwitch *toggle = [UISwitch new];
-    toggle.tag = path.row;
+    toggle.tag = action;
     toggle.accessibilityLabel = content.text;
-    toggle.on = !(STActionBarHiddenMask() & (1u << (NSUInteger)path.row));
+    toggle.on = !([self hiddenMask] & (1u << (NSUInteger)action));
     [toggle addTarget:self action:@selector(toggleChanged:)
      forControlEvents:UIControlEventValueChanged];
-    cell.accessoryView = toggle;
+    UILabel *grabber = [[UILabel alloc] initWithFrame:CGRectZero];
+    grabber.text = @"≡";
+    grabber.font = [UIFont systemFontOfSize:22 weight:UIFontWeightSemibold];
+    grabber.textColor = UIColor.tertiaryLabelColor;
+    grabber.textAlignment = NSTextAlignmentCenter;
+    grabber.userInteractionEnabled = YES;
+    grabber.accessibilityLabel = @"拖动排序";
+    grabber.accessibilityHint = @"按住上下拖动调整按键顺序";
+    UILongPressGestureRecognizer *drag = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(grabberDragged:)];
+    drag.minimumPressDuration = 0.18;
+    [grabber addGestureRecognizer:drag];
+    CGFloat switchW = 51, switchH = 31, grabberW = 40, gap = 6, height = 44;
+    UIView *accessory = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, switchW + gap + grabberW, height)];
+    toggle.frame = CGRectMake(0, (height - switchH) / 2.0, switchW, switchH);
+    grabber.frame = CGRectMake(switchW + gap, 0, grabberW, height);
+    [accessory addSubview:toggle];
+    [accessory addSubview:grabber];
+    cell.accessoryView = accessory;
     return cell;
 }
 - (void)toggleChanged:(UISwitch *)sender {
-    NSUInteger mask = STActionBarHiddenMask();
+    NSUInteger mask = [self hiddenMask];
     if (sender.on) {
         mask &= ~(1u << (NSUInteger)sender.tag);
     } else {
         NSUInteger next = mask | (1u << (NSUInteger)sender.tag);
         // 至少保留一个按键：关掉最后一个时拒绝并恢复开关。
-        if (next == (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u)) {
+        if (next == (NSUInteger)((1u << (NSUInteger)[self buttonCount]) - 1u)) {
             [sender setOn:YES animated:YES];
             UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:@"动作条按键选择"
+                alertControllerWithTitle:[self barTitle]
                                  message:@"至少保留一个按键。"
                           preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"好"
@@ -1964,10 +2053,108 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         }
         mask = next;
     }
-    CFPreferencesSetAppValue(ST_ACTION_BAR_HIDDEN_KEY,
+    CFPreferencesSetAppValue([self hiddenKey],
                              (__bridge CFPropertyListRef)@(mask), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
+}
+// 按住 ≡ 拖动排序：快照行跟随手指，其它行让位（moveRow 动画），松手保存顺序。
+- (void)grabberDragged:(UILongPressGestureRecognizer *)gesture {
+    UITableView *table = self.tableView;
+    CGPoint point = [gesture locationInView:table];
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan: {
+            if (self.dragSnapshot) return;
+            NSIndexPath *path = [table indexPathForRowAtPoint:point];
+            UITableViewCell *cell = path ? [table cellForRowAtIndexPath:path] : nil;
+            if (!cell) return;
+            self.draggingPath = path;
+            self.dragTouchOffsetY = point.y - CGRectGetMidY(cell.frame);
+            UIView *snapshot = [cell snapshotViewAfterScreenUpdates:NO];
+            if (!snapshot) return;
+            snapshot.frame = cell.frame;
+            snapshot.layer.shadowColor = UIColor.blackColor.CGColor;
+            snapshot.layer.shadowOpacity = 0.25;
+            snapshot.layer.shadowRadius = 8;
+            snapshot.layer.shadowOffset = CGSizeMake(0, 4);
+            [table addSubview:snapshot];
+            self.dragSnapshot = snapshot;
+            cell.hidden = YES;
+            table.scrollEnabled = NO;
+            [[UIImpactFeedbackGenerator.alloc initWithStyle:UIImpactFeedbackStyleMedium]
+                impactOccurred];
+            [UIView animateWithDuration:0.18 animations:^{
+                snapshot.transform = CGAffineTransformMakeScale(1.03, 1.03);
+                snapshot.alpha = 0.95;
+            }];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!self.dragSnapshot || !self.draggingPath) return;
+            CGFloat minY = CGRectGetMinY([table rectForRowAtIndexPath:
+                [NSIndexPath indexPathForRow:0 inSection:0]]);
+            CGFloat maxY = CGRectGetMaxY([table rectForRowAtIndexPath:
+                [NSIndexPath indexPathForRow:[self buttonCount] - 1 inSection:0]]);
+            CGFloat centerY = point.y - self.dragTouchOffsetY;
+            centerY = MAX(minY + CGRectGetHeight(self.dragSnapshot.frame) / 2.0,
+                          MIN(maxY - CGRectGetHeight(self.dragSnapshot.frame) / 2.0, centerY));
+            CGPoint center = self.dragSnapshot.center;
+            center.y = centerY;
+            self.dragSnapshot.center = center;
+            NSIndexPath *target = [table indexPathForRowAtPoint:
+                CGPointMake(CGRectGetMidX(table.bounds), centerY)];
+            if (target && target.row != self.draggingPath.row) {
+                NSNumber *moved = self.order[(NSUInteger)self.draggingPath.row];
+                [self.order removeObjectAtIndex:(NSUInteger)self.draggingPath.row];
+                [self.order insertObject:moved atIndex:(NSUInteger)target.row];
+                [table moveRowAtIndexPath:self.draggingPath toIndexPath:target];
+                self.draggingPath = target;
+                [table cellForRowAtIndexPath:target].hidden = YES;
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            if (!self.dragSnapshot) return;
+            UIView *snapshot = self.dragSnapshot;
+            NSIndexPath *path = self.draggingPath;
+            self.dragSnapshot = nil;
+            self.draggingPath = nil;
+            table.scrollEnabled = YES;
+            // 行已实时移动，结束/取消都保存当前顺序，与界面保持一致。
+            [self saveOrder:self.order];
+            STPost(ST_CHANGED);
+            CGRect finalFrame = path ? [table rectForRowAtIndexPath:path] : snapshot.frame;
+            [UIView animateWithDuration:0.22 animations:^{
+                snapshot.transform = CGAffineTransformIdentity;
+                snapshot.alpha = 1.0;
+                snapshot.frame = finalFrame;
+            } completion:^(__unused BOOL finished) {
+                [snapshot removeFromSuperview];
+                if (path) [table cellForRowAtIndexPath:path].hidden = NO;
+                [table reloadData];
+            }];
+            break;
+        }
+        default:
+            break;
+    }
+}
+@end
+
+@implementation STBottomBarSettingsController
+- (NSString *)barTitle { return @"底部按键选择"; }
+- (NSArray<NSString *> *)actionTitles {
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭"];
+}
+- (NSInteger)buttonCount { return ST_BOTTOM_BAR_COUNT; }
+- (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
+- (CFStringRef)hiddenKey { return ST_BOTTOM_BAR_HIDDEN_KEY; }
+- (NSArray<NSNumber *> *)savedOrder { return STBottomBarOrder(); }
+- (void)saveOrder:(NSArray<NSNumber *> *)order { STBottomBarSaveOrder(order); }
+- (NSString *)footerText {
+    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键点按为 URL 套壳、长按为 URL 编辑。";
 }
 @end
 
@@ -1998,6 +2185,226 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [table deselectRowAtIndexPath:path animated:YES];
     if (path.row < 0 || path.row > 3) return;
     CFPreferencesSetAppValue(ST_TRIGGER_MODE_KEY, (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [table reloadData];
+}
+@end
+
+// ------------------------------------------------ OCR / 翻译服务设置
+
+// 密钥输入弹窗：secure 输入框，保存到 CFPreferences 同域；清空即删除。
+static void STEditServiceSecret(UIViewController *owner, NSString *title,
+                                CFStringRef key, NSString *placeholder,
+                                void (^onSaved)(void)) {
+    NSString *current = STPrefString(key);
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title
+        message:@"密钥只保存在本机。清空后保存即删除。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = current;
+        field.placeholder = placeholder;
+        field.secureTextEntry = YES;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            NSString *text = [alert.textFields.firstObject.text
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (text.length)
+                CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)text, ST_DOMAIN);
+            else
+                CFPreferencesSetAppValue(key, NULL, ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STPost(ST_CHANGED);
+            if (onSaved) onSaved();
+        }]];
+    [owner presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [alert.textFields.firstObject becomeFirstResponder];
+        });
+    }];
+}
+
+static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked) {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.textLabel.text = title;
+    cell.accessoryType = checked ? UITableViewCellAccessoryCheckmark
+                                 : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = title;
+    NSString *value = STPrefString(key);
+    cell.detailTextLabel.text = value.length ? @"已填写（点按修改）" : @"未填写（点按填写）";
+    cell.detailTextLabel.textColor = value.length ? UIColor.secondaryLabelColor
+                                                  : UIColor.systemOrangeColor;
+    cell.accessoryView = STDisclosureAccessoryView();
+    return cell;
+}
+
+@implementation STOCRSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"OCR 服务";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return (NSInteger)STOCRServiceTitles().count;
+        case 1: return (NSInteger)STOCRLanguageTitles().count;
+        default: return 2;
+    }
+}
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return @"识别服务";
+        case 1: return @"识别语言";
+        case 2: return @"百度 OCR 密钥";
+        default: return @"腾讯 OCR 密钥";
+    }
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return @"系统 Vision 在本机识别，不联网。选择百度/腾讯后，框选图片会发送到对应服务器识别；未填密钥或识别失败时自动回退系统 Vision 并提示原因。";
+        case 2: return @"在百度智能云控制台创建文字识别应用后获取 API Key 与 Secret Key。密钥只保存在本机。";
+        case 3: return @"在腾讯云控制台开通文字识别 OCR 后获取 SecretId 与 SecretKey。密钥只保存在本机。";
+        default: return nil;
+    }
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    switch (path.section) {
+        case 0:
+            return STServiceChoiceCell(STOCRServiceTitles()[(NSUInteger)path.row],
+                                       path.row == STOCRServiceValue());
+        case 1:
+            return STServiceChoiceCell(STOCRLanguageTitles()[(NSUInteger)path.row],
+                                       path.row == STOCRLanguageValue());
+        case 2:
+            return path.row == 0
+                ? STServiceSecretCell(@"API Key", ST_OCR_BAIDU_API_KEY)
+                : STServiceSecretCell(@"Secret Key", ST_OCR_BAIDU_SECRET_KEY);
+        default:
+            return path.row == 0
+                ? STServiceSecretCell(@"SecretId", ST_OCR_TENCENT_SECRET_ID_KEY)
+                : STServiceSecretCell(@"SecretKey", ST_OCR_TENCENT_SECRET_KEY_KEY);
+    }
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    __weak typeof(self) weakSelf = self;
+    void (^reload)(void) = ^{ [weakSelf.tableView reloadData]; };
+    switch (path.section) {
+        case 0:
+            CFPreferencesSetAppValue(ST_OCR_SERVICE_KEY,
+                (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+            break;
+        case 1:
+            CFPreferencesSetAppValue(ST_OCR_LANGUAGE_KEY,
+                (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+            break;
+        case 2:
+            STEditServiceSecret(self, path.row == 0 ? @"百度 API Key" : @"百度 Secret Key",
+                path.row == 0 ? ST_OCR_BAIDU_API_KEY : ST_OCR_BAIDU_SECRET_KEY,
+                path.row == 0 ? @"API Key" : @"Secret Key", reload);
+            return;
+        default:
+            STEditServiceSecret(self, path.row == 0 ? @"腾讯 SecretId" : @"腾讯 SecretKey",
+                path.row == 0 ? ST_OCR_TENCENT_SECRET_ID_KEY : ST_OCR_TENCENT_SECRET_KEY_KEY,
+                path.row == 0 ? @"SecretId" : @"SecretKey", reload);
+            return;
+    }
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [table reloadData];
+}
+@end
+
+@implementation STTranslateSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"翻译服务";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return (NSInteger)STTranslateServiceTitles().count;
+        case 1: return (NSInteger)STTranslateTargetTitles().count;
+        default: return 2;
+    }
+}
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return @"翻译服务";
+        case 1: return @"目标语言";
+        case 2: return @"有道翻译密钥";
+        default: return @"百度翻译密钥";
+    }
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥。翻译时识别文本会发送到对应服务器。";
+        case 2: return @"在有道智云控制台创建文本翻译应用后获取应用 ID（appKey）与应用密钥（appSecret）。密钥只保存在本机。";
+        case 3: return @"在百度翻译开放平台获取 APP ID 与密钥。密钥只保存在本机。";
+        default: return nil;
+    }
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    switch (path.section) {
+        case 0:
+            return STServiceChoiceCell(STTranslateServiceTitles()[(NSUInteger)path.row],
+                                       path.row == STTranslateServiceValue());
+        case 1:
+            return STServiceChoiceCell(STTranslateTargetTitles()[(NSUInteger)path.row],
+                                       path.row == STTranslateTargetValue());
+        case 2:
+            return path.row == 0
+                ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
+                : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
+        default:
+            return path.row == 0
+                ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
+                : STServiceSecretCell(@"密钥", ST_TRANSLATE_BAIDU_SECRET_KEY);
+    }
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    __weak typeof(self) weakSelf = self;
+    void (^reload)(void) = ^{ [weakSelf.tableView reloadData]; };
+    switch (path.section) {
+        case 0:
+            CFPreferencesSetAppValue(ST_TRANSLATE_SERVICE_KEY,
+                (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+            break;
+        case 1:
+            CFPreferencesSetAppValue(ST_TRANSLATE_TARGET_KEY,
+                (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+            break;
+        case 2:
+            STEditServiceSecret(self, path.row == 0 ? @"有道 appKey" : @"有道 appSecret",
+                path.row == 0 ? ST_TRANSLATE_YOUDAO_APP_KEY : ST_TRANSLATE_YOUDAO_APP_SECRET_KEY,
+                path.row == 0 ? @"appKey" : @"appSecret", reload);
+            return;
+        default:
+            STEditServiceSecret(self, path.row == 0 ? @"百度翻译 APP ID" : @"百度翻译密钥",
+                path.row == 0 ? ST_TRANSLATE_BAIDU_APP_ID_KEY : ST_TRANSLATE_BAIDU_SECRET_KEY,
+                path.row == 0 ? @"APP ID" : @"密钥", reload);
+            return;
+    }
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [table reloadData];

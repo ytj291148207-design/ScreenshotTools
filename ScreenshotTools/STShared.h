@@ -82,18 +82,140 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_CC_EDIT_GLYPH_SCALE_KEY CFSTR("STCCEditGlyphScale")
 #define ST_CC_LONG_GLYPH_SCALE_KEY CFSTR("STCCLongGlyphScale")
 #define ST_TRIGGER_MODE_KEY CFSTR("STTriggerMode")
-// 动作条按键选择：bit i = 1 表示隐藏第 i 个按键
-// (0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭)，默认全部显示。
+// 按键条选择（动作条/底部条共用）：bit i = 1 表示隐藏第 i 个按键，默认全部显示；
+// 顺序偏好存按键 id 的排列数组，设置页拖动排序后写入。
+static inline NSUInteger STBarHiddenMask(CFStringRef key, NSInteger count) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    NSUInteger mask = [value isKindOfClass:NSNumber.class] ? (NSUInteger)[value unsignedIntegerValue] : 0;
+    mask &= (NSUInteger)((1u << (NSUInteger)count) - 1u);
+    // 全关回退为全部显示，避免按键条无键可用。
+    if (mask == (NSUInteger)((1u << (NSUInteger)count) - 1u)) mask = 0;
+    return mask;
+}
+static inline NSArray<NSNumber *> *STBarOrder(CFStringRef key, NSInteger count) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+    BOOL seen[16] = {0};
+    if ([value isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)value) {
+            if (![item isKindOfClass:NSNumber.class]) continue;
+            NSInteger action = [(NSNumber *)item integerValue];
+            if (action < 0 || action >= count || seen[action]) continue;
+            seen[action] = YES;
+            [order addObject:@(action)];
+        }
+    }
+    // 无偏好/数据损坏/缺项：缺失的按键按默认顺序补到末尾，保证是完整排列。
+    for (NSInteger action = 0; action < count; action++)
+        if (!seen[action]) [order addObject:@(action)];
+    return order;
+}
+static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
+    CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)order, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
+// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
+#define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
 #define ST_ACTION_BAR_COUNT 10
 static inline NSUInteger STActionBarHiddenMask(void) {
+    return STBarHiddenMask(ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_COUNT);
+}
+static inline NSArray<NSNumber *> *STActionBarOrder(void) {
+    return STBarOrder(ST_ACTION_BAR_ORDER_KEY, ST_ACTION_BAR_COUNT);
+}
+static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
+    STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
+}
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭。
+#define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
+#define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
+#define ST_BOTTOM_BAR_COUNT 6
+static inline NSUInteger STBottomBarHiddenMask(void) {
+    return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);
+}
+static inline NSArray<NSNumber *> *STBottomBarOrder(void) {
+    return STBarOrder(ST_BOTTOM_BAR_ORDER_KEY, ST_BOTTOM_BAR_COUNT);
+}
+static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
+    STBarSaveOrder(ST_BOTTOM_BAR_ORDER_KEY, order);
+}
+// OCR / 翻译服务（密钥只存本机 CFPreferences 同域；在线服务会把图片/文本发到对应服务器）。
+#define ST_OCR_SERVICE_KEY CFSTR("STOCRService")
+#define ST_OCR_LANGUAGE_KEY CFSTR("STOCRLanguage")
+#define ST_OCR_BAIDU_API_KEY CFSTR("STOCRBaiduAPIKey")
+#define ST_OCR_BAIDU_SECRET_KEY CFSTR("STOCRBaiduSecretKey")
+#define ST_OCR_TENCENT_SECRET_ID_KEY CFSTR("STOCRTencentSecretId")
+#define ST_OCR_TENCENT_SECRET_KEY_KEY CFSTR("STOCRTencentSecretKey")
+#define ST_TRANSLATE_SERVICE_KEY CFSTR("STTranslateService")
+#define ST_TRANSLATE_TARGET_KEY CFSTR("STTranslateTarget")
+#define ST_TRANSLATE_YOUDAO_APP_KEY CFSTR("STTranslateYoudaoAppKey")
+#define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
+#define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
+#define ST_TRANSLATE_BAIDU_SECRET_KEY CFSTR("STTranslateBaiduSecret")
+typedef NS_ENUM(NSInteger, STOCRService) {
+    STOCRServiceVision = 0,   // 系统 Vision 本地（默认）
+    STOCRServiceBaidu = 1,    // 百度 OCR
+    STOCRServiceTencent = 2   // 腾讯 OCR
+};
+typedef NS_ENUM(NSInteger, STOCRLanguage) {
+    STOCRLanguageAuto = 0,    // 自动中英
+    STOCRLanguageZhHans = 1,  // 简体中文
+    STOCRLanguageZhHant = 2,  // 繁体中文
+    STOCRLanguageEnglish = 3, // 英文
+    STOCRLanguageJapanese = 4,// 日文
+    STOCRLanguageKorean = 5   // 韩文
+};
+typedef NS_ENUM(NSInteger, STTranslateService) {
+    STTranslateServiceOff = 0,    // 关闭（默认）
+    STTranslateServiceGoogle = 1, // 谷歌翻译（免密钥）
+    STTranslateServiceYoudao = 2, // 有道翻译
+    STTranslateServiceBaidu = 3   // 百度翻译
+};
+typedef NS_ENUM(NSInteger, STTranslateTarget) {
+    STTranslateTargetZhHans = 0,  // 简体中文
+    STTranslateTargetEnglish = 1, // 英文
+    STTranslateTargetJapanese = 2,// 日文
+    STTranslateTargetKorean = 3,  // 韩文
+    STTranslateTargetZhHant = 4   // 繁体中文
+};
+static inline NSInteger STPrefInteger(CFStringRef key, NSInteger fallback, NSInteger maxValue) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_ACTION_BAR_HIDDEN_KEY, ST_DOMAIN));
-    NSUInteger mask = [value isKindOfClass:NSNumber.class] ? (NSUInteger)[value unsignedIntegerValue] : 0;
-    mask &= (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u);
-    // 全关回退为全部显示，避免动作条无键可用。
-    if (mask == (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u)) mask = 0;
-    return mask;
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    NSInteger result = [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value integerValue] : fallback;
+    return MAX(0, MIN(maxValue, result));
+}
+static inline NSString *STPrefString(CFStringRef key) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    if (![value isKindOfClass:NSString.class]) return @"";
+    return [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+static inline STOCRService STOCRServiceValue(void) {
+    return (STOCRService)STPrefInteger(ST_OCR_SERVICE_KEY, STOCRServiceVision, STOCRServiceTencent);
+}
+static inline STOCRLanguage STOCRLanguageValue(void) {
+    return (STOCRLanguage)STPrefInteger(ST_OCR_LANGUAGE_KEY, STOCRLanguageAuto, STOCRLanguageKorean);
+}
+static inline STTranslateService STTranslateServiceValue(void) {
+    return (STTranslateService)STPrefInteger(ST_TRANSLATE_SERVICE_KEY, STTranslateServiceOff, STTranslateServiceBaidu);
+}
+static inline STTranslateTarget STTranslateTargetValue(void) {
+    return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetZhHant);
+}
+static inline NSArray<NSString *> *STOCRServiceTitles(void) {
+    return @[@"系统 Vision（本地）", @"百度 OCR", @"腾讯 OCR"];
+}
+static inline NSArray<NSString *> *STOCRLanguageTitles(void) {
+    return @[@"自动中英", @"简体中文", @"繁体中文", @"英文", @"日文", @"韩文"];
+}
+static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
+    return @[@"关闭", @"谷歌翻译", @"有道翻译", @"百度翻译"];
+}
+static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
+    return @[@"简体中文", @"英文", @"日文", @"韩文", @"繁体中文"];
 }
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")

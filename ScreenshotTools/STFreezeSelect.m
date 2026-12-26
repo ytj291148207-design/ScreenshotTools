@@ -21,6 +21,7 @@
 #import "STFrame.h"
 #import "STMingCuteIcons.h"
 #import "STScrollCapture.h"
+#import "STTextServices.h"
 #import <Vision/Vision.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -49,6 +50,7 @@ static NSString *const STLastRectKey = @"STLastSelectionRect";
 static const CGFloat STMinSelection = 20.0;
 static const NSUInteger STHistoryLimit = 50;
 static const char STOCRTextKey;
+static const char STOCRTranslatedKey;
 
 // ------------------------------------------------ 工具函数
 
@@ -245,6 +247,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     UIScrollView *_barScroll;
     NSUInteger _barButtonCount;
     UIVisualEffectView *_bottomBar;   // 底部常驻功能条（标准/冻结）
+    NSUInteger _bottomBarButtonCount; // 实际显示的底部键数（设置开关后 1..6）
     BOOL _bottomBarPanelHidden;
     NSTimeInterval _urlLongPressTime; // URL 键长按已触发时刻，吞掉随后的点按
 }
@@ -347,12 +350,14 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close"];
-    // 设置页「动作条按键选择」：隐藏的按键不建（全关时 STActionBarHiddenMask 回退全显）。
+    // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建
+    // （全关时 STActionBarHiddenMask 回退全显；顺序数据损坏时 STActionBarOrder 补齐）。
     NSUInteger hiddenMask = STActionBarHiddenMask();
     CGFloat bw = 52, barH = 56;
     NSUInteger slot = 0;
-    for (NSUInteger i = 0; i < titles.count; i++) {
-        if (hiddenMask & (1u << i)) continue;
+    for (NSNumber *actionNumber in STActionBarOrder()) {
+        NSUInteger i = (NSUInteger)actionNumber.integerValue;
+        if (i >= titles.count || (hiddenMask & (1u << i))) continue;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = (NSInteger)i; // tag = STSnapAction，过滤后仍对应原动作
         btn.frame = CGRectMake(slot * bw, 0, bw, barH);
@@ -380,7 +385,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 // 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / URL / 关闭，
-// 固定 6 键不纳入设置按键选择；即时模式不显示。样式与选区动作条一致。
+// 设置「底部按键选择」可开关与拖动排序（id 0..5 与 STShared.h 一致）；即时模式不显示。
 // URL 键：点按 = URL 套壳（ntonia://tk 路径），长按 = URL 编辑（ntonia://bj 路径）。
 - (void)buildBottomBar {
     if (_instant) return;
@@ -394,18 +399,25 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close"];
     NSInteger tags[6] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
                          STActionOCR, STActionURLFrame, STActionCloseCrop};
+    NSUInteger hidden = STBottomBarHiddenMask();
+    NSMutableArray<NSNumber *> *visible = [NSMutableArray array];
+    for (NSNumber *num in STBottomBarOrder())
+        if (!(hidden & (1u << (NSUInteger)num.integerValue))) [visible addObject:num];
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @5] mutableCopy]; // 全关回退全显（mask 层已兜底）
+    _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
-    for (NSUInteger i = 0; i < titles.count; i++) {
+    for (NSUInteger i = 0; i < visible.count; i++) {
+        NSUInteger bid = (NSUInteger)visible[i].integerValue;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.tag = tags[i];
+        btn.tag = tags[bid];
         btn.frame = CGRectMake(i * bw, 0, bw, barH);
-        UIImageView *iv = [[UIImageView alloc] initWithImage:STMingCuteIcon(icons[i])];
+        UIImageView *iv = [[UIImageView alloc] initWithImage:STMingCuteIcon(icons[bid])];
         iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
         [btn addSubview:iv];
         UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 18, bw, 13)];
-        lb.text = titles[i];
+        lb.text = titles[bid];
         lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
         lb.textColor = UIColor.whiteColor;
         lb.textAlignment = NSTextAlignmentCenter;
@@ -413,7 +425,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(bottomBarTapped:)
       forControlEvents:UIControlEventTouchUpInside];
-        if (tags[i] == STActionURLFrame) { // 长按 URL = URL 编辑
+        if (tags[bid] == STActionURLFrame) { // 长按 URL = URL 编辑
             UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
                 initWithTarget:self action:@selector(bottomBarURLLongPressed:)];
             lp.minimumPressDuration = 0.45;
@@ -435,7 +447,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (CGRect)bottomBarFrame {
     if (!_bottomBar) return CGRectNull;
     CGRect b = self.bounds;
-    CGFloat barW = MIN(b.size.width - 16, 6 * 52.0), barH = 56;
+    CGFloat barW = MIN(b.size.width - 16, (CGFloat)MAX(_bottomBarButtonCount, (NSUInteger)1) * 52.0), barH = 56;
     CGFloat y = b.size.height - self.safeAreaInsets.bottom - 12 - barH;
     return CGRectMake((b.size.width - barW) / 2, y, barW, barH);
 }
@@ -443,8 +455,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)layoutBottomBar {
     if (!_bottomBar) return;
     _bottomBar.frame = [self bottomBarFrame];
-    // 6 键等分条宽：小屏（320pt）时每键约 50pt 压缩适配，不溢出、不滚动。
-    CGFloat bw = _bottomBar.bounds.size.width / 6.0, barH = 56;
+    // 显示键等分条宽：6 键小屏（320pt）每键约 50pt 压缩适配，键少时条随之变窄居中。
+    CGFloat bw = _bottomBar.bounds.size.width /
+        (CGFloat)MAX(_bottomBarButtonCount, (NSUInteger)1), barH = 56;
     NSUInteger btnIndex = 0, sepIndex = 0;
     for (UIView *v in _bottomBar.contentView.subviews) {
         if (![v isKindOfClass:UIButton.class]) { // 分隔线
@@ -2083,37 +2096,17 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (_historyShown.count == 0) [self showHistory]; // 刷新为空状态
 }
 
-// ---------- OCR / 扫码（Vision） ----------
+// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（Vision） ----------
 
 - (void)runOCR:(UIImage *)image {
     if (!image.CGImage) return;
     [self showToast:@"识别中…"];
-    UIImage *img = image;
-    CGImagePropertyOrientation orientation = STVisionOrientation(image.imageOrientation);
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        NSArray<NSString *> *supported = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate revision:request.revision error:nil] ?: @[];
-        request.recognitionLanguages =
-            [supported containsObject:@"zh-Hans"] ? @[@"zh-Hans", @"en-US"] : @[@"en-US"];
-        request.usesLanguageCorrection = YES;
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-            initWithCGImage:img.CGImage orientation:orientation options:@{}];
-        NSError *error = nil;
-        [handler performRequests:@[request] error:&error];
-        NSMutableArray<NSString *> *lines = [NSMutableArray array];
-        for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
-            VNRecognizedText *top = [obs topCandidates:1].firstObject;
-            if (top.string.length) [lines addObject:top.string];
-        }
-        NSString *text = [lines componentsJoinedByString:@"\n"];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            STSnapManager *strong = weakSelf;
-            if (!strong) return;
-            if (!text.length) [strong showToast:@"未识别到文字"];
-            else [strong showOCRResult:text];
-        });
+    STOCRRecognize(image, ^(NSString *text, NSString *message) {
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        if (text.length) [strong showOCRResult:text];
+        if (message.length) [strong showToast:message];
     });
 }
 
@@ -2125,6 +2118,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     UITextView *tv = [[UITextView alloc]
         initWithFrame:CGRectMake(16, 52, cardBounds.size.width - 32,
                                  cardBounds.size.height - 52 - 64)];
+    tv.tag = 9101;
     tv.text = text;
     tv.editable = NO;
     tv.selectable = YES;
@@ -2136,10 +2130,13 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [card addSubview:tv];
 
+    BOOL translateOn = STTranslateServiceValue() != STTranslateServiceOff;
+    CGFloat buttonW = translateOn ? (cardBounds.size.width - 32 - 10) / 2.0
+                                  : cardBounds.size.width - 32;
     UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
-    copy.frame = CGRectMake(16, cardBounds.size.height - 56,
-                            cardBounds.size.width - 32, 44);
-    [copy setTitle:@"复制全部" forState:UIControlStateNormal];
+    copy.frame = CGRectMake(16, cardBounds.size.height - 56, buttonW, 44);
+    [copy setTitle:translateOn ? @"复制原文" : @"复制全部"
+          forState:UIControlStateNormal];
     copy.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     [copy setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     copy.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
@@ -2150,6 +2147,27 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     [copy addTarget:self action:@selector(ocrCopyTapped:)
    forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:copy];
+
+    if (translateOn) {
+        UIButton *translate = [UIButton buttonWithType:UIButtonTypeSystem];
+        translate.tag = 9102;
+        translate.frame = CGRectMake(16 + buttonW + 10,
+                                     cardBounds.size.height - 56, buttonW, 44);
+        [translate setTitle:@"翻译" forState:UIControlStateNormal];
+        translate.titleLabel.font =
+            [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        [translate setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        translate.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.75];
+        translate.layer.cornerRadius = 12;
+        translate.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                     UIViewAutoresizingFlexibleLeftMargin |
+                                     UIViewAutoresizingFlexibleTopMargin;
+        objc_setAssociatedObject(translate, &STOCRTextKey, text,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [translate addTarget:self action:@selector(ocrTranslateTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:translate];
+    }
 }
 
 - (void)ocrCopyTapped:(UIButton *)sender {
@@ -2157,6 +2175,44 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (text.length) UIPasteboard.generalPasteboard.string = text;
     [self dismissPanel];
     [self showToast:@"已复制"];
+}
+
+- (void)ocrTranslateTapped:(UIButton *)sender {
+    // 翻译完成后该按钮变为「复制译文」。
+    NSString *translated = objc_getAssociatedObject(sender, &STOCRTranslatedKey);
+    if (translated.length) {
+        UIPasteboard.generalPasteboard.string = translated;
+        [self dismissPanel];
+        [self showToast:@"已复制译文"];
+        return;
+    }
+    NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
+    if (!text.length || !sender.enabled) return;
+    sender.enabled = NO;
+    [sender setTitle:@"翻译中…" forState:UIControlStateNormal];
+    [sender setTitle:@"翻译中…" forState:UIControlStateDisabled];
+    __weak typeof(self) weakSelf = self;
+    __weak UIButton *weakButton = sender;
+    STTranslateText(text, ^(NSString *result, NSString *errorMessage) {
+        STSnapManager *strong = weakSelf;
+        UIButton *button = weakButton;
+        if (!strong || !button) return;
+        button.enabled = YES;
+        if (!result.length) {
+            [button setTitle:@"翻译" forState:UIControlStateNormal];
+            [strong showToast:errorMessage.length ? errorMessage : @"翻译失败"];
+            return;
+        }
+        objc_setAssociatedObject(button, &STOCRTranslatedKey, result,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [button setTitle:@"复制译文" forState:UIControlStateNormal];
+        UITextView *tv = (UITextView *)[button.superview viewWithTag:9101];
+        if ([tv isKindOfClass:UITextView.class]) {
+            tv.text = [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
+                       text, result];
+            [tv scrollRangeToVisible:NSMakeRange(tv.text.length, 0)];
+        }
+    });
 }
 
 - (void)runScan:(UIImage *)image {
