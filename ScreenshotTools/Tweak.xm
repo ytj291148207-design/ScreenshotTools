@@ -838,6 +838,10 @@ static BOOL gSTForceActiveState = NO;   // 仅文字输入窗口显示期间：�
 %end
 %end
 
+void STSetForcedActiveState(BOOL forced) {
+    gSTForceActiveState = forced;
+}
+
 // 能成为 key window 的输入窗口（默认 UIWindow.canBecomeKeyWindow = YES，这里显式声明确保）。
 @interface STTextInputWindow : UIWindow
 @end
@@ -1258,7 +1262,7 @@ static BOOL STURLIsOurs(NSURL *url) {
         if ([process isEqualToString:@"SpringBoard"]) {
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
-            STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
+            // 跨进程文字输入已停用：编辑器改为界面内直接输入，不再监听请求。
         } else if ([process isEqualToString:@"replayd"]) {
             STSetupLiveRecordingHooks();
             return;
@@ -1266,7 +1270,7 @@ static BOOL STURLIsOurs(NSURL *url) {
             // 普通 App：只注册“跨进程文字输入”请求（前台 App 负责弹出输入框）；
             // 守护进程（/System、/usr 下的可执行文件）直接跳过，免得它们弹出的输入框盖住真实宿主的键盘。
             if (STTextInputProcessAllowedToHost()) {
-                STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
+                // 跨进程文字输入已停用：编辑器改为界面内直接输入，不再监听请求。
             } else {
                 STDiagLog([NSString stringWithFormat:@"textinput disabled in %@ bundle=%@", process, NSBundle.mainBundle.bundleIdentifier]);
             }
@@ -1274,7 +1278,7 @@ static BOOL STURLIsOurs(NSURL *url) {
         }
         if ([process isEqualToString:@"ScreenshotServicesService"]) {
             // 截图预览前台时由真正显示截图预览的 ScreenshotServicesService 自己弹输入框，键盘归属正确。
-            STListen(ST_TEXTINPUT_REQUEST, STTextInputRequestCallback);
+            // 跨进程文字输入已停用：编辑器改为界面内直接输入，不再监听请求。
         }
         STSetupHooks();
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification

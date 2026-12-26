@@ -208,6 +208,9 @@ static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
 static inline BOOL STRawEnabled(CFStringRef key) {
     return STFlag(key, YES);
 }
+// 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
+// 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
+FOUNDATION_EXPORT void STSetForcedActiveState(BOOL forced);
 static inline BOOL STMasterEnabled(void) {
     return STRawEnabled(ST_MASTER_KEY);
 }

@@ -4,6 +4,7 @@
 #import "STWatermark.h"
 #import "STRecord.h"
 #import "STIcons.h"
+#import "STFreezeSelect.h"
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -1646,7 +1647,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { _dragHandle = 0; }
 @end
 
-@interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate, STCropOverlayViewDelegate>
+@interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate, STCropOverlayViewDelegate, UITextViewDelegate>
 @property(nonatomic,strong) UIImage *originalSourceImage;
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic,copy) NSString *savedEditedAssetID;
@@ -1660,7 +1661,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL baseImageIsSourcePreview; // baseImage 是 originalSourceImage 的低清工作预览
 @property(nonatomic,copy) void (^completion)(void);
 @property(nonatomic) BOOL freezeMode;   // 冻结模式：冻结当前画面铺满整屏 + 立即显示编辑工具条（不进入带边框的编辑页）
-@property(nonatomic,strong) UIView *freezeDimView;   // 冻结压暗层：模拟屏幕定格变暗（类似 Clippa 冻结效果）
 @property(nonatomic,strong) UIImageView *backdropImageView;
 @property(nonatomic,strong) UIView *tintOverlay;
 @property(nonatomic,strong) UIVisualEffectView *blurView;
@@ -1710,54 +1710,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CGFloat cropAspectRatio;
 @property(nonatomic) BOOL cropping;
 @property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
-- (void)presentLocalTextAlertAtNormalizedPoint:(CGPoint)point;
+@property(nonatomic,strong) UITextView *inlineTextView;   // 编辑界面内文字输入框
+@property(nonatomic,strong) UIView *inlineTextBackdrop;   // 点空白处确认落字
+@property(nonatomic) CGPoint inlineTextPoint;              // 归一化落字位置
 - (void)commitTextAnnotation:(NSString *)text atNormalizedPoint:(CGPoint)point;
+- (void)finishInlineText:(BOOL)commit;
 @end
-
-// 跨进程文字输入状态（SpringBoard 请求前台 App 弹输入框，结果经剪贴板 + Darwin 通知回传）
-static __weak STEditorViewController *gSTTextInputHost = nil;
-static CGPoint gSTTextInputPoint = {0.5, 0.5};
-static NSUInteger gSTTextInputToken = 0;
-static BOOL gSTTextInputPending = NO;
-static BOOL gSTTextInputAcked = NO;
-static BOOL gSTTextInputAlertPresented = NO;
-static BOOL gSTTextInputEditorSuspended = NO;
-
-// 前台 App 的键盘是那个 App 的窗口；SpringBoard 里盖在最上面的编辑器窗口（Alert+9000）会遮住它：
-// 日志里 Preferences 已收到 UIKeyboardDidShow，但画面上看不到键盘。宿主输入框存在期间暂时隐藏
-// SpringBoard 编辑器窗口，让宿主 App 的输入框和系统键盘真正显示；输入完成/取消后立即恢复编辑器。
-static void STTextInputSuspendEditorWindow(void);
-static void STTextInputResumeEditorWindow(void);
-
-static void STTextInputPresentedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        gSTTextInputAlertPresented = YES;
-        STDiagLog(@"host alert presented");
-        if (gSTTextInputPending) STTextInputSuspendEditorWindow();
-    });
-}
-static void STTextInputShownCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{ gSTTextInputAcked = YES; STDiagLog(@"acked keyboard did show"); });
-}
-static void STTextInputResultCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gSTTextInputPending) return;
-        gSTTextInputPending = NO;
-        gSTTextInputToken++;
-        NSString *text = nil;
-        @try { text = UIPasteboard.generalPasteboard.string; } @catch (__unused NSException *e) {}
-        STTextInputResumeEditorWindow();
-        STEditorViewController *host = gSTTextInputHost;
-        if (host && text.length) [host commitTextAnnotation:text atNormalizedPoint:gSTTextInputPoint];
-    });
-}
-static void STTextInputCancelCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        gSTTextInputPending = NO;
-        gSTTextInputToken++;
-        STTextInputResumeEditorWindow();
-    });
-}
 
 @implementation STEditorViewController {
     CGFloat _thicknessValues[7];
@@ -1980,17 +1938,6 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     self.canvas.layer.cornerRadius = 14;
     self.canvas.clipsToBounds = YES;
     [self.stageView addSubview:self.canvas];
-    if (self.freezeMode) {
-        // 参考 Clippa 的冻结效果：定格画面整体压暗，标注画布仍在上层保持明亮可画。
-        UIView *dim = [[UIView alloc] initWithFrame:self.stageView.bounds];
-        dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
-        dim.userInteractionEnabled = NO;
-        dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        // 放在画布之上：马赛克也随冻结层一起压暗，编辑预览视觉与冻结画面一致；保存渲染不经过此 UI 层。
-        [self.stageView addSubview:dim];
-        self.freezeDimView = dim;
-    }
-
     self.zoomBadge = [[UILabel alloc] init];
     self.zoomBadge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
     self.zoomBadge.textColor = UIColor.whiteColor;
@@ -2191,10 +2138,6 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
         self.imageView.layer.masksToBounds = YES;
         self.canvas.frame = imageRect;
         self.canvas.layer.cornerRadius = freeze ? 0.0 : 14.0;
-        if (self.freezeDimView) {
-            self.freezeDimView.frame = self.stageView.bounds;
-            [self.stageView bringSubviewToFront:self.freezeDimView];
-        }
         [self clampZoomOffset];
         [self applyZoomTransform];
     }
@@ -2783,76 +2726,127 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)canvas:(STCanvasView *)canvas requestTextAtNormalizedPoint:(CGPoint)point {
-    // 一个输入框尚未完成时不再重复发请求；连续点按「文字」会令多个宿主窗口/键盘互相覆盖。
-    if (gSTTextInputPending) {
-        STDiagLog(@"ignore duplicate text request while input pending");
-        return;
-    }
-    // 键盘焦点属于“前台 App 的 scene”：SpringBoard 里的编辑器窗口直接弹 UIAlertController 是收不到键盘的。
-    // 所以发一个全局请求 ST_TEXTINPUT_REQUEST：当前前台进程（前台 App，或在桌面时 SpringBoard 自己）
-    // 收到后在它自己的窗口里弹出同一个输入框，键盘正常出现；结果通过剪贴板 + Darwin 通知回传。
-    gSTTextInputHost = self;
-    gSTTextInputPoint = point;
-    gSTTextInputPending = YES;
-    gSTTextInputAcked = NO;
-    gSTTextInputAlertPresented = NO;
-    NSUInteger token = ++gSTTextInputToken;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        STListen(ST_TEXTINPUT_PRESENTED, STTextInputPresentedCallback);
-        STListen(ST_TEXTINPUT_SHOWN, STTextInputShownCallback);
-        STListen(ST_TEXTINPUT_RESULT, STTextInputResultCallback);
-        STListen(ST_TEXTINPUT_CANCEL, STTextInputCancelCallback);
-    });
-    STDiagLog([NSString stringWithFormat:@"request token=%lu", (unsigned long)token]);
-    STPost(ST_TEXTINPUT_REQUEST);
+    // 编辑界面内直接输入：文本框就出现在图片上、同一编辑窗口内弹系统键盘，
+    // 输入实时预览；点「完成」/空白处确认落字，「取消」放弃。
+    // 不再退出编辑界面去别的进程输入（旧跨进程路径已停用）。
+    if (self.inlineTextView) return; // 已在输入中，不重复开
+    self.inlineTextPoint = point;
+
+    // 编辑窗口挂前台活跃 scene（STShowEditorInternal 已选）并成为 key window，
+    // 键盘焦点归编辑窗口；配合强制 Active 状态，SpringBoard 内也能弹键盘。
+    UIWindow *editorWindow = self.view.window;
+    [editorWindow makeKeyAndVisible];
+    STSetForcedActiveState(YES);
+
+    UIView *backdrop = [[UIView alloc] initWithFrame:self.view.bounds];
+    backdrop.backgroundColor = UIColor.clearColor; // 不压暗画面
+    backdrop.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [backdrop addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(inlineTextBackdropTapped)]];
+    [self.view addSubview:backdrop];
+    self.inlineTextBackdrop = backdrop;
+
+    UITextView *textView = [[UITextView alloc] initWithFrame:CGRectZero];
+    textView.delegate = self;
+    textView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    textView.layer.cornerRadius = 10;
+    textView.layer.cornerCurve = kCACornerCurveContinuous;
+    textView.textAlignment = NSTextAlignmentCenter;
+    textView.font = [UIFont systemFontOfSize:
+        STEditorBaseFontSize(STToolText) * [self currentThicknessScale]
+        weight:UIFontWeightSemibold];
+    textView.textColor = [self currentStrokeColor];
+    textView.tintColor = UIColor.whiteColor;
+    textView.returnKeyType = UIReturnKeyDone;
+    textView.scrollEnabled = NO;
+    textView.textContainerInset = UIEdgeInsetsMake(8, 10, 8, 10);
+
+    UIToolbar *accessory = [[UIToolbar alloc]
+        initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)];
+    UIBarButtonItem *cancel = [[UIBarButtonItem alloc]
+        initWithTitle:@"取消" style:UIBarButtonItemStylePlain
+               target:self action:@selector(inlineTextCancelTapped)];
+    UIBarButtonItem *flex = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                             target:nil action:nil];
+    UIBarButtonItem *done = [[UIBarButtonItem alloc]
+        initWithTitle:@"完成" style:UIBarButtonItemStyleDone
+               target:self action:@selector(inlineTextDoneTapped)];
+    accessory.items = @[cancel, flex, done];
+    textView.inputAccessoryView = accessory;
+
+    [self.view addSubview:textView];
+    self.inlineTextView = textView;
+    [self layoutInlineTextView];
+    [textView becomeFirstResponder];
+    // 键盘动画期间窗口/scene 状态可能变化，稍后再确认一次焦点。
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        STDiagLog([NSString stringWithFormat:@"fallback check token=%lu/%lu pending=%d presented=%d keyboard=%d", (unsigned long)token, (unsigned long)gSTTextInputToken, gSTTextInputPending, gSTTextInputAlertPresented, gSTTextInputAcked]);
-        if (token != gSTTextInputToken || !gSTTextInputPending) return;
-        // 仅当没有任何正确宿主弹出输入 UI 才显示本地回退；已有宿主时绝不重复弹第二个没有键盘的 alert。
-        if (!gSTTextInputAlertPresented) [weakSelf presentLocalTextAlertAtNormalizedPoint:point];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STEditorViewController *strong = weakSelf;
+        if (strong.inlineTextView && !strong.inlineTextView.isFirstResponder) {
+            [strong.view.window makeKeyAndVisible];
+            [strong.inlineTextView becomeFirstResponder];
+            STDiagLog(@"inline text refocus");
+        }
     });
 }
 
-- (void)presentLocalTextAlertAtNormalizedPoint:(CGPoint)point {
-    gSTTextInputPending = NO;
-    gSTTextInputToken++;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加文字" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"输入文字内容";
-        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
-        textField.returnKeyType = UIReturnKeyDone;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *text = alert.textFields.firstObject.text;
-        if (!text.length) return;
-        [weakSelf commitTextAnnotation:text atNormalizedPoint:point];
-    }]];
-    // 让编辑器窗口成为 key window，并在弹窗出现后主动聚焦输入框，否则键盘呼不出来。
-    UIWindow *editorWindow = self.view.window;
-    [editorWindow makeKeyWindow];
-    STDiagLog([NSString stringWithFormat:@"local alert window=%@ key=%d level=%.0f scene=%@", editorWindow ? @"yes" : @"no", editorWindow.isKeyWindow, editorWindow.windowLevel, editorWindow.windowScene ? @"yes" : @"no"]);
-    __weak typeof(alert) weakAlert = alert;
-    __weak typeof(self) weakSelf2 = self;
-    [self presentViewController:alert animated:YES completion:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [editorWindow makeKeyWindow];
-            UITextField *field = weakAlert.textFields.firstObject;
-            if (field && !field.isFirstResponder) [field becomeFirstResponder];
-        });
-        for (NSNumber *delay in @[@0.18, @0.5, @1.0]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                UIWindow *win = weakSelf2.view.window;
-                [win makeKeyWindow];
-                UITextField *field = weakAlert.textFields.firstObject;
-                if (weakAlert.presentingViewController && field && !field.isFirstResponder) [field becomeFirstResponder];
-                STDiagLog([NSString stringWithFormat:@"local focus t=%@ key=%d fr=%d", delay, win.isKeyWindow, field.isFirstResponder]);
-            });
-        }
-    }];
+- (void)layoutInlineTextView {
+    UITextView *textView = self.inlineTextView;
+    if (!textView) return;
+    CGFloat width = MIN(320.0, self.view.bounds.size.width - 32.0);
+    CGSize fit = [textView sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
+    CGFloat height = MAX(48.0, MIN(160.0, fit.height));
+    // 落字点（归一化）换算到编辑视图坐标，文本框以该点为中心。
+    CGPoint canvasPoint = CGPointMake(self.inlineTextPoint.x * self.canvas.bounds.size.width,
+                                      self.inlineTextPoint.y * self.canvas.bounds.size.height);
+    CGPoint center = [self.canvas convertPoint:canvasPoint toView:self.view];
+    // 键盘占下半屏：落点太靠下时把输入框上移，保证输入可见
+    // （落字位置仍是原落点，确认后文字回到落点，可再拖动）。
+    CGFloat maxCenterY = self.view.bounds.size.height * 0.42;
+    center.y = MIN(center.y, maxCenterY);
+    center.x = MAX(width / 2 + 8,
+                   MIN(self.view.bounds.size.width - width / 2 - 8, center.x));
+    center.y = MAX(height / 2 + 60, center.y);
+    textView.frame = CGRectMake(center.x - width / 2, center.y - height / 2,
+                                width, height);
+}
+
+- (void)textViewDidChange:(UITextView *)textView {
+    [self layoutInlineTextView]; // 输入实时预览，框随内容长高
+}
+
+- (BOOL)textView:(UITextView *)textView
+    shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text {
+    if ([text isEqualToString:@"\n"]) { // 回车 = 完成
+        [self finishInlineText:YES];
+        return NO;
+    }
+    return YES;
+}
+
+- (void)inlineTextBackdropTapped { [self finishInlineText:YES]; }
+- (void)inlineTextDoneTapped { [self finishInlineText:YES]; }
+- (void)inlineTextCancelTapped { [self finishInlineText:NO]; }
+
+- (void)finishInlineText:(BOOL)commit {
+    UITextView *textView = self.inlineTextView;
+    if (!textView) return;
+    NSString *text = [textView.text
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    CGPoint point = self.inlineTextPoint;
+    self.inlineTextView = nil;
+    [textView resignFirstResponder];
+    [textView removeFromSuperview];
+    [self.inlineTextBackdrop removeFromSuperview];
+    self.inlineTextBackdrop = nil;
+    STSetForcedActiveState(NO);
+    if (commit && text.length) {
+        [self commitTextAnnotation:text atNormalizedPoint:point];
+    }
 }
 
 - (void)commitTextAnnotation:(NSString *)text atNormalizedPoint:(CGPoint)point {
@@ -3208,6 +3202,8 @@ static const NSInteger kSTEditorUndoLimit = 8;
                 weakSelf.saveButton.enabled = YES;
                 if (!success) { [weakSelf showAlertTitle:@"保存失败" message:@"写入相册失败，请重试。"]; return; }
                 weakSelf.savedEditedAssetID = createdIdentifier;
+                // 编辑保存记入历史「保存」类（套壳后保存同样走这里）。
+                [STFreezeSelectController recordHistoryImage:img kind:@"save"];
                 [weakSelf promptDeleteOriginal];
             });
         }];
@@ -3341,6 +3337,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 
 - (void)finishEditor {
     if (self.finished) return;
+    [self finishInlineText:NO]; // 输入中关闭编辑器：先收键盘/清输入框
     self.finished = YES;
     __weak typeof(self) weakSelf = self;
     void (^done)(void) = ^{
@@ -3370,22 +3367,6 @@ static const NSInteger kSTEditorUndoLimit = 8;
 static UIWindow *gEditorWindow;
 static STEditorViewController *gEditorVC;
 static __weak UIWindow *gEditorPreviousKeyWindow;
-
-static void STTextInputSuspendEditorWindow(void) {
-    if (gSTTextInputEditorSuspended || !gEditorWindow || gEditorWindow.hidden) return;
-    gSTTextInputEditorSuspended = YES;
-    gEditorWindow.hidden = YES;
-    STDiagLog(@"editor window suspended for host input keyboard");
-}
-
-static void STTextInputResumeEditorWindow(void) {
-    if (!gSTTextInputEditorSuspended) return;
-    gSTTextInputEditorSuspended = NO;
-    if (gEditorWindow) {
-        gEditorWindow.hidden = NO;
-        STDiagLog(@"editor window resumed after text input");
-    }
-}
 
 static void STEditorIncludeInSnapshot(UIView *view) {
     static NSString *const key = @"disableUpdateMask";
@@ -3445,11 +3426,10 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
     gEditorWindow.backgroundColor = UIColor.blackColor;
     gEditorWindow.rootViewController = gEditorVC;
     gEditorWindow.alpha = 0;
-    // 注意：这里只显示窗口，不调用 makeKeyAndVisible。
-    // 若让 SpringBoard 的编辑器窗口成为 key window，前台 App 会被系统判为 Inactive，
-    // 于是前台 App 进程里弹出的“添加文字”输入框即使 becomeFirstResponder 也不会弹出系统键盘。
-    // 保持前台 App 的窗口仍是 key window，键盘才能正常出现（触摸事件不受影响，不依赖 key window）。
-    gEditorWindow.hidden = NO;
+    // 编辑窗口成为 key window：触摸与键盘焦点都归编辑器，
+    // 添加文字时在编辑界面内直接弹系统键盘（不再跨进程输入）。
+    // 关闭时 completion 里把 key 交还给之前的窗口。
+    [gEditorWindow makeKeyAndVisible];
     STEditorIncludeInSnapshot(gEditorWindow);
     [UIView animateWithDuration:0.2 animations:^{ gEditorWindow.alpha = 1; }];
 }

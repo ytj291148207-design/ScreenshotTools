@@ -7,7 +7,8 @@
 // 模式：1 标准 = 透明层看实时画面，确认/动作时隐藏整窗重新抓屏裁剪；
 //       2 即时 = 有上次选区直接贴图，无则定格框选、松手贴图；
 //       3 冻结 = 传入截图作定格背景框选。
-// 框选：无提示文字、无取消按钮；点框内贴图、点框外取消、双击全屏；
+// 框选：每次重新框（不恢复上次位置），拖动拉新框、框内移动、边/角缩放、
+//       框外拖动重新框；点框内贴图、点框外取消、双击全屏；
 //       动作条跟随选区（下方优先），带分支线连接。
 // 贴图：保持选区原始大小与中心，多张共存，拖动/捏合/双击关闭/
 //       三击保存并关闭/长按菜单/甩出关闭。
@@ -35,7 +36,7 @@ typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
-    STActionFullscreen = 200, STActionLongCapture
+    STActionLongCapture = 200, STActionScreenshotFull
 };
 typedef NS_ENUM(NSUInteger, STDragEdge) {
     STDragNone = 0, STDragMove, STDragNew,
@@ -317,11 +318,11 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [self buildBar];
         [self buildBottomBar];
 
-        // 标准/冻结恢复上次选区并直接显示动作条（Snapper keepRect）。
-        if (!_instant) {
-            CGRect last = STStoredSelection(self.bounds.size);
-            if (!CGRectIsNull(last)) { _sel = last; _hasSel = YES; }
-        }
+        // 每次触发都重新框选：不恢复上次选区位置。初始无选区，
+        // 底部常驻条先出现，任意位置拖动拉新框，松手定框后动作条才出现。
+        // 上次选区仅供即时模式直贴（beginWithImage 里读），标准/冻结不显示。
+        _hasSel = NO;
+        _sel = CGRectZero;
         [self updateLayers];
         [self layoutBarAnimated:NO];
     }
@@ -376,7 +377,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [self addSubview:_bar];
 }
 
-// 底部常驻功能条（参考 Clippa）：全屏 / 套壳 / 长截图 / OCR / 关闭，
+// 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / 关闭，
 // 固定 5 键不纳入设置按键选择；即时模式不显示。样式与选区动作条一致。
 - (void)buildBottomBar {
     if (_instant) return;
@@ -386,9 +387,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _bottomBar.layer.cornerCurve = kCACornerCurveContinuous;
     _bottomBar.clipsToBounds = YES;
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"全屏", @"套壳", @"长截图", @"OCR", @"关闭"];
-    NSArray<NSString *> *icons = @[@"fullscreen", @"frame", @"longshot", @"ocr", @"close"];
-    NSInteger tags[5] = {STActionFullscreen, STActionFrame, STActionLongCapture,
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"关闭"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"close"];
+    NSInteger tags[5] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
                          STActionOCR, STActionCloseCrop};
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < titles.count; i++) {
@@ -435,7 +436,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _bottomBar.frame = [self bottomBarFrame];
     for (UIView *v in _bottomBar.contentView.subviews) {
         if (![v isKindOfClass:UIButton.class]) continue;
-        // 套壳/OCR 需有选区；全屏/长截图/关闭无选区也可用。
+        // 套壳/OCR 需有选区；截图/长截图/关闭无选区也可用。
         BOOL usable = _hasSel || (v.tag != STActionFrame && v.tag != STActionOCR);
         v.alpha = usable ? 1.0 : 0.35;
         ((UIButton *)v).enabled = usable;
@@ -450,13 +451,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 - (void)bottomBarTapped:(UIButton *)sender {
     [self cancelPendingTap];
-    if (sender.tag == STActionFullscreen) {
-        // 复用双击全屏逻辑
-        _sel = self.bounds;
-        _hasSel = YES;
-        STStoreSelection(_sel);
-        [self updateLayers];
-        [self showBar];
+    // 「截图」：整屏抓取贴图，不依赖选区（双击全屏选区手势保留不变）。
+    if (sender.tag == STActionScreenshotFull) {
+        if (self.onAction) self.onAction(sender.tag, self.bounds);
         return;
     }
     if (!_hasSel && (sender.tag == STActionFrame || sender.tag == STActionOCR))
@@ -473,7 +470,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
             _bottomBar.alpha = 0;
             [UIView animateWithDuration:0.2 animations:^{ self->_bottomBar.alpha = 1; }];
         }
-        [self showBar]; // 无选区也显示（关闭/历史可用，其余置灰）
+        if (_hasSel) [self showBar]; // 动作条有选区后才出现；关闭走底部条/点外取消
+        else [self hideBar];
     }
 }
 
@@ -518,9 +516,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         {CGRectGetMaxX(_sel), CGRectGetMaxY(_sel)}, {CGRectGetMidX(_sel), CGRectGetMaxY(_sel)},
         {_sel.origin.x, CGRectGetMaxY(_sel)}, {_sel.origin.x, CGRectGetMidY(_sel)}
     };
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 8; i++) {
+        // 手柄中心钳回屏内：全屏选区时四角/四边手柄仍完整可见。
+        CGFloat hx = MAX(hs / 2, MIN(b.size.width - hs / 2, pts[i].x));
+        CGFloat hy = MAX(hs / 2, MIN(b.size.height - hs / 2, pts[i].y));
         [h appendPath:[UIBezierPath bezierPathWithRect:
-            CGRectMake(pts[i].x - hs / 2, pts[i].y - hs / 2, hs, hs)]];
+            CGRectMake(hx - hs / 2, hy - hs / 2, hs, hs)]];
+    }
     _handles.path = h.CGPath;
 
     // 三分辅助线（拖动时显示）
@@ -567,10 +569,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         ((UIButton *)v).enabled = usable;
     }
     if (!_hasSel) {
-        // 无选区时动作条停在底部常驻条上方，不与之重叠。
-        _bar.frame = CGRectMake((b.size.width - barW) / 2,
-                                bottomLimit - barH, barW, barH);
-        _barScroll.frame = _bar.bounds;
+        // 无选区不显示动作条（底部常驻条承担关闭/全屏/长截图）。
+        _bar.hidden = YES;
         _branch.hidden = YES;
         return;
     }
@@ -609,7 +609,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 - (void)showBar {
-    if (_instant) return;
+    if (_instant || !_hasSel) { [self hideBar]; return; }
     [self layoutBarAnimated:NO];
     if (_bar.hidden) {
         _bar.hidden = NO;
@@ -641,26 +641,28 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 - (STDragEdge)edgeAtPoint:(CGPoint)p {
     if (!_hasSel) return STDragNew;
-    // 小选区时边/角热区会吞掉整个框内，中心区域优先移动。
-    if (CGRectContainsPoint(CGRectInset(_sel, MIN(24, _sel.size.width / 4),
-                                        MIN(24, _sel.size.height / 4)), p))
-        return STDragMove;
-    CGFloat corner = 30, edge = 22;
-    BOOL nearL = fabs(p.x - _sel.origin.x) <= corner;
-    BOOL nearR = fabs(p.x - CGRectGetMaxX(_sel)) <= corner;
-    BOOL nearT = fabs(p.y - _sel.origin.y) <= corner;
-    BOOL nearB = fabs(p.y - CGRectGetMaxY(_sel)) <= corner;
-    if (nearL && nearT) return STDragLeft | STDragTop;
-    if (nearR && nearT) return STDragRight | STDragTop;
-    if (nearL && nearB) return STDragLeft | STDragBottom;
-    if (nearR && nearB) return STDragRight | STDragBottom;
-    BOOL inX = p.x >= _sel.origin.x - edge && p.x <= CGRectGetMaxX(_sel) + edge;
-    BOOL inY = p.y >= _sel.origin.y - edge && p.y <= CGRectGetMaxY(_sel) + edge;
-    if (fabs(p.x - _sel.origin.x) <= edge && inY) return STDragLeft;
-    if (fabs(p.x - CGRectGetMaxX(_sel)) <= edge && inY) return STDragRight;
-    if (fabs(p.y - _sel.origin.y) <= edge && inX) return STDragTop;
-    if (fabs(p.y - CGRectGetMaxY(_sel)) <= edge && inX) return STDragBottom;
+    // 边/角热区向内扩 30pt、向外扩 16pt：选区贴屏幕边（尤其全屏）时
+    // 四边在屏内仍有足够宽度可抓，能直接拖小，不依赖框外空间。
+    // 小选区按比例收窄热区，中心留给移动。
+    CGFloat hotIn = MIN(30.0, MIN(_sel.size.width, _sel.size.height) / 3.0);
+    CGFloat hotOut = 16.0;
+    BOOL nearL = p.x >= _sel.origin.x - hotOut && p.x <= _sel.origin.x + hotIn;
+    BOOL nearR = p.x <= CGRectGetMaxX(_sel) + hotOut && p.x >= CGRectGetMaxX(_sel) - hotIn;
+    BOOL nearT = p.y >= _sel.origin.y - hotOut && p.y <= _sel.origin.y + hotIn;
+    BOOL nearB = p.y <= CGRectGetMaxY(_sel) + hotOut && p.y >= CGRectGetMaxY(_sel) - hotIn;
+    BOOL spanX = p.x >= _sel.origin.x - hotOut && p.x <= CGRectGetMaxX(_sel) + hotOut;
+    BOOL spanY = p.y >= _sel.origin.y - hotOut && p.y <= CGRectGetMaxY(_sel) + hotOut;
+    // 角优先：同时靠近两条边（且在选区跨度内）按角缩放。
+    if (nearL && nearT && spanX && spanY) return STDragLeft | STDragTop;
+    if (nearR && nearT && spanX && spanY) return STDragRight | STDragTop;
+    if (nearL && nearB && spanX && spanY) return STDragLeft | STDragBottom;
+    if (nearR && nearB && spanX && spanY) return STDragRight | STDragBottom;
+    if (nearL && spanY) return STDragLeft;
+    if (nearR && spanY) return STDragRight;
+    if (nearT && spanX) return STDragTop;
+    if (nearB && spanX) return STDragBottom;
     if (CGRectContainsPoint(_sel, p)) return STDragMove;
+    // 框外拖动 = 重新拉新选区，旧框作废（松手太小才恢复，见 touchesEnded）。
     return STDragNew;
 }
 
@@ -1033,10 +1035,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
               onFinish:(void (^)(UIImage *, CGRect))onFinish
               onCancel:(void (^)(void))onCancel;
 - (void)cancelCropNotifying:(BOOL)notify;
+- (BOOL)isCropActive;
 - (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record;
 - (void)closeAllPins;
 - (void)openLastSnap;
 - (void)showHistory;
+- (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
 @end
@@ -1173,7 +1177,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!image.CGImage) return;
     if (![self ensureWindow]) return;
     [self dismissPanel];
-    if (_cropView) [self cancelCropNotifying:NO]; // 防重复触发，贴图保留
+    if (_cropView) {
+        // 会话中再次触发 = 取消框选（toggle），不叠层、不重启新会话。
+        [self cancelCropNotifying:YES];
+        return;
+    }
     STSnapMode snapMode = (mode >= 1 && mode <= 3) ? (STSnapMode)mode : STSnapFreeze;
     CGRect bounds = _window.bounds;
     image = STNormalizedScreenImage(image, bounds.size);
@@ -1186,7 +1194,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         if (!CGRectIsNull(last)) {
             UIImage *crop = STCropImage(image, last, bounds.size);
             if (crop) {
-                [self addHistoryImage:crop rect:last];
+                [self addHistoryImage:crop rect:last kind:@"pin"];
                 [self addPinImage:crop frame:last animated:YES];
                 if (onFinish) onFinish(crop, last);
                 return;
@@ -1230,6 +1238,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     [self refreshWindowVisibility];
     if (notify && onCancel) onCancel();
 }
+
+- (BOOL)isCropActive { return _cropView != nil; }
 
 // 退出框选（不通知）；animated 时压暗层淡出，贴图在下层显现。
 - (void)exitCropAnimated:(BOOL)animated {
@@ -1289,6 +1299,39 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         return;
     }
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
+    if (action == STActionScreenshotFull) {
+        // 底部条「截图」：隐藏整窗（框选层/双条/已有贴图都不入镜），
+        // 等合成器下屏后抓整屏，退出框选并整屏贴图，记贴图历史。
+        _actionInFlight = YES;
+        NSUInteger generation = _sessionGeneration;
+        CGRect bounds = _window.bounds;
+        void (^onFinish)(UIImage *, CGRect) = _sessionOnFinish;
+        _window.hidden = YES;
+        [CATransaction flush];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            strong->_actionInFlight = NO;
+            if (generation != strong->_sessionGeneration) {
+                [strong refreshWindowVisibility];
+                return;
+            }
+            UIImage *shot = STCaptureScreenNow();
+            shot = STNormalizedScreenImage(shot, bounds.size);
+            if (!shot.CGImage) {
+                [strong exitCropAnimated:NO];
+                [strong showToast:@"截图失败"];
+                return;
+            }
+            [strong addHistoryImage:shot rect:bounds kind:@"pin"];
+            [strong addPinImage:shot frame:bounds animated:YES];
+            [strong exitCropAnimated:YES];
+            if (onFinish) onFinish(shot, bounds);
+        });
+        return;
+    }
     if (action == STActionHistory) {
         [self exitCropAnimated:NO];
         [self showHistory];
@@ -1308,7 +1351,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             [strong showToast:@"截图失败"];
             return;
         }
-        [strong addHistoryImage:crop rect:rect];
+        // 历史记三类：贴图/复制/保存（套壳是保存的一种）。
+        // 分享/编辑/OCR/扫码不记（编辑保存时由编辑器记「保存」）。
+        NSString *historyKind = action == STActionPin ? @"pin" :
+            action == STActionCopy ? @"copy" :
+            (action == STActionSave || action == STActionFrame) ? @"save" : nil;
+        if (historyKind) [strong addHistoryImage:crop rect:rect kind:historyKind];
         switch (action) {
             case STActionPin:
                 [strong addPinImage:crop frame:rect animated:YES];
@@ -1403,7 +1451,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record {
     if (!image.CGImage) return;
-    if (record) [self addHistoryImage:image rect:rect];
+    if (record) [self addHistoryImage:image rect:rect kind:@"pin"];
     [self addPinImage:image frame:rect animated:YES];
 }
 
@@ -1465,9 +1513,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     switch (action) {
         case STActionCopy:
             UIPasteboard.generalPasteboard.image = image;
+            [self addHistoryImage:image rect:pin.frame kind:@"copy"];
             [self showToast:@"已复制"];
             break;
         case STActionSave:
+            [self addHistoryImage:image rect:pin.frame kind:@"save"];
             [self saveImage:image];
             break;
         case STActionShare:
@@ -1477,6 +1527,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             STShowEditorInWindowCaptured(image);
             break;
         case STActionFrame:
+            [self addHistoryImage:image rect:pin.frame kind:@"save"];
             [self applyFrameAndSave:image];
             break;
         case STActionOCR:
@@ -1495,6 +1546,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             [self closeAllPins];
             break;
         case STActionSaveAndClosePin:
+            [self addHistoryImage:image rect:pin.frame kind:@"save"];
             [self saveImage:image];
             [self closePin:pin];
             break;
@@ -1631,29 +1683,62 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     return entries;
 }
 
-- (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect {
+- (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind {
     if (!image.CGImage) return;
+    if (!kind.length) kind = @"pin";
     NSString *rectString = NSStringFromCGRect(rect);
     NSString *centerString = NSStringFromCGPoint(
         CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)));
+    // 内容指纹（缩略图指纹 + 像素尺寸）作去重键。
+    NSData *print = STSourceFingerprint(image);
+    NSString *hash = print.length
+        ? [NSString stringWithFormat:@"%@-%zux%zu",
+              [print base64EncodedStringWithOptions:0],
+              (size_t)CGImageGetWidth(image.CGImage),
+              (size_t)CGImageGetHeight(image.CGImage)]
+        : nil;
     dispatch_async(_historyQueue, ^{
-        NSData *png = UIImagePNGRepresentation(image); // 编码放后台，不卡主线程
-        if (!png.length) return;
         NSString *dir = [self historyDirectory];
         if (!dir) return;
+        NSMutableArray<NSDictionary *> *entries =
+            [[self loadHistoryEntries] mutableCopy];
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        // 去重：同图在 10 分钟内重复操作（贴图后又复制/保存等）不新增条目，
+        // 只更新来源类型与时间并移到最新。
+        if (hash.length) {
+            for (NSInteger i = (NSInteger)entries.count - 1; i >= 0; i--) {
+                NSDictionary *entry = entries[(NSUInteger)i];
+                if (![entry[@"hash"] isEqualToString:hash]) continue;
+                NSTimeInterval t = [entry[@"time"] doubleValue];
+                if (now - t > 600) break;
+                NSMutableDictionary *updated = [entry mutableCopy];
+                updated[@"kind"] = kind;
+                updated[@"time"] = @(now);
+                if (rectString.length) updated[@"rect"] = rectString;
+                if (centerString.length) updated[@"center"] = centerString;
+                [entries removeObjectAtIndex:(NSUInteger)i];
+                [entries addObject:updated];
+                [entries writeToFile:[dir stringByAppendingPathComponent:@"index.plist"]
+                          atomically:YES];
+                return;
+            }
+        }
+        NSData *png = UIImagePNGRepresentation(image); // 编码放后台，不卡主线程
+        if (!png.length) return;
         NSString *name = [NSString stringWithFormat:@"snap-%lld-%u.png",
-            (long long)([[NSDate date] timeIntervalSince1970] * 1000),
+            (long long)(now * 1000),
             (unsigned)arc4random_uniform(100000)];
         if (![png writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES])
             return;
-        NSMutableArray<NSDictionary *> *entries =
-            [[self loadHistoryEntries] mutableCopy];
-        [entries addObject:@{
+        NSMutableDictionary *entry = [@{
             @"file": name,
-            @"time": @([[NSDate date] timeIntervalSince1970]),
+            @"time": @(now),
             @"rect": rectString ?: @"",
             @"center": centerString ?: @"",
-        }];
+            @"kind": kind,
+        } mutableCopy];
+        if (hash.length) entry[@"hash"] = hash;
+        [entries addObject:entry];
         while (entries.count > STHistoryLimit) {
             NSString *old = entries.firstObject[@"file"];
             if ([old isKindOfClass:NSString.class])
@@ -1698,7 +1783,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSDictionary *last = [self loadHistoryEntries].lastObject;
     UIImage *image = last ? [self historyImageForEntry:last] : nil;
     if (!image) {
-        [self showToast:@"没有历史贴图"];
+        [self showToast:@"没有历史记录"];
         return;
     }
     [self addPinImage:image frame:[self historyRectForEntry:last image:image]
@@ -1812,7 +1897,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (![self ensureWindow]) return;
     if (_cropView) [self exitCropAnimated:NO];
     NSArray<NSDictionary *> *entries = [self loadHistoryEntries];
-    UIView *card = [self presentPanelWithTitle:@"历史贴图"
+    UIView *card = [self presentPanelWithTitle:@"历史记录"
                                     cardHeight:_window.bounds.size.height * 0.72];
     if (!card) return;
     _historyShown = [[entries reverseObjectEnumerator] allObjects]; // 最新在前
@@ -1820,7 +1905,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (_historyShown.count == 0) {
         UILabel *empty = [[UILabel alloc]
             initWithFrame:CGRectMake(20, 60, cardBounds.size.width - 40, 40)];
-        empty.text = @"暂无历史贴图\n框选贴图后会自动记录在这里";
+        empty.text = @"暂无历史记录\n贴图 / 复制 / 保存后会自动记录在这里";
         empty.numberOfLines = 0;
         empty.textAlignment = NSTextAlignmentCenter;
         empty.font = [UIFont systemFontOfSize:15];
@@ -1873,10 +1958,34 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [cell.contentView addSubview:iv];
     }
+    UILabel *badge = [cell.contentView viewWithTag:2];
+    if (!badge) {
+        badge = [[UILabel alloc] initWithFrame:CGRectZero];
+        badge.tag = 2;
+        badge.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+        badge.textColor = UIColor.whiteColor;
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
+        badge.layer.cornerRadius = 8;
+        badge.clipsToBounds = YES;
+        [cell.contentView addSubview:badge];
+    }
     iv.frame = cell.contentView.bounds;
     iv.image = nil;
-    if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count)
-        iv.image = [self historyImageForEntry:_historyShown[(NSUInteger)indexPath.item]];
+    badge.hidden = YES;
+    if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count) {
+        NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
+        iv.image = [self historyImageForEntry:entry];
+        // 来源角标：贴图 / 复制 / 保存（旧条目无 kind 按贴图显示）。
+        NSString *kind = entry[@"kind"];
+        badge.text = [kind isEqualToString:@"copy"] ? @"复制" :
+                     [kind isEqualToString:@"save"] ? @"保存" : @"贴图";
+        badge.hidden = NO;
+        [badge sizeToFit];
+        CGFloat bw = badge.frame.size.width + 14;
+        badge.frame = CGRectMake(6, cell.contentView.bounds.size.height - 24,
+                                 bw, 18);
+    }
     return cell;
 }
 
@@ -2135,6 +2244,20 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 + (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin {
     [self beginWithImage:image mode:pin ? STSnapInstant : STSnapFreeze];
+}
+
++ (BOOL)isCropActive {
+    return [[STSnapManager shared] isCropActive];
+}
+
++ (void)cancelCrop {
+    [[STSnapManager shared] cancelCropNotifying:YES];
+}
+
++ (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind {
+    if (!image.CGImage) return;
+    CGRect rect = CGRectMake(0, 0, image.size.width, image.size.height);
+    [[STSnapManager shared] addHistoryImage:image rect:rect kind:kind];
 }
 
 @end

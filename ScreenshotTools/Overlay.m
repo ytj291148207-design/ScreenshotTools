@@ -8,7 +8,9 @@
 #import "STWatermark.h"
 #import "STAlbumSaver.h"
 #import <Photos/Photos.h>
+#import <objc/runtime.h>
 #include <dlfcn.h>
+#include <string.h>
 
 @interface STOverlayController : UIViewController
 @property(nonatomic, strong) UIButton *frameButton;
@@ -947,81 +949,97 @@ static void STRunURLEditAction(void) {
     STShowEditorInWindowCaptured(image);   // 抓屏图片：没有相册原图可删
 }
 
-// 标准/即时/冻结模式靠系统截屏触发，系统已把整屏截图存入相册；
-// 触发后把这一张删掉，相册不留整屏图。只删触发时刻前后新出现的
-// 截图资产，且优先指纹与本次抓屏一致的那张，避免误删用户自己的截图。
-// SpringBoard 进程 performChanges 删除不弹系统确认框（与现有自动删除一致）。
-static void STDeleteTriggerScreenshotAttempt(UIImage *shot, NSDate *triggerDate,
-                                             NSInteger retries) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        PHAsset *target = nil;
-        PHAsset *fallback = nil;
-        @try {
-            PHFetchOptions *options = [PHFetchOptions new];
-            options.sortDescriptors =
-                @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-            options.fetchLimit = 10;
-            PHFetchResult<PHAsset *> *result =
-                [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-            NSDate *earliest = [triggerDate dateByAddingTimeInterval:-3.0];
-            NSData *shotPrint = shot ? STSourceFingerprint(shot) : nil;
-            for (PHAsset *asset in result) {
-                if (asset.creationDate &&
-                    [asset.creationDate compare:earliest] == NSOrderedAscending) break;
-                if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0)
-                    continue;
-                if (!fallback) fallback = asset; // 触发窗口内最新截图
-                if (!shotPrint) break;
-                PHImageRequestOptions *req = [PHImageRequestOptions new];
-                req.networkAccessAllowed = NO;
-                req.synchronous = YES;
-                req.resizeMode = PHImageRequestOptionsResizeModeExact;
-                req.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
-                __block UIImage *thumb = nil;
-                [[PHImageManager defaultManager]
-                    requestImageForAsset:asset targetSize:CGSizeMake(256, 256)
-                             contentMode:PHImageContentModeAspectFit options:req
-                           resultHandler:^(UIImage *r, NSDictionary *info) {
-                               if (![info[PHImageResultIsDegradedKey] boolValue]) thumb = r;
-                           }];
-                if (thumb.CGImage &&
-                    STFingerprintsMatch(STSourceFingerprint(thumb), shotPrint)) {
-                    target = asset;
-                    break;
-                }
-            }
-        } @catch (__unused NSException *e) {}
-        // 指纹没对上时，等资产落库几轮后才用触发窗口内的最新截图兜底。
-        if (!target && retries <= 4) target = fallback;
-        if (!target) {
-            if (retries > 0) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                             (int64_t)(0.7 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    STDeleteTriggerScreenshotAttempt(shot, triggerDate, retries - 1);
-                });
-            } else {
-                NSLog(@"[ScreenshotTools] trigger screenshot not found for deletion");
-            }
+// ---------------------------------------------------------------- 截屏入口源头拦截
+// 标准/即时/冻结模式：hook SpringBoard 截屏入口，不调用原实现，
+// 系统截图预览/快门动画/相册保存根本不发生，自己抓屏直接进框选。
+// triggerMode=0 或插件禁用时完全走原实现，原生截图行为不变。
+// 入口找不到/签名不符时不装 hook 并 NSLog，安全降级为原生截图。
+extern void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);
+
+static void (*STOrigTakeScreenshot)(id, SEL);
+static void (*STOrigTakeScreenshotAndEdit)(id, SEL, BOOL);
+static CFTimeInterval gSTLastInterceptTime = 0;
+
+// 返回 YES 表示已拦截（调用方不要再走原实现）。
+static BOOL STHandleScreenshotIntercept(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
+    if (!STMasterEnabled() || triggerMode < 1) return NO;
+    CFTimeInterval now = CACurrentMediaTime();
+    // 同一次手势可能先后命中两个入口（外层调内层）：0.8s 内只处理一次。
+    if (now - gSTLastInterceptTime < 0.8) return YES;
+    gSTLastInterceptTime = now;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([STFreezeSelectController isCropActive]) {
+            // 会话中再次触发 = 取消框选（toggle），不叠层。
+            [STFreezeSelectController cancelCrop];
             return;
         }
-        @try {
-            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-                [PHAssetChangeRequest deleteAssets:@[target]];
-            } completionHandler:^(BOOL success, NSError *error) {
-                NSLog(@"[ScreenshotTools] trigger screenshot delete ok=%@ err=%@",
-                      success ? @"YES" : @"NO", error.localizedDescription ?: @"");
-                if (!success && retries > 0) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                                 (int64_t)(0.7 * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{
-                        STDeleteTriggerScreenshotAttempt(shot, triggerDate,
-                                                         retries - 1);
-                    });
-                }
-            }];
-        } @catch (__unused NSException *e) {}
+        // 稍等手势 UI（辅助触控菜单等）收起再抓屏，画面干净；
+        // 系统快门闪光不会发生（原实现未调用），无需等闪光。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIImage *shot = STURLCreateScreenImage();
+            if (shot && shot.CGImage) {
+                [STFreezeSelectController beginWithImage:shot mode:triggerMode];
+            } else {
+                STShowURLToast(@"无法获取当前画面", NO);
+            }
+        });
     });
+    return YES;
+}
+
+static void STHookTakeScreenshot(id self, SEL _cmd) {
+    if (STHandleScreenshotIntercept()) return;
+    if (STOrigTakeScreenshot) STOrigTakeScreenshot(self, _cmd);
+}
+
+static void STHookTakeScreenshotAndEdit(id self, SEL _cmd, BOOL edit) {
+    if (STHandleScreenshotIntercept()) return;
+    if (STOrigTakeScreenshotAndEdit) STOrigTakeScreenshotAndEdit(self, _cmd, edit);
+}
+
+// 签名校验：返回类型 void；takeScreenshot 无参；
+// _takeScreenshotAndEdit: 一个 BOOL/char 参数。不符不装 hook。
+static BOOL STMethodSignatureMatches(Method method, BOOL oneBoolArg) {
+    if (!method) return NO;
+    const char *encoding = method_getTypeEncoding(method);
+    if (!encoding || encoding[0] != 'v') return NO;
+    unsigned args = method_getNumberOfArguments(method);
+    if (!oneBoolArg) return args == 2;
+    if (args != 3) return NO;
+    char argType[8] = {0};
+    method_getArgumentType(method, 2, argType, sizeof(argType));
+    return argType[0] == 'B' || argType[0] == 'c';
+}
+
+static void STInstallScreenshotInterceptHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    Class springBoard = NSClassFromString(@"SpringBoard");
+    if (!springBoard) {
+        NSLog(@"[ScreenshotTools] screenshot intercept: SpringBoard class not found, native screenshot unchanged");
+        return;
+    }
+    SEL plainSel = NSSelectorFromString(@"takeScreenshot");
+    SEL editSel = NSSelectorFromString(@"_takeScreenshotAndEdit:");
+    Method plain = class_getInstanceMethod(springBoard, plainSel);
+    Method edit = class_getInstanceMethod(springBoard, editSel);
+    BOOL plainOK = STMethodSignatureMatches(plain, NO);
+    BOOL editOK = STMethodSignatureMatches(edit, YES);
+    if (plainOK) {
+        MSHookMessageEx(springBoard, plainSel, (IMP)STHookTakeScreenshot,
+                        (IMP *)&STOrigTakeScreenshot);
+    }
+    if (editOK) {
+        MSHookMessageEx(springBoard, editSel, (IMP)STHookTakeScreenshotAndEdit,
+                        (IMP *)&STOrigTakeScreenshotAndEdit);
+    }
+    NSLog(@"[ScreenshotTools] screenshot intercept hooks: takeScreenshot=%@ _takeScreenshotAndEdit:= %@",
+          plainOK ? @"installed" : @"skipped(signature)",
+          editOK ? @"installed" : @"skipped(signature)");
 }
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
@@ -1067,18 +1085,10 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
                 CFPreferencesAppSynchronize(ST_DOMAIN);
                 NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
                 if (triggerMode >= 1) {
-                    // 标准/即时/冻结：系统截屏仅作触发信号。立即收起系统预览，
-                    // 自己抓屏进框选，并删除系统刚存入相册的整屏截图，
-                    // 每次呼出不在相册留下整屏图（triggerMode=0 不受影响）。
-                    NSDate *triggerDate = [NSDate date];
-                    STDismissSystemScreenshotPreviewWindowImmediately();
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        UIImage *shot = STURLCreateScreenImage();
-                        if (shot && shot.CGImage) {
-                            [STFreezeSelectController beginWithImage:shot mode:triggerMode];
-                            STDeleteTriggerScreenshotAttempt(shot, triggerDate, 12);
-                        }
-                    });
+                    // 标准/即时/冻结已在截屏入口源头拦截，正常不会走到这里。
+                    // 走到这里说明入口 hook 未命中：保持原生截图预览不变
+                    // （安全降级），不再事后删相册、不叠加框选。
+                    NSLog(@"[ScreenshotTools] system screenshot reached preview in triggerMode=%ld; intercept hook may have missed", (long)triggerMode);
                     return;
                 }
                 STShow();
@@ -1171,6 +1181,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
+    STInstallScreenshotInterceptHooks(); // 仅 SpringBoard 调用本函数
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED, ST_URL_FRAME, ST_URL_EDIT, ST_SCROLL_START};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
     // 拼接/长截图 张数事件（2..12 张）

@@ -15,6 +15,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)dismiss;
 + (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin;
 + (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode;
+// 框选会话是否进行中（截屏入口拦截时判断：会话中再触发=取消）。
++ (BOOL)isCropActive;
++ (void)cancelCrop;
+// 记录历史（kind: @"pin" 贴图 / @"copy" 复制 / @"save" 保存）；
+// 同图短时间重复操作去重。编辑器保存等外部路径也走这里。
++ (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
 @end
 
 // 悬浮贴图：多张共存于同一窗口，保持选区原始大小与位置；
