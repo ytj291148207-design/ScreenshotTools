@@ -7,15 +7,33 @@
 
 #import <dlfcn.h>
 #import <errno.h>
-#import <rootless.h>
 #import <unistd.h>
+
+// libroot's arm64e slice is unavailable with the Linux lld toolchain, so
+// derive the jailbreak prefix from this dylib's own installed path
+// (<prefix>/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib).
+static NSString *STJBRootPrefix(void) {
+    static NSString *prefix;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info={0};
+        if (dladdr((const void *)&STJBRootPrefix,&info) && info.dli_fname) {
+            NSString *own=[NSString stringWithUTF8String:info.dli_fname];
+            NSRange r=[own rangeOfString:@"/Library/"];
+            if (r.location!=NSNotFound && r.location>0)
+                prefix=[own substringToIndex:r.location];
+        }
+        if (!prefix) prefix=@"/var/jb";
+    });
+    return prefix;
+}
 
 // Resolve relative to the installed components, not the host's home directory.
 static NSString *STActivePath(void) {
     static NSString *path;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *mapped=ROOT_PATH_NS(@"/Library/" ST_ACTIVE_DIR "/" ST_ACTIVE_FILE);
+        NSString *mapped=[STJBRootPrefix() stringByAppendingString:@"/Library/" ST_ACTIVE_DIR "/" ST_ACTIVE_FILE];
         // Prefer libroot's native mapping when available. A converted package
         // may have only the generic /var/jb fallback, not the actual prefix.
         if (mapped && [NSFileManager.defaultManager fileExistsAtPath:mapped.stringByDeletingLastPathComponent]) {
@@ -27,7 +45,7 @@ static NSString *STActivePath(void) {
         if (dladdr((const void *)&STActivePath,&info) && info.dli_fname &&
             STResolveActivePath(info.dli_fname,resolved,sizeof(resolved))==0)
             path=[NSString stringWithUTF8String:resolved];
-        if (!path) path=ROOT_PATH_NS(@"/Library/" ST_ACTIVE_DIR "/" ST_ACTIVE_FILE);
+        if (!path) path=[STJBRootPrefix() stringByAppendingString:@"/Library/" ST_ACTIVE_DIR "/" ST_ACTIVE_FILE];
     });
     return path;
 }
