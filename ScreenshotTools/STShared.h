@@ -82,6 +82,19 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_CC_EDIT_GLYPH_SCALE_KEY CFSTR("STCCEditGlyphScale")
 #define ST_CC_LONG_GLYPH_SCALE_KEY CFSTR("STCCLongGlyphScale")
 #define ST_TRIGGER_MODE_KEY CFSTR("STTriggerMode")
+// 动作条按键选择：bit i = 1 表示隐藏第 i 个按键
+// (0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭)，默认全部显示。
+#define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
+#define ST_ACTION_BAR_COUNT 10
+static inline NSUInteger STActionBarHiddenMask(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_ACTION_BAR_HIDDEN_KEY, ST_DOMAIN));
+    NSUInteger mask = [value isKindOfClass:NSNumber.class] ? (NSUInteger)[value unsignedIntegerValue] : 0;
+    mask &= (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u);
+    // 全关回退为全部显示，避免动作条无键可用。
+    if (mask == (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u)) mask = 0;
+    return mask;
+}
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")

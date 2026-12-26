@@ -66,6 +66,17 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     for (UIView *subview in view.subviews) STExcludeFromSnapshotRecursive(subview);
 }
 
+// 标准/即时/冻结触发：立即隐藏系统预览（无动画），避免抓屏抓到淡出中的缩略图。
+static void STDismissSystemScreenshotPreviewWindowImmediately(void) {
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)candidate).windows) {
+            NSString *cls = w.rootViewController ? NSStringFromClass(w.rootViewController.class) : @"";
+            if (![cls containsString:@"Screenshot"] || w.hidden) continue;
+            w.hidden = YES;
+        }
+    }
+}
 static void STDismissSystemScreenshotPreviewWindow(void) {
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
@@ -936,6 +947,83 @@ static void STRunURLEditAction(void) {
     STShowEditorInWindowCaptured(image);   // 抓屏图片：没有相册原图可删
 }
 
+// 标准/即时/冻结模式靠系统截屏触发，系统已把整屏截图存入相册；
+// 触发后把这一张删掉，相册不留整屏图。只删触发时刻前后新出现的
+// 截图资产，且优先指纹与本次抓屏一致的那张，避免误删用户自己的截图。
+// SpringBoard 进程 performChanges 删除不弹系统确认框（与现有自动删除一致）。
+static void STDeleteTriggerScreenshotAttempt(UIImage *shot, NSDate *triggerDate,
+                                             NSInteger retries) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        PHAsset *target = nil;
+        PHAsset *fallback = nil;
+        @try {
+            PHFetchOptions *options = [PHFetchOptions new];
+            options.sortDescriptors =
+                @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+            options.fetchLimit = 10;
+            PHFetchResult<PHAsset *> *result =
+                [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
+            NSDate *earliest = [triggerDate dateByAddingTimeInterval:-3.0];
+            NSData *shotPrint = shot ? STSourceFingerprint(shot) : nil;
+            for (PHAsset *asset in result) {
+                if (asset.creationDate &&
+                    [asset.creationDate compare:earliest] == NSOrderedAscending) break;
+                if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoScreenshot) == 0)
+                    continue;
+                if (!fallback) fallback = asset; // 触发窗口内最新截图
+                if (!shotPrint) break;
+                PHImageRequestOptions *req = [PHImageRequestOptions new];
+                req.networkAccessAllowed = NO;
+                req.synchronous = YES;
+                req.resizeMode = PHImageRequestOptionsResizeModeExact;
+                req.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+                __block UIImage *thumb = nil;
+                [[PHImageManager defaultManager]
+                    requestImageForAsset:asset targetSize:CGSizeMake(256, 256)
+                             contentMode:PHImageContentModeAspectFit options:req
+                           resultHandler:^(UIImage *r, NSDictionary *info) {
+                               if (![info[PHImageResultIsDegradedKey] boolValue]) thumb = r;
+                           }];
+                if (thumb.CGImage &&
+                    STFingerprintsMatch(STSourceFingerprint(thumb), shotPrint)) {
+                    target = asset;
+                    break;
+                }
+            }
+        } @catch (__unused NSException *e) {}
+        // 指纹没对上时，等资产落库几轮后才用触发窗口内的最新截图兜底。
+        if (!target && retries <= 4) target = fallback;
+        if (!target) {
+            if (retries > 0) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.7 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    STDeleteTriggerScreenshotAttempt(shot, triggerDate, retries - 1);
+                });
+            } else {
+                NSLog(@"[ScreenshotTools] trigger screenshot not found for deletion");
+            }
+            return;
+        }
+        @try {
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                [PHAssetChangeRequest deleteAssets:@[target]];
+            } completionHandler:^(BOOL success, NSError *error) {
+                NSLog(@"[ScreenshotTools] trigger screenshot delete ok=%@ err=%@",
+                      success ? @"YES" : @"NO", error.localizedDescription ?: @"");
+                if (!success && retries > 0) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                 (int64_t)(0.7 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        STDeleteTriggerScreenshotAttempt(shot, triggerDate,
+                                                         retries - 1);
+                    });
+                }
+            }];
+        } @catch (__unused NSException *e) {}
+    });
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     NSDictionary *payload = info ? [(__bridge NSDictionary *)info copy] : nil;
@@ -979,11 +1067,17 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
                 CFPreferencesAppSynchronize(ST_DOMAIN);
                 NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
                 if (triggerMode >= 1) {
-                    // 标准/即时/冻结：系统截屏后直接进入冻结画面框选（即时=松手贴图）。
-                    STDismissSystemScreenshotPreviewWindow();
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.28 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    // 标准/即时/冻结：系统截屏仅作触发信号。立即收起系统预览，
+                    // 自己抓屏进框选，并删除系统刚存入相册的整屏截图，
+                    // 每次呼出不在相册留下整屏图（triggerMode=0 不受影响）。
+                    NSDate *triggerDate = [NSDate date];
+                    STDismissSystemScreenshotPreviewWindowImmediately();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         UIImage *shot = STURLCreateScreenImage();
-                        if (shot && shot.CGImage) [STFreezeSelectController beginWithImage:shot mode:triggerMode];
+                        if (shot && shot.CGImage) {
+                            [STFreezeSelectController beginWithImage:shot mode:triggerMode];
+                            STDeleteTriggerScreenshotAttempt(shot, triggerDate, 12);
+                        }
                     });
                     return;
                 }

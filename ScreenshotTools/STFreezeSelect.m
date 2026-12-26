@@ -30,6 +30,7 @@ typedef NS_ENUM(NSInteger, STSnapMode) {
 typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionPin = 0, STActionCopy, STActionSave, STActionShare,
     STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
+    STActionCloseCrop,
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin
 };
@@ -64,7 +65,12 @@ static UIImage *STCropImage(UIImage *image, CGRect rect, CGSize boundsSize) {
                            rect.origin.y / boundsSize.height * ph,
                            rect.size.width / boundsSize.width * pw,
                            rect.size.height / boundsSize.height * ph);
-    px = CGRectIntersection(CGRectIntegral(px), CGRectMake(0, 0, pw, ph));
+    // 向内取整：选区边框/手柄画在 rect 边缘上，向外取整会把边框像素裁进图里。
+    CGFloat x0 = ceil(px.origin.x), y0 = ceil(px.origin.y);
+    CGFloat x1 = floor(px.origin.x + px.size.width);
+    CGFloat y1 = floor(px.origin.y + px.size.height);
+    px = CGRectIntersection(CGRectMake(x0, y0, x1 - x0, y1 - y0),
+                            CGRectMake(0, 0, pw, ph));
     if (px.size.width < 1 || px.size.height < 1) return nil;
     CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, px);
     if (!cropped) return nil;
@@ -73,6 +79,36 @@ static UIImage *STCropImage(UIImage *image, CGRect rect, CGSize boundsSize) {
                                   orientation:image.imageOrientation];
     CGImageRelease(cropped);
     return crop;
+}
+
+// 把抓屏图归一化为 boundsSize（点）x 屏幕 scale、方向 Up 的图，
+// 保证冻结背景 1:1 对齐、裁剪坐标换算一致（私有抓屏接口可能带旋转/像素尺寸）。
+static UIImage *STNormalizedScreenImage(UIImage *image, CGSize boundsSize) {
+    if (!image.CGImage || boundsSize.width < 1 || boundsSize.height < 1) return image;
+    CGFloat scale = UIScreen.mainScreen.scale;
+    CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
+    CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
+    BOOL upright = image.imageOrientation == UIImageOrientationUp;
+    if (upright && fabs(pw - boundsSize.width * scale) < 2 &&
+        fabs(ph - boundsSize.height * scale) < 2) {
+        return [UIImage imageWithCGImage:image.CGImage scale:scale
+                             orientation:UIImageOrientationUp];
+    }
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = scale;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:boundsSize format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        // drawInRect 按 imageOrientation 摆正；尺寸不一致时等比填满（居中裁切）。
+        CGSize size = image.size;
+        CGFloat r = MAX(boundsSize.width / MAX(1, size.width),
+                        boundsSize.height / MAX(1, size.height));
+        CGSize drawn = CGSizeMake(size.width * r, size.height * r);
+        [image drawInRect:CGRectMake((boundsSize.width - drawn.width) / 2,
+                                     (boundsSize.height - drawn.height) / 2,
+                                     drawn.width, drawn.height)];
+    }];
 }
 
 static CGRect STStoredSelection(CGSize boundsSize) {
@@ -122,9 +158,25 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 @property(nonatomic) BOOL cropActive;
 @property(nonatomic) BOOL panelActive;
 @property(nonatomic, weak) UIView *pinContainer;
+@property(nonatomic, weak) UIView *cropView;
+@property(nonatomic, weak) UIView *panelView;
 @end
 @implementation STSnapWindow
 - (BOOL)_canAffectStatusBarAppearance { return NO; }
+// 框选/面板期间触摸必须全部被本窗口消费，绝不漏到下层 App：
+// hitTest 直接落到框选层/面板（其子控件优先），不依赖 passthrough 容器判定。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!CGRectContainsPoint(self.bounds, point)) return nil;
+    if (self.panelActive && self.panelView) {
+        CGPoint p = [self convertPoint:point toView:self.panelView];
+        return [self.panelView hitTest:p withEvent:event] ?: self.panelView;
+    }
+    if (self.cropActive && self.cropView) {
+        CGPoint p = [self convertPoint:point toView:self.cropView];
+        return [self.cropView hitTest:p withEvent:event] ?: self.cropView;
+    }
+    return [super hitTest:point withEvent:event];
+}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (!CGRectContainsPoint(self.bounds, point)) return NO;
     if (self.cropActive || self.panelActive) return YES;
@@ -184,6 +236,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     UILabel *_sizeLabel;
     UIVisualEffectView *_bar;
     UIScrollView *_barScroll;
+    NSUInteger _barButtonCount;
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -195,12 +248,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _image = image; _mode = mode; _instant = instant;
         self.backgroundColor = UIColor.clearColor;
         self.multipleTouchEnabled = NO;
+        self.exclusiveTouch = YES;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
         // 标准模式无背景（看实时画面）；冻结/即时定格传入截图。
         _bg = [[UIImageView alloc] initWithImage:image];
         _bg.frame = self.bounds;
-        _bg.contentMode = UIViewContentModeScaleAspectFill;
+        _bg.contentMode = UIViewContentModeScaleToFill; // sessionImage 已归一化为窗口尺寸
         _bg.userInteractionEnabled = NO;
         _bg.hidden = (mode == STSnapStandard);
         _bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -279,14 +333,19 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [_bar.contentView addSubview:_barScroll];
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-                                    @"套壳", @"OCR", @"扫码", @"历史"];
+                                    @"套壳", @"OCR", @"扫码", @"历史", @"关闭"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
-                                   @"frame", @"ocr", @"qrcode", @"history"];
+                                   @"frame", @"ocr", @"qrcode", @"history", @"close"];
+    // 设置页「动作条按键选择」：隐藏的按键不建（全关时 STActionBarHiddenMask 回退全显）。
+    NSUInteger hiddenMask = STActionBarHiddenMask();
     CGFloat bw = 52, barH = 56;
+    NSUInteger slot = 0;
     for (NSUInteger i = 0; i < titles.count; i++) {
+        if (hiddenMask & (1u << i)) continue;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.tag = (NSInteger)i;
-        btn.frame = CGRectMake(i * bw, 0, bw, barH);
+        btn.tag = (NSInteger)i; // tag = STSnapAction，过滤后仍对应原动作
+        btn.frame = CGRectMake(slot * bw, 0, bw, barH);
+        slot++;
         UIImage *icon = STMingCuteIcon(icons[i]);
         UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
         iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
@@ -304,14 +363,15 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
       forControlEvents:UIControlEventTouchUpInside];
         [_barScroll addSubview:btn];
     }
-    _barScroll.contentSize = CGSizeMake(titles.count * bw, barH);
+    _barButtonCount = slot;
+    _barScroll.contentSize = CGSizeMake(slot * bw, barH);
     [self addSubview:_bar];
 }
 
 - (void)presentAnimated {
     _dim.opacity = 0;
     [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
-    if (_hasSel && !_instant) [self showBar];
+    if (!_instant) [self showBar]; // 无选区也显示（关闭/历史可用，其余置灰）
 }
 
 - (void)layoutSubviews {
@@ -386,10 +446,24 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 // 水平居中于选区并钳制屏内，分支线从选区边缘连到动作条。
 - (void)layoutBarAnimated:(BOOL)animated {
     if (!_bar) return;
-    if (!_hasSel || _instant) { _bar.hidden = YES; _branch.hidden = YES; return; }
+    if (_instant) { _bar.hidden = YES; _branch.hidden = YES; return; }
     CGRect b = self.bounds;
     CGFloat barH = 56, gap = 14;
-    CGFloat barW = MIN(b.size.width - 16, 9 * 52.0);
+    CGFloat barW = MIN(b.size.width - 16, MAX(1, (CGFloat)_barButtonCount) * 52.0);
+    // 无选区：动作条贴屏幕底部居中，仅关闭/历史可用，其余按钮置灰。
+    for (UIView *v in _barScroll.subviews) {
+        if (![v isKindOfClass:UIButton.class]) continue;
+        BOOL usable = _hasSel || v.tag == STActionCloseCrop || v.tag == STActionHistory;
+        v.alpha = usable ? 1.0 : 0.35;
+        ((UIButton *)v).enabled = usable;
+    }
+    if (!_hasSel) {
+        _bar.frame = CGRectMake((b.size.width - barW) / 2,
+                                b.size.height - barH - 36, barW, barH);
+        _barScroll.frame = _bar.bounds;
+        _branch.hidden = YES;
+        return;
+    }
     CGFloat x = MAX(8, MIN(b.size.width - barW - 8, CGRectGetMidX(_sel) - barW / 2));
     CGFloat yBelow = CGRectGetMaxY(_sel) + gap;
     CGFloat yAbove = _sel.origin.y - gap - barH;
@@ -412,7 +486,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     CGPoint from = CGPointMake(MAX(x + 10, MIN(x + barW - 10, CGRectGetMidX(_sel))),
                                below ? CGRectGetMaxY(_sel) : _sel.origin.y);
     CGPoint to = CGPointMake(from.x, below ? y : y + barH);
-    if (fabs(to.y - from.y) < 4) { _branch.hidden = YES; return; }
+    if (fabs(to.y - from.y) < 4 || CGRectIntersectsRect(target, _sel)) {
+        _branch.hidden = YES; return;
+    }
     UIBezierPath *p = [UIBezierPath bezierPath];
     [p moveToPoint:from];
     [p addLineToPoint:to];
@@ -423,7 +499,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 - (void)showBar {
-    if (_instant || !_hasSel) return;
+    if (_instant) return;
     [self layoutBarAnimated:NO];
     if (_bar.hidden) {
         _bar.hidden = NO;
@@ -441,7 +517,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 - (void)actionTapped:(UIButton *)sender {
-    if (!_hasSel) return;
+    if (!_hasSel && sender.tag != STActionCloseCrop &&
+        sender.tag != STActionHistory) return;
     if (self.onAction) self.onAction(sender.tag, _sel);
 }
 
@@ -454,6 +531,10 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 - (STDragEdge)edgeAtPoint:(CGPoint)p {
     if (!_hasSel) return STDragNew;
+    // 小选区时边/角热区会吞掉整个框内，中心区域优先移动。
+    if (CGRectContainsPoint(CGRectInset(_sel, MIN(24, _sel.size.width / 4),
+                                        MIN(24, _sel.size.height / 4)), p))
+        return STDragMove;
     CGFloat corner = 30, edge = 22;
     BOOL nearL = fabs(p.x - _sel.origin.x) <= corner;
     BOOL nearR = fabs(p.x - CGRectGetMaxX(_sel)) <= corner;
@@ -714,6 +795,11 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     if (_shadowOn || self.layer.shadowOpacity > 0) [self applyShadow];
 }
 
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self.superview bringSubviewToFront:self]; // 点中置顶（不等拖动）
+    [super touchesBegan:touches withEvent:event];
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
     shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     return ([g isKindOfClass:UIPanGestureRecognizer.class] &&
@@ -736,7 +822,11 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         CGPoint v = [g velocityInView:parent];
         CGRect b = parent.bounds;
         BOOL centerOut = !CGRectContainsPoint(b, self.center);
-        BOOL flung = hypot(v.x, v.y) > 1500;
+        // 甩出：速度足够且投影中心会出屏，避免快速挪动误关。
+        CGPoint projected = CGPointMake(self.center.x + v.x * 0.25,
+                                        self.center.y + v.y * 0.25);
+        BOOL flung = hypot(v.x, v.y) > 1500 &&
+                     !CGRectContainsPoint(CGRectInset(b, -20, -20), projected);
         if (centerOut || flung) {
             if (self.onFling) self.onFling(self, v);
             return;
@@ -857,6 +947,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSArray<NSDictionary *> *_historyShown;
     UILabel *_toastLabel;
     NSUInteger _toastToken;
+    NSUInteger _sessionGeneration;
+    BOOL _actionInFlight;
     dispatch_queue_t _historyQueue;
 }
 
@@ -879,16 +971,23 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 // ---------- 窗口 ----------
 
 - (STSnapWindow *)ensureWindow {
+    // 必须选前台活跃 scene（与 Overlay 一致）：选错 scene 时窗口能显示
+    // 但触摸路由不到，表现为框选拖不动、触摸漏到下层 App。
     UIWindowScene *scene = nil;
+    UIWindowScene *fallback = nil;
     for (UIScene *c in UIApplication.sharedApplication.connectedScenes) {
-        if ([c isKindOfClass:UIWindowScene.class] &&
-            ((UIWindowScene *)c).screen == UIScreen.mainScreen) {
-            scene = (UIWindowScene *)c;
-            break;
-        }
+        if (![c isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *s = (UIWindowScene *)c;
+        if (s.screen != UIScreen.mainScreen) continue;
+        if (!fallback) fallback = s;
+        if (s.activationState != UISceneActivationStateForegroundActive) continue;
+        scene = s;
+        if (s.keyWindow) break;
     }
+    if (!scene) scene = fallback;
     if (!scene) return nil;
     if (_window) {
+        if (_window.windowScene != scene) _window.windowScene = scene;
         _window.frame = scene.coordinateSpace.bounds;
         return _window;
     }
@@ -909,6 +1008,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [rootView addSubview:_pinContainer];
     w.pinContainer = _pinContainer;
+    w.opaque = NO;
     w.hidden = YES;
     _window = w;
     return w;
@@ -920,10 +1020,28 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!_window) return;
     _window.cropActive = (_cropView != nil);
     _window.panelActive = (_panelView != nil);
+    _window.cropView = _cropView;
+    _window.panelView = _panelView;
+    BOOL presented = _window.rootViewController.presentedViewController != nil;
     BOOL need = _pins.count > 0 || _cropView != nil || _panelView != nil ||
-                _toastLabel != nil ||
-                _window.rootViewController.presentedViewController != nil;
+                _toastLabel != nil || presented;
     _window.hidden = !need;
+    // 框选/面板期间成为 key window 保证触摸路由；结束后交还，避免抢键盘焦点。
+    if ((_cropView != nil || _panelView != nil) && !_window.isKeyWindow)
+        [_window makeKeyAndVisible];
+    else if (_cropView == nil && _panelView == nil && !presented &&
+             _window.isKeyWindow)
+        [_window resignKeyWindow];
+    // 旋转/尺寸变化后把完全出屏的贴图拉回屏内。
+    CGRect b = _window.bounds;
+    for (STSnapPinView *pin in _pins) {
+        if (!CGRectIntersectsRect(pin.frame, b)) {
+            CGPoint c = pin.center;
+            c.x = MAX(40, MIN(b.size.width - 40, c.x));
+            c.y = MAX(40, MIN(b.size.height - 40, c.y));
+            pin.center = c;
+        }
+    }
 }
 
 // ---------- 框选会话 ----------
@@ -937,6 +1055,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (_cropView) [self cancelCropNotifying:NO]; // 防重复触发，贴图保留
     STSnapMode snapMode = (mode >= 1 && mode <= 3) ? (STSnapMode)mode : STSnapFreeze;
     CGRect bounds = _window.bounds;
+    image = STNormalizedScreenImage(image, bounds.size);
+    _sessionGeneration++;
+    _actionInFlight = NO;
 
     // 即时模式且有上次选区：直接贴图，不出框选 UI
     if (snapMode == STSnapInstant) {
@@ -967,6 +1088,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     crop.onCancel = ^{ [weakSelf cancelCropNotifying:YES]; };
     _cropView = crop;
     [[self rootView] addSubview:crop]; // 框选层在贴图之上
+    STExcludeFromSnapshotRecursive(crop); // 抓屏时排除框选层（边框不进图）
     [self refreshWindowVisibility];
     [crop presentAnimated];
 }
@@ -978,6 +1100,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 }
 
 - (void)cancelCropNotifying:(BOOL)notify {
+    _sessionGeneration++; // 作废进行中的标准模式抓屏回调
+    _actionInFlight = NO;
     void (^onCancel)(void) = _sessionOnCancel;
     [_cropView removeFromSuperview];
     _cropView = nil;
@@ -990,6 +1114,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 - (void)exitCropAnimated:(BOOL)animated {
     STCropView *crop = _cropView;
     _cropView = nil;
+    crop.userInteractionEnabled = NO; // 淡出期间不再吃触摸
     [self clearSession];
     if (!crop) { [self refreshWindowVisibility]; return; }
     if (animated) {
@@ -1012,8 +1137,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     UIImage *sessionImage = _sessionImage;
     CGSize boundsSize = _window.bounds.size;
     if (_sessionMode == STSnapStandard) {
+        // 隐藏整窗（含边框/手柄/动作条/贴图）并等合成器真正下屏后再抓，
+        // 否则保存图会带选区边框。框选层另有 snapshot 排除标记兜底。
         _window.hidden = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+        [CATransaction flush];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIImage *shot = STCaptureScreenNow() ?: sessionImage;
             completion(STCropImage(shot, rect, boundsSize));
@@ -1025,16 +1153,25 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)performAction:(NSInteger)action rect:(CGRect)rect {
     if (!_cropView) return; // 已退出框选（防动作条连点/延迟单击重复触发）
+    if (action == STActionCloseCrop) {
+        [self cancelCropNotifying:YES]; // 与点框外取消一致，贴图保留
+        return;
+    }
+    if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionHistory) {
         [self exitCropAnimated:NO];
         [self showHistory];
         return;
     }
     void (^onFinish)(UIImage *, CGRect) = _sessionOnFinish;
+    NSUInteger generation = _sessionGeneration;
+    _actionInFlight = YES;
     __weak typeof(self) weakSelf = self;
     [self obtainCropForRect:rect completion:^(UIImage *crop) {
         STSnapManager *strong = weakSelf;
         if (!strong) return;
+        strong->_actionInFlight = NO;
+        if (generation != strong->_sessionGeneration) return; // 已取消/新会话
         if (!crop) {
             [strong exitCropAnimated:NO];
             [strong showToast:@"截图失败"];
@@ -1250,8 +1387,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (![self ensureWindow]) return NO;
     UIViewController *root = _window.rootViewController;
     if (!root || root.presentedViewController) return NO;
-    [self refreshWindowVisibility];
-    [root presentViewController:vc animated:YES completion:nil];
+    _window.hidden = NO; // 退出框选后窗口可能已隐藏，隐藏窗口 present 不显示
+    __weak typeof(self) weakSelf = self;
+    [root presentViewController:vc animated:YES completion:^{
+        [weakSelf refreshWindowVisibility];
+    }];
     return YES;
 }
 
@@ -1362,12 +1502,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect {
     if (!image.CGImage) return;
-    NSData *png = UIImagePNGRepresentation(image);
-    if (!png.length) return;
     NSString *rectString = NSStringFromCGRect(rect);
     NSString *centerString = NSStringFromCGPoint(
         CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)));
     dispatch_async(_historyQueue, ^{
+        NSData *png = UIImagePNGRepresentation(image); // 编码放后台，不卡主线程
+        if (!png.length) return;
         NSString *dir = [self historyDirectory];
         if (!dir) return;
         NSString *name = [NSString stringWithFormat:@"snap-%lld-%u.png",
@@ -1401,7 +1541,13 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!dir || ![file isKindOfClass:NSString.class]) return nil;
     // 只接受纯文件名，防路径穿越
     if (![file isEqualToString:file.lastPathComponent]) return nil;
-    return [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:file]];
+    UIImage *img = [UIImage imageWithContentsOfFile:
+        [dir stringByAppendingPathComponent:file]];
+    if (img.CGImage) // PNG 无 scale 信息，按屏幕 scale 还原点尺寸
+        img = [UIImage imageWithCGImage:img.CGImage
+                                  scale:UIScreen.mainScreen.scale
+                            orientation:UIImageOrientationUp];
+    return img;
 }
 
 - (CGRect)historyRectForEntry:(NSDictionary *)entry image:(UIImage *)image {

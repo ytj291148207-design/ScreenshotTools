@@ -56,6 +56,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 
 @interface STTriggerModeController : UITableViewController
 @end
+@interface STActionBarSettingsController : UITableViewController
+@end
 @interface STCCGlyphSettingsController : UITableViewController
 @end
 @interface STKeyboardDiagnosticsController : UITableViewController
@@ -253,7 +255,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 8;
+    if (section == 1) return 9;
     if (section == 2) return 1;
     return 1;
 }
@@ -276,6 +278,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 5) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 6) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 7) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 8) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -296,7 +299,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
             ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
             ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY,
-            ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY, ST_CC_LONG_GLYPH_SCALE_KEY
+            ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY, ST_CC_LONG_GLYPH_SCALE_KEY,
+            ST_ACTION_BAR_HIDDEN_KEY
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
@@ -415,13 +419,24 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.image = STSettingIconNamed(@"chart", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
             content.secondaryText = @"查看 / 复制添加文字键盘诊断日志";
-        } else {
+        } else if (path.row == 7) {
             content.text = @"触发模式";
             content.image = STSettingIconNamed(@"magic", 26.0) ?: [UIImage systemImageNamed:@"wand.and.stars"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
             NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
             NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
             content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
+        } else {
+            content.text = @"动作条按键选择";
+            content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.3.group"];
+            content.imageProperties.tintColor = UIColor.systemIndigoColor;
+            NSUInteger hidden = STActionBarHiddenMask();
+            NSUInteger shown = 0;
+            for (NSUInteger i = 0; i < ST_ACTION_BAR_COUNT; i++)
+                if (!(hidden & (1u << i))) shown++;
+            content.secondaryText =
+                [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
+                 (unsigned long)shown, ST_ACTION_BAR_COUNT];
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -1891,6 +1906,70 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
+
+@implementation STActionBarSettingsController
+- (NSArray<NSString *> *)actionTitles {
+    return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭"];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"动作条按键选择";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    return ST_ACTION_BAR_COUNT;
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return @"选择框选动作条上显示的按键，至少保留一个。关闭「关闭」按键后，仍可点选区外取消框选。";
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = [self actionTitles][(NSUInteger)path.row];
+    cell.contentConfiguration = content;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UISwitch *toggle = [UISwitch new];
+    toggle.tag = path.row;
+    toggle.accessibilityLabel = content.text;
+    toggle.on = !(STActionBarHiddenMask() & (1u << (NSUInteger)path.row));
+    [toggle addTarget:self action:@selector(toggleChanged:)
+     forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    return cell;
+}
+- (void)toggleChanged:(UISwitch *)sender {
+    NSUInteger mask = STActionBarHiddenMask();
+    if (sender.on) {
+        mask &= ~(1u << (NSUInteger)sender.tag);
+    } else {
+        NSUInteger next = mask | (1u << (NSUInteger)sender.tag);
+        // 至少保留一个按键：关掉最后一个时拒绝并恢复开关。
+        if (next == (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u)) {
+            [sender setOn:YES animated:YES];
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"动作条按键选择"
+                                 message:@"至少保留一个按键。"
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+        mask = next;
+    }
+    CFPreferencesSetAppValue(ST_ACTION_BAR_HIDDEN_KEY,
+                             (__bridge CFPropertyListRef)@(mask), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+@end
 
 @implementation STTriggerModeController
 - (void)viewDidLoad {
