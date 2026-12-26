@@ -818,16 +818,6 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 // ------------------------------------------------ 管理器
 
-static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
-                                 CFStringRef name, const void *object,
-                                 CFDictionaryRef info) {
-    NSString *event = [(__bridge NSString *)name copy];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[STSnapManager shared] handleDarwinEvent:event];
-    });
-}
-
-
 @interface STSnapManager : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
@@ -841,6 +831,17 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
 @end
+
+static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
+                                 CFStringRef name, const void *object,
+                                 CFDictionaryRef info) {
+    NSString *event = [(__bridge NSString *)name copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[STSnapManager shared] handleDarwinEvent:event];
+    });
+}
+
+
 
 @implementation STSnapManager {
     STSnapWindow *_window;
