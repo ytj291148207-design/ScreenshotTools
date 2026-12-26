@@ -3,176 +3,408 @@
 #import "STEditor.h"
 #import "STFrame.h"
 #import "STSolarIcons.h"
+#import <dlfcn.h>
+#import <QuartzCore/QuartzCore.h>
 
-// ------------------------------------------------ 冻结选区层
+// ------------------------------------------------ 框选层（Clippa 式状态机）
+// 标准(1): 背景透明看实时画面，点操作时隐藏本层重新抓屏再裁剪。
+// 即时(2): 冻结图上拖框，松手立即贴图。
+// 冻结(3): 冻结图 + 扫描入场，选区可调可移，操作栏常驻。
+typedef NS_ENUM(NSInteger, STSelectMode) { STSelectStandard = 1, STSelectInstant = 2, STSelectFreeze = 3 };
+typedef NS_ENUM(NSUInteger, STDragEdge) {
+    STDragNone = 0, STDragMove, STDragNew,
+    STDragLeft = 1 << 2, STDragRight = 1 << 3, STDragTop = 1 << 4, STDragBottom = 1 << 5
+};
+
 @interface STFreezeWindow : UIWindow
-@property(nonatomic, weak) UIViewController *hostVC;
 @end
 @implementation STFreezeWindow
-- (void)sendEvent:(UIEvent *)event {
-    [super sendEvent:event];
-}
 @end
 
 @interface STFreezeSelectView : UIView
 @property(nonatomic, strong) UIImage *image;
-@property(nonatomic, copy) void (^onFinish)(CGRect rect);
+@property(nonatomic) STSelectMode mode;
+@property(nonatomic, readonly) CGRect selectionRect;
+@property(nonatomic, copy) void (^onAction)(NSInteger index, CGRect rect);
+@property(nonatomic, copy) void (^onInstant)(CGRect rect);
 @property(nonatomic, copy) void (^onCancel)(void);
+- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image mode:(STSelectMode)mode;
+- (void)presentAnimated;
 @end
 
 @implementation STFreezeSelectView {
-    CGRect _sel; BOOL _dragging; CGPoint _start; UIView *_selBorder; UIView *_topHint;
+    CGRect _sel; CGRect _dragRect; CGPoint _dragStart; STDragEdge _edge;
+    BOOL _hasSel; NSTimeInterval _lastTap; CGPoint _lastTapPoint;
+    UIImageView *_bg; CAShapeLayer *_dim, *_border, *_corners, *_guides;
+    UIView *_bar; UILabel *_sizeLabel; UILabel *_hint;
 }
-- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image {
+- (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
+- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image mode:(STSelectMode)mode {
     if ((self = [super initWithFrame:frame])) {
-        _image = image; self.backgroundColor = UIColor.blackColor;
-        UIImageView *bg = [[UIImageView alloc] initWithImage:image];
-        bg.frame = self.bounds; bg.contentMode = UIViewContentModeScaleAspectFill; bg.userInteractionEnabled = NO;
-        [self addSubview:bg];
-        UIView *dim = [[UIView alloc] initWithFrame:self.bounds];
-        dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35]; dim.userInteractionEnabled = NO; dim.tag = 1001;
-        [self addSubview:dim];
-        _selBorder = [[UIView alloc] initWithFrame:CGRectZero];
-        _selBorder.backgroundColor = UIColor.clearColor;
-        _selBorder.layer.borderColor = UIColor.systemBlueColor.CGColor;
-        _selBorder.layer.borderWidth = 2.0; _selBorder.hidden = YES; _selBorder.userInteractionEnabled = NO;
-        [self addSubview:_selBorder];
+        _image = image; _mode = mode;
+        self.backgroundColor = UIColor.clearColor;
+        self.multipleTouchEnabled = NO;
+        _bg = [[UIImageView alloc] initWithImage:image];
+        _bg.frame = self.bounds; _bg.contentMode = UIViewContentModeScaleAspectFill;
+        _bg.userInteractionEnabled = NO; _bg.hidden = (mode == STSelectStandard);
+        _bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:_bg];
+        _dim = [CAShapeLayer layer]; _dim.fillRule = kCAFillRuleEvenOdd;
+        _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.45].CGColor;
+        [self.layer addSublayer:_dim];
+        _guides = [CAShapeLayer layer];
+        _guides.strokeColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor; _guides.lineWidth = 0.5;
+        [self.layer addSublayer:_guides];
+        _border = [CAShapeLayer layer]; _border.fillColor = UIColor.clearColor.CGColor;
+        _border.strokeColor = UIColor.whiteColor.CGColor; _border.lineWidth = 1.5;
+        [self.layer addSublayer:_border];
+        _corners = [CAShapeLayer layer]; _corners.fillColor = UIColor.clearColor.CGColor;
+        _corners.strokeColor = UIColor.whiteColor.CGColor; _corners.lineWidth = 3.5;
+        _corners.lineCap = kCALineCapRound;
+        [self.layer addSublayer:_corners];
+        _sizeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _sizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
+        _sizeLabel.textColor = UIColor.whiteColor; _sizeLabel.textAlignment = NSTextAlignmentCenter;
+        _sizeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        _sizeLabel.layer.cornerRadius = 8; _sizeLabel.clipsToBounds = YES; _sizeLabel.hidden = YES;
+        [self addSubview:_sizeLabel];
+        _hint = [[UILabel alloc] initWithFrame:CGRectMake(0, 54, frame.size.width, 20)];
+        _hint.text = mode == STSelectFreeze ? @"已冻结 · 拖动框选，双击全屏" :
+                     mode == STSelectInstant ? @"拖动框选，松手贴图" : @"拖动框选，双击全屏";
+        _hint.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        _hint.textColor = UIColor.whiteColor; _hint.textAlignment = NSTextAlignmentCenter;
+        _hint.layer.shadowColor = UIColor.blackColor.CGColor; _hint.layer.shadowOpacity = 0.6;
+        _hint.layer.shadowRadius = 4; _hint.layer.shadowOffset = CGSizeZero;
+        _hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [self addSubview:_hint];
+        UIButton *cancel = [UIButton buttonWithType:UIButtonTypeCustom];
+        cancel.frame = CGRectMake(14, 44, 40, 40);
+        cancel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+        cancel.layer.cornerRadius = 20;
+        [cancel setTitle:@"✕" forState:UIControlStateNormal];
+        [cancel setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        cancel.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+        [cancel addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:cancel];
+        [self buildBar];
+        [self restoreSelection];
+        [self updateLayers];
     }
     return self;
 }
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    _dragging = YES;
-    CGPoint p = [touches.anyObject locationInView:self];
-    _start = p;
-    _sel = CGRectMake(p.x, p.y, 0, 0); _selBorder.hidden = NO;
-}
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (!_dragging) return;
-    CGPoint p = [touches.anyObject locationInView:self];
-    _sel = CGRectStandardize(CGRectMake(_start.x, _start.y, p.x - _start.x, p.y - _start.y));
-    _selBorder.frame = _sel;
-}
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    _dragging = NO; _selBorder.hidden = YES;
-    if (_sel.size.width < 12 || _sel.size.height < 12) { if (self.onCancel) self.onCancel(); return; }
-    if (self.onFinish) self.onFinish(_sel);
-}
-@end
-
-@interface STFreezeSelectController ()
-@property(nonatomic, strong) UIImage *image;
-@property(nonatomic, strong) STFreezeWindow *window;
-@property(nonatomic) BOOL pinImmediately;
-@property(nonatomic, strong) UIImage *pendingCrop;
-@property(nonatomic) CGRect pendingRect;
-@end
-static STFreezeSelectController *gSTFreezeCurrent = nil;
-
-@implementation STFreezeSelectController
-- (instancetype)initWithImage:(UIImage *)image { if ((self = [super init])) _image = image; return self; }
-- (void)present {
-    UIWindowScene *scene = nil;
-    for (UIScene *c in UIApplication.sharedApplication.connectedScenes) {
-        if ([c isKindOfClass:UIWindowScene.class] && ((UIWindowScene *)c).screen == UIScreen.mainScreen) { scene = (UIWindowScene *)c; break; }
-    }
-    if (!scene) return;
-    STFreezeWindow *w = [[STFreezeWindow alloc] initWithWindowScene:scene];
-    w.frame = scene.coordinateSpace.bounds;
-    w.windowLevel = UIWindowLevelAlert + 12000; w.backgroundColor = UIColor.blackColor;
-    UIViewController *root = [UIViewController new]; root.view.backgroundColor = UIColor.blackColor;
-    w.rootViewController = root;
-    STFreezeSelectView *v = [[STFreezeSelectView alloc] initWithFrame:root.view.bounds image:self.image];
-    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    __weak typeof(self) weakSelf = self;
-    v.onFinish = ^(CGRect rect) { [weakSelf finishWithRect:rect]; };
-    v.onCancel = ^{ [weakSelf dismiss]; if (weakSelf.onCancel) weakSelf.onCancel(); };
-    [root.view addSubview:v];
-    self.window = w; w.hidden = NO;
-}
-+ (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin {
-    if (!image.CGImage) return;
-    STFreezeSelectController *c = [[STFreezeSelectController alloc] initWithImage:image];
-    c.pinImmediately = pin;
-    __weak typeof(c) weakC = c;
-    c.onFinish = ^(UIImage *crop, CGRect rect) {
-        STFreezeSelectController *strong = weakC; if (!strong) return;
-        if (pin) { [strong dismiss]; [STPinView pinImage:crop fromRect:rect]; return; }
-        strong.pendingCrop = crop; strong.pendingRect = rect;
-        [strong showActionBarForCrop:crop];
-    };
-    c.onCancel = ^{ [weakC dismiss]; };
-    // 必须强引用住控制器：begin 返回后若无人持有，控制器连同窗口立即释放，
-    // 冻结层根本不会显示（标准/即时/冻结模式不生效的根源）。
-    gSTFreezeCurrent = c;
-    [c present];
-}
-
-- (void)showActionBarForCrop:(UIImage *)crop {
-    UIViewController *root = self.window.rootViewController;
-    UIView *bar = [[UIView alloc] initWithFrame:CGRectZero];
-    bar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.92];
-    bar.layer.cornerRadius = 24; bar.layer.cornerCurve = kCACornerCurveContinuous;
-    bar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [root.view addSubview:bar];
+- (void)buildBar {
+    if (_mode == STSelectInstant) return;
+    _bar = [[UIView alloc] initWithFrame:CGRectZero];
+    _bar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.92];
+    _bar.layer.cornerRadius = 24; _bar.layer.cornerCurve = kCACornerCurveContinuous;
+    _bar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
     NSArray<NSString *> *titles = @[@"贴图", @"套壳", @"编辑", @"复制", @"保存", @"分享", @"关闭"];
     NSArray<NSString *> *icons = @[@"pin", @"frame", @"edit", @"copy", @"save", @"share", @"close"];
-    CGFloat bw = 46, gap = 2; CGFloat totalW = titles.count * bw + (titles.count - 1) * gap + 14;
-    CGFloat barH = 62; CGRect b = root.view.bounds;
-    bar.frame = CGRectMake((b.size.width - totalW) / 2.0, b.size.height - barH - 34, totalW, barH);
+    CGFloat bw = 46, gap = 2, barH = 62;
+    CGFloat totalW = titles.count * bw + (titles.count - 1) * gap + 14;
+    _bar.frame = CGRectMake((self.bounds.size.width - totalW) / 2.0,
+                            self.bounds.size.height - barH - 34, totalW, barH);
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = (NSInteger)i; btn.frame = CGRectMake(7 + i * (bw + gap), 4, bw, barH - 8);
         [btn setImage:STSolarIcon(icons[i]) forState:UIControlStateNormal];
         btn.imageView.contentMode = UIViewContentModeScaleAspectFit;
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 26, bw, 12)];
-        lb.text = titles[i]; lb.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold]; lb.textColor = UIColor.whiteColor; lb.textAlignment = NSTextAlignmentCenter; lb.userInteractionEnabled = NO;
         btn.imageEdgeInsets = UIEdgeInsetsMake(-8, 0, 8, 0);
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 26, bw, 12)];
+        lb.text = titles[i]; lb.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+        lb.textColor = UIColor.whiteColor; lb.textAlignment = NSTextAlignmentCenter;
+        lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(actionTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [bar addSubview:btn];
+        [_bar addSubview:btn];
+    }
+    [self addSubview:_bar];
+}
+- (void)restoreSelection {
+    if (_mode == STSelectInstant) return;
+    NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:@"STLastSelectionRect"];
+    if (!s.length) return;
+    CGRect r = CGRectFromString(s);
+    CGRect b = self.bounds;
+    if (r.size.width >= 24 && r.size.height >= 24 &&
+        CGRectContainsRect(CGRectInset(b, -1, -1), r)) { _sel = r; _hasSel = YES; }
+}
+- (void)saveSelection {
+    if (!_hasSel) return;
+    [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(_sel)
+                                              forKey:@"STLastSelectionRect"];
+}
+- (void)presentAnimated {
+    _dim.opacity = 0; _border.opacity = 0; _corners.opacity = 0; _guides.opacity = 0;
+    _bar.alpha = 0; _hint.alpha = 0;
+    [UIView animateWithDuration:0.25 animations:^{
+        self->_bar.alpha = 1; self->_hint.alpha = 1;
+    }];
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0; fade.toValue = @1; fade.duration = 0.25;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    for (CAShapeLayer *l in @[_dim, _border, _corners, _guides]) {
+        l.opacity = 1; [l addAnimation:fade forKey:@"present"];
+    }
+    if (_mode == STSelectFreeze) { // 扫描线扫过，提示画面已定格
+        CALayer *scan = [CALayer layer];
+        scan.frame = CGRectMake(0, 0, self.bounds.size.width, 2);
+        scan.backgroundColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
+        [self.layer addSublayer:scan];
+        CABasicAnimation *sweep = [CABasicAnimation animationWithKeyPath:@"position.y"];
+        sweep.fromValue = @0; sweep.toValue = @(self.bounds.size.height);
+        sweep.duration = 0.45; sweep.timingFunction =
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [scan addAnimation:sweep forKey:@"sweep"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [scan removeFromSuperlayer]; });
     }
 }
-
+- (void)layoutSubviews { [super layoutSubviews]; _bg.frame = self.bounds; [self updateLayers]; }
+- (void)updateLayers {
+    CGRect b = self.bounds;
+    UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
+    if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
+    _dim.path = dimPath.CGPath;
+    _border.hidden = _corners.hidden = _guides.hidden = !_hasSel;
+    _sizeLabel.hidden = !_hasSel;
+    if (!_hasSel) return;
+    _border.path = [UIBezierPath bezierPathWithRect:_sel].CGPath;
+    UIBezierPath *g = [UIBezierPath bezierPath];
+    for (int i = 1; i <= 2; i++) {
+        CGFloat x = _sel.origin.x + _sel.size.width * i / 3.0;
+        [g moveToPoint:CGPointMake(x, _sel.origin.y)];
+        [g addLineToPoint:CGPointMake(x, CGRectGetMaxY(_sel))];
+        CGFloat y = _sel.origin.y + _sel.size.height * i / 3.0;
+        [g moveToPoint:CGPointMake(_sel.origin.x, y)];
+        [g addLineToPoint:CGPointMake(CGRectGetMaxX(_sel), y)];
+    }
+    _guides.path = g.CGPath;
+    UIBezierPath *c = [UIBezierPath bezierPath];
+    CGFloat L = 18, x0 = _sel.origin.x, y0 = _sel.origin.y;
+    CGFloat x1 = CGRectGetMaxX(_sel), y1 = CGRectGetMaxY(_sel);
+    [c moveToPoint:CGPointMake(x0, y0 + L)]; [c addLineToPoint:CGPointMake(x0, y0)];
+    [c addLineToPoint:CGPointMake(x0 + L, y0)];
+    [c moveToPoint:CGPointMake(x1 - L, y0)]; [c addLineToPoint:CGPointMake(x1, y0)];
+    [c addLineToPoint:CGPointMake(x1, y0 + L)];
+    [c moveToPoint:CGPointMake(x1, y1 - L)]; [c addLineToPoint:CGPointMake(x1, y1)];
+    [c addLineToPoint:CGPointMake(x1 - L, y1)];
+    [c moveToPoint:CGPointMake(x0 + L, y1)]; [c addLineToPoint:CGPointMake(x0, y1)];
+    [c addLineToPoint:CGPointMake(x0, y1 - L)];
+    _corners.path = c.CGPath;
+    CGFloat scale = UIScreen.mainScreen.scale;
+    _sizeLabel.text = [NSString stringWithFormat:@"%d × %d",
+        (int)lround(_sel.size.width * scale), (int)lround(_sel.size.height * scale)];
+    [_sizeLabel sizeToFit];
+    CGSize ls = CGSizeMake(_sizeLabel.frame.size.width + 16, 20);
+    CGFloat ly = _sel.origin.y - ls.height - 6;
+    if (ly < 44) ly = _sel.origin.y + 6;
+    _sizeLabel.frame = CGRectMake(MAX(4, MIN(b.size.width - ls.width - 4,
+        CGRectGetMidX(_sel) - ls.width / 2)), ly, ls.width, ls.height);
+}
+- (CGPoint)boundedPoint:(CGPoint)p {
+    return CGPointMake(MAX(0, MIN(self.bounds.size.width, p.x)),
+                       MAX(0, MIN(self.bounds.size.height, p.y)));
+}
+- (STDragEdge)edgeAtPoint:(CGPoint)p {
+    if (!_hasSel) return STDragNew;
+    CGFloat t = 28;
+    BOOL l = fabs(p.x - _sel.origin.x) <= t, r = fabs(p.x - CGRectGetMaxX(_sel)) <= t;
+    BOOL tp = fabs(p.y - _sel.origin.y) <= t, bt = fabs(p.y - CGRectGetMaxY(_sel)) <= t;
+    BOOL inX = p.x >= _sel.origin.x - t && p.x <= CGRectGetMaxX(_sel) + t;
+    BOOL inY = p.y >= _sel.origin.y - t && p.y <= CGRectGetMaxY(_sel) + t;
+    STDragEdge e = STDragNone;
+    if (l && inY) e |= STDragLeft;
+    if (r && inY) e |= STDragRight;
+    if (tp && inX) e |= STDragTop;
+    if (bt && inX) e |= STDragBottom;
+    if (e) return e;
+    if (CGRectContainsPoint(_sel, p)) return STDragMove;
+    return STDragNew;
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now - _lastTap < 0.35 && hypot(p.x - _lastTapPoint.x, p.y - _lastTapPoint.y) < 44) {
+        _sel = self.bounds; _hasSel = YES; _edge = STDragNone;
+        [self updateLayers]; [self saveSelection];
+        if (_mode == STSelectInstant && self.onInstant) self.onInstant(_sel);
+        _lastTap = 0; return;
+    }
+    _lastTap = now; _lastTapPoint = p;
+    _dragStart = p; _dragRect = _sel; _edge = [self edgeAtPoint:p];
+    if (_edge == STDragNew) { _sel = CGRectMake(p.x, p.y, 0, 0); _hasSel = YES; }
+    [self updateLayers];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
+    CGFloat dx = p.x - _dragStart.x, dy = p.y - _dragStart.y;
+    CGRect b = self.bounds;
+    if (_edge == STDragNew) {
+        _sel = CGRectStandardize(CGRectMake(_dragStart.x, _dragStart.y, dx, dy));
+    } else if (_edge == STDragMove) {
+        CGRect r = _dragRect;
+        r.origin.x = MAX(0, MIN(b.size.width - r.size.width, r.origin.x + dx));
+        r.origin.y = MAX(0, MIN(b.size.height - r.size.height, r.origin.y + dy));
+        _sel = r;
+    } else if (_edge != STDragNone) {
+        CGRect r = _dragRect;
+        CGFloat x0 = r.origin.x, y0 = r.origin.y;
+        CGFloat x1 = CGRectGetMaxX(r), y1 = CGRectGetMaxY(r);
+        if (_edge & STDragLeft) x0 = MIN(x1 - 24, MAX(0, x0 + dx));
+        if (_edge & STDragRight) x1 = MAX(x0 + 24, MIN(b.size.width, x1 + dx));
+        if (_edge & STDragTop) y0 = MIN(y1 - 24, MAX(0, y0 + dy));
+        if (_edge & STDragBottom) y1 = MAX(y0 + 24, MIN(b.size.height, y1 + dy));
+        _sel = CGRectMake(x0, y0, x1 - x0, y1 - y0);
+    }
+    [self updateLayers];
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_edge == STDragNone) return;
+    BOOL wasNew = (_edge == STDragNew);
+    _edge = STDragNone;
+    if (_sel.size.width < 12 || _sel.size.height < 12) {
+        if (wasNew && _mode == STSelectInstant) { if (self.onCancel) self.onCancel(); return; }
+        _hasSel = NO; [self updateLayers]; return;
+    }
+    [self saveSelection];
+    if (_mode == STSelectInstant && self.onInstant) self.onInstant(_sel);
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _edge = STDragNone;
+}
 - (void)actionTapped:(UIButton *)sender {
-    UIImage *crop = self.pendingCrop; if (!crop) return;
-    switch (sender.tag) {
-        case 0: [STPinView pinImage:crop fromRect:self.pendingRect]; break;
-        case 1: {
-            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
-            UIImage *out = frame ? [frame applyOnce:crop] : nil;
-            if (out) { UIImageWriteToSavedPhotosAlbum(out, nil, NULL, NULL); }
-            break;
-        }
-        case 2: [self dismiss]; STShowEditorInWindowCaptured(crop); return;
-        case 3: UIPasteboard.generalPasteboard.image = crop; break;
-        case 4: UIImageWriteToSavedPhotosAlbum(crop, nil, NULL, NULL); break;
-        case 5: {
-            UIViewController *root = self.window.rootViewController;
-            UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[crop] applicationActivities:nil];
-            if (vc.popoverPresentationController) { vc.popoverPresentationController.sourceView = sender; vc.popoverPresentationController.sourceRect = sender.bounds; }
-            [root presentViewController:vc animated:YES completion:nil];
-            return;
-        }
-        default: break;
+    if (sender.tag != 6 && !_hasSel) { // 没选区先提示，不再点了没反应
+        _hint.text = @"先拖动框选一个区域";
+        return;
     }
-    [self dismiss];
+    if (self.onAction) self.onAction(sender.tag, _sel);
+}
+- (void)cancelTapped { if (self.onCancel) self.onCancel(); }
+@end
+
+@interface STFreezeSelectController ()
+@property(nonatomic, strong) UIImage *image;
+@property(nonatomic, strong) STFreezeWindow *window;
+@property(nonatomic) STSelectMode mode;
+@end
+static STFreezeSelectController *gSTFreezeCurrent = nil;
+
+static UIImage *STCaptureScreenNow(void) {
+    void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW);
+    UIImage *(*fn)(void) = (UIImage *(*)(void))dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
+    if (!fn && uikit) fn = (UIImage *(*)(void))dlsym(uikit, "UICreateScreenUIImage");
+    return fn ? fn() : nil;
 }
 
-- (void)finishWithRect:(CGRect)rect {
-    STFreezeSelectView *v = (STFreezeSelectView *)self.window.rootViewController.view.subviews.firstObject;
-    UIImage *image = v.image; CGSize sz = self.window.bounds.size;
-    if (!image.CGImage) { [self dismiss]; return; }
-    CGRect px = CGRectMake(rect.origin.x / sz.width * image.size.width, rect.origin.y / sz.height * image.size.height,
-                           rect.size.width / sz.width * image.size.width, rect.size.height / sz.height * image.size.height);
-    CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, CGRectIntegral(px));
-    UIImage *crop = cropped ? [UIImage imageWithCGImage:cropped scale:image.scale orientation:image.imageOrientation] : nil;
-    if (cropped) CGImageRelease(cropped);
-    // 不在这里 dismiss：标准/冻结模式还要在同一窗口弹操作条，
-    // 先 dismiss 会让操作条加到 nil 窗口上。dismiss 由 onFinish 分支负责。
-    if (crop && self.onFinish) self.onFinish(crop, rect);
-    else [self dismiss];
+@implementation STFreezeSelectController
+- (instancetype)initWithImage:(UIImage *)image {
+    if ((self = [super init])) { _image = image; _mode = STSelectFreeze; }
+    return self;
 }
-- (void)dismiss { self.window.hidden = YES; self.window = nil; if (gSTFreezeCurrent == self) gSTFreezeCurrent = nil; }
+- (void)present {
+    UIWindowScene *scene = nil;
+    for (UIScene *c in UIApplication.sharedApplication.connectedScenes) {
+        if ([c isKindOfClass:UIWindowScene.class] &&
+            ((UIWindowScene *)c).screen == UIScreen.mainScreen) { scene = (UIWindowScene *)c; break; }
+    }
+    if (!scene) return;
+    STFreezeWindow *w = [[STFreezeWindow alloc] initWithWindowScene:scene];
+    w.frame = scene.coordinateSpace.bounds;
+    w.windowLevel = UIWindowLevelAlert + 12000;
+    w.backgroundColor = UIColor.clearColor;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    w.rootViewController = root;
+    STFreezeSelectView *v = [[STFreezeSelectView alloc] initWithFrame:root.view.bounds
+                                                                image:self.image mode:self.mode];
+    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    __weak typeof(self) weakSelf = self;
+    v.onAction = ^(NSInteger idx, CGRect rect) { [weakSelf handleAction:idx rect:rect]; };
+    v.onInstant = ^(CGRect rect) {
+        UIImage *crop = [weakSelf cropRect:rect fromImage:weakSelf.image];
+        [weakSelf dismiss];
+        if (crop) [STPinView pinImage:crop fromRect:rect];
+    };
+    v.onCancel = ^{ [weakSelf dismiss]; if (weakSelf.onCancel) weakSelf.onCancel(); };
+    [root.view addSubview:v];
+    self.window = w; w.hidden = NO;
+    [v presentAnimated];
+}
++ (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode {
+    if (!image.CGImage) return;
+    if (gSTFreezeCurrent) [gSTFreezeCurrent dismiss]; // 防重复触发叠两层
+    STFreezeSelectController *c = [[STFreezeSelectController alloc] initWithImage:image];
+    c.mode = (mode >= 1 && mode <= 3) ? (STSelectMode)mode : STSelectFreeze;
+    gSTFreezeCurrent = c; // 强引用住，否则窗口随控制器一起释放
+    [c present];
+}
++ (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin {
+    [self beginWithImage:image mode:pin ? STSelectInstant : STSelectFreeze];
+}
+- (UIImage *)cropRect:(CGRect)rect fromImage:(UIImage *)image {
+    if (!image.CGImage) return nil;
+    CGSize sz = self.window.bounds.size;
+    if (sz.width < 1 || sz.height < 1) return nil;
+    CGRect px = CGRectMake(rect.origin.x / sz.width * image.size.width,
+                           rect.origin.y / sz.height * image.size.height,
+                           rect.size.width / sz.width * image.size.width,
+                           rect.size.height / sz.height * image.size.height);
+    CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, CGRectIntegral(px));
+    UIImage *crop = cropped ? [UIImage imageWithCGImage:cropped scale:image.scale
+                                            orientation:image.imageOrientation] : nil;
+    if (cropped) CGImageRelease(cropped);
+    return crop;
+}
+- (void)handleAction:(NSInteger)tag rect:(CGRect)rect {
+    if (tag == 6) { [self dismiss]; return; }
+    __weak typeof(self) weakSelf = self;
+    void (^use)(UIImage *) = ^(UIImage *crop) {
+        STFreezeSelectController *strong = weakSelf;
+        if (!strong || !crop) { [strong dismiss]; return; }
+        switch (tag) {
+            case 0: [STPinView pinImage:crop fromRect:rect]; [strong dismiss]; break;
+            case 1: {
+                STActiveFrame *frame = [STActiveFrame openWithError:NULL];
+                UIImage *out = frame ? [frame applyOnce:crop] : nil;
+                if (out) UIImageWriteToSavedPhotosAlbum(out, nil, NULL, NULL);
+                [strong dismiss]; break;
+            }
+            case 2: [strong dismiss]; STShowEditorInWindowCaptured(crop); break;
+            case 3: UIPasteboard.generalPasteboard.image = crop; [strong dismiss]; break;
+            case 4: UIImageWriteToSavedPhotosAlbum(crop, nil, NULL, NULL); [strong dismiss]; break;
+            case 5: {
+                UIViewController *root = strong.window.rootViewController;
+                UIActivityViewController *vc = [[UIActivityViewController alloc]
+                    initWithActivityItems:@[crop] applicationActivities:nil];
+                if (vc.popoverPresentationController) {
+                    vc.popoverPresentationController.sourceView = root.view;
+                    vc.popoverPresentationController.sourceRect =
+                        CGRectMake(CGRectGetMidX(root.view.bounds), root.view.bounds.size.height - 80, 1, 1);
+                }
+                [root presentViewController:vc animated:YES completion:nil];
+                break;
+            }
+            default: [strong dismiss]; break;
+        }
+    };
+    if (self.mode == STSelectStandard) {
+        // 标准模式看的是实时画面：隐藏本层后重新抓屏再裁，内容与所见一致。
+        self.window.hidden = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIImage *shot = STCaptureScreenNow() ?: weakSelf.image;
+            if (tag == 5) weakSelf.window.hidden = NO;
+            use([weakSelf cropRect:rect fromImage:shot]);
+        });
+    } else {
+        use([self cropRect:rect fromImage:self.image]);
+    }
+}
+- (void)dismiss {
+    self.window.hidden = YES; self.window = nil;
+    if (gSTFreezeCurrent == self) gSTFreezeCurrent = nil;
+}
 @end
 
 // ------------------------------------------------ 贴图窗口

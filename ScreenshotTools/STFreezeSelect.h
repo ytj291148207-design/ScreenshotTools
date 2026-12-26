@@ -11,6 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)present;
 - (void)dismiss;
 + (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin;
+// mode: 1 标准(实时) 2 即时(松手贴图) 3 冻结(定格)
++ (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode;
 @end
 
 // 悬浮贴图窗口：拖动 / 缩放 / 关闭 / 长按菜单（复制、保存、分享、删除、关闭）。

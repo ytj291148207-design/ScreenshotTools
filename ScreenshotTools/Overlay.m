@@ -927,7 +927,7 @@ static void STRunURLEditAction(void) {
     if (triggerMode >= 1) {
         UIImage *shot = STURLCreateScreenImage();
         if (!shot || !shot.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
-        [STFreezeSelectController beginWithImage:shot pinImmediately:(triggerMode == 2)];
+        [STFreezeSelectController beginWithImage:shot mode:triggerMode];
         return;
     }
     if (controller.active) { STPost(ST_EDIT); return; }    // 截图预览正在显示：直接走正常编辑
@@ -983,7 +983,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
                     STDismissSystemScreenshotPreviewWindow();
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.28 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         UIImage *shot = STURLCreateScreenImage();
-                        if (shot && shot.CGImage) [STFreezeSelectController beginWithImage:shot pinImmediately:(triggerMode == 2)];
+                        if (shot && shot.CGImage) [STFreezeSelectController beginWithImage:shot mode:triggerMode];
                     });
                     return;
                 }
