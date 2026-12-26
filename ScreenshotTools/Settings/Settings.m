@@ -54,6 +54,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @property(nonatomic, strong) UISwitch *pairFrameSwitch;
 @end
 
+@interface STTriggerModeController : UITableViewController
+@end
 @interface STCCGlyphSettingsController : UITableViewController
 @end
 @interface STKeyboardDiagnosticsController : UITableViewController
@@ -251,7 +253,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 7;
+    if (section == 1) return 8;
     if (section == 2) return 1;
     return 1;
 }
@@ -273,6 +275,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 4) next = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 5) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 6) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 7) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -407,11 +410,18 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.image = STSettingIconNamed(@"editorFrame", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"套壳 / 编辑模块图标大小";
-        } else {
+        } else if (path.row == 6) {
             content.text = @"调试与诊断";
             content.image = STSettingIconNamed(@"chart", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
             content.secondaryText = @"查看 / 复制添加文字键盘诊断日志";
+        } else {
+            content.text = @"触发模式";
+            content.image = STSettingIconNamed(@"magic", 26.0) ?: [UIImage systemImageNamed:@"wand.and.stars"];
+            content.imageProperties.tintColor = UIColor.systemGreenColor;
+            NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
+            NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
+            content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -1881,3 +1891,36 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
+
+@implementation STTriggerModeController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"触发模式";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return @"iOS 原生截图：使用系统截图（音量上 + 电源键），截图后出现悬浮按键。\n\n标准模式：触发后用冻结画面拖动框选，选择操作。\n\n即时模式：框选后立即悬浮贴图。\n\n冻结模式：先冻结画面，再框选区域。";
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    NSArray<NSString *> *titles = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
+    NSArray<NSString *> *subs = @[@"使用系统截图（音量上 + 电源键）", @"框选区域后选择操作", @"框选后立即悬浮贴图", @"先冻结画面，再框选区域"];
+    NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
+    cell.textLabel.text = titles[(NSUInteger)path.row];
+    cell.detailTextLabel.text = subs[(NSUInteger)path.row];
+    cell.detailTextLabel.numberOfLines = 0;
+    cell.accessoryType = (path.row == mode) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row < 0 || path.row > 3) return;
+    CFPreferencesSetAppValue(ST_TRIGGER_MODE_KEY, (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [table reloadData];
+}
+@end
