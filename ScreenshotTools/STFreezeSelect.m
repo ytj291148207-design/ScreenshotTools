@@ -1,175 +1,375 @@
+// Snapper 式框选 + 贴图（原创实现，行为参考 Snapper 3 的交互模型）。
+//
+// 核心模型：单一常驻窗口 STSnapWindow 内含贴图容器层 + 框选层。
+// pointInside 只在框选进行中 / 点中贴图 / 面板显示中时返回 YES，
+// 其余触摸穿透到下面的 App —— 贴图浮在屏幕上不挡操作。
+//
+// 模式：1 标准 = 透明层看实时画面，确认/动作时隐藏整窗重新抓屏裁剪；
+//       2 即时 = 有上次选区直接贴图，无则定格框选、松手贴图；
+//       3 冻结 = 传入截图作定格背景框选。
+// 框选：无提示文字、无取消按钮；点框内贴图、点框外取消、双击全屏；
+//       动作条跟随选区（下方优先），带分支线连接。
+// 贴图：保持选区原始大小与中心，多张共存，拖动/捏合/双击关闭/
+//       三击保存并关闭/长按菜单/甩出关闭。
+// 另含历史（上限 50）、OCR 与扫码（Vision）、Darwin 通知入口。
+
 #import "STFreezeSelect.h"
 #import "STShared.h"
+#import "STAlbumSaver.h"
 #import "STEditor.h"
 #import "STFrame.h"
 #import "STSolarIcons.h"
-#import <dlfcn.h>
+#import <Vision/Vision.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <objc/runtime.h>
 
-// ------------------------------------------------ 框选层（Clippa 式状态机）
-// 标准(1): 背景透明看实时画面，点操作时隐藏本层重新抓屏再裁剪。
-// 即时(2): 冻结图上拖框，松手立即贴图。
-// 冻结(3): 冻结图 + 扫描入场，选区可调可移，操作栏常驻。
-typedef NS_ENUM(NSInteger, STSelectMode) { STSelectStandard = 1, STSelectInstant = 2, STSelectFreeze = 3 };
+typedef NS_ENUM(NSInteger, STSnapMode) {
+    STSnapStandard = 1, STSnapInstant = 2, STSnapFreeze = 3
+};
+typedef NS_ENUM(NSInteger, STSnapAction) {
+    STActionPin = 0, STActionCopy, STActionSave, STActionShare,
+    STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
+    STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
+    STActionSaveAndClosePin
+};
 typedef NS_ENUM(NSUInteger, STDragEdge) {
     STDragNone = 0, STDragMove, STDragNew,
-    STDragLeft = 1 << 2, STDragRight = 1 << 3, STDragTop = 1 << 4, STDragBottom = 1 << 5
+    STDragLeft = 1 << 2, STDragRight = 1 << 3,
+    STDragTop = 1 << 4, STDragBottom = 1 << 5
 };
 
-@interface STFreezeWindow : UIWindow
+static NSString *const STLastRectKey = @"STLastSelectionRect";
+static const CGFloat STMinSelection = 20.0;
+static const NSUInteger STHistoryLimit = 50;
+static const char STOCRTextKey;
+
+// ------------------------------------------------ 工具函数
+
+static UIImage *STCaptureScreenNow(void) {
+    void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW);
+    UIImage *(*fn)(void) = (UIImage *(*)(void))dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
+    if (!fn && uikit) fn = (UIImage *(*)(void))dlsym(uikit, "UICreateScreenUIImage");
+    return fn ? fn() : nil;
+}
+
+// rect 为窗口坐标（点），boundsSize 为窗口尺寸；按像素比例裁剪并钳制边界。
+static UIImage *STCropImage(UIImage *image, CGRect rect, CGSize boundsSize) {
+    if (!image.CGImage || boundsSize.width < 1 || boundsSize.height < 1) return nil;
+    if (rect.size.width < 1 || rect.size.height < 1) return nil;
+    CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
+    CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
+    if (pw < 1 || ph < 1) return nil;
+    CGRect px = CGRectMake(rect.origin.x / boundsSize.width * pw,
+                           rect.origin.y / boundsSize.height * ph,
+                           rect.size.width / boundsSize.width * pw,
+                           rect.size.height / boundsSize.height * ph);
+    px = CGRectIntersection(CGRectIntegral(px), CGRectMake(0, 0, pw, ph));
+    if (px.size.width < 1 || px.size.height < 1) return nil;
+    CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, px);
+    if (!cropped) return nil;
+    UIImage *crop = [UIImage imageWithCGImage:cropped
+                                        scale:pw / boundsSize.width
+                                  orientation:image.imageOrientation];
+    CGImageRelease(cropped);
+    return crop;
+}
+
+static CGRect STStoredSelection(CGSize boundsSize) {
+    NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:STLastRectKey];
+    if (!s.length) return CGRectNull;
+    CGRect r = CGRectFromString(s);
+    if (r.size.width < STMinSelection || r.size.height < STMinSelection) return CGRectNull;
+    if (!CGRectContainsRect(CGRectMake(-1, -1, boundsSize.width + 2, boundsSize.height + 2), r))
+        return CGRectNull;
+    return r;
+}
+
+static void STStoreSelection(CGRect rect) {
+    if (rect.size.width < STMinSelection || rect.size.height < STMinSelection) return;
+    [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(rect)
+                                              forKey:STLastRectKey];
+}
+
+static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
+    switch (o) {
+        case UIImageOrientationUp: return kCGImagePropertyOrientationUp;
+        case UIImageOrientationDown: return kCGImagePropertyOrientationDown;
+        case UIImageOrientationLeft: return kCGImagePropertyOrientationLeft;
+        case UIImageOrientationRight: return kCGImagePropertyOrientationRight;
+        case UIImageOrientationUpMirrored: return kCGImagePropertyOrientationUpMirrored;
+        case UIImageOrientationDownMirrored: return kCGImagePropertyOrientationDownMirrored;
+        case UIImageOrientationLeftMirrored: return kCGImagePropertyOrientationLeftMirrored;
+        case UIImageOrientationRightMirrored: return kCGImagePropertyOrientationRightMirrored;
+    }
+    return kCGImagePropertyOrientationUp;
+}
+
+// ------------------------------------------------ 穿透容器 / 窗口
+
+// hitTest 只返回子视图命中的结果，自身不吃触摸。
+@interface STPassthroughView : UIView
 @end
-@implementation STFreezeWindow
+@implementation STPassthroughView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self ? nil : hit;
+}
 @end
 
-@interface STFreezeSelectView : UIView
-@property(nonatomic, strong) UIImage *image;
-@property(nonatomic) STSelectMode mode;
+@class STSnapPinView;
+@interface STSnapWindow : UIWindow
+@property(nonatomic) BOOL cropActive;
+@property(nonatomic) BOOL panelActive;
+@property(nonatomic, weak) UIView *pinContainer;
+@end
+@implementation STSnapWindow
+- (BOOL)_canAffectStatusBarAppearance { return NO; }
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!CGRectContainsPoint(self.bounds, point)) return NO;
+    if (self.cropActive || self.panelActive) return YES;
+    if (self.rootViewController.presentedViewController) return YES;
+    for (UIView *pin in self.pinContainer.subviews) {
+        if (!pin.hidden && pin.alpha > 0.01 && CGRectContainsPoint(pin.frame, point))
+            return YES;
+    }
+    return NO; // 其余区域穿透到下面的 App
+}
+@end
+
+// ------------------------------------------------ 贴图视图（声明）
+
+@interface STSnapPinView : UIView
+@property(nonatomic, strong, readonly) UIImage *image;
+@property(nonatomic) BOOL shadowOn;
+@property(nonatomic, copy) void (^onAction)(NSInteger action, STSnapPinView *pin);
+@property(nonatomic, copy) void (^onFling)(STSnapPinView *pin, CGPoint velocity);
+- (instancetype)initWithImage:(UIImage *)image frame:(CGRect)frame;
+@end
+
+// ------------------------------------------------ 框选层（声明）
+
+@interface STCropView : UIView
 @property(nonatomic, readonly) CGRect selectionRect;
-@property(nonatomic, copy) void (^onAction)(NSInteger index, CGRect rect);
-@property(nonatomic, copy) void (^onInstant)(CGRect rect);
+@property(nonatomic, readonly) BOOL hasSelection;
+@property(nonatomic, copy) void (^onConfirm)(CGRect rect);
+@property(nonatomic, copy) void (^onAction)(NSInteger action, CGRect rect);
 @property(nonatomic, copy) void (^onCancel)(void);
-- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image mode:(STSelectMode)mode;
+- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image
+                         mode:(STSnapMode)mode instant:(BOOL)instant;
 - (void)presentAnimated;
 @end
 
-@implementation STFreezeSelectView {
-    CGRect _sel; CGRect _dragRect; CGPoint _dragStart; STDragEdge _edge;
-    BOOL _hasSel; NSTimeInterval _lastTap; CGPoint _lastTapPoint;
-    UIImageView *_bg; CAShapeLayer *_dim, *_border, *_corners, *_guides;
-    UIView *_bar; UILabel *_sizeLabel; UILabel *_hint;
+// ------------------------------------------------ 框选层实现
+
+@implementation STCropView {
+    UIImage *_image;
+    STSnapMode _mode;
+    BOOL _instant;
+    CGRect _sel;
+    BOOL _hasSel;
+    CGRect _dragRect;
+    CGPoint _dragStart;
+    STDragEdge _edge;
+    BOOL _dragging;
+    BOOL _touchInside;
+    BOOL _hasSelBefore;
+    BOOL _ignoreTouch;
+    NSUInteger _snapMask;
+    NSTimeInterval _lastTapTime;
+    CGPoint _lastTapPoint;
+    dispatch_block_t _pendingTap;
+    UIImageView *_bg;
+    CAShapeLayer *_dim, *_borderDark, *_border, *_handles, *_guides, *_branch;
+    UILabel *_sizeLabel;
+    UIVisualEffectView *_bar;
+    UIScrollView *_barScroll;
 }
+
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
-- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image mode:(STSelectMode)mode {
+- (BOOL)hasSelection { return _hasSel; }
+
+- (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image
+                         mode:(STSnapMode)mode instant:(BOOL)instant {
     if ((self = [super initWithFrame:frame])) {
-        _image = image; _mode = mode;
+        _image = image; _mode = mode; _instant = instant;
         self.backgroundColor = UIColor.clearColor;
         self.multipleTouchEnabled = NO;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        // 标准模式无背景（看实时画面）；冻结/即时定格传入截图。
         _bg = [[UIImageView alloc] initWithImage:image];
-        _bg.frame = self.bounds; _bg.contentMode = UIViewContentModeScaleAspectFill;
-        _bg.userInteractionEnabled = NO; _bg.hidden = (mode == STSelectStandard);
+        _bg.frame = self.bounds;
+        _bg.contentMode = UIViewContentModeScaleAspectFill;
+        _bg.userInteractionEnabled = NO;
+        _bg.hidden = (mode == STSnapStandard);
         _bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self addSubview:_bg];
-        _dim = [CAShapeLayer layer]; _dim.fillRule = kCAFillRuleEvenOdd;
-        _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.45].CGColor;
+
+        _dim = [CAShapeLayer layer];
+        _dim.fillRule = kCAFillRuleEvenOdd;
+        _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
         [self.layer addSublayer:_dim];
+
         _guides = [CAShapeLayer layer];
-        _guides.strokeColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor; _guides.lineWidth = 0.5;
+        _guides.strokeColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        _guides.lineWidth = 0.5;
+        _guides.hidden = YES;
         [self.layer addSublayer:_guides];
-        _border = [CAShapeLayer layer]; _border.fillColor = UIColor.clearColor.CGColor;
-        _border.strokeColor = UIColor.whiteColor.CGColor; _border.lineWidth = 1.5;
+
+        _borderDark = [CAShapeLayer layer];
+        _borderDark.fillColor = UIColor.clearColor.CGColor;
+        _borderDark.strokeColor = [UIColor colorWithWhite:0 alpha:0.4].CGColor;
+        _borderDark.lineWidth = 3.0;
+        [self.layer addSublayer:_borderDark];
+
+        _border = [CAShapeLayer layer];
+        _border.fillColor = UIColor.clearColor.CGColor;
+        _border.strokeColor = UIColor.whiteColor.CGColor;
+        _border.lineWidth = 1.5;
         [self.layer addSublayer:_border];
-        _corners = [CAShapeLayer layer]; _corners.fillColor = UIColor.clearColor.CGColor;
-        _corners.strokeColor = UIColor.whiteColor.CGColor; _corners.lineWidth = 3.5;
-        _corners.lineCap = kCALineCapRound;
-        [self.layer addSublayer:_corners];
+
+        _handles = [CAShapeLayer layer];
+        _handles.fillColor = UIColor.whiteColor.CGColor;
+        _handles.strokeColor = [UIColor colorWithWhite:0 alpha:0.45].CGColor;
+        _handles.lineWidth = 1.0;
+        [self.layer addSublayer:_handles];
+
+        _branch = [CAShapeLayer layer];
+        _branch.fillColor = UIColor.whiteColor.CGColor;
+        _branch.strokeColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
+        _branch.lineWidth = 1.5;
+        _branch.hidden = YES;
+        [self.layer addSublayer:_branch];
+
         _sizeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _sizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
-        _sizeLabel.textColor = UIColor.whiteColor; _sizeLabel.textAlignment = NSTextAlignmentCenter;
+        _sizeLabel.textColor = UIColor.whiteColor;
+        _sizeLabel.textAlignment = NSTextAlignmentCenter;
         _sizeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-        _sizeLabel.layer.cornerRadius = 8; _sizeLabel.clipsToBounds = YES; _sizeLabel.hidden = YES;
+        _sizeLabel.layer.cornerRadius = 8;
+        _sizeLabel.clipsToBounds = YES;
+        _sizeLabel.hidden = YES;
+        _sizeLabel.userInteractionEnabled = NO;
         [self addSubview:_sizeLabel];
-        _hint = [[UILabel alloc] initWithFrame:CGRectMake(0, 54, frame.size.width, 20)];
-        _hint.text = mode == STSelectFreeze ? @"已冻结 · 拖动框选，双击全屏" :
-                     mode == STSelectInstant ? @"拖动框选，松手贴图" : @"拖动框选，双击全屏";
-        _hint.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        _hint.textColor = UIColor.whiteColor; _hint.textAlignment = NSTextAlignmentCenter;
-        _hint.layer.shadowColor = UIColor.blackColor.CGColor; _hint.layer.shadowOpacity = 0.6;
-        _hint.layer.shadowRadius = 4; _hint.layer.shadowOffset = CGSizeZero;
-        _hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [self addSubview:_hint];
-        UIButton *cancel = [UIButton buttonWithType:UIButtonTypeCustom];
-        cancel.frame = CGRectMake(14, 44, 40, 40);
-        cancel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-        cancel.layer.cornerRadius = 20;
-        [cancel setTitle:@"✕" forState:UIControlStateNormal];
-        [cancel setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        cancel.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-        [cancel addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:cancel];
+
         [self buildBar];
-        [self restoreSelection];
+
+        // 标准/冻结恢复上次选区并直接显示动作条（Snapper keepRect）。
+        if (!_instant) {
+            CGRect last = STStoredSelection(self.bounds.size);
+            if (!CGRectIsNull(last)) { _sel = last; _hasSel = YES; }
+        }
         [self updateLayers];
+        [self layoutBarAnimated:NO];
     }
     return self;
 }
+
 - (void)buildBar {
-    if (_mode == STSelectInstant) return;
-    _bar = [[UIView alloc] initWithFrame:CGRectZero];
-    _bar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.92];
-    _bar.layer.cornerRadius = 24; _bar.layer.cornerCurve = kCACornerCurveContinuous;
-    _bar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    NSArray<NSString *> *titles = @[@"贴图", @"套壳", @"编辑", @"复制", @"保存", @"分享", @"关闭"];
-    NSArray<NSString *> *icons = @[@"pin", @"frame", @"edit", @"copy", @"save", @"share", @"close"];
-    CGFloat bw = 46, gap = 2, barH = 62;
-    CGFloat totalW = titles.count * bw + (titles.count - 1) * gap + 14;
-    _bar.frame = CGRectMake((self.bounds.size.width - totalW) / 2.0,
-                            self.bounds.size.height - barH - 34, totalW, barH);
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
+    _bar = [[UIVisualEffectView alloc] initWithEffect:blur];
+    _bar.layer.cornerRadius = 18;
+    _bar.layer.cornerCurve = kCACornerCurveContinuous;
+    _bar.clipsToBounds = YES;
+    _bar.hidden = YES;
+    _barScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _barScroll.showsHorizontalScrollIndicator = NO;
+    _barScroll.alwaysBounceHorizontal = YES;
+    [_bar.contentView addSubview:_barScroll];
+
+    NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
+                                    @"套壳", @"OCR", @"扫码", @"历史"];
+    NSArray<NSString *> *solar = @[@"pin", @"copy", @"save", @"share", @"edit", @"frame"];
+    NSArray<NSString *> *symbols = @[@"text.viewfinder", @"qrcode.viewfinder",
+                                     @"clock.arrow.circlepath"];
+    CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.tag = (NSInteger)i; btn.frame = CGRectMake(7 + i * (bw + gap), 4, bw, barH - 8);
-        [btn setImage:STSolarIcon(icons[i]) forState:UIControlStateNormal];
-        btn.imageView.contentMode = UIViewContentModeScaleAspectFit;
-        btn.imageEdgeInsets = UIEdgeInsetsMake(-8, 0, 8, 0);
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 26, bw, 12)];
-        lb.text = titles[i]; lb.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
-        lb.textColor = UIColor.whiteColor; lb.textAlignment = NSTextAlignmentCenter;
+        btn.tag = (NSInteger)i;
+        btn.frame = CGRectMake(i * bw, 0, bw, barH);
+        UIImage *icon = nil;
+        if (i < solar.count) {
+            icon = STSolarIcon(solar[i]);
+        } else {
+            UIImageSymbolConfiguration *cfg =
+                [UIImageSymbolConfiguration configurationWithPointSize:20
+                                                                weight:UIImageSymbolWeightRegular];
+            icon = [UIImage systemImageNamed:symbols[i - solar.count] withConfiguration:cfg];
+            btn.tintColor = UIColor.whiteColor;
+        }
+        UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
+        iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.userInteractionEnabled = NO;
+        if (i >= solar.count) iv.tintColor = UIColor.whiteColor;
+        [btn addSubview:iv];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 18, bw, 13)];
+        lb.text = titles[i];
+        lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
+        lb.textColor = UIColor.whiteColor;
+        lb.textAlignment = NSTextAlignmentCenter;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
-        [btn addTarget:self action:@selector(actionTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [_bar addSubview:btn];
+        [btn addTarget:self action:@selector(actionTapped:)
+      forControlEvents:UIControlEventTouchUpInside];
+        [_barScroll addSubview:btn];
     }
+    _barScroll.contentSize = CGSizeMake(titles.count * bw, barH);
     [self addSubview:_bar];
 }
-- (void)restoreSelection {
-    if (_mode == STSelectInstant) return;
-    NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:@"STLastSelectionRect"];
-    if (!s.length) return;
-    CGRect r = CGRectFromString(s);
-    CGRect b = self.bounds;
-    if (r.size.width >= 24 && r.size.height >= 24 &&
-        CGRectContainsRect(CGRectInset(b, -1, -1), r)) { _sel = r; _hasSel = YES; }
-}
-- (void)saveSelection {
-    if (!_hasSel) return;
-    [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(_sel)
-                                              forKey:@"STLastSelectionRect"];
-}
+
 - (void)presentAnimated {
-    _dim.opacity = 0; _border.opacity = 0; _corners.opacity = 0; _guides.opacity = 0;
-    _bar.alpha = 0; _hint.alpha = 0;
-    [UIView animateWithDuration:0.25 animations:^{
-        self->_bar.alpha = 1; self->_hint.alpha = 1;
-    }];
-    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    fade.fromValue = @0; fade.toValue = @1; fade.duration = 0.25;
-    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    for (CAShapeLayer *l in @[_dim, _border, _corners, _guides]) {
-        l.opacity = 1; [l addAnimation:fade forKey:@"present"];
-    }
-    if (_mode == STSelectFreeze) { // 扫描线扫过，提示画面已定格
-        CALayer *scan = [CALayer layer];
-        scan.frame = CGRectMake(0, 0, self.bounds.size.width, 2);
-        scan.backgroundColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
-        [self.layer addSublayer:scan];
-        CABasicAnimation *sweep = [CABasicAnimation animationWithKeyPath:@"position.y"];
-        sweep.fromValue = @0; sweep.toValue = @(self.bounds.size.height);
-        sweep.duration = 0.45; sweep.timingFunction =
-            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [scan addAnimation:sweep forKey:@"sweep"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [scan removeFromSuperlayer]; });
-    }
+    _dim.opacity = 0;
+    [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
+    if (_hasSel && !_instant) [self showBar];
 }
-- (void)layoutSubviews { [super layoutSubviews]; _bg.frame = self.bounds; [self updateLayers]; }
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _bg.frame = self.bounds;
+    if (_hasSel) { // 旋转/尺寸变化时把选区钳回屏内
+        CGRect b = self.bounds;
+        CGRect r = _sel;
+        r.size.width = MIN(r.size.width, b.size.width);
+        r.size.height = MIN(r.size.height, b.size.height);
+        r.origin.x = MAX(0, MIN(b.size.width - r.size.width, r.origin.x));
+        r.origin.y = MAX(0, MIN(b.size.height - r.size.height, r.origin.y));
+        _sel = r;
+    }
+    [self updateLayers];
+    [self layoutBarAnimated:NO];
+}
+
 - (void)updateLayers {
     CGRect b = self.bounds;
     UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
     if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
     _dim.path = dimPath.CGPath;
-    _border.hidden = _corners.hidden = _guides.hidden = !_hasSel;
+    _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
+    _guides.hidden = !(_hasSel && _dragging);
     _sizeLabel.hidden = !_hasSel;
-    if (!_hasSel) return;
-    _border.path = [UIBezierPath bezierPathWithRect:_sel].CGPath;
+    if (!_hasSel) { _branch.hidden = YES; return; }
+
+    UIBezierPath *rectPath = [UIBezierPath bezierPathWithRect:_sel];
+    _border.path = rectPath.CGPath;
+    _borderDark.path = rectPath.CGPath;
+
+    // 四角 + 四边中点手柄（小方块）
+    UIBezierPath *h = [UIBezierPath bezierPath];
+    CGFloat hs = 7;
+    CGPoint pts[8] = {
+        {_sel.origin.x, _sel.origin.y}, {CGRectGetMidX(_sel), _sel.origin.y},
+        {CGRectGetMaxX(_sel), _sel.origin.y}, {CGRectGetMaxX(_sel), CGRectGetMidY(_sel)},
+        {CGRectGetMaxX(_sel), CGRectGetMaxY(_sel)}, {CGRectGetMidX(_sel), CGRectGetMaxY(_sel)},
+        {_sel.origin.x, CGRectGetMaxY(_sel)}, {_sel.origin.x, CGRectGetMidY(_sel)}
+    };
+    for (int i = 0; i < 8; i++)
+        [h appendPath:[UIBezierPath bezierPathWithRect:
+            CGRectMake(pts[i].x - hs / 2, pts[i].y - hs / 2, hs, hs)]];
+    _handles.path = h.CGPath;
+
+    // 三分辅助线（拖动时显示）
     UIBezierPath *g = [UIBezierPath bezierPath];
     for (int i = 1; i <= 2; i++) {
         CGFloat x = _sel.origin.x + _sel.size.width * i / 3.0;
@@ -180,308 +380,1514 @@ typedef NS_ENUM(NSUInteger, STDragEdge) {
         [g addLineToPoint:CGPointMake(CGRectGetMaxX(_sel), y)];
     }
     _guides.path = g.CGPath;
-    UIBezierPath *c = [UIBezierPath bezierPath];
-    CGFloat L = 18, x0 = _sel.origin.x, y0 = _sel.origin.y;
-    CGFloat x1 = CGRectGetMaxX(_sel), y1 = CGRectGetMaxY(_sel);
-    [c moveToPoint:CGPointMake(x0, y0 + L)]; [c addLineToPoint:CGPointMake(x0, y0)];
-    [c addLineToPoint:CGPointMake(x0 + L, y0)];
-    [c moveToPoint:CGPointMake(x1 - L, y0)]; [c addLineToPoint:CGPointMake(x1, y0)];
-    [c addLineToPoint:CGPointMake(x1, y0 + L)];
-    [c moveToPoint:CGPointMake(x1, y1 - L)]; [c addLineToPoint:CGPointMake(x1, y1)];
-    [c addLineToPoint:CGPointMake(x1 - L, y1)];
-    [c moveToPoint:CGPointMake(x0 + L, y1)]; [c addLineToPoint:CGPointMake(x0, y1)];
-    [c addLineToPoint:CGPointMake(x0, y1 - L)];
-    _corners.path = c.CGPath;
+
     CGFloat scale = UIScreen.mainScreen.scale;
     _sizeLabel.text = [NSString stringWithFormat:@"%d × %d",
         (int)lround(_sel.size.width * scale), (int)lround(_sel.size.height * scale)];
     [_sizeLabel sizeToFit];
     CGSize ls = CGSizeMake(_sizeLabel.frame.size.width + 16, 20);
     CGFloat ly = _sel.origin.y - ls.height - 6;
-    if (ly < 44) ly = _sel.origin.y + 6;
-    _sizeLabel.frame = CGRectMake(MAX(4, MIN(b.size.width - ls.width - 4,
-        CGRectGetMidX(_sel) - ls.width / 2)), ly, ls.width, ls.height);
+    if (ly < 8) ly = _sel.origin.y + 6;
+    _sizeLabel.frame = CGRectMake(
+        MAX(4, MIN(b.size.width - ls.width - 4, CGRectGetMidX(_sel) - ls.width / 2)),
+        ly, ls.width, ls.height);
 }
+
+// 动作条跟随选区：下方优先，放不下放上方，再不行叠在选区内底部；
+// 水平居中于选区并钳制屏内，分支线从选区边缘连到动作条。
+- (void)layoutBarAnimated:(BOOL)animated {
+    if (!_bar) return;
+    if (!_hasSel || _instant) { _bar.hidden = YES; _branch.hidden = YES; return; }
+    CGRect b = self.bounds;
+    CGFloat barH = 56, gap = 14;
+    CGFloat barW = MIN(b.size.width - 16, 9 * 52.0);
+    CGFloat x = MAX(8, MIN(b.size.width - barW - 8, CGRectGetMidX(_sel) - barW / 2));
+    CGFloat yBelow = CGRectGetMaxY(_sel) + gap;
+    CGFloat yAbove = _sel.origin.y - gap - barH;
+    CGFloat y;
+    BOOL below;
+    if (yBelow + barH <= b.size.height - 8) { y = yBelow; below = YES; }
+    else if (yAbove >= 8) { y = yAbove; below = NO; }
+    else { y = MAX(8, b.size.height - barH - 24); below = YES; }
+    CGRect target = CGRectMake(x, y, barW, barH);
+    void (^apply)(void) = ^{
+        self->_bar.frame = target;
+        self->_barScroll.frame = self->_bar.bounds;
+    };
+    if (animated && !_bar.hidden)
+        [UIView animateWithDuration:0.2 animations:apply];
+    else
+        apply();
+
+    // 分支线：选区边缘中点 -> 动作条边缘中点，起点带小圆点
+    CGPoint from = CGPointMake(MAX(x + 10, MIN(x + barW - 10, CGRectGetMidX(_sel))),
+                               below ? CGRectGetMaxY(_sel) : _sel.origin.y);
+    CGPoint to = CGPointMake(from.x, below ? y : y + barH);
+    if (fabs(to.y - from.y) < 4) { _branch.hidden = YES; return; }
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:from];
+    [p addLineToPoint:to];
+    [p appendPath:[UIBezierPath bezierPathWithOvalInRect:
+        CGRectMake(from.x - 3, from.y - 3, 6, 6)]];
+    _branch.path = p.CGPath;
+    _branch.hidden = _bar.hidden;
+}
+
+- (void)showBar {
+    if (_instant || !_hasSel) return;
+    [self layoutBarAnimated:NO];
+    if (_bar.hidden) {
+        _bar.hidden = NO;
+        _bar.alpha = 0;
+        _branch.hidden = NO;
+        [UIView animateWithDuration:0.2 animations:^{ self->_bar.alpha = 1; }];
+    } else {
+        [self layoutBarAnimated:YES];
+    }
+}
+
+- (void)hideBar {
+    _bar.hidden = YES;
+    _branch.hidden = YES;
+}
+
+- (void)actionTapped:(UIButton *)sender {
+    if (!_hasSel) return;
+    if (self.onAction) self.onAction(sender.tag, _sel);
+}
+
+// ------------------------------------------------ 手势
+
 - (CGPoint)boundedPoint:(CGPoint)p {
     return CGPointMake(MAX(0, MIN(self.bounds.size.width, p.x)),
                        MAX(0, MIN(self.bounds.size.height, p.y)));
 }
+
 - (STDragEdge)edgeAtPoint:(CGPoint)p {
     if (!_hasSel) return STDragNew;
-    CGFloat t = 28;
-    BOOL l = fabs(p.x - _sel.origin.x) <= t, r = fabs(p.x - CGRectGetMaxX(_sel)) <= t;
-    BOOL tp = fabs(p.y - _sel.origin.y) <= t, bt = fabs(p.y - CGRectGetMaxY(_sel)) <= t;
-    BOOL inX = p.x >= _sel.origin.x - t && p.x <= CGRectGetMaxX(_sel) + t;
-    BOOL inY = p.y >= _sel.origin.y - t && p.y <= CGRectGetMaxY(_sel) + t;
-    STDragEdge e = STDragNone;
-    if (l && inY) e |= STDragLeft;
-    if (r && inY) e |= STDragRight;
-    if (tp && inX) e |= STDragTop;
-    if (bt && inX) e |= STDragBottom;
-    if (e) return e;
+    CGFloat corner = 30, edge = 22;
+    BOOL nearL = fabs(p.x - _sel.origin.x) <= corner;
+    BOOL nearR = fabs(p.x - CGRectGetMaxX(_sel)) <= corner;
+    BOOL nearT = fabs(p.y - _sel.origin.y) <= corner;
+    BOOL nearB = fabs(p.y - CGRectGetMaxY(_sel)) <= corner;
+    if (nearL && nearT) return STDragLeft | STDragTop;
+    if (nearR && nearT) return STDragRight | STDragTop;
+    if (nearL && nearB) return STDragLeft | STDragBottom;
+    if (nearR && nearB) return STDragRight | STDragBottom;
+    BOOL inX = p.x >= _sel.origin.x - edge && p.x <= CGRectGetMaxX(_sel) + edge;
+    BOOL inY = p.y >= _sel.origin.y - edge && p.y <= CGRectGetMaxY(_sel) + edge;
+    if (fabs(p.x - _sel.origin.x) <= edge && inY) return STDragLeft;
+    if (fabs(p.x - CGRectGetMaxX(_sel)) <= edge && inY) return STDragRight;
+    if (fabs(p.y - _sel.origin.y) <= edge && inX) return STDragTop;
+    if (fabs(p.y - CGRectGetMaxY(_sel)) <= edge && inX) return STDragBottom;
     if (CGRectContainsPoint(_sel, p)) return STDragMove;
     return STDragNew;
 }
+
+- (void)cancelPendingTap {
+    if (_pendingTap) { dispatch_block_cancel(_pendingTap); _pendingTap = nil; }
+}
+
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
     NSTimeInterval now = CACurrentMediaTime();
-    if (now - _lastTap < 0.35 && hypot(p.x - _lastTapPoint.x, p.y - _lastTapPoint.y) < 44) {
-        _sel = self.bounds; _hasSel = YES; _edge = STDragNone;
-        [self updateLayers]; [self saveSelection];
-        if (_mode == STSelectInstant && self.onInstant) self.onInstant(_sel);
-        _lastTap = 0; return;
+    // 双击 = 全屏选区（先取消上一次单击的延迟动作）
+    if (_pendingTap && now - _lastTapTime < 0.35 &&
+        hypot(p.x - _lastTapPoint.x, p.y - _lastTapPoint.y) < 44) {
+        [self cancelPendingTap];
+        _ignoreTouch = YES;
+        _sel = self.bounds;
+        _hasSel = YES;
+        STStoreSelection(_sel);
+        [self updateLayers];
+        if (_instant) { if (self.onConfirm) self.onConfirm(_sel); }
+        else [self showBar];
+        return;
     }
-    _lastTap = now; _lastTapPoint = p;
-    _dragStart = p; _dragRect = _sel; _edge = [self edgeAtPoint:p];
-    if (_edge == STDragNew) { _sel = CGRectMake(p.x, p.y, 0, 0); _hasSel = YES; }
-    [self updateLayers];
+    [self cancelPendingTap];
+    _ignoreTouch = NO;
+    _dragStart = p;
+    _dragRect = _sel;
+    _hasSelBefore = _hasSel;
+    _touchInside = _hasSel && CGRectContainsPoint(_sel, p);
+    _edge = [self edgeAtPoint:p];
+    _dragging = NO;
+    _snapMask = 0;
 }
+
+- (void)applySnap {
+    CGRect b = self.bounds;
+    CGRect r = _sel;
+    NSUInteger snapped = 0;
+    const CGFloat t = 8;
+    if (fabs(r.origin.x) <= t) {
+        if (_edge == STDragMove) r.origin.x = 0;
+        else { r.size.width += r.origin.x; r.origin.x = 0; }
+        snapped |= 1;
+    }
+    CGFloat dxR = b.size.width - CGRectGetMaxX(r);
+    if (fabs(dxR) <= t && r.size.width < b.size.width - 16) {
+        if (_edge == STDragMove) r.origin.x += dxR;
+        else r.size.width += dxR;
+        snapped |= 2;
+    }
+    if (fabs(r.origin.y) <= t) {
+        if (_edge == STDragMove) r.origin.y = 0;
+        else { r.size.height += r.origin.y; r.origin.y = 0; }
+        snapped |= 4;
+    }
+    CGFloat dyB = b.size.height - CGRectGetMaxY(r);
+    if (fabs(dyB) <= t && r.size.height < b.size.height - 16) {
+        if (_edge == STDragMove) r.origin.y += dyB;
+        else r.size.height += dyB;
+        snapped |= 8;
+    }
+    if (snapped & ~_snapMask) {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen impactOccurred];
+    }
+    _snapMask = snapped;
+    _sel = r;
+}
+
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_ignoreTouch || _edge == STDragNone) return;
     CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
     CGFloat dx = p.x - _dragStart.x, dy = p.y - _dragStart.y;
+    if (!_dragging) {
+        if (hypot(dx, dy) <= 6) return; // 单击/拖动阈值
+        _dragging = YES;
+        [self hideBar]; // 拖动中隐藏动作条
+        if (_edge == STDragNew) { _sel = CGRectMake(_dragStart.x, _dragStart.y, 0, 0); _hasSel = YES; }
+    }
     CGRect b = self.bounds;
     if (_edge == STDragNew) {
         _sel = CGRectStandardize(CGRectMake(_dragStart.x, _dragStart.y, dx, dy));
+        _sel = CGRectIntersection(_sel, b);
     } else if (_edge == STDragMove) {
         CGRect r = _dragRect;
         r.origin.x = MAX(0, MIN(b.size.width - r.size.width, r.origin.x + dx));
         r.origin.y = MAX(0, MIN(b.size.height - r.size.height, r.origin.y + dy));
         _sel = r;
-    } else if (_edge != STDragNone) {
-        CGRect r = _dragRect;
-        CGFloat x0 = r.origin.x, y0 = r.origin.y;
-        CGFloat x1 = CGRectGetMaxX(r), y1 = CGRectGetMaxY(r);
-        if (_edge & STDragLeft) x0 = MIN(x1 - 24, MAX(0, x0 + dx));
-        if (_edge & STDragRight) x1 = MAX(x0 + 24, MIN(b.size.width, x1 + dx));
-        if (_edge & STDragTop) y0 = MIN(y1 - 24, MAX(0, y0 + dy));
-        if (_edge & STDragBottom) y1 = MAX(y0 + 24, MIN(b.size.height, y1 + dy));
-        _sel = CGRectMake(x0, y0, x1 - x0, y1 - y0);
+    } else {
+        // 调整大小：允许拖过对边翻转（normalize），最小 20pt 钳制
+        CGFloat x0 = _dragRect.origin.x, x1 = CGRectGetMaxX(_dragRect);
+        CGFloat y0 = _dragRect.origin.y, y1 = CGRectGetMaxY(_dragRect);
+        if (_edge & STDragLeft) x0 = MAX(0, MIN(b.size.width, x0 + dx));
+        if (_edge & STDragRight) x1 = MAX(0, MIN(b.size.width, x1 + dx));
+        if (_edge & STDragTop) y0 = MAX(0, MIN(b.size.height, y0 + dy));
+        if (_edge & STDragBottom) y1 = MAX(0, MIN(b.size.height, y1 + dy));
+        if (_edge & (STDragLeft | STDragRight)) {
+            CGFloat anchor = (_edge & STDragLeft) ? CGRectGetMaxX(_dragRect) : _dragRect.origin.x;
+            CGFloat moving = (_edge & STDragLeft) ? x0 : x1;
+            if (fabs(moving - anchor) < STMinSelection)
+                moving = MAX(0, MIN(b.size.width,
+                    anchor + (moving >= anchor ? STMinSelection : -STMinSelection)));
+            if (_edge & STDragLeft) x0 = moving; else x1 = moving;
+        }
+        if (_edge & (STDragTop | STDragBottom)) {
+            CGFloat anchor = (_edge & STDragTop) ? CGRectGetMaxY(_dragRect) : _dragRect.origin.y;
+            CGFloat moving = (_edge & STDragTop) ? y0 : y1;
+            if (fabs(moving - anchor) < STMinSelection)
+                moving = MAX(0, MIN(b.size.height,
+                    anchor + (moving >= anchor ? STMinSelection : -STMinSelection)));
+            if (_edge & STDragTop) y0 = moving; else y1 = moving;
+        }
+        _sel = CGRectStandardize(CGRectMake(x0, y0, x1 - x0, y1 - y0));
     }
+    [self applySnap];
     [self updateLayers];
 }
+
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (_edge == STDragNone) return;
-    BOOL wasNew = (_edge == STDragNew);
+    if (_ignoreTouch) { _ignoreTouch = NO; return; }
+    CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
+    BOOL wasDragging = _dragging;
+    _dragging = NO;
     _edge = STDragNone;
-    if (_sel.size.width < 12 || _sel.size.height < 12) {
-        if (wasNew && _mode == STSelectInstant) { if (self.onCancel) self.onCancel(); return; }
-        _hasSel = NO; [self updateLayers]; return;
-    }
-    [self saveSelection];
-    if (_mode == STSelectInstant && self.onInstant) self.onInstant(_sel);
-}
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    _edge = STDragNone;
-}
-- (void)actionTapped:(UIButton *)sender {
-    if (sender.tag != 6 && !_hasSel) { // 没选区先提示，不再点了没反应
-        _hint.text = @"先拖动框选一个区域";
+    if (!wasDragging) {
+        // 单击：框内确认贴图，框外取消。延迟 0.32s 等双击（全屏）判定。
+        _lastTapTime = CACurrentMediaTime();
+        _lastTapPoint = p;
+        BOOL inside = _touchInside && _hasSel;
+        CGRect rect = _sel;
+        __weak typeof(self) weakSelf = self;
+        _pendingTap = dispatch_block_create(0, ^{
+            STCropView *strong = weakSelf;
+            if (!strong) return;
+            strong->_pendingTap = nil;
+            if (inside) { if (strong.onConfirm) strong.onConfirm(rect); }
+            else if (strong.onCancel) strong.onCancel();
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), _pendingTap);
         return;
     }
-    if (self.onAction) self.onAction(sender.tag, _sel);
-}
-- (void)cancelTapped { if (self.onCancel) self.onCancel(); }
-@end
-
-@interface STFreezeSelectController ()
-@property(nonatomic, strong) UIImage *image;
-@property(nonatomic, strong) STFreezeWindow *window;
-@property(nonatomic) STSelectMode mode;
-@end
-static STFreezeSelectController *gSTFreezeCurrent = nil;
-
-static UIImage *STCaptureScreenNow(void) {
-    void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW);
-    UIImage *(*fn)(void) = (UIImage *(*)(void))dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
-    if (!fn && uikit) fn = (UIImage *(*)(void))dlsym(uikit, "UICreateScreenUIImage");
-    return fn ? fn() : nil;
+    if (_sel.size.width < STMinSelection || _sel.size.height < STMinSelection) {
+        _sel = _dragRect; // 太小的新框选：恢复原选区
+        _hasSel = _hasSelBefore;
+        [self updateLayers];
+        [self showBar];
+        return;
+    }
+    STStoreSelection(_sel);
+    [self updateLayers];
+    if (_instant) { if (self.onConfirm) self.onConfirm(_sel); }
+    else [self showBar];
 }
 
-@implementation STFreezeSelectController
-- (instancetype)initWithImage:(UIImage *)image {
-    if ((self = [super init])) { _image = image; _mode = STSelectFreeze; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _dragging = NO;
+    _edge = STDragNone;
+    _ignoreTouch = NO;
+    [self cancelPendingTap];
+    [self updateLayers];
+    [self showBar];
+}
+
+- (void)removeFromSuperview {
+    [self cancelPendingTap];
+    [super removeFromSuperview];
+}
+@end
+
+// ------------------------------------------------ 贴图视图实现
+
+@interface STSnapPinView () <UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate>
+@end
+
+@implementation STSnapPinView {
+    UIImageView *_imageView;
+    CGPoint _panStartCenter;
+    CGSize _pinchStartSize;
+}
+
+- (instancetype)initWithImage:(UIImage *)image frame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _image = image;
+        _shadowOn = YES;
+        self.backgroundColor = UIColor.clearColor;
+        self.multipleTouchEnabled = YES;
+        _imageView = [[UIImageView alloc] initWithImage:image];
+        _imageView.frame = self.bounds;
+        _imageView.contentMode = UIViewContentModeScaleAspectFill;
+        _imageView.clipsToBounds = YES;
+        _imageView.layer.cornerRadius = 8;
+        _imageView.layer.cornerCurve = kCACornerCurveContinuous;
+        _imageView.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _imageView.userInteractionEnabled = NO;
+        [self addSubview:_imageView];
+        [self applyShadow];
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handlePan:)];
+        pan.delegate = self;
+        [self addGestureRecognizer:pan];
+        UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handlePinch:)];
+        pinch.delegate = self;
+        [self addGestureRecognizer:pinch];
+
+        UITapGestureRecognizer *triple = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleTripleTap:)];
+        triple.numberOfTapsRequired = 3;
+        [self addGestureRecognizer:triple];
+        UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleDoubleTap:)];
+        dbl.numberOfTapsRequired = 2;
+        [dbl requireGestureRecognizerToFail:triple]; // 三击保存优先于双击关闭
+        [self addGestureRecognizer:dbl];
+
+        [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
+    }
     return self;
 }
-- (void)present {
+
+- (void)applyShadow {
+    self.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.layer.shadowOpacity = _shadowOn ? 0.35f : 0.0f;
+    self.layer.shadowRadius = 12;
+    self.layer.shadowOffset = CGSizeMake(0, 4);
+    self.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:8].CGPath;
+}
+
+- (void)setShadowOn:(BOOL)shadowOn {
+    _shadowOn = shadowOn;
+    [self applyShadow];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _imageView.frame = self.bounds;
+    if (_shadowOn || self.layer.shadowOpacity > 0) [self applyShadow];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return ([g isKindOfClass:UIPanGestureRecognizer.class] &&
+            [other isKindOfClass:UIPinchGestureRecognizer.class]) ||
+           ([g isKindOfClass:UIPinchGestureRecognizer.class] &&
+            [other isKindOfClass:UIPanGestureRecognizer.class]);
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)g {
+    UIView *parent = self.superview;
+    if (!parent) return;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        [parent bringSubviewToFront:self]; // 点中置顶
+        _panStartCenter = self.center;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [g translationInView:parent];
+        self.center = CGPointMake(_panStartCenter.x + t.x, _panStartCenter.y + t.y);
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled) {
+        CGPoint v = [g velocityInView:parent];
+        CGRect b = parent.bounds;
+        BOOL centerOut = !CGRectContainsPoint(b, self.center);
+        BOOL flung = hypot(v.x, v.y) > 1500;
+        if (centerOut || flung) {
+            if (self.onFling) self.onFling(self, v);
+            return;
+        }
+        // 至少留 40pt 在屏内，方便再抓回来
+        CGFloat hw = self.bounds.size.width / 2, hh = self.bounds.size.height / 2;
+        CGPoint c = self.center;
+        c.x = MAX(-hw + 40, MIN(b.size.width + hw - 40, c.x));
+        c.y = MAX(-hh + 40, MIN(b.size.height + hh - 40, c.y));
+        if (!CGPointEqualToPoint(c, self.center))
+            [UIView animateWithDuration:0.25 animations:^{ self.center = c; }];
+    }
+}
+
+- (void)handlePinch:(UIPinchGestureRecognizer *)g {
+    UIView *parent = self.superview;
+    if (!parent) return;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        [parent bringSubviewToFront:self];
+        _pinchStartSize = self.bounds.size;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        if (_pinchStartSize.width < 1 || _pinchStartSize.height < 1) return;
+        CGFloat maxW = parent.bounds.size.width * 2;
+        CGFloat w = MAX(40, MIN(maxW, _pinchStartSize.width * g.scale));
+        CGFloat ratio = w / _pinchStartSize.width;
+        CGPoint center = self.center; // 以中心缩放
+        self.bounds = CGRectMake(0, 0, w, _pinchStartSize.height * ratio);
+        self.center = center;
+    }
+}
+
+- (void)handleDoubleTap:(UITapGestureRecognizer *)g {
+    if (self.onAction) self.onAction(STActionClosePin, self);
+}
+
+- (void)handleTripleTap:(UITapGestureRecognizer *)g {
+    if (self.onAction) self.onAction(STActionSaveAndClosePin, self);
+}
+
+// 长按菜单（UIContextMenuInteraction，iOS 15+）
+- (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)interaction
+                        configurationForMenuAtLocation:(CGPoint)location {
+    [self.superview bringSubviewToFront:self];
+    __weak typeof(self) weakSelf = self;
+    UIAction * (^make)(NSString *, NSString *, NSInteger, BOOL) =
+        ^UIAction *(NSString *title, NSString *symbol, NSInteger action, BOOL destructive) {
+            UIAction *a = [UIAction actionWithTitle:title
+                                              image:[UIImage systemImageNamed:symbol]
+                                         identifier:nil
+                                            handler:^(__kindof UIAction *act) {
+                STSnapPinView *strong = weakSelf;
+                if (strong && strong.onAction) strong.onAction(action, strong);
+            }];
+            if (destructive) a.attributes = UIMenuElementAttributesDestructive;
+            return a;
+        };
+    UIAction *shadow = make(_shadowOn ? @"关闭阴影" : @"开启阴影", @"shadow",
+                            STActionToggleShadow, NO);
+    shadow.state = _shadowOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    NSArray<UIMenuElement *> *items = @[
+        make(@"复制", @"doc.on.doc", STActionCopy, NO),
+        make(@"保存", @"square.and.arrow.down", STActionSave, NO),
+        make(@"分享", @"square.and.arrow.up", STActionShare, NO),
+        make(@"编辑", @"pencil", STActionEdit, NO),
+        make(@"套壳", @"iphone", STActionFrame, NO),
+        make(@"OCR", @"text.viewfinder", STActionOCR, NO),
+        make(@"扫码", @"qrcode.viewfinder", STActionScan, NO),
+        shadow,
+        make(@"关闭此图", @"xmark.circle", STActionClosePin, YES),
+        make(@"关闭全部", @"xmark.circle.fill", STActionCloseAllPins, YES),
+    ];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil
+                                                   previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+        return [UIMenu menuWithTitle:@"" children:items];
+    }];
+}
+@end
+
+// ------------------------------------------------ 管理器
+
+static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
+                                 CFStringRef name, const void *object,
+                                 CFDictionaryRef info) {
+    NSString *event = [(__bridge NSString *)name copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[STSnapManager shared] handleDarwinEvent:event];
+    });
+}
+
+
+@interface STSnapManager : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate>
++ (instancetype)shared;
+- (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
+              onFinish:(void (^)(UIImage *, CGRect))onFinish
+              onCancel:(void (^)(void))onCancel;
+- (void)cancelCropNotifying:(BOOL)notify;
+- (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record;
+- (void)closeAllPins;
+- (void)openLastSnap;
+- (void)showHistory;
+- (void)registerDarwinNotifications;
+- (void)handleDarwinEvent:(NSString *)event;
+@end
+
+@implementation STSnapManager {
+    STSnapWindow *_window;
+    STPassthroughView *_pinContainer;
+    NSMutableArray<STSnapPinView *> *_pins;
+    STCropView *_cropView;
+    UIImage *_sessionImage;
+    STSnapMode _sessionMode;
+    void (^_sessionOnFinish)(UIImage *, CGRect);
+    void (^_sessionOnCancel)(void);
+    UIView *_panelView;          // 历史 / OCR 面板容器（全屏压暗层）
+    UICollectionView *_historyGrid;
+    NSArray<NSDictionary *> *_historyShown;
+    UILabel *_toastLabel;
+    NSUInteger _toastToken;
+    dispatch_queue_t _historyQueue;
+}
+
++ (instancetype)shared {
+    static STSnapManager *manager;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ manager = [STSnapManager new]; });
+    return manager;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _pins = [NSMutableArray array];
+        _historyQueue = dispatch_queue_create("com.netskao.screenshottools.snaphistory",
+                                              DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+// ---------- 窗口 ----------
+
+- (STSnapWindow *)ensureWindow {
     UIWindowScene *scene = nil;
     for (UIScene *c in UIApplication.sharedApplication.connectedScenes) {
         if ([c isKindOfClass:UIWindowScene.class] &&
-            ((UIWindowScene *)c).screen == UIScreen.mainScreen) { scene = (UIWindowScene *)c; break; }
+            ((UIWindowScene *)c).screen == UIScreen.mainScreen) {
+            scene = (UIWindowScene *)c;
+            break;
+        }
     }
-    if (!scene) return;
-    STFreezeWindow *w = [[STFreezeWindow alloc] initWithWindowScene:scene];
+    if (!scene) return nil;
+    if (_window) {
+        _window.frame = scene.coordinateSpace.bounds;
+        return _window;
+    }
+    STSnapWindow *w = [[STSnapWindow alloc] initWithWindowScene:scene];
     w.frame = scene.coordinateSpace.bounds;
     w.windowLevel = UIWindowLevelAlert + 12000;
     w.backgroundColor = UIColor.clearColor;
     UIViewController *root = [UIViewController new];
-    root.view.backgroundColor = UIColor.clearColor;
+    STPassthroughView *rootView = [[STPassthroughView alloc] initWithFrame:w.bounds];
+    rootView.backgroundColor = UIColor.clearColor;
+    rootView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    root.view = rootView;
     w.rootViewController = root;
-    STFreezeSelectView *v = [[STFreezeSelectView alloc] initWithFrame:root.view.bounds
-                                                                image:self.image mode:self.mode];
-    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    __weak typeof(self) weakSelf = self;
-    v.onAction = ^(NSInteger idx, CGRect rect) { [weakSelf handleAction:idx rect:rect]; };
-    v.onInstant = ^(CGRect rect) {
-        UIImage *crop = [weakSelf cropRect:rect fromImage:weakSelf.image];
-        [weakSelf dismiss];
-        if (crop) [STPinView pinImage:crop fromRect:rect];
-    };
-    v.onCancel = ^{ [weakSelf dismiss]; if (weakSelf.onCancel) weakSelf.onCancel(); };
-    [root.view addSubview:v];
-    self.window = w; w.hidden = NO;
-    [v presentAnimated];
+    _pinContainer = [[STPassthroughView alloc] initWithFrame:rootView.bounds];
+    _pinContainer.backgroundColor = UIColor.clearColor;
+    _pinContainer.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [rootView addSubview:_pinContainer];
+    w.pinContainer = _pinContainer;
+    w.hidden = YES;
+    _window = w;
+    return w;
 }
-+ (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode {
+
+- (UIView *)rootView { return _window.rootViewController.view; }
+
+- (void)refreshWindowVisibility {
+    if (!_window) return;
+    _window.cropActive = (_cropView != nil);
+    _window.panelActive = (_panelView != nil);
+    BOOL need = _pins.count > 0 || _cropView != nil || _panelView != nil ||
+                _toastLabel != nil ||
+                _window.rootViewController.presentedViewController != nil;
+    _window.hidden = !need;
+}
+
+// ---------- 框选会话 ----------
+
+- (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
+              onFinish:(void (^)(UIImage *, CGRect))onFinish
+              onCancel:(void (^)(void))onCancel {
     if (!image.CGImage) return;
-    if (gSTFreezeCurrent) [gSTFreezeCurrent dismiss]; // 防重复触发叠两层
-    STFreezeSelectController *c = [[STFreezeSelectController alloc] initWithImage:image];
-    c.mode = (mode >= 1 && mode <= 3) ? (STSelectMode)mode : STSelectFreeze;
-    gSTFreezeCurrent = c; // 强引用住，否则窗口随控制器一起释放
-    [c present];
-}
-+ (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin {
-    [self beginWithImage:image mode:pin ? STSelectInstant : STSelectFreeze];
-}
-- (UIImage *)cropRect:(CGRect)rect fromImage:(UIImage *)image {
-    if (!image.CGImage) return nil;
-    CGSize sz = self.window.bounds.size;
-    if (sz.width < 1 || sz.height < 1) return nil;
-    CGRect px = CGRectMake(rect.origin.x / sz.width * image.size.width,
-                           rect.origin.y / sz.height * image.size.height,
-                           rect.size.width / sz.width * image.size.width,
-                           rect.size.height / sz.height * image.size.height);
-    CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, CGRectIntegral(px));
-    UIImage *crop = cropped ? [UIImage imageWithCGImage:cropped scale:image.scale
-                                            orientation:image.imageOrientation] : nil;
-    if (cropped) CGImageRelease(cropped);
-    return crop;
-}
-- (void)handleAction:(NSInteger)tag rect:(CGRect)rect {
-    if (tag == 6) { [self dismiss]; return; }
-    __weak typeof(self) weakSelf = self;
-    void (^use)(UIImage *) = ^(UIImage *crop) {
-        STFreezeSelectController *strong = weakSelf;
-        if (!strong || !crop) { [strong dismiss]; return; }
-        switch (tag) {
-            case 0: [STPinView pinImage:crop fromRect:rect]; [strong dismiss]; break;
-            case 1: {
-                STActiveFrame *frame = [STActiveFrame openWithError:NULL];
-                UIImage *out = frame ? [frame applyOnce:crop] : nil;
-                if (out) UIImageWriteToSavedPhotosAlbum(out, nil, NULL, NULL);
-                [strong dismiss]; break;
+    if (![self ensureWindow]) return;
+    [self dismissPanel];
+    if (_cropView) [self cancelCropNotifying:NO]; // 防重复触发，贴图保留
+    STSnapMode snapMode = (mode >= 1 && mode <= 3) ? (STSnapMode)mode : STSnapFreeze;
+    CGRect bounds = _window.bounds;
+
+    // 即时模式且有上次选区：直接贴图，不出框选 UI
+    if (snapMode == STSnapInstant) {
+        CGRect last = STStoredSelection(bounds.size);
+        if (!CGRectIsNull(last)) {
+            UIImage *crop = STCropImage(image, last, bounds.size);
+            if (crop) {
+                [self addHistoryImage:crop rect:last];
+                [self addPinImage:crop frame:last animated:YES];
+                if (onFinish) onFinish(crop, last);
+                return;
             }
-            case 2: [strong dismiss]; STShowEditorInWindowCaptured(crop); break;
-            case 3: UIPasteboard.generalPasteboard.image = crop; [strong dismiss]; break;
-            case 4: UIImageWriteToSavedPhotosAlbum(crop, nil, NULL, NULL); [strong dismiss]; break;
-            case 5: {
-                UIViewController *root = strong.window.rootViewController;
-                UIActivityViewController *vc = [[UIActivityViewController alloc]
-                    initWithActivityItems:@[crop] applicationActivities:nil];
-                if (vc.popoverPresentationController) {
-                    vc.popoverPresentationController.sourceView = root.view;
-                    vc.popoverPresentationController.sourceRect =
-                        CGRectMake(CGRectGetMidX(root.view.bounds), root.view.bounds.size.height - 80, 1, 1);
-                }
-                [root presentViewController:vc animated:YES completion:nil];
-                break;
-            }
-            default: [strong dismiss]; break;
         }
+    }
+
+    _sessionImage = image;
+    _sessionMode = snapMode;
+    _sessionOnFinish = [onFinish copy];
+    _sessionOnCancel = [onCancel copy];
+    STCropView *crop = [[STCropView alloc] initWithFrame:bounds image:image
+                                                    mode:snapMode
+                                                 instant:(snapMode == STSnapInstant)];
+    __weak typeof(self) weakSelf = self;
+    crop.onConfirm = ^(CGRect rect) { [weakSelf performAction:STActionPin rect:rect]; };
+    crop.onAction = ^(NSInteger action, CGRect rect) {
+        [weakSelf performAction:action rect:rect];
     };
-    if (self.mode == STSelectStandard) {
-        // 标准模式看的是实时画面：隐藏本层后重新抓屏再裁，内容与所见一致。
-        self.window.hidden = YES;
+    crop.onCancel = ^{ [weakSelf cancelCropNotifying:YES]; };
+    _cropView = crop;
+    [[self rootView] addSubview:crop]; // 框选层在贴图之上
+    [self refreshWindowVisibility];
+    [crop presentAnimated];
+}
+
+- (void)clearSession {
+    _sessionImage = nil;
+    _sessionOnFinish = nil;
+    _sessionOnCancel = nil;
+}
+
+- (void)cancelCropNotifying:(BOOL)notify {
+    void (^onCancel)(void) = _sessionOnCancel;
+    [_cropView removeFromSuperview];
+    _cropView = nil;
+    [self clearSession];
+    [self refreshWindowVisibility];
+    if (notify && onCancel) onCancel();
+}
+
+// 退出框选（不通知）；animated 时压暗层淡出，贴图在下层显现。
+- (void)exitCropAnimated:(BOOL)animated {
+    STCropView *crop = _cropView;
+    _cropView = nil;
+    [self clearSession];
+    if (!crop) { [self refreshWindowVisibility]; return; }
+    if (animated) {
+        [UIView animateWithDuration:0.28 animations:^{
+            crop.alpha = 0;
+        } completion:^(BOOL finished) {
+            [crop removeFromSuperview];
+            [self refreshWindowVisibility];
+        }];
+        [self refreshWindowVisibility];
+    } else {
+        [crop removeFromSuperview];
+        [self refreshWindowVisibility];
+    }
+}
+
+// 取得选区裁剪图。标准模式隐藏整窗（含贴图）重新抓屏，避免贴图进截图；
+// 回调时窗口可能仍隐藏，调用方处理完须 refreshWindowVisibility。
+- (void)obtainCropForRect:(CGRect)rect completion:(void (^)(UIImage *))completion {
+    UIImage *sessionImage = _sessionImage;
+    CGSize boundsSize = _window.bounds.size;
+    if (_sessionMode == STSnapStandard) {
+        _window.hidden = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            UIImage *shot = STCaptureScreenNow() ?: weakSelf.image;
-            if (tag == 5) weakSelf.window.hidden = NO;
-            use([weakSelf cropRect:rect fromImage:shot]);
+            UIImage *shot = STCaptureScreenNow() ?: sessionImage;
+            completion(STCropImage(shot, rect, boundsSize));
         });
     } else {
-        use([self cropRect:rect fromImage:self.image]);
+        completion(STCropImage(sessionImage, rect, boundsSize));
     }
 }
-- (void)dismiss {
-    self.window.hidden = YES; self.window = nil;
-    if (gSTFreezeCurrent == self) gSTFreezeCurrent = nil;
-}
-@end
 
-// ------------------------------------------------ 贴图窗口
-@interface STPinWindow : UIWindow
-@property(nonatomic, strong) UIImageView *imageView;
-@property(nonatomic) CGFloat baseScale;
-@end
-@interface STPinWindow () <UIGestureRecognizerDelegate>
-@end
-@implementation STPinWindow
-- (void)setImage:(UIImage *)image {
-    self.imageView = [[UIImageView alloc] initWithImage:image];
-    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    self.imageView.userInteractionEnabled = YES;
-    self.imageView.layer.cornerRadius = 10; self.imageView.clipsToBounds = YES;
-    self.imageView.layer.shadowColor = UIColor.blackColor.CGColor; self.imageView.layer.shadowOpacity = 0.35;
-    self.imageView.layer.shadowRadius = 12; self.imageView.layer.shadowOffset = CGSizeMake(0, 4);
-    [self addSubview:self.imageView];
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
-    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
-    [self.imageView addGestureRecognizer:pan]; [self.imageView addGestureRecognizer:pinch]; [self.imageView addGestureRecognizer:lp];
-    self.windowLevel = UIWindowLevelAlert + 13000;
+- (void)performAction:(NSInteger)action rect:(CGRect)rect {
+    if (!_cropView) return; // 已退出框选（防动作条连点/延迟单击重复触发）
+    if (action == STActionHistory) {
+        [self exitCropAnimated:NO];
+        [self showHistory];
+        return;
+    }
+    void (^onFinish)(UIImage *, CGRect) = _sessionOnFinish;
+    __weak typeof(self) weakSelf = self;
+    [self obtainCropForRect:rect completion:^(UIImage *crop) {
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        if (!crop) {
+            [strong exitCropAnimated:NO];
+            [strong showToast:@"截图失败"];
+            return;
+        }
+        [strong addHistoryImage:crop rect:rect];
+        switch (action) {
+            case STActionPin:
+                [strong addPinImage:crop frame:rect animated:YES];
+                [strong exitCropAnimated:YES]; // 压暗淡出，阴影淡入
+                if (onFinish) onFinish(crop, rect);
+                break;
+            case STActionCopy:
+                UIPasteboard.generalPasteboard.image = crop;
+                [strong exitCropAnimated:NO];
+                [strong showToast:@"已复制"];
+                break;
+            case STActionSave:
+                [strong exitCropAnimated:NO];
+                [strong saveImage:crop];
+                break;
+            case STActionShare:
+                [strong exitCropAnimated:NO];
+                [strong shareImage:crop sourceRect:rect];
+                break;
+            case STActionEdit:
+                [strong exitCropAnimated:NO];
+                STShowEditorInWindowCaptured(crop);
+                break;
+            case STActionFrame:
+                [strong exitCropAnimated:NO];
+                [strong applyFrameAndSave:crop];
+                break;
+            case STActionOCR:
+                [strong exitCropAnimated:NO];
+                [strong runOCR:crop];
+                break;
+            case STActionScan:
+                [strong exitCropAnimated:NO];
+                [strong runScan:crop];
+                break;
+            default:
+                [strong exitCropAnimated:NO];
+                break;
+        }
+    }];
 }
-- (void)handlePan:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:self]; CGRect f = self.imageView.frame;
-    f.origin.x += t.x; f.origin.y += t.y; self.imageView.frame = f; [g setTranslation:CGPointZero inView:self];
-}
-- (void)handlePinch:(UIPinchGestureRecognizer *)g {
-    CGRect f = self.imageView.frame; CGFloat s = g.scale; g.scale = 1.0;
-    f.size.width = MAX(48, f.size.width * s); f.size.height = MAX(48, f.size.height * s);
-    self.imageView.frame = f;
-}
-- (void)handleLongPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    UIImage *image = self.imageView.image;
-    [a addAction:[UIAlertAction actionWithTitle:@"复制" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { UIPasteboard.generalPasteboard.image = image; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { UIImageWriteToSavedPhotosAlbum(image, nil, NULL, NULL); }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"分享" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self shareImage:image]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { self.hidden = YES; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    UIViewController *top = self.rootViewController;
-    if (a.popoverPresentationController) { a.popoverPresentationController.sourceView = self.imageView; a.popoverPresentationController.sourceRect = self.imageView.bounds; }
-    [top presentViewController:a animated:YES completion:nil];
-}
-- (void)shareImage:(UIImage *)image {
-    UIViewController *top = self.rootViewController;
-    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[image] applicationActivities:nil];
-    if (vc.popoverPresentationController) { vc.popoverPresentationController.sourceView = self.imageView; vc.popoverPresentationController.sourceRect = self.imageView.bounds; }
-    [top presentViewController:vc animated:YES completion:nil];
-}
-@end
 
-static NSMutableArray<STPinWindow *> *gPins;
-@implementation STPinView
-+ (void)pinImage:(UIImage *)image fromRect:(CGRect)rectInWindow {
+// ---------- 贴图管理 ----------
+
+- (CGRect)clampedPinFrame:(CGRect)frame image:(UIImage *)image {
+    CGSize bounds = _window.bounds.size;
+    CGRect f = frame;
+    if (f.size.width < 1 || f.size.height < 1) {
+        f.size = image.size;
+        f.origin = CGPointMake((bounds.width - f.size.width) / 2,
+                               (bounds.height - f.size.height) / 2);
+    }
+    // 保持原始大小；仅当超出屏幕才等比缩小到屏内
+    CGFloat scale = MIN(1.0, MIN(bounds.width / MAX(1, f.size.width),
+                                 bounds.height / MAX(1, f.size.height)));
+    if (scale < 1.0) {
+        CGPoint center = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        f.size = CGSizeMake(f.size.width * scale, f.size.height * scale);
+        f.origin = CGPointMake(center.x - f.size.width / 2, center.y - f.size.height / 2);
+    }
+    f.origin.x = MAX(0, MIN(bounds.width - f.size.width, f.origin.x));
+    f.origin.y = MAX(0, MIN(bounds.height - f.size.height, f.origin.y));
+    return f;
+}
+
+- (void)addPinImage:(UIImage *)image frame:(CGRect)frame animated:(BOOL)animated {
+    if (!image.CGImage || ![self ensureWindow]) return;
+    CGRect f = [self clampedPinFrame:frame image:image];
+    STSnapPinView *pin = [[STSnapPinView alloc] initWithImage:image frame:f];
+    __weak typeof(self) weakSelf = self;
+    pin.onAction = ^(NSInteger action, STSnapPinView *p) {
+        [weakSelf handlePinAction:action pin:p];
+    };
+    pin.onFling = ^(STSnapPinView *p, CGPoint velocity) {
+        [weakSelf removePin:p velocity:velocity];
+    };
+    [_pins addObject:pin];
+    [_pinContainer addSubview:pin];
+    [self refreshWindowVisibility];
+    if (animated) {
+        pin.alpha = 0;
+        pin.transform = CGAffineTransformMakeScale(0.98, 0.98);
+        [UIView animateWithDuration:0.28 delay:0
+             usingSpringWithDamping:0.85 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+                             pin.alpha = 1;
+                             pin.transform = CGAffineTransformIdentity;
+                         } completion:nil];
+    }
+}
+
+- (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record {
     if (!image.CGImage) return;
-    if (!gPins) gPins = [NSMutableArray array];
-    UIWindowScene *scene = nil;
-    for (UIScene *c in UIApplication.sharedApplication.connectedScenes) {
-        if ([c isKindOfClass:UIWindowScene.class] && ((UIWindowScene *)c).screen == UIScreen.mainScreen) { scene = (UIWindowScene *)c; break; }
-    }
-    if (!scene) return;
-    STPinWindow *w = [[STPinWindow alloc] initWithWindowScene:scene];
-    w.frame = scene.coordinateSpace.bounds; w.backgroundColor = UIColor.clearColor;
-    UIViewController *root = [UIViewController new]; root.view.backgroundColor = UIColor.clearColor; w.rootViewController = root;
-    [w setImage:image];
-    CGFloat maxW = w.bounds.size.width * 0.55;
-    CGFloat scale = MIN(1.0, maxW / MAX(1, image.size.width));
-    CGFloat iw = image.size.width * scale, ih = image.size.height * scale;
-    CGFloat x = rectInWindow.origin.x, y = rectInWindow.origin.y;
-    x = MAX(8, MIN(w.bounds.size.width - iw - 8, x));
-    y = MAX(8, MIN(w.bounds.size.height - ih - 8, y));
-    w.imageView.frame = CGRectMake(x, y, iw, ih);
-    w.hidden = NO;
-    [gPins addObject:w];
+    if (record) [self addHistoryImage:image rect:rect];
+    [self addPinImage:image frame:rect animated:YES];
 }
-+ (void)closeAll { for (STPinWindow *w in gPins) w.hidden = YES; [gPins removeAllObjects]; }
+
+- (void)removePin:(STSnapPinView *)pin velocity:(CGPoint)velocity {
+    if (!pin || ![_pins containsObject:pin]) return;
+    [_pins removeObject:pin];
+    CGPoint target = pin.center;
+    if (hypot(velocity.x, velocity.y) > 10) {
+        target.x += velocity.x * 0.28;
+        target.y += velocity.y * 0.28;
+    } else {
+        // 中心已出屏但速度小：沿出屏方向推出
+        CGSize b = _window.bounds.size;
+        if (target.x < 0) target.x = -pin.bounds.size.width;
+        else if (target.x > b.width) target.x = b.width + pin.bounds.size.width;
+        if (target.y < 0) target.y = -pin.bounds.size.height;
+        else if (target.y > b.height) target.y = b.height + pin.bounds.size.height;
+    }
+    [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+                         pin.center = target;
+                         pin.alpha = 0;
+                     } completion:^(BOOL finished) {
+                         [pin removeFromSuperview];
+                         [self refreshWindowVisibility];
+                     }];
+    [self refreshWindowVisibility];
+}
+
+- (void)closePin:(STSnapPinView *)pin {
+    if (!pin || ![_pins containsObject:pin]) return;
+    [_pins removeObject:pin];
+    [UIView animateWithDuration:0.22 animations:^{
+        pin.alpha = 0;
+        pin.transform = CGAffineTransformMakeScale(0.92, 0.92);
+    } completion:^(BOOL finished) {
+        [pin removeFromSuperview];
+        [self refreshWindowVisibility];
+    }];
+    [self refreshWindowVisibility];
+}
+
+- (void)closeAllPins {
+    NSArray<STSnapPinView *> *all = [_pins copy];
+    [_pins removeAllObjects];
+    for (STSnapPinView *pin in all) {
+        [UIView animateWithDuration:0.22 animations:^{
+            pin.alpha = 0;
+        } completion:^(BOOL finished) {
+            [pin removeFromSuperview];
+            [self refreshWindowVisibility];
+        }];
+    }
+    [self refreshWindowVisibility];
+}
+
+- (void)handlePinAction:(NSInteger)action pin:(STSnapPinView *)pin {
+    UIImage *image = pin.image;
+    switch (action) {
+        case STActionCopy:
+            UIPasteboard.generalPasteboard.image = image;
+            [self showToast:@"已复制"];
+            break;
+        case STActionSave:
+            [self saveImage:image];
+            break;
+        case STActionShare:
+            [self shareImage:image sourceRect:pin.frame];
+            break;
+        case STActionEdit:
+            STShowEditorInWindowCaptured(image);
+            break;
+        case STActionFrame:
+            [self applyFrameAndSave:image];
+            break;
+        case STActionOCR:
+            [self runOCR:image];
+            break;
+        case STActionScan:
+            [self runScan:image];
+            break;
+        case STActionToggleShadow:
+            pin.shadowOn = !pin.shadowOn;
+            break;
+        case STActionClosePin:
+            [self closePin:pin];
+            break;
+        case STActionCloseAllPins:
+            [self closeAllPins];
+            break;
+        case STActionSaveAndClosePin:
+            [self saveImage:image];
+            [self closePin:pin];
+            break;
+        default:
+            break;
+    }
+}
+
+// ---------- 复制/保存/分享/套壳/toast ----------
+
+- (void)saveImage:(UIImage *)image {
+    __weak typeof(self) weakSelf = self;
+    STSaveImageToAlbum(image, @"tk", ^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf showToast:success ? @"已保存到相册" : @"保存失败，请重试"];
+        });
+    });
+}
+
+- (BOOL)presentViewController:(UIViewController *)vc {
+    if (![self ensureWindow]) return NO;
+    UIViewController *root = _window.rootViewController;
+    if (!root || root.presentedViewController) return NO;
+    [self refreshWindowVisibility];
+    [root presentViewController:vc animated:YES completion:nil];
+    return YES;
+}
+
+- (void)shareImage:(UIImage *)image sourceRect:(CGRect)rect {
+    if (!image) return;
+    UIActivityViewController *vc = [[UIActivityViewController alloc]
+        initWithActivityItems:@[image] applicationActivities:nil];
+    if (vc.popoverPresentationController) {
+        vc.popoverPresentationController.sourceView = [self rootView];
+        vc.popoverPresentationController.sourceRect =
+            CGRectIsEmpty(rect) ? CGRectMake(CGRectGetMidX(_window.bounds),
+                                             _window.bounds.size.height - 80, 1, 1)
+                                : rect;
+    }
+    __weak typeof(self) weakSelf = self;
+    vc.completionWithItemsHandler =
+        ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
+            [weakSelf refreshWindowVisibility];
+        };
+    if (![self presentViewController:vc]) [self showToast:@"无法打开分享"];
+}
+
+- (void)applyFrameAndSave:(UIImage *)image {
+    STActiveFrame *frame = [STActiveFrame openWithError:NULL];
+    UIImage *out = frame ? [frame applyOnce:image] : nil;
+    if (!out) {
+        [self showToast:@"套壳失败：素材不可用"];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf showToast:success ? @"已套壳并保存" : @"保存失败，请重试"];
+        });
+    });
+}
+
+// 窗口内小胶囊 toast（不依赖旧 overlay 窗口）
+- (void)showToast:(NSString *)text {
+    if (!text.length || ![self ensureWindow]) return;
+    [_toastLabel removeFromSuperview];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    label.textColor = UIColor.whiteColor;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
+    label.layer.cornerRadius = 18;
+    label.layer.cornerCurve = kCACornerCurveContinuous;
+    label.clipsToBounds = YES;
+    label.numberOfLines = 2;
+    label.userInteractionEnabled = NO;
+    CGSize max = CGSizeMake(_window.bounds.size.width - 64, 72);
+    CGSize fit = [label sizeThatFits:max];
+    CGFloat w = MIN(max.width + 32, fit.width + 32);
+    CGFloat h = MAX(36, fit.height + 16);
+    label.frame = CGRectMake((_window.bounds.size.width - w) / 2,
+                             _window.bounds.size.height - h - 96, w, h);
+    label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                             UIViewAutoresizingFlexibleRightMargin |
+                             UIViewAutoresizingFlexibleTopMargin;
+    label.alpha = 0;
+    [[self rootView] addSubview:label];
+    _toastLabel = label;
+    [self refreshWindowVisibility];
+    [UIView animateWithDuration:0.2 animations:^{ label.alpha = 1; }];
+    NSUInteger token = ++_toastToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.7 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong || strong->_toastToken != token) return;
+        [UIView animateWithDuration:0.25 animations:^{
+            label.alpha = 0;
+        } completion:^(BOOL finished) {
+            [label removeFromSuperview];
+            if (strong->_toastLabel == label) strong->_toastLabel = nil;
+            [strong refreshWindowVisibility];
+        }];
+    });
+}
+
+// ---------- 历史 ----------
+
+- (NSString *)historyDirectory {
+    NSString *base = STSharedSupportFolder();
+    if (!base.length) return nil;
+    NSString *dir = [base stringByAppendingPathComponent:@"snap-history"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil error:nil];
+    return dir;
+}
+
+- (NSArray<NSDictionary *> *)loadHistoryEntries {
+    NSString *dir = [self historyDirectory];
+    if (!dir) return @[];
+    NSString *index = [dir stringByAppendingPathComponent:@"index.plist"];
+    NSArray *raw = [NSArray arrayWithContentsOfFile:index];
+    if (![raw isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    for (id item in raw)
+        if ([item isKindOfClass:NSDictionary.class] &&
+            [item[@"file"] isKindOfClass:NSString.class])
+            [entries addObject:item];
+    return entries;
+}
+
+- (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect {
+    if (!image.CGImage) return;
+    NSData *png = UIImagePNGRepresentation(image);
+    if (!png.length) return;
+    NSString *rectString = NSStringFromCGRect(rect);
+    NSString *centerString = NSStringFromCGPoint(
+        CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)));
+    dispatch_async(_historyQueue, ^{
+        NSString *dir = [self historyDirectory];
+        if (!dir) return;
+        NSString *name = [NSString stringWithFormat:@"snap-%lld-%u.png",
+            (long long)([[NSDate date] timeIntervalSince1970] * 1000),
+            (unsigned)arc4random_uniform(100000)];
+        if (![png writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES])
+            return;
+        NSMutableArray<NSDictionary *> *entries =
+            [[self loadHistoryEntries] mutableCopy];
+        [entries addObject:@{
+            @"file": name,
+            @"time": @([[NSDate date] timeIntervalSince1970]),
+            @"rect": rectString ?: @"",
+            @"center": centerString ?: @"",
+        }];
+        while (entries.count > STHistoryLimit) {
+            NSString *old = entries.firstObject[@"file"];
+            if ([old isKindOfClass:NSString.class])
+                [[NSFileManager defaultManager]
+                    removeItemAtPath:[dir stringByAppendingPathComponent:old] error:nil];
+            [entries removeObjectAtIndex:0];
+        }
+        [entries writeToFile:[dir stringByAppendingPathComponent:@"index.plist"]
+                  atomically:YES];
+    });
+}
+
+- (UIImage *)historyImageForEntry:(NSDictionary *)entry {
+    NSString *dir = [self historyDirectory];
+    NSString *file = entry[@"file"];
+    if (!dir || ![file isKindOfClass:NSString.class]) return nil;
+    // 只接受纯文件名，防路径穿越
+    if (![file isEqualToString:file.lastPathComponent]) return nil;
+    return [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:file]];
+}
+
+- (CGRect)historyRectForEntry:(NSDictionary *)entry image:(UIImage *)image {
+    NSString *s = entry[@"rect"];
+    if ([s isKindOfClass:NSString.class] && s.length) {
+        CGRect r = CGRectFromString(s);
+        if (r.size.width >= 1 && r.size.height >= 1) return r;
+    }
+    CGSize size = image.size;
+    return CGRectMake((_window.bounds.size.width - size.width) / 2,
+                      (_window.bounds.size.height - size.height) / 2,
+                      size.width, size.height);
+}
+
+- (void)openLastSnap {
+    if (![self ensureWindow]) return;
+    NSDictionary *last = [self loadHistoryEntries].lastObject;
+    UIImage *image = last ? [self historyImageForEntry:last] : nil;
+    if (!image) {
+        [self showToast:@"没有历史贴图"];
+        return;
+    }
+    [self addPinImage:image frame:[self historyRectForEntry:last image:image]
+             animated:YES];
+}
+
+- (void)deleteHistoryEntry:(NSDictionary *)entry {
+    NSString *file = entry[@"file"];
+    dispatch_async(_historyQueue, ^{
+        NSString *dir = [self historyDirectory];
+        if (!dir) return;
+        NSMutableArray<NSDictionary *> *entries =
+            [[self loadHistoryEntries] mutableCopy];
+        [entries removeObject:entry];
+        if ([file isKindOfClass:NSString.class] &&
+            [file isEqualToString:file.lastPathComponent])
+            [[NSFileManager defaultManager]
+                removeItemAtPath:[dir stringByAppendingPathComponent:file] error:nil];
+        [entries writeToFile:[dir stringByAppendingPathComponent:@"index.plist"]
+                  atomically:YES];
+    });
+}
+
+// ---------- 面板（历史 / OCR） ----------
+
+// 全屏压暗 + 居中毛玻璃卡片；返回卡片，内容由调用方填充。
+- (UIView *)presentPanelWithTitle:(NSString *)title cardHeight:(CGFloat)cardHeight {
+    [self dismissPanel];
+    if (![self ensureWindow]) return nil;
+    CGRect bounds = _window.bounds;
+    UIView *dim = [[UIView alloc] initWithFrame:bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    dim.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(panelDimTapped:)];
+    tap.delegate = (id<UIGestureRecognizerDelegate>)self;
+    [dim addGestureRecognizer:tap];
+
+    CGFloat cardW = MIN(bounds.size.width - 32, 430);
+    CGFloat cardH = MIN(cardHeight, bounds.size.height - 80);
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+    card.frame = CGRectMake((bounds.size.width - cardW) / 2,
+                            (bounds.size.height - cardH) / 2, cardW, cardH);
+    card.layer.cornerRadius = 22;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+    card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                            UIViewAutoresizingFlexibleRightMargin |
+                            UIViewAutoresizingFlexibleTopMargin |
+                            UIViewAutoresizingFlexibleBottomMargin;
+    card.tag = 9001;
+    [dim addSubview:card];
+
+    UILabel *titleLabel = [[UILabel alloc]
+        initWithFrame:CGRectMake(20, 14, cardW - 80, 26)];
+    titleLabel.text = title;
+    titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    titleLabel.textColor = UIColor.whiteColor;
+    [card.contentView addSubview:titleLabel];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeCustom];
+    close.frame = CGRectMake(cardW - 48, 10, 36, 36);
+    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"]
+           forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:1 alpha:0.7];
+    [close addTarget:self action:@selector(dismissPanel)
+    forControlEvents:UIControlEventTouchUpInside];
+    [card.contentView addSubview:close];
+
+    _panelView = dim;
+    [[self rootView] addSubview:dim];
+    [self refreshWindowVisibility];
+    dim.alpha = 0;
+    card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+    [UIView animateWithDuration:0.25 animations:^{
+        dim.alpha = 1;
+        card.transform = CGAffineTransformIdentity;
+    }];
+    return card.contentView;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+       shouldReceiveTouch:(UITouch *)touch {
+    // 点卡片外压暗区关闭，点卡片内不关闭
+    UIView *card = [_panelView viewWithTag:9001];
+    return ![touch.view isDescendantOfView:card];
+}
+
+- (void)panelDimTapped:(UITapGestureRecognizer *)g {
+    [self dismissPanel];
+}
+
+- (void)dismissPanel {
+    if (!_panelView) return;
+    UIView *panel = _panelView;
+    _panelView = nil;
+    _historyGrid = nil;
+    _historyShown = nil;
+    [UIView animateWithDuration:0.2 animations:^{
+        panel.alpha = 0;
+    } completion:^(BOOL finished) {
+        [panel removeFromSuperview];
+        [self refreshWindowVisibility];
+    }];
+    [self refreshWindowVisibility];
+}
+
+- (void)showHistory {
+    if (![self ensureWindow]) return;
+    if (_cropView) [self exitCropAnimated:NO];
+    NSArray<NSDictionary *> *entries = [self loadHistoryEntries];
+    UIView *card = [self presentPanelWithTitle:@"历史贴图"
+                                    cardHeight:_window.bounds.size.height * 0.72];
+    if (!card) return;
+    _historyShown = [[entries reverseObjectEnumerator] allObjects]; // 最新在前
+    CGRect cardBounds = card.superview.bounds;
+    if (_historyShown.count == 0) {
+        UILabel *empty = [[UILabel alloc]
+            initWithFrame:CGRectMake(20, 60, cardBounds.size.width - 40, 40)];
+        empty.text = @"暂无历史贴图\n框选贴图后会自动记录在这里";
+        empty.numberOfLines = 0;
+        empty.textAlignment = NSTextAlignmentCenter;
+        empty.font = [UIFont systemFontOfSize:15];
+        empty.textColor = [UIColor colorWithWhite:1 alpha:0.65];
+        [card addSubview:empty];
+        return;
+    }
+    UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
+    CGFloat itemW = (cardBounds.size.width - 16 * 2 - 10 * 2) / 3.0;
+    layout.itemSize = CGSizeMake(itemW, itemW * 0.85);
+    layout.minimumInteritemSpacing = 10;
+    layout.minimumLineSpacing = 10;
+    layout.sectionInset = UIEdgeInsetsMake(6, 16, 16, 16);
+    UICollectionView *grid = [[UICollectionView alloc]
+        initWithFrame:CGRectMake(0, 52, cardBounds.size.width,
+                                 cardBounds.size.height - 52)
+        collectionViewLayout:layout];
+    grid.backgroundColor = UIColor.clearColor;
+    grid.dataSource = self;
+    grid.delegate = self;
+    grid.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [grid registerClass:UICollectionViewCell.class
+        forCellWithReuseIdentifier:@"snap"];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(historyLongPress:)];
+    [grid addGestureRecognizer:lp];
+    [card addSubview:grid];
+    _historyGrid = grid;
+}
+
+- (NSInteger)collectionView:(UICollectionView *)cv
+     numberOfItemsInSection:(NSInteger)section {
+    return (NSInteger)_historyShown.count;
+}
+
+- (UICollectionViewCell *)collectionView:(UICollectionView *)cv
+                  cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewCell *cell =
+        [cv dequeueReusableCellWithReuseIdentifier:@"snap" forIndexPath:indexPath];
+    UIImageView *iv = [cell.contentView viewWithTag:1];
+    if (!iv) {
+        iv = [[UIImageView alloc] initWithFrame:cell.contentView.bounds];
+        iv.tag = 1;
+        iv.contentMode = UIViewContentModeScaleAspectFill;
+        iv.clipsToBounds = YES;
+        iv.layer.cornerRadius = 10;
+        iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+        iv.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [cell.contentView addSubview:iv];
+    }
+    iv.frame = cell.contentView.bounds;
+    iv.image = nil;
+    if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count)
+        iv.image = [self historyImageForEntry:_historyShown[(NSUInteger)indexPath.item]];
+    return cell;
+}
+
+- (void)collectionView:(UICollectionView *)cv
+    didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item < 0 || (NSUInteger)indexPath.item >= _historyShown.count) return;
+    NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
+    UIImage *image = [self historyImageForEntry:entry];
+    [self dismissPanel];
+    if (!image) {
+        [self showToast:@"图片已不存在"];
+        return;
+    }
+    [self addPinImage:image frame:[self historyRectForEntry:entry image:image]
+             animated:YES];
+}
+
+- (void)historyLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan || !_historyGrid) return;
+    NSIndexPath *path = [_historyGrid indexPathForItemAtPoint:
+        [g locationInView:_historyGrid]];
+    if (!path || path.item < 0 ||
+        (NSUInteger)path.item >= _historyShown.count) return;
+    NSDictionary *entry = _historyShown[(NSUInteger)path.item];
+    [self deleteHistoryEntry:entry];
+    NSMutableArray *shown = [_historyShown mutableCopy];
+    [shown removeObjectAtIndex:(NSUInteger)path.item];
+    _historyShown = shown;
+    [_historyGrid deleteItemsAtIndexPaths:@[path]];
+    [self showToast:@"已删除"];
+    if (_historyShown.count == 0) [self showHistory]; // 刷新为空状态
+}
+
+// ---------- OCR / 扫码（Vision） ----------
+
+- (void)runOCR:(UIImage *)image {
+    if (!image.CGImage) return;
+    [self showToast:@"识别中…"];
+    UIImage *img = image;
+    CGImagePropertyOrientation orientation = STVisionOrientation(image.imageOrientation);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        NSArray<NSString *> *supported = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate revision:request.revision error:nil] ?: @[];
+        request.recognitionLanguages =
+            [supported containsObject:@"zh-Hans"] ? @[@"zh-Hans", @"en-US"] : @[@"en-US"];
+        request.usesLanguageCorrection = YES;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
+            initWithCGImage:img.CGImage orientation:orientation options:@{}];
+        NSError *error = nil;
+        [handler performRequests:@[request] error:&error];
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
+            VNRecognizedText *top = [obs topCandidates:1].firstObject;
+            if (top.string.length) [lines addObject:top.string];
+        }
+        NSString *text = [lines componentsJoinedByString:@"\n"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            if (!text.length) [strong showToast:@"未识别到文字"];
+            else [strong showOCRResult:text];
+        });
+    });
+}
+
+- (void)showOCRResult:(NSString *)text {
+    UIView *card = [self presentPanelWithTitle:@"识别文字"
+                                    cardHeight:_window.bounds.size.height * 0.55];
+    if (!card) return;
+    CGRect cardBounds = card.superview.bounds;
+    UITextView *tv = [[UITextView alloc]
+        initWithFrame:CGRectMake(16, 52, cardBounds.size.width - 32,
+                                 cardBounds.size.height - 52 - 64)];
+    tv.text = text;
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.font = [UIFont systemFontOfSize:16];
+    tv.textColor = UIColor.whiteColor;
+    tv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+    tv.layer.cornerRadius = 12;
+    tv.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [card addSubview:tv];
+
+    UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
+    copy.frame = CGRectMake(16, cardBounds.size.height - 56,
+                            cardBounds.size.width - 32, 44);
+    [copy setTitle:@"复制全部" forState:UIControlStateNormal];
+    copy.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [copy setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    copy.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+    copy.layer.cornerRadius = 12;
+    copy.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleTopMargin;
+    objc_setAssociatedObject(copy, &STOCRTextKey, text, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [copy addTarget:self action:@selector(ocrCopyTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:copy];
+}
+
+- (void)ocrCopyTapped:(UIButton *)sender {
+    NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
+    if (text.length) UIPasteboard.generalPasteboard.string = text;
+    [self dismissPanel];
+    [self showToast:@"已复制"];
+}
+
+- (void)runScan:(UIImage *)image {
+    if (!image.CGImage) return;
+    UIImage *img = image;
+    CGImagePropertyOrientation orientation = STVisionOrientation(image.imageOrientation);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
+            initWithCGImage:img.CGImage orientation:orientation options:@{}];
+        NSError *error = nil;
+        [handler performRequests:@[request] error:&error];
+        NSString *payload = nil;
+        for (VNBarcodeObservation *obs in request.results ?: @[]) {
+            if (obs.payloadStringValue.length) { payload = obs.payloadStringValue; break; }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            if (!payload.length) {
+                [strong showToast:@"未识别到条码/二维码"];
+                return;
+            }
+            UIPasteboard.generalPasteboard.string = payload;
+            BOOL isURL = [payload hasPrefix:@"http://"] ||
+                         [payload hasPrefix:@"https://"];
+            if (!isURL) {
+                NSString *shown = payload.length > 40
+                    ? [[payload substringToIndex:40] stringByAppendingString:@"…"]
+                    : payload;
+                [strong showToast:[NSString stringWithFormat:@"已复制：%@", shown]];
+                return;
+            }
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"识别到链接"
+                                 message:payload
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"打开"
+                style:UIAlertActionStyleDefault
+              handler:^(UIAlertAction *a) {
+                  NSURL *url = [NSURL URLWithString:payload];
+                  if (url) [UIApplication.sharedApplication openURL:url
+                                                           options:@{}
+                                                 completionHandler:nil];
+                  [strong refreshWindowVisibility];
+              }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"仅复制"
+                style:UIAlertActionStyleCancel
+              handler:^(UIAlertAction *a) {
+                  [strong showToast:@"已复制链接"];
+              }]];
+            if (![strong presentViewController:alert])
+                [strong showToast:@"已复制链接"];
+        });
+    });
+}
+
+// ---------- Darwin 通知入口（CC 模块等价物） ----------
+
+- (void)registerDarwinNotifications {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // tweak 同时注入 ScreenshotServicesService；只在 SpringBoard 注册/建窗口
+        if (![NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"])
+            return;
+        CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+        NSArray<NSString *> *names = @[
+            @"com.netskao.screenshottools.snap.normal",
+            @"com.netskao.screenshottools.snap.instant",
+            @"com.netskao.screenshottools.snap.freeze",
+            @"com.netskao.screenshottools.snap.closeall",
+            @"com.netskao.screenshottools.snap.openlast",
+            @"com.netskao.screenshottools.snap.history",
+        ];
+        for (NSString *name in names) {
+            CFNotificationCenterAddObserver(
+                darwin, NULL, STSnapDarwinCallback,
+                (__bridge CFStringRef)name, NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+        }
+    });
+}
+
+- (void)handleDarwinEvent:(NSString *)event {
+    if ([event hasSuffix:@".snap.closeall"]) { [self closeAllPins]; return; }
+    if ([event hasSuffix:@".snap.openlast"]) { [self openLastSnap]; return; }
+    if ([event hasSuffix:@".snap.history"]) { [self showHistory]; return; }
+    NSInteger mode = 0;
+    if ([event hasSuffix:@".snap.normal"]) mode = STSnapStandard;
+    else if ([event hasSuffix:@".snap.instant"]) mode = STSnapInstant;
+    else if ([event hasSuffix:@".snap.freeze"]) mode = STSnapFreeze;
+    if (mode == 0) return;
+    // 抓屏前隐藏整窗，避免已有贴图进截图
+    BOOL wasHidden = _window ? _window.hidden : YES;
+    if (_window) _window.hidden = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        UIImage *shot = STCaptureScreenNow();
+        if (shot.CGImage) {
+            [strong beginWithImage:shot mode:mode onFinish:nil onCancel:nil];
+        } else {
+            if (!wasHidden) [strong refreshWindowVisibility];
+            [strong showToast:@"无法获取当前画面"];
+        }
+    });
+}
+
+@end
+
+// ------------------------------------------------ 公开 API
+
+@interface STFreezeSelectController ()
+@property(nonatomic, strong) UIImage *image;
+@property(nonatomic) NSInteger mode;
+@end
+
+@implementation STFreezeSelectController
+
++ (void)load {
+    // +load 时机只注册通知（内部校验 SpringBoard），不建窗口
+    [[STSnapManager shared] registerDarwinNotifications];
+}
+
+- (instancetype)initWithImage:(UIImage *)image {
+    if ((self = [super init])) {
+        _image = image;
+        _mode = STSnapFreeze;
+    }
+    return self;
+}
+
+- (void)present {
+    [[STSnapManager shared] beginWithImage:self.image mode:self.mode
+                                  onFinish:self.onFinish onCancel:self.onCancel];
+}
+
+- (void)dismiss {
+    [[STSnapManager shared] cancelCropNotifying:NO];
+}
+
++ (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode {
+    [[STSnapManager shared] beginWithImage:image mode:mode
+                                  onFinish:nil onCancel:nil];
+}
+
++ (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin {
+    [self beginWithImage:image mode:pin ? STSnapInstant : STSnapFreeze];
+}
+
+@end
+
+@implementation STPinView
+
++ (void)pinImage:(UIImage *)image fromRect:(CGRect)rectInWindow {
+    [[STSnapManager shared] pinImage:image fromRect:rectInWindow recordHistory:YES];
+}
+
++ (void)closeAll {
+    [[STSnapManager shared] closeAllPins];
+}
+
++ (void)openLastSnap {
+    [[STSnapManager shared] openLastSnap];
+}
+
++ (void)showHistory {
+    [[STSnapManager shared] showHistory];
+}
+
 @end
