@@ -81,6 +81,7 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_CC_FRAME_GLYPH_SCALE_KEY CFSTR("STCCFrameGlyphScale")
 #define ST_CC_EDIT_GLYPH_SCALE_KEY CFSTR("STCCEditGlyphScale")
 #define ST_CC_LONG_GLYPH_SCALE_KEY CFSTR("STCCLongGlyphScale")
+#define ST_TRIGGER_MODE_KEY CFSTR("STTriggerMode")
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
 #define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")
