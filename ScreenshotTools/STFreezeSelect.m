@@ -153,16 +153,6 @@ static UIImage *STNormalizedScreenImage(UIImage *image, CGSize boundsSize) {
     }];
 }
 
-static CGRect STStoredSelection(CGSize boundsSize) {
-    NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:STLastRectKey];
-    if (!s.length) return CGRectNull;
-    CGRect r = CGRectFromString(s);
-    if (r.size.width < STMinSelection || r.size.height < STMinSelection) return CGRectNull;
-    if (!CGRectContainsRect(CGRectMake(-1, -1, boundsSize.width + 2, boundsSize.height + 2), r))
-        return CGRectNull;
-    return r;
-}
-
 static void STStoreSelection(CGRect rect) {
     if (rect.size.width < STMinSelection || rect.size.height < STMinSelection) return;
     [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(rect)
@@ -333,8 +323,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
         _handles = [CAShapeLayer layer];
         _handles.fillColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor;
-        _handles.strokeColor = UIColor.whiteColor.CGColor;
-        _handles.lineWidth = 1.0;
+        _handles.strokeColor = UIColor.clearColor.CGColor; // 红色实心圆点，无白边
+        _handles.lineWidth = 0;
         [self.layer addSublayer:_handles];
 
         _branch = [CAShapeLayer layer];
@@ -360,7 +350,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
         // 每次触发都重新框选：不恢复上次选区位置。初始无选区，
         // 底部常驻条先出现，任意位置拖动拉新框，松手定框后动作条才出现。
-        // 上次选区仅供即时模式直贴（beginWithImage 里读），标准/冻结不显示。
+        // 三模式都不预置/恢复上次选区（用户要求，覆盖 Snapper keepRect）。
         _hasSel = NO;
         _sel = CGRectZero;
         [self updateLayers];
@@ -579,9 +569,16 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)updateLayers {
     [self layoutBottomBar]; // 选区有无变化时同步底部条置灰状态
     CGRect b = self.bounds;
-    UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
-    if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
-    _dim.path = dimPath.CGPath;
+    // 无选区不压暗（标准模式看实时画面、冻结看定格图，拖出选区后才压暗框外）。
+    if (_hasSel) {
+        UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
+        [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
+        _dim.path = dimPath.CGPath;
+        _dim.hidden = NO;
+    } else {
+        _dim.path = nil;
+        _dim.hidden = YES;
+    }
     _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
     _guides.hidden = !(_hasSel && _dragging);
     _sizeLabel.hidden = !_hasSel;
@@ -591,9 +588,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _border.path = rectPath.CGPath;
     _borderDark.path = rectPath.CGPath;
 
-    // 四角 + 四边中点手柄（小方块）
+    // 四角 + 四边中点手柄（红色实心圆点，无白边）
     UIBezierPath *h = [UIBezierPath bezierPath];
-    CGFloat hs = 7;
+    CGFloat hs = 10;
     CGPoint pts[8] = {
         {_sel.origin.x, _sel.origin.y}, {CGRectGetMidX(_sel), _sel.origin.y},
         {CGRectGetMaxX(_sel), _sel.origin.y}, {CGRectGetMaxX(_sel), CGRectGetMidY(_sel)},
@@ -604,7 +601,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         // 手柄中心钳回屏内：全屏选区时四角/四边手柄仍完整可见。
         CGFloat hx = MAX(hs / 2, MIN(b.size.width - hs / 2, pts[i].x));
         CGFloat hy = MAX(hs / 2, MIN(b.size.height - hs / 2, pts[i].y));
-        [h appendPath:[UIBezierPath bezierPathWithRect:
+        [h appendPath:[UIBezierPath bezierPathWithOvalInRect:
             CGRectMake(hx - hs / 2, hy - hs / 2, hs, hs)]];
     }
     _handles.path = h.CGPath;
@@ -725,22 +722,28 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 - (STDragEdge)edgeAtPoint:(CGPoint)p {
     if (!_hasSel) return STDragNew;
-    // 边/角热区向内扩 30pt、向外扩 16pt：选区贴屏幕边（尤其全屏）时
-    // 四边在屏内仍有足够宽度可抓，能直接拖小，不依赖框外空间。
-    // 小选区按比例收窄热区，中心留给移动。
-    CGFloat hotIn = MIN(30.0, MIN(_sel.size.width, _sel.size.height) / 3.0);
+    // Clippa 式：按住框内拖动移动选区，拖边/拖角才缩放。
+    // 角热区 30pt 方块优先；边热区向内 20pt、向外 16pt——全屏时四边
+    // 在屏内仍可抓拖小，框内其余区域（含贴近边框内侧）按住即移动。
+    // 小选区边热区收窄到 12pt，中心移动优先。
+    CGFloat minDim = MIN(_sel.size.width, _sel.size.height);
+    CGFloat hotIn = minDim < 90.0 ? 12.0 : 20.0;
     CGFloat hotOut = 16.0;
+    CGFloat corner = 30.0;
+    BOOL nearCornerL = p.x >= _sel.origin.x - hotOut && p.x <= _sel.origin.x + corner;
+    BOOL nearCornerR = p.x <= CGRectGetMaxX(_sel) + hotOut && p.x >= CGRectGetMaxX(_sel) - corner;
+    BOOL nearCornerT = p.y >= _sel.origin.y - hotOut && p.y <= _sel.origin.y + corner;
+    BOOL nearCornerB = p.y <= CGRectGetMaxY(_sel) + hotOut && p.y >= CGRectGetMaxY(_sel) - corner;
+    if (nearCornerL && nearCornerT) return STDragLeft | STDragTop;
+    if (nearCornerR && nearCornerT) return STDragRight | STDragTop;
+    if (nearCornerL && nearCornerB) return STDragLeft | STDragBottom;
+    if (nearCornerR && nearCornerB) return STDragRight | STDragBottom;
     BOOL nearL = p.x >= _sel.origin.x - hotOut && p.x <= _sel.origin.x + hotIn;
     BOOL nearR = p.x <= CGRectGetMaxX(_sel) + hotOut && p.x >= CGRectGetMaxX(_sel) - hotIn;
     BOOL nearT = p.y >= _sel.origin.y - hotOut && p.y <= _sel.origin.y + hotIn;
     BOOL nearB = p.y <= CGRectGetMaxY(_sel) + hotOut && p.y >= CGRectGetMaxY(_sel) - hotIn;
     BOOL spanX = p.x >= _sel.origin.x - hotOut && p.x <= CGRectGetMaxX(_sel) + hotOut;
     BOOL spanY = p.y >= _sel.origin.y - hotOut && p.y <= CGRectGetMaxY(_sel) + hotOut;
-    // 角优先：同时靠近两条边（且在选区跨度内）按角缩放。
-    if (nearL && nearT && spanX && spanY) return STDragLeft | STDragTop;
-    if (nearR && nearT && spanX && spanY) return STDragRight | STDragTop;
-    if (nearL && nearB && spanX && spanY) return STDragLeft | STDragBottom;
-    if (nearR && nearB && spanX && spanY) return STDragRight | STDragBottom;
     if (nearL && spanY) return STDragLeft;
     if (nearR && spanY) return STDragRight;
     if (nearT && spanX) return STDragTop;
@@ -882,6 +885,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _dragging = NO;
     _edge = STDragNone;
     if (!wasDragging) {
+        if (_instant) {
+            // 即时模式（Snapper）：松手即贴/即取消，不等双击判定。
+            if (_touchInside && _hasSel) { if (self.onConfirm) self.onConfirm(_sel); }
+            else if (self.onCancel) self.onCancel();
+            return;
+        }
         // 单击：框内确认贴图，框外取消。延迟 0.32s 等双击（全屏）判定。
         _lastTapTime = CACurrentMediaTime();
         _lastTapPoint = p;
@@ -900,6 +909,10 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         return;
     }
     if (_sel.size.width < STMinSelection || _sel.size.height < STMinSelection) {
+        if (_instant) { // 即时模式拖太小 = 取消（Snapper grabOrDismiss）
+            if (self.onCancel) self.onCancel();
+            return;
+        }
         _sel = _dragRect; // 太小的新框选：恢复原选区
         _hasSel = _hasSelBefore;
         [self updateLayers];
@@ -917,6 +930,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _edge = STDragNone;
     _ignoreTouch = NO;
     [self cancelPendingTap];
+    _sel = _dragRect; // 取消拖动恢复拖前选区，不留半成品框
+    _hasSel = _hasSelBefore;
     [self updateLayers];
     [self showBar];
 }
@@ -1277,19 +1292,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     _sessionGeneration++;
     _actionInFlight = NO;
 
-    // 即时模式且有上次选区：直接贴图，不出框选 UI
-    if (snapMode == STSnapInstant) {
-        CGRect last = STStoredSelection(bounds.size);
-        if (!CGRectIsNull(last)) {
-            UIImage *crop = STCropImage(image, last, bounds.size);
-            if (crop) {
-                [self addHistoryImage:crop rect:last kind:@"pin"];
-                [self addPinImage:crop frame:last animated:YES];
-                if (onFinish) onFinish(crop, last);
-                return;
-            }
-        }
-    }
+    // 即时模式（Snapper showInstantSnapper）：照样出框选界面（定格背景、
+    // 无动作条/底部条），拖出选区松手立即贴图，不预置/不直贴上次选区。
 
     _sessionImage = image;
     _sessionMode = snapMode;
