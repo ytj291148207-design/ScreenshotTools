@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       THEOS: /home/runner/theos
@@ -23,7 +23,7 @@ jobs:
       - name: Install package and archive tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg xz-utils libarchive-dev clang zlib1g-dev
+          sudo apt-get install -y dpkg xz-utils libarchive-dev clang zlib1g-dev build-essential fakeroot rsync curl perl git libxml2-utils libtinfo6 libplist-2.0-4 libz3-4 libedit2 libxml2 libffi8 libzstd1 zlib1g
 
       - name: Check CFG import, export and streaming ZIP
         run: |
@@ -37,10 +37,15 @@ jobs:
           python3 tests/ZipTest.py "$RUNNER_TEMP/test-zip.so"
           python3 tests/ZipFileTest.py "$RUNNER_TEMP/test-zip.so" --large
 
-      - name: Install Theos
+      - name: Install Theos + Linux toolchain
         run: |
+          set -euo pipefail
           git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/toolchain" "$HOME/theos/sdks" "$HOME/theos/bin"
+          curl -fsSL --retry 3 https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz | tar -xJ -C "$HOME/theos/toolchain"
+          test -x "$HOME/theos/toolchain/linux/iphone/bin/clang"
           echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+          echo "$HOME/theos/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
 
       - name: Install ldid
         run: |
