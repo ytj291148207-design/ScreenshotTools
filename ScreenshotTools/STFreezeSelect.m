@@ -19,6 +19,7 @@
 #import "STEditor.h"
 #import "STFrame.h"
 #import "STMingCuteIcons.h"
+#import "STScrollCapture.h"
 #import <Vision/Vision.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -32,7 +33,9 @@ typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
     STActionCloseCrop,
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
-    STActionSaveAndClosePin
+    STActionSaveAndClosePin,
+    // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
+    STActionFullscreen = 200, STActionLongCapture
 };
 typedef NS_ENUM(NSUInteger, STDragEdge) {
     STDragNone = 0, STDragMove, STDragNew,
@@ -210,6 +213,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image
                          mode:(STSnapMode)mode instant:(BOOL)instant;
 - (void)presentAnimated;
+// 历史/OCR 面板打开时隐藏底部常驻条，面板关闭后恢复。
+- (void)setBottomBarHidden:(BOOL)hidden;
 @end
 
 // ------------------------------------------------ 框选层实现
@@ -237,6 +242,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     UIVisualEffectView *_bar;
     UIScrollView *_barScroll;
     NSUInteger _barButtonCount;
+    UIVisualEffectView *_bottomBar;   // 底部常驻功能条（标准/冻结）
+    BOOL _bottomBarPanelHidden;
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -308,6 +315,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [self addSubview:_sizeLabel];
 
         [self buildBar];
+        [self buildBottomBar];
 
         // 标准/冻结恢复上次选区并直接显示动作条（Snapper keepRect）。
         if (!_instant) {
@@ -368,10 +376,105 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [self addSubview:_bar];
 }
 
+// 底部常驻功能条（参考 Clippa）：全屏 / 套壳 / 长截图 / OCR / 关闭，
+// 固定 5 键不纳入设置按键选择；即时模式不显示。样式与选区动作条一致。
+- (void)buildBottomBar {
+    if (_instant) return;
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
+    _bottomBar = [[UIVisualEffectView alloc] initWithEffect:blur];
+    _bottomBar.layer.cornerRadius = 18;
+    _bottomBar.layer.cornerCurve = kCACornerCurveContinuous;
+    _bottomBar.clipsToBounds = YES;
+    _bottomBar.hidden = YES;
+    NSArray<NSString *> *titles = @[@"全屏", @"套壳", @"长截图", @"OCR", @"关闭"];
+    NSArray<NSString *> *icons = @[@"fullscreen", @"frame", @"longshot", @"ocr", @"close"];
+    NSInteger tags[5] = {STActionFullscreen, STActionFrame, STActionLongCapture,
+                         STActionOCR, STActionCloseCrop};
+    CGFloat bw = 52, barH = 56;
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = tags[i];
+        btn.frame = CGRectMake(i * bw, 0, bw, barH);
+        UIImageView *iv = [[UIImageView alloc] initWithImage:STMingCuteIcon(icons[i])];
+        iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.userInteractionEnabled = NO;
+        [btn addSubview:iv];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 18, bw, 13)];
+        lb.text = titles[i];
+        lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
+        lb.textColor = UIColor.whiteColor;
+        lb.textAlignment = NSTextAlignmentCenter;
+        lb.userInteractionEnabled = NO;
+        [btn addSubview:lb];
+        [btn addTarget:self action:@selector(bottomBarTapped:)
+      forControlEvents:UIControlEventTouchUpInside];
+        [_bottomBar.contentView addSubview:btn];
+        if (i > 0) { // 分隔线
+            UIView *sep = [[UIView alloc] initWithFrame:
+                CGRectMake(i * bw - 0.25, 10, 0.5, barH - 20)];
+            sep.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
+            sep.userInteractionEnabled = NO;
+            [_bottomBar.contentView addSubview:sep];
+        }
+    }
+    [self addSubview:_bottomBar];
+}
+
+// 底部条 frame（安全区上方 12pt 居中）；即时模式返回 CGRectNull。
+- (CGRect)bottomBarFrame {
+    if (!_bottomBar) return CGRectNull;
+    CGRect b = self.bounds;
+    CGFloat barW = MIN(b.size.width - 16, 5 * 52.0), barH = 56;
+    CGFloat y = b.size.height - self.safeAreaInsets.bottom - 12 - barH;
+    return CGRectMake((b.size.width - barW) / 2, y, barW, barH);
+}
+
+- (void)layoutBottomBar {
+    if (!_bottomBar) return;
+    _bottomBar.frame = [self bottomBarFrame];
+    for (UIView *v in _bottomBar.contentView.subviews) {
+        if (![v isKindOfClass:UIButton.class]) continue;
+        // 套壳/OCR 需有选区；全屏/长截图/关闭无选区也可用。
+        BOOL usable = _hasSel || (v.tag != STActionFrame && v.tag != STActionOCR);
+        v.alpha = usable ? 1.0 : 0.35;
+        ((UIButton *)v).enabled = usable;
+    }
+    _bottomBar.hidden = _bottomBarPanelHidden;
+}
+
+- (void)setBottomBarHidden:(BOOL)hidden {
+    _bottomBarPanelHidden = hidden;
+    [self layoutBottomBar];
+}
+
+- (void)bottomBarTapped:(UIButton *)sender {
+    [self cancelPendingTap];
+    if (sender.tag == STActionFullscreen) {
+        // 复用双击全屏逻辑
+        _sel = self.bounds;
+        _hasSel = YES;
+        STStoreSelection(_sel);
+        [self updateLayers];
+        [self showBar];
+        return;
+    }
+    if (!_hasSel && (sender.tag == STActionFrame || sender.tag == STActionOCR))
+        return;
+    if (self.onAction) self.onAction(sender.tag, _sel);
+}
+
 - (void)presentAnimated {
     _dim.opacity = 0;
     [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
-    if (!_instant) [self showBar]; // 无选区也显示（关闭/历史可用，其余置灰）
+    if (!_instant) {
+        [self layoutBottomBar]; // 底部常驻条与动作条一起入场
+        if (_bottomBar && !_bottomBar.hidden) {
+            _bottomBar.alpha = 0;
+            [UIView animateWithDuration:0.2 animations:^{ self->_bottomBar.alpha = 1; }];
+        }
+        [self showBar]; // 无选区也显示（关闭/历史可用，其余置灰）
+    }
 }
 
 - (void)layoutSubviews {
@@ -387,10 +490,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _sel = r;
     }
     [self updateLayers];
+    [self layoutBottomBar];
     [self layoutBarAnimated:NO];
 }
 
 - (void)updateLayers {
+    [self layoutBottomBar]; // 选区有无变化时同步底部条置灰状态
     CGRect b = self.bounds;
     UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
     if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
@@ -450,6 +555,10 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     CGRect b = self.bounds;
     CGFloat barH = 56, gap = 14;
     CGFloat barW = MIN(b.size.width - 16, MAX(1, (CGFloat)_barButtonCount) * 52.0);
+    // 动作条避开底部常驻条：可用下界为底部条上沿再留 8pt。
+    CGRect bb = [self bottomBarFrame];
+    CGFloat bottomLimit = CGRectIsNull(bb) ? b.size.height - 8
+                                           : bb.origin.y - 8;
     // 无选区：动作条贴屏幕底部居中，仅关闭/历史可用，其余按钮置灰。
     for (UIView *v in _barScroll.subviews) {
         if (![v isKindOfClass:UIButton.class]) continue;
@@ -458,8 +567,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         ((UIButton *)v).enabled = usable;
     }
     if (!_hasSel) {
+        // 无选区时动作条停在底部常驻条上方，不与之重叠。
         _bar.frame = CGRectMake((b.size.width - barW) / 2,
-                                b.size.height - barH - 36, barW, barH);
+                                bottomLimit - barH, barW, barH);
         _barScroll.frame = _bar.bounds;
         _branch.hidden = YES;
         return;
@@ -469,9 +579,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     CGFloat yAbove = _sel.origin.y - gap - barH;
     CGFloat y;
     BOOL below;
-    if (yBelow + barH <= b.size.height - 8) { y = yBelow; below = YES; }
+    if (yBelow + barH <= bottomLimit) { y = yBelow; below = YES; }
     else if (yAbove >= 8) { y = yAbove; below = NO; }
-    else { y = MAX(8, b.size.height - barH - 24); below = YES; }
+    else { y = MAX(8, bottomLimit - barH); below = YES; }
     CGRect target = CGRectMake(x, y, barW, barH);
     void (^apply)(void) = ^{
         self->_bar.frame = target;
@@ -560,6 +670,15 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
+    // 落在动作条/底部常驻条区域的触摸只响应按键（含置灰键），
+    // 不触发框外取消/新框选/双击全屏。
+    if ((!_bar.hidden && CGRectContainsPoint(CGRectInset(_bar.frame, -4, -4), p)) ||
+        (_bottomBar && !_bottomBar.hidden &&
+         CGRectContainsPoint(CGRectInset(_bottomBar.frame, -4, -4), p))) {
+        [self cancelPendingTap];
+        _ignoreTouch = YES;
+        return;
+    }
     NSTimeInterval now = CACurrentMediaTime();
     // 双击 = 全屏选区（先取消上一次单击的延迟动作）
     if (_pendingTap && now - _lastTapTime < 0.35 &&
@@ -1022,6 +1141,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     _window.panelActive = (_panelView != nil);
     _window.cropView = _cropView;
     _window.panelView = _panelView;
+    // 面板打开时隐藏底部常驻条，面板关闭后恢复（仍在框选会话时）。
+    [_cropView setBottomBarHidden:(_panelView != nil)];
     BOOL presented = _window.rootViewController.presentedViewController != nil;
     BOOL need = _pins.count > 0 || _cropView != nil || _panelView != nil ||
                 _toastLabel != nil || presented;
@@ -1155,6 +1276,16 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!_cropView) return; // 已退出框选（防动作条连点/延迟单击重复触发）
     if (action == STActionCloseCrop) {
         [self cancelCropNotifying:YES]; // 与点框外取消一致，贴图保留
+        return;
+    }
+    if (action == STActionLongCapture) {
+        // 干净退出框选（贴图保留、key window 交还）后再启动长截图，
+        // 延迟一拍等窗口可见性落定，避免长截图抓到框选层。
+        [self cancelCropNotifying:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STScrollCaptureStart();
+        });
         return;
     }
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
