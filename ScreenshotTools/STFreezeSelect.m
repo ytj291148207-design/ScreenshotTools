@@ -26,6 +26,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 typedef NS_ENUM(NSInteger, STSnapMode) {
     STSnapStandard = 1, STSnapInstant = 2, STSnapFreeze = 3
