@@ -920,16 +920,14 @@ static void STRunURLFrameAction(void) {
     });
 }
 
-static void STStartInstantPin(void) {
-    UIImage *image = STURLCreateScreenImage();
-    if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
-    STFreezeSelectController *sel = [[STFreezeSelectController alloc] initWithImage:image];
-    sel.onFinish = ^(UIImage *crop, CGRect rect) { [STPinView pinImage:crop fromRect:rect]; };
-    [sel present];
-}
-
 static void STRunURLEditAction(void) {
-    if ((NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0) == 2) { STStartInstantPin(); return; }
+    NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
+    if (triggerMode >= 1) {
+        UIImage *shot = STURLCreateScreenImage();
+        if (!shot || !shot.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
+        [STFreezeSelectController beginWithImage:shot pinImmediately:(triggerMode == 2)];
+        return;
+    }
     if (controller.active) { STPost(ST_EDIT); return; }    // 截图预览正在显示：直接走正常编辑
     UIImage *image = STURLCreateScreenImage();
     if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }

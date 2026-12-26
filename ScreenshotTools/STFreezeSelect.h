@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) void (^onCancel)(void);
 - (void)present;
 - (void)dismiss;
++ (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin;
 @end
 
 // 悬浮贴图窗口：拖动 / 缩放 / 关闭 / 长按菜单（复制、保存、分享、删除、关闭）。
