@@ -36,7 +36,8 @@ typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
-    STActionLongCapture = 200, STActionScreenshotFull
+    STActionLongCapture = 200, STActionScreenshotFull,
+    STActionURLFrame, STActionURLEdit // 底部条 URL 键：点按套壳 / 长按编辑
 };
 typedef NS_ENUM(NSUInteger, STDragEdge) {
     STDragNone = 0, STDragMove, STDragNew,
@@ -245,6 +246,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     NSUInteger _barButtonCount;
     UIVisualEffectView *_bottomBar;   // 底部常驻功能条（标准/冻结）
     BOOL _bottomBarPanelHidden;
+    NSTimeInterval _urlLongPressTime; // URL 键长按已触发时刻，吞掉随后的点按
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -377,8 +379,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [self addSubview:_bar];
 }
 
-// 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / 关闭，
-// 固定 5 键不纳入设置按键选择；即时模式不显示。样式与选区动作条一致。
+// 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / URL / 关闭，
+// 固定 6 键不纳入设置按键选择；即时模式不显示。样式与选区动作条一致。
+// URL 键：点按 = URL 套壳（ntonia://tk 路径），长按 = URL 编辑（ntonia://bj 路径）。
 - (void)buildBottomBar {
     if (_instant) return;
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
@@ -387,10 +390,10 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _bottomBar.layer.cornerCurve = kCACornerCurveContinuous;
     _bottomBar.clipsToBounds = YES;
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"关闭"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"close"];
-    NSInteger tags[5] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
-                         STActionOCR, STActionCloseCrop};
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close"];
+    NSInteger tags[6] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
+                         STActionOCR, STActionURLFrame, STActionCloseCrop};
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -410,6 +413,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(bottomBarTapped:)
       forControlEvents:UIControlEventTouchUpInside];
+        if (tags[i] == STActionURLFrame) { // 长按 URL = URL 编辑
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self action:@selector(bottomBarURLLongPressed:)];
+            lp.minimumPressDuration = 0.45;
+            [btn addGestureRecognizer:lp];
+        }
         [_bottomBar.contentView addSubview:btn];
         if (i > 0) { // 分隔线
             UIView *sep = [[UIView alloc] initWithFrame:
@@ -426,7 +435,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (CGRect)bottomBarFrame {
     if (!_bottomBar) return CGRectNull;
     CGRect b = self.bounds;
-    CGFloat barW = MIN(b.size.width - 16, 5 * 52.0), barH = 56;
+    CGFloat barW = MIN(b.size.width - 16, 6 * 52.0), barH = 56;
     CGFloat y = b.size.height - self.safeAreaInsets.bottom - 12 - barH;
     return CGRectMake((b.size.width - barW) / 2, y, barW, barH);
 }
@@ -434,9 +443,24 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)layoutBottomBar {
     if (!_bottomBar) return;
     _bottomBar.frame = [self bottomBarFrame];
+    // 6 键等分条宽：小屏（320pt）时每键约 50pt 压缩适配，不溢出、不滚动。
+    CGFloat bw = _bottomBar.bounds.size.width / 6.0, barH = 56;
+    NSUInteger btnIndex = 0, sepIndex = 0;
     for (UIView *v in _bottomBar.contentView.subviews) {
-        if (![v isKindOfClass:UIButton.class]) continue;
-        // 套壳/OCR 需有选区；截图/长截图/关闭无选区也可用。
+        if (![v isKindOfClass:UIButton.class]) { // 分隔线
+            sepIndex++;
+            v.frame = CGRectMake(sepIndex * bw - 0.25, 10, 0.5, barH - 20);
+            continue;
+        }
+        v.frame = CGRectMake(btnIndex * bw, 0, bw, barH);
+        btnIndex++;
+        for (UIView *sub in v.subviews) {
+            if ([sub isKindOfClass:UIImageView.class])
+                sub.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
+            else if ([sub isKindOfClass:UILabel.class])
+                sub.frame = CGRectMake(0, barH - 18, bw, 13);
+        }
+        // 套壳/OCR 需有选区；截图/长截图/URL/关闭无选区也可用。
         BOOL usable = _hasSel || (v.tag != STActionFrame && v.tag != STActionOCR);
         v.alpha = usable ? 1.0 : 0.35;
         ((UIButton *)v).enabled = usable;
@@ -449,7 +473,17 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [self layoutBottomBar];
 }
 
+- (void)bottomBarURLLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    _urlLongPressTime = CACurrentMediaTime(); // 吞掉松手后的 TouchUpInside
+    [self cancelPendingTap];
+    if (self.onAction) self.onAction(STActionURLEdit, _sel);
+}
+
 - (void)bottomBarTapped:(UIButton *)sender {
+    // URL 键长按已触发编辑时，松手的点按不再触发套壳。
+    if (sender.tag == STActionURLFrame &&
+        CACurrentMediaTime() - _urlLongPressTime < 1.0) return;
     [self cancelPendingTap];
     // 「截图」：整屏抓取贴图，不依赖选区（双击全屏选区手势保留不变）。
     if (sender.tag == STActionScreenshotFull) {
@@ -1286,6 +1320,36 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!_cropView) return; // 已退出框选（防动作条连点/延迟单击重复触发）
     if (action == STActionCloseCrop) {
         [self cancelCropNotifying:YES]; // 与点框外取消一致，贴图保留
+        return;
+    }
+    if (action == STActionURLFrame || action == STActionURLEdit) {
+        // 底部条 URL 键：点按套壳 / 长按编辑。发 Darwin 通知复用 Overlay.m
+        // 监听（与外部打开 ntonia://tk、ntonia://bj 完全同一路径，含总开关
+        // 与 URL 开关判断）；自定义链接只影响外部打开方式，按钮直达动作。
+        BOOL isFrame = action == STActionURLFrame;
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        if (!STMasterEnabled() || !STFlag(isFrame ? ST_URL_FRAME_KEY : ST_URL_EDIT_KEY, NO)) {
+            [self showToast:isFrame ? @"URL套壳未开启，请在设置中开启"
+                                    : @"URL编辑未开启，请在设置中开启"];
+            return; // 留在框选会话，不无反应
+        }
+        // 干净退出框选（贴图保留）并隐藏整窗，等合成器下屏后再发通知，
+        // 保证 Overlay 抓屏不带框选层/双条/贴图；抓屏后恢复贴图可见。
+        [self cancelCropNotifying:YES];
+        NSUInteger generation = _sessionGeneration;
+        _window.hidden = YES;
+        [CATransaction flush];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong || generation != strong->_sessionGeneration) return;
+            STPost(isFrame ? ST_URL_FRAME : ST_URL_EDIT);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf refreshWindowVisibility]; // 恢复贴图（或新框选/编辑状态）
+            });
+        });
         return;
     }
     if (action == STActionLongCapture) {
