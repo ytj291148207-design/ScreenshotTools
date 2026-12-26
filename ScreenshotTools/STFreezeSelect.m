@@ -1,6 +1,8 @@
 #import "STFreezeSelect.h"
 #import "STShared.h"
 #import "STEditor.h"
+#import "STFrame.h"
+#import "STSolarIcons.h"
 
 // ------------------------------------------------ 冻结选区层
 @interface STFreezeWindow : UIWindow
@@ -109,20 +111,19 @@
     bar.layer.cornerRadius = 24; bar.layer.cornerCurve = kCACornerCurveContinuous;
     bar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
     [root.view addSubview:bar];
-    NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑", @"关闭"];
-    NSArray<NSString *> *syms = @[@"pin.fill", @"doc.on.doc", @"square.and.arrow.down", @"square.and.arrow.up", @"pencil.tip.crop.circle", @"xmark"];
-    CGFloat bw = 54, gap = 4; CGFloat totalW = titles.count * bw + (titles.count - 1) * gap + 16;
-    CGFloat barH = 64; CGRect b = root.view.bounds;
+    NSArray<NSString *> *titles = @[@"贴图", @"套壳", @"编辑", @"复制", @"保存", @"分享", @"关闭"];
+    NSArray<NSString *> *icons = @[@"pin", @"frame", @"edit", @"copy", @"save", @"share", @"close"];
+    CGFloat bw = 46, gap = 2; CGFloat totalW = titles.count * bw + (titles.count - 1) * gap + 14;
+    CGFloat barH = 62; CGRect b = root.view.bounds;
     bar.frame = CGRectMake((b.size.width - totalW) / 2.0, b.size.height - barH - 34, totalW, barH);
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.tag = (NSInteger)i; btn.frame = CGRectMake(8 + i * (bw + gap), 6, bw, barH - 12);
-        UIImage *ic = [UIImage systemImageNamed:syms[i]];
-        [btn setImage:ic forState:UIControlStateNormal]; btn.tintColor = UIColor.whiteColor;
+        btn.tag = (NSInteger)i; btn.frame = CGRectMake(7 + i * (bw + gap), 4, bw, barH - 8);
+        [btn setImage:STSolarIcon(icons[i]) forState:UIControlStateNormal];
         btn.imageView.contentMode = UIViewContentModeScaleAspectFit;
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 30, bw, 14)];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 26, bw, 12)];
         lb.text = titles[i]; lb.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold]; lb.textColor = UIColor.whiteColor; lb.textAlignment = NSTextAlignmentCenter; lb.userInteractionEnabled = NO;
-        btn.imageEdgeInsets = UIEdgeInsetsMake(-10, 0, 6, 0);
+        btn.imageEdgeInsets = UIEdgeInsetsMake(-8, 0, 8, 0);
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(actionTapped:) forControlEvents:UIControlEventTouchUpInside];
         [bar addSubview:btn];
@@ -133,16 +134,22 @@
     UIImage *crop = self.pendingCrop; if (!crop) return;
     switch (sender.tag) {
         case 0: [STPinView pinImage:crop fromRect:self.pendingRect]; break;
-        case 1: UIPasteboard.generalPasteboard.image = crop; break;
-        case 2: UIImageWriteToSavedPhotosAlbum(crop, nil, NULL, NULL); break;
-        case 3: {
+        case 1: {
+            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
+            UIImage *out = frame ? [frame applyOnce:crop] : nil;
+            if (out) { UIImageWriteToSavedPhotosAlbum(out, nil, NULL, NULL); }
+            break;
+        }
+        case 2: [self dismiss]; STShowEditorInWindowCaptured(crop); return;
+        case 3: UIPasteboard.generalPasteboard.image = crop; break;
+        case 4: UIImageWriteToSavedPhotosAlbum(crop, nil, NULL, NULL); break;
+        case 5: {
             UIViewController *root = self.window.rootViewController;
             UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[crop] applicationActivities:nil];
             if (vc.popoverPresentationController) { vc.popoverPresentationController.sourceView = sender; vc.popoverPresentationController.sourceRect = sender.bounds; }
             [root presentViewController:vc animated:YES completion:nil];
             return;
         }
-        case 4: [self dismiss]; STShowEditorInWindowCaptured(crop); return;
         default: break;
     }
     [self dismiss];
