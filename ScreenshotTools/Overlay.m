@@ -974,6 +974,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
                 [controller clearStatus];
             }
             if (newCapture) {
+                CFPreferencesAppSynchronize(ST_DOMAIN);
                 NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
                 if (triggerMode >= 1) {
                     // 标准/即时/冻结：系统截屏后直接进入冻结画面框选（即时=松手贴图）。
@@ -988,6 +989,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             }
         }
         else if (CFEqual(key, ST_SHOW)) {
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            if ((NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0) >= 1) return;   // 标准/即时/冻结：不显示旧横排按键
             CFTimeInterval now = CACurrentMediaTime();
             if (gCaptureArmedUntil > now && (now - gLastScheduledShow) < 0.5) return;
             STShow();
