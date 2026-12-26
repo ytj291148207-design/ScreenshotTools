@@ -544,11 +544,24 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             NSForegroundColorAttributeName: annotation.color ?: UIColor.whiteColor,
             NSShadowAttributeName: shadow
         };
-        CGPoint origin = STPointToCanvas(annotation.start, size);
-        CGSize textSize = [text sizeWithAttributes:attrs];
-        origin.x = MIN(MAX(4.0, origin.x), MAX(4.0, size.width - textSize.width - 4.0));
-        origin.y = MIN(MAX(4.0, origin.y), MAX(4.0, size.height - textSize.height - 4.0));
-        [text drawAtPoint:origin withAttributes:attrs];
+        // 点按位置是文字中心（之前是左上角，文字总是偏到右下方显得位置奇怪）；
+        // 长文字按画布宽度自动换行，不再横向溢出被裁。
+        NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+        paragraph.alignment = NSTextAlignmentCenter;
+        paragraph.lineBreakMode = NSLineBreakByWordWrapping;
+        NSMutableDictionary *drawAttrs = [attrs mutableCopy];
+        drawAttrs[NSParagraphStyleAttributeName] = paragraph;
+        CGFloat maxTextWidth = MAX(40.0, size.width - 16.0);
+        CGRect measured = [text boundingRectWithSize:CGSizeMake(maxTextWidth, CGFLOAT_MAX)
+                                             options:NSStringDrawingUsesLineFragmentOrigin
+                                          attributes:drawAttrs context:nil];
+        CGPoint center = STPointToCanvas(annotation.start, size);
+        CGRect textRect = CGRectMake(center.x - measured.size.width / 2.0,
+                                     center.y - measured.size.height / 2.0,
+                                     measured.size.width, measured.size.height);
+        textRect.origin.x = MIN(MAX(4.0, textRect.origin.x), MAX(4.0, size.width - textRect.size.width - 4.0));
+        textRect.origin.y = MIN(MAX(4.0, textRect.origin.y), MAX(4.0, size.height - textRect.size.height - 4.0));
+        [text drawInRect:textRect withAttributes:drawAttrs];
         CGContextRestoreGState(ctx);
         return;
     }
@@ -2851,7 +2864,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     annotation.thicknessScale = [self currentThicknessScale];
     CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width, self.canvas.bounds.size.height));
     annotation.lineWidth = STEditorBaseFontSize(STToolText) * [self currentThicknessScale] / minSide;
-    CGPoint clamped = CGPointMake(MIN(MAX(0.02, point.x), 0.78), MIN(MAX(0.04, point.y), 0.92));
+    CGPoint clamped = CGPointMake(MIN(MAX(0.02, point.x), 0.98), MIN(MAX(0.02, point.y), 0.98));
     annotation.start = clamped;
     annotation.end = clamped;
     [self.canvas commitExternalAnnotation:annotation];

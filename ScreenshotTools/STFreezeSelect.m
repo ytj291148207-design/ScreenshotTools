@@ -21,7 +21,7 @@
 @end
 
 @implementation STFreezeSelectView {
-    CGRect _sel; BOOL _dragging; UIView *_selBorder; UIView *_topHint;
+    CGRect _sel; BOOL _dragging; CGPoint _start; UIView *_selBorder; UIView *_topHint;
 }
 - (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image {
     if ((self = [super initWithFrame:frame])) {
@@ -43,15 +43,13 @@
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     _dragging = YES;
     CGPoint p = [touches.anyObject locationInView:self];
+    _start = p;
     _sel = CGRectMake(p.x, p.y, 0, 0); _selBorder.hidden = NO;
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!_dragging) return;
     CGPoint p = [touches.anyObject locationInView:self];
-    CGPoint s = CGPointMake(CGRectGetMidX(_sel), CGRectGetMidY(_sel));
-    // 以起点跟踪：用第一次记录的 origin
-    static CGPoint start; if (_sel.size.width == 0 && _sel.size.height == 0) start = s;
-    _sel = CGRectStandardize(CGRectMake(start.x, start.y, p.x - start.x, p.y - start.y));
+    _sel = CGRectStandardize(CGRectMake(_start.x, _start.y, p.x - _start.x, p.y - _start.y));
     _selBorder.frame = _sel;
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -68,6 +66,8 @@
 @property(nonatomic, strong) UIImage *pendingCrop;
 @property(nonatomic) CGRect pendingRect;
 @end
+static STFreezeSelectController *gSTFreezeCurrent = nil;
+
 @implementation STFreezeSelectController
 - (instancetype)initWithImage:(UIImage *)image { if ((self = [super init])) _image = image; return self; }
 - (void)present {
@@ -96,11 +96,14 @@
     __weak typeof(c) weakC = c;
     c.onFinish = ^(UIImage *crop, CGRect rect) {
         STFreezeSelectController *strong = weakC; if (!strong) return;
-        if (pin) { [STPinView pinImage:crop fromRect:rect]; return; }
+        if (pin) { [strong dismiss]; [STPinView pinImage:crop fromRect:rect]; return; }
         strong.pendingCrop = crop; strong.pendingRect = rect;
         [strong showActionBarForCrop:crop];
     };
     c.onCancel = ^{ [weakC dismiss]; };
+    // 必须强引用住控制器：begin 返回后若无人持有，控制器连同窗口立即释放，
+    // 冻结层根本不会显示（标准/即时/冻结模式不生效的根源）。
+    gSTFreezeCurrent = c;
     [c present];
 }
 
@@ -164,10 +167,12 @@
     CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, CGRectIntegral(px));
     UIImage *crop = cropped ? [UIImage imageWithCGImage:cropped scale:image.scale orientation:image.imageOrientation] : nil;
     if (cropped) CGImageRelease(cropped);
-    [self dismiss];
+    // 不在这里 dismiss：标准/冻结模式还要在同一窗口弹操作条，
+    // 先 dismiss 会让操作条加到 nil 窗口上。dismiss 由 onFinish 分支负责。
     if (crop && self.onFinish) self.onFinish(crop, rect);
+    else [self dismiss];
 }
-- (void)dismiss { self.window.hidden = YES; self.window = nil; }
+- (void)dismiss { self.window.hidden = YES; self.window = nil; if (gSTFreezeCurrent == self) gSTFreezeCurrent = nil; }
 @end
 
 // ------------------------------------------------ 贴图窗口

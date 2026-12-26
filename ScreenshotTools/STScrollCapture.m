@@ -14,7 +14,8 @@
 // 保留 → 渲染整张长图（按需加水印）→ 保存到相册 cjt-n.png → toast「长截图已另存到照片」
 // 删除 → 丢弃；取消 ✕ → 丢弃并退出。
 
-static const NSTimeInterval kSTScrollTickInterval = 0.28;
+static const NSTimeInterval kSTScrollTickInterval = 1.0 / 60.0;   // 60fps 采集+预览
+static const NSTimeInterval kSTScrollFallbackInterval = 0.12;    // 快速源未就绪时的截图兜底
 static const NSTimeInterval kSTScrollAutoFinishIdle = 2.0;
 static const CGFloat kSTScrollPreviewMaxPixelW = 240.0;
 static const CGFloat kSTScrollPreviewMaxPixelH = 450.0;
@@ -67,6 +68,156 @@ static UIWindowScene *STScrollActiveScene(void) {
     return fallback;
 }
 
+// ------------------------------------------------ 60fps 快速采集源
+// CARenderServerSnapshot + IOSurface（与滚动长截图 CC 版同款）：
+// UICreateScreenUIImage 全分辨率抓屏太重，撑不到 60fps；快速源直接把
+// 渲染服务器画面写进 IOSurface，排除监控窗自己的 context。
+typedef void *(*STIOSurfaceCreateFn)(CFDictionaryRef);
+typedef int (*STIOSurfaceLockFn)(void *, uint32_t, void *);
+typedef int (*STIOSurfaceUnlockFn)(void *, uint32_t, void *);
+typedef void *(*STIOSurfaceGetBaseAddressFn)(void *);
+typedef size_t (*STIOSurfaceGetBytesPerRowFn)(void *);
+typedef int (*STCARenderServerSnapshotFn)(uint32_t, CFDictionaryRef);
+
+static STIOSurfaceCreateFn gSTIOSurfaceCreate;
+static STIOSurfaceLockFn gSTIOSurfaceLock;
+static STIOSurfaceUnlockFn gSTIOSurfaceUnlock;
+static STIOSurfaceGetBaseAddressFn gSTIOSurfaceBase;
+static STIOSurfaceGetBytesPerRowFn gSTIOSurfaceRowBytes;
+static STCARenderServerSnapshotFn gSTSnapshot;
+
+static CFStringRef STDlsymCFString(void *handle, const char *name) {
+    void *p = dlsym(handle ? handle : RTLD_DEFAULT, name);
+    return p ? *(CFStringRef *)p : NULL;
+}
+
+@interface STFastScreenSource : NSObject
+@property(nonatomic) int width;
+@property(nonatomic) int height;
+@property(nonatomic,strong) NSDictionary *options;
+@property(nonatomic) uint64_t lastHash;
+@property(nonatomic) BOOL hasHash;
+@property(nonatomic) void *surface;
+- (instancetype)initWithSize:(CGSize)points scale:(CGFloat)scale excludedContexts:(NSArray<NSNumber *> *)contexts;
+- (BOOL)captureChangedWithHandler:(void (^)(const uint8_t *pixels, size_t bytesPerRow, int width, int height))handler;
+@end
+
+@implementation STFastScreenSource
+- (instancetype)initWithSize:(CGSize)points scale:(CGFloat)scale excludedContexts:(NSArray<NSNumber *> *)contexts {
+    self = [super init];
+    if (!self) return nil;
+    static dispatch_once_t onceToken;
+    static void *qc = NULL;
+    static void *io = NULL;
+    dispatch_once(&onceToken, ^{
+        qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY | RTLD_GLOBAL);
+        io = dlopen("/System/Library/PrivateFrameworks/IOSurface.framework/IOSurface", RTLD_LAZY | RTLD_GLOBAL);
+        gSTSnapshot = (STCARenderServerSnapshotFn)dlsym(qc ? qc : RTLD_DEFAULT, "CARenderServerSnapshot");
+        gSTIOSurfaceCreate = (STIOSurfaceCreateFn)dlsym(io ? io : RTLD_DEFAULT, "IOSurfaceCreate");
+        gSTIOSurfaceLock = (STIOSurfaceLockFn)dlsym(io ? io : RTLD_DEFAULT, "IOSurfaceLock");
+        gSTIOSurfaceUnlock = (STIOSurfaceUnlockFn)dlsym(io ? io : RTLD_DEFAULT, "IOSurfaceUnlock");
+        gSTIOSurfaceBase = (STIOSurfaceGetBaseAddressFn)dlsym(io ? io : RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+        gSTIOSurfaceRowBytes = (STIOSurfaceGetBytesPerRowFn)dlsym(io ? io : RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+    });
+    if (!gSTSnapshot || !gSTIOSurfaceCreate || !gSTIOSurfaceLock || !gSTIOSurfaceUnlock || !gSTIOSurfaceBase || !gSTIOSurfaceRowBytes) return nil;
+    int w = (int)llround(points.width * scale);
+    int h = (int)llround(points.height * scale);
+    if (w < 64 || h < 64) return nil;
+    CFStringRef kWidth = STDlsymCFString(io, "kIOSurfaceWidth");
+    CFStringRef kHeight = STDlsymCFString(io, "kIOSurfaceHeight");
+    CFStringRef kBytesPerElement = STDlsymCFString(io, "kIOSurfaceBytesPerElement");
+    CFStringRef kBytesPerRow = STDlsymCFString(io, "kIOSurfaceBytesPerRow");
+    CFStringRef kAllocSize = STDlsymCFString(io, "kIOSurfaceAllocSize");
+    CFStringRef kPixelFormat = STDlsymCFString(io, "kIOSurfacePixelFormat");
+    if (!kWidth || !kHeight || !kBytesPerElement || !kBytesPerRow || !kAllocSize || !kPixelFormat) return nil;
+    size_t rowBytes = (size_t)w * 4;
+    rowBytes = (rowBytes + 63) & ~63ull;
+    NSDictionary *props = @{
+        (__bridge NSString *)kWidth: @(w),
+        (__bridge NSString *)kHeight: @(h),
+        (__bridge NSString *)kBytesPerElement: @(4),
+        (__bridge NSString *)kBytesPerRow: @(rowBytes),
+        (__bridge NSString *)kAllocSize: @(rowBytes * (size_t)h),
+        (__bridge NSString *)kPixelFormat: @(0x42475241u),
+    };
+    void *surface = gSTIOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!surface) return nil;
+    CFStringRef kMode = STDlsymCFString(qc, "kCASnapshotMode");
+    CFStringRef kModeExclude = STDlsymCFString(qc, "kCASnapshotModeExcludeContextList");
+    CFStringRef kContextList = STDlsymCFString(qc, "kCASnapshotContextList");
+    CFStringRef kContextId = STDlsymCFString(qc, "kCASnapshotContextId");
+    CFStringRef kDisplayName = STDlsymCFString(qc, "kCASnapshotDisplayName");
+    CFStringRef kDestination = STDlsymCFString(qc, "kCASnapshotDestination");
+    CFStringRef kSizeWidth = STDlsymCFString(qc, "kCASnapshotSizeWidth");
+    CFStringRef kSizeHeight = STDlsymCFString(qc, "kCASnapshotSizeHeight");
+    if (!kMode || !kModeExclude || !kContextList || !kContextId || !kDisplayName || !kDestination || !kSizeWidth || !kSizeHeight) {
+        CFRelease((CFTypeRef)surface);
+        return nil;
+    }
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSNumber *number in contexts) {
+        if (number.unsignedIntValue == 0) continue;
+        [list addObject:@{ (__bridge NSString *)kContextId: number }];
+    }
+    self.options = @{
+        (__bridge NSString *)kMode: (__bridge NSString *)kModeExclude,
+        (__bridge NSString *)kContextList: list,
+        (__bridge NSString *)kDisplayName: @"LCD",
+        (__bridge NSString *)kDestination: (__bridge id)(CFTypeRef)surface,
+        (__bridge NSString *)kSizeWidth: @(w),
+        (__bridge NSString *)kSizeHeight: @(h),
+    };
+    if (!self.options) { CFRelease((CFTypeRef)surface); return nil; }
+    self.surface = surface;
+    self.width = w;
+    self.height = h;
+    return self;
+}
+- (void)dealloc {
+    if (_surface) CFRelease((CFTypeRef)_surface);
+}
+- (BOOL)captureChangedWithHandler:(void (^)(const uint8_t *, size_t, int, int))handler {
+    if (!self.surface || !self.options) return NO;
+    if (!gSTSnapshot(0, (__bridge CFDictionaryRef)self.options)) return NO;
+    if (gSTIOSurfaceLock(self.surface, 1, NULL) != 0) return NO;
+    const uint8_t *base = (const uint8_t *)gSTIOSurfaceBase(self.surface);
+    size_t rowBytes = gSTIOSurfaceRowBytes(self.surface);
+    uint64_t hash = 1469598103934665603ULL;
+    if (base) {
+        for (size_t i = 0; i + 4 <= rowBytes * (size_t)self.height; i += 64) {
+            hash ^= (uint64_t)(base[i] | ((uint64_t)base[i + 1] << 8) | ((uint64_t)base[i + 2] << 16));
+            hash *= 1099511628211ULL;
+        }
+    }
+    BOOL changed = !self.hasHash || hash != self.lastHash;
+    if (changed && base) {
+        self.lastHash = hash;
+        self.hasHash = YES;
+        handler(base, rowBytes, self.width, self.height);
+    }
+    gSTIOSurfaceUnlock(self.surface, 1, NULL);
+    return changed;
+}
+@end
+
+// BGRA 像素 → UIImage（拷贝一份，IOSurface 锁释放后仍可用）。
+static UIImage *STImageFromBGRAPixels(const uint8_t *pixels, size_t bytesPerRow, int width, int height) {
+    if (!pixels || width < 8 || height < 8) return nil;
+    NSData *data = [NSData dataWithBytes:pixels length:bytesPerRow * (size_t)height];
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    if (!provider) return nil;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGImageRef cg = CGImageCreate((size_t)width, (size_t)height, 8, 32, bytesPerRow, space,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
+        provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    if (!cg) return nil;
+    UIImage *image = [UIImage imageWithCGImage:cg scale:1 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    return image;
+}
+
 @interface STScrollCaptureController : UIViewController
 @property(nonatomic, strong) UIView *monitorPanel;
 @property(nonatomic, strong) UIImageView *previewView;
@@ -82,6 +233,9 @@ static UIWindowScene *STScrollActiveScene(void) {
 @property(nonatomic, strong) UILabel *hintLabel;
 @property(nonatomic, strong) STScrollStitcher *stitcher;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) CADisplayLink *displayLink;
+@property(nonatomic, strong) STFastScreenSource *fastSource;
+@property(nonatomic) CFTimeInterval lastCaptureTime;
 @property(nonatomic) BOOL scrollActive;
 @property(nonatomic) BOOL scrollPaused;
 @property(nonatomic) BOOL scrollFinalized;
@@ -311,6 +465,27 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.monitorMoved = NO;
     [self refreshUI];
     STDiagLog(@"scroll: begin");
+    self.fastSource = nil;
+    {
+        NSMutableArray<NSNumber *> *contexts = [NSMutableArray array];
+        @try {
+            id context = [gSTScrollWindow.layer valueForKey:@"context"];
+            NSNumber *contextId = [context valueForKey:@"contextId"];
+            if ([contextId isKindOfClass:NSNumber.class] && contextId.unsignedIntValue) [contexts addObject:contextId];
+        } @catch (__unused NSException *e) {}
+        CGSize size = UIScreen.mainScreen.bounds.size;
+        CGFloat scale = UIScreen.mainScreen.scale;
+        __weak typeof(self) weakSelf2 = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            STFastScreenSource *source = [[STFastScreenSource alloc] initWithSize:size scale:scale excludedContexts:contexts];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STScrollCaptureController *strong = weakSelf2;
+                if (!strong || !strong.scrollActive) return;
+                strong.fastSource = source;
+                STDiagLog(source ? @"scroll: 60fps fast source ready" : @"scroll: fast source unavailable, fallback capture");
+            });
+        });
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         STScrollCaptureController *strong = weakSelf;
@@ -320,12 +495,19 @@ static STScrollCaptureController *gSTScrollController = nil;
 }
 
 - (void)startTimer {
-    if (self.timer) return;
-    self.timer = [NSTimer timerWithTimeInterval:kSTScrollTickInterval target:self selector:@selector(captureTick) userInfo:nil repeats:YES];
-    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+    if (self.displayLink) return;
+    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(captureTick)];
+    if (@available(iOS 15.0, *)) {
+        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(30.0, 60.0, 60.0);
+    } else {
+        self.displayLink.preferredFramesPerSecond = 60;
+    }
+    [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
 - (void)stopTimer {
+    [self.displayLink invalidate];
+    self.displayLink = nil;
     [self.timer invalidate];
     self.timer = nil;
 }
@@ -337,13 +519,41 @@ static STScrollCaptureController *gSTScrollController = nil;
         [self finalizeSession];
         return;
     }
+    CFTimeInterval nowTick = CACurrentMediaTime();
+    NSTimeInterval interval = self.fastSource ? kSTScrollTickInterval : kSTScrollFallbackInterval;
+    if (nowTick - self.lastCaptureTime < interval) return;
+    self.lastCaptureTime = nowTick;
     self.frameCapturing = YES;
-    UIImage *frame = STScrollScreenImage();
-    if (!frame || !frame.CGImage) { self.frameCapturing = NO; return; }
     __weak typeof(self) weakSelf = self;
     STScrollStitcher *stitcher = self.stitcher;
+    STFastScreenSource *source = self.fastSource;
     dispatch_async(STScrollStitchQueue(), ^{
         @autoreleasepool {
+            __block UIImage *frame = nil;
+            if (source) {
+                [source captureChangedWithHandler:^(const uint8_t *pixels, size_t bytesPerRow, int w, int h) {
+                    frame = STImageFromBGRAPixels(pixels, bytesPerRow, w, h);
+                }];
+                if (!frame) {
+                    // 画面没变化：不拼帧，只复位门闩。
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        STScrollCaptureController *strong = weakSelf;
+                        if (strong) strong.frameCapturing = NO;
+                    });
+                    return;
+                }
+            } else {
+                __block UIImage *fallback = nil;
+                dispatch_sync(dispatch_get_main_queue(), ^{ fallback = STScrollScreenImage(); });
+                frame = fallback;
+                if (!frame || !frame.CGImage) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        STScrollCaptureController *strong = weakSelf;
+                        if (strong) strong.frameCapturing = NO;
+                    });
+                    return;
+                }
+            }
             BOOL appended = [stitcher appendFrame:frame];
             BOOL ready = stitcher.ready;
             NSUInteger height = stitcher.pixelHeight;
