@@ -851,11 +851,13 @@ static UIImage *STURLCreateScreenImage(void) {
     static UIImage *(*createScreenImage)(void) = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        void *sym = dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
-        if (!sym) {
-            void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_LAZY);
-            if (uikit) sym = dlsym(uikit, "UICreateScreenUIImage");
-        }
+        // Clippa 同款：先试私有 _UICreateScreenUIImageWithRotation（拿到未旋转全屏像素），
+        // 再退回 UICreateScreenUIImage。
+        void *sym = dlsym(RTLD_DEFAULT, "_UICreateScreenUIImageWithRotation");
+        if (!sym) sym = dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
+        void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_LAZY);
+        if (!sym && uikit) sym = dlsym(uikit, "_UICreateScreenUIImageWithRotation");
+        if (!sym && uikit) sym = dlsym(uikit, "UICreateScreenUIImage");
         createScreenImage = (UIImage *(*)(void))sym;
     });
     UIImage *image = nil;
