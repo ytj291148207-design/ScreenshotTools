@@ -1959,7 +1959,7 @@ static void STTextInputCancelCallback(CFNotificationCenterRef center, void *obse
     self.stageView.backgroundColor = UIColor.clearColor;
     [self.stageClip addSubview:self.stageView];
 
-    self.imageView = [[UIImageView alloc] initWithImage:self.baseImage];
+    self.imageView = [[STZoomImageView alloc] initWithImage:self.baseImage];
     self.imageView.contentMode = UIViewContentModeScaleToFill;
     self.imageView.backgroundColor = UIColor.clearColor;
     self.imageView.layer.cornerRadius = 14;
