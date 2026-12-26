@@ -57,6 +57,9 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_URL_FRAME_LINK_KEY CFSTR("STURLFrameLink")
 #define ST_URL_EDIT_KEY CFSTR("STURLEditEnabled")
 #define ST_URL_EDIT_LINK_KEY CFSTR("STURLEditLink")
+// 底部条 URL 按键自定义链接：填了则点按/长按打开该 URL（呼出别的插件），空则走 URL 套壳/编辑。
+#define ST_URL_BUTTON_TAP_LINK_KEY CFSTR("STURLButtonTapLink")
+#define ST_URL_BUTTON_LONG_LINK_KEY CFSTR("STURLButtonLongLink")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_SOURCE_COUNT_KEY CFSTR("STSourceScreenshotCount")
 #define ST_SOURCE_ASSET_IDS_KEY CFSTR("STSourceAssetIdentifiers")
@@ -322,6 +325,8 @@ static inline NSString *STURLPreferenceLink(CFStringRef key, NSString *fallback)
 }
 static inline NSString *STURLFrameLink(void) { return STURLPreferenceLink(ST_URL_FRAME_LINK_KEY, @"ntonia://tk"); }
 static inline NSString *STURLEditLink(void) { return STURLPreferenceLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj"); }
+static inline NSString *STURLButtonTapLink(void) { return STPrefString(ST_URL_BUTTON_TAP_LINK_KEY); }
+static inline NSString *STURLButtonLongLink(void) { return STPrefString(ST_URL_BUTTON_LONG_LINK_KEY); }
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     BOOL found = NO;
     BOOL value = STPreferenceBool(key, &found);

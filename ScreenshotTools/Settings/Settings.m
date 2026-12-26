@@ -60,6 +60,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @end
 @interface STTranslateSettingsController : UITableViewController
 @end
+@interface STURLButtonSettingsController : UITableViewController
+@end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : UITableViewController
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *order; // 按键 id 排列，与顺序偏好一致
@@ -274,7 +276,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 12;
+    if (section == 1) return 13;
     if (section == 2) return 1;
     return 1;
 }
@@ -301,6 +303,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 9) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 10) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 11) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 12) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -321,6 +324,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
             ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
             ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY,
+            ST_URL_BUTTON_TAP_LINK_KEY, ST_URL_BUTTON_LONG_LINK_KEY,
             ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY, ST_CC_LONG_GLYPH_SCALE_KEY,
             ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_ORDER_KEY,
             ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_ORDER_KEY,
@@ -484,7 +488,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText = [NSString stringWithFormat:@"%@ · %@",
                 STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()],
                 STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()]];
-        } else {
+        } else if (path.row == 11) {
             content.text = @"翻译服务";
             content.image = [UIImage systemImageNamed:@"character.bubble"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
@@ -494,6 +498,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 : [NSString stringWithFormat:@"%@ · 译为%@",
                    STTranslateServiceTitles()[(NSUInteger)service],
                    STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
+        } else {
+            content.text = @"URL 按键";
+            content.image = [UIImage systemImageNamed:@"link"];
+            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            NSString *tap = STURLButtonTapLink(), *lng = STURLButtonLongLink();
+            content.secondaryText = (tap.length || lng.length)
+                ? [NSString stringWithFormat:@"点按 %@ · 长按 %@",
+                   tap.length ? tap : @"URL套壳", lng.length ? lng : @"URL编辑"]
+                : @"点按 URL套壳 · 长按 URL编辑（可自定义链接）";
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -2154,7 +2167,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSNumber *> *)savedOrder { return STBottomBarOrder(); }
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STBottomBarSaveOrder(order); }
 - (NSString *)footerText {
-    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键点按为 URL 套壳、长按为 URL 编辑。";
+    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接呼出别的插件。";
 }
 @end
 
@@ -2408,5 +2421,90 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [table reloadData];
+}
+@end
+
+// ------------------------------------------------ URL 按键自定义链接
+@implementation STURLButtonSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"URL 按键";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return @"填写链接后，底部条 URL 按键点按/长按会打开该链接，可呼出别的插件的 URL scheme（如 activator://、shortcuts://）。留空则保持默认：点按 URL 套壳、长按 URL 编辑。链接须带 scheme，如 xxx://action。";
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    BOOL tap = path.row == 0;
+    NSString *link = tap ? STURLButtonTapLink() : STURLButtonLongLink();
+    cell.textLabel.text = tap ? @"点按链接" : @"长按链接";
+    cell.detailTextLabel.text = link.length ? link
+        : (tap ? @"未填写（默认 URL 套壳）" : @"未填写（默认 URL 编辑）");
+    cell.detailTextLabel.textColor = link.length ? UIColor.secondaryLabelColor
+                                                  : UIColor.systemOrangeColor;
+    cell.detailTextLabel.numberOfLines = 0;
+    cell.accessoryView = STDisclosureAccessoryView();
+    return cell;
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    BOOL tap = path.row == 0;
+    CFStringRef key = tap ? ST_URL_BUTTON_TAP_LINK_KEY : ST_URL_BUTTON_LONG_LINK_KEY;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:tap ? @"点按链接" : @"长按链接"
+        message:@"填写要打开的 URL（须带 scheme，如 xxx://action）。清空保存即恢复默认功能。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = STPrefString(key);
+        field.placeholder = @"xxx://action";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            NSString *text = [alert.textFields.firstObject.text
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (text.length) {
+                NSURL *url = [NSURL URLWithString:text];
+                NSRegularExpression *re = [NSRegularExpression
+                    regularExpressionWithPattern:@"^[A-Za-z][A-Za-z0-9+.-]*:.+"
+                    options:0 error:nil];
+                BOOL valid = url && url.scheme.length &&
+                    [re firstMatchInString:text options:0
+                                     range:NSMakeRange(0, text.length)] != nil;
+                if (!valid) {
+                    UIAlertController *bad = [UIAlertController
+                        alertControllerWithTitle:@"链接格式不正确"
+                        message:@"请填写带 scheme 的完整链接，如 xxx://action。未保存。"
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [bad addAction:[UIAlertAction actionWithTitle:@"好"
+                        style:UIAlertActionStyleDefault handler:nil]];
+                    [weakSelf presentViewController:bad animated:YES completion:nil];
+                    return;
+                }
+                CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)text, ST_DOMAIN);
+            } else {
+                CFPreferencesSetAppValue(key, NULL, ST_DOMAIN);
+            }
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STPost(ST_CHANGED);
+            [weakSelf.tableView reloadData];
+        }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [alert.textFields.firstObject becomeFirstResponder];
+        });
+    }];
 }
 @end

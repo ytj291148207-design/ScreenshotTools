@@ -55,10 +55,44 @@ static const char STOCRTranslatedKey;
 // ------------------------------------------------ 工具函数
 
 static UIImage *STCaptureScreenNow(void) {
-    void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW);
-    UIImage *(*fn)(void) = (UIImage *(*)(void))dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
-    if (!fn && uikit) fn = (UIImage *(*)(void))dlsym(uikit, "UICreateScreenUIImage");
-    return fn ? fn() : nil;
+    // 与触发抓屏（Overlay STURLCreateScreenImage）用同一入口：
+    // 先 _UICreateScreenUIImageWithRotation，再退 UICreateScreenUIImage。
+    // 此前只用 UICreateScreenUIImage，标准模式隐藏整窗后在 SpringBoard
+    // 里返回纯黑图，编辑/套壳/保存全黑（run #264 真机视频）。
+    static UIImage *(*fn)(void) = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *sym = dlsym(RTLD_DEFAULT, "_UICreateScreenUIImageWithRotation");
+        if (!sym) sym = dlsym(RTLD_DEFAULT, "UICreateScreenUIImage");
+        void *uikit = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_LAZY);
+        if (!sym && uikit) sym = dlsym(uikit, "_UICreateScreenUIImageWithRotation");
+        if (!sym && uikit) sym = dlsym(uikit, "UICreateScreenUIImage");
+        fn = (UIImage *(*)(void))sym;
+    });
+    UIImage *image = nil;
+    if (fn) { @try { image = fn(); } @catch (__unused NSException *e) {} }
+    return image;
+}
+
+// 黑图检测：缩小采样算平均亮度与最大值。抓屏失败常返回整幅纯黑，
+// 与真实暗色画面区分：纯黑时最大值也接近 0。
+static BOOL STImageIsMostlyBlack(UIImage *image) {
+    if (!image.CGImage) return YES;
+    const size_t w = 32, h = 32;
+    uint8_t px[w * h * 4] = {0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image.CGImage);
+    CGContextRelease(ctx);
+    double sum = 0; unsigned maxV = 0;
+    for (size_t i = 0; i < w * h; i++) {
+        unsigned lum = (px[i*4] * 299u + px[i*4+1] * 587u + px[i*4+2] * 114u) / 1000u;
+        sum += lum; if (lum > maxV) maxV = lum;
+    }
+    return (sum / (w * h)) < 6.0 && maxV < 24;
 }
 
 // rect 为窗口坐标（点），boundsSize 为窗口尺寸；按像素比例裁剪并钳制边界。
@@ -279,7 +313,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [self.layer addSublayer:_dim];
 
         _guides = [CAShapeLayer layer];
-        _guides.strokeColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        _guides.strokeColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:0.45].CGColor; // 淡红辅助线
         _guides.lineWidth = 0.5;
         _guides.hidden = YES;
         [self.layer addSublayer:_guides];
@@ -292,19 +326,19 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
         _border = [CAShapeLayer layer];
         _border.fillColor = UIColor.clearColor.CGColor;
-        _border.strokeColor = UIColor.whiteColor.CGColor;
+        _border.strokeColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor; // #FF3B30 红框
         _border.lineWidth = 1.5;
         [self.layer addSublayer:_border];
 
         _handles = [CAShapeLayer layer];
-        _handles.fillColor = UIColor.whiteColor.CGColor;
-        _handles.strokeColor = [UIColor colorWithWhite:0 alpha:0.45].CGColor;
+        _handles.fillColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor;
+        _handles.strokeColor = UIColor.whiteColor.CGColor;
         _handles.lineWidth = 1.0;
         [self.layer addSublayer:_handles];
 
         _branch = [CAShapeLayer layer];
-        _branch.fillColor = UIColor.whiteColor.CGColor;
-        _branch.strokeColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
+        _branch.fillColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor;
+        _branch.strokeColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:0.8].CGColor;
         _branch.lineWidth = 1.5;
         _branch.hidden = YES;
         [self.layer addSublayer:_branch];
@@ -313,7 +347,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _sizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
         _sizeLabel.textColor = UIColor.whiteColor;
         _sizeLabel.textAlignment = NSTextAlignmentCenter;
-        _sizeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        _sizeLabel.backgroundColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:0.92];
         _sizeLabel.layer.cornerRadius = 8;
         _sizeLabel.clipsToBounds = YES;
         _sizeLabel.hidden = YES;
@@ -335,6 +369,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 - (void)buildBar {
+    [_bar removeFromSuperview]; // 幂等：重建前清旧条，防按钮叠加双影
+    _bar = nil; _barScroll = nil;
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
     _bar = [[UIVisualEffectView alloc] initWithEffect:blur];
     _bar.layer.cornerRadius = 18;
@@ -634,10 +670,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         self->_bar.frame = target;
         self->_barScroll.frame = self->_bar.bounds;
     };
-    if (animated && !_bar.hidden)
-        [UIView animateWithDuration:0.2 animations:apply];
-    else
-        apply();
+    // 不做 frame 动画：与 alpha 入场动画叠加时毛玻璃条会出现图标/标签双影。
+    [_bar.layer removeAllAnimations];
+    apply();
 
     // 分支线：选区边缘中点 -> 动作条边缘中点，起点带小圆点
     CGPoint from = CGPointMake(MAX(x + 10, MIN(x + barW - 10, CGRectGetMidX(_sel))),
@@ -659,10 +694,11 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     if (_instant || !_hasSel) { [self hideBar]; return; }
     [self layoutBarAnimated:NO];
     if (_bar.hidden) {
+        [_bar.layer removeAllAnimations];
+        _barScroll.contentOffset = CGPointZero;
         _bar.hidden = NO;
-        _bar.alpha = 0;
+        _bar.alpha = 1; // 直接显示，不做 alpha 动画（防毛玻璃重影）
         _branch.hidden = NO;
-        [UIView animateWithDuration:0.2 animations:^{ self->_bar.alpha = 1; }];
     } else {
         [self layoutBarAnimated:YES];
     }
@@ -1232,6 +1268,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     STSnapMode snapMode = (mode >= 1 && mode <= 3) ? (STSnapMode)mode : STSnapFreeze;
     CGRect bounds = _window.bounds;
     image = STNormalizedScreenImage(image, bounds.size);
+    if (STImageIsMostlyBlack(image)) {
+        // 触发图本身黑：框选层还没上屏，立即重抓一次（冻结/即时靠它裁图）。
+        UIImage *retry = STNormalizedScreenImage(STCaptureScreenNow(), bounds.size);
+        if (retry.CGImage && !STImageIsMostlyBlack(retry)) image = retry;
+    }
     _sessionGeneration++;
     _actionInFlight = NO;
 
@@ -1321,12 +1362,49 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         [CATransaction flush];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            UIImage *shot = STCaptureScreenNow() ?: sessionImage;
-            completion(STCropImage(shot, rect, boundsSize));
+            UIImage *shot = STNormalizedScreenImage(STCaptureScreenNow(), boundsSize);
+            if (shot.CGImage && !STImageIsMostlyBlack(shot)) {
+                completion(STCropImage(shot, rect, boundsSize));
+                return;
+            }
+            // 抓到黑图/空图：等合成器稳定后重试一次，仍黑则回退触发时
+            // 已抓的整屏图裁切（画面是触发瞬间而非确认瞬间，标准模式
+            // 实时变化的取舍：宁可旧一帧也不能给黑图）。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIImage *retry = STNormalizedScreenImage(STCaptureScreenNow(), boundsSize);
+                UIImage *use = (retry.CGImage && !STImageIsMostlyBlack(retry))
+                    ? retry : sessionImage;
+                completion(STCropImage(use, rect, boundsSize));
+            });
         });
     } else {
         completion(STCropImage(sessionImage, rect, boundsSize));
     }
+}
+
+// 打开自定义 URL（SpringBoard 内）：先 LSApplicationWorkspace，失败退
+// UIApplication openURL；都失败 toast。呼出别的插件的 URL scheme。
+- (void)openCustomURL:(NSURL *)url {
+    __weak typeof(self) weakSelf = self;
+    void (^done)(BOOL) = ^(BOOL ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf refreshWindowVisibility];
+            if (!ok) [weakSelf showToast:@"打开URL失败：没有应用处理该链接"];
+        });
+    };
+    Class wsClass = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+    id ws = (wsClass && [wsClass respondsToSelector:defSel])
+        ? ((id (*)(id, SEL))objc_msgSend)(wsClass, defSel) : nil;
+    SEL openSel = NSSelectorFromString(@"openURL:withOptions:completionHandler:");
+    if (ws && [ws respondsToSelector:openSel]) {
+        ((void (*)(id, SEL, NSURL *, id, void (^)(BOOL, NSError *)))objc_msgSend)(
+            ws, openSel, url, nil, ^(BOOL ok, NSError *error) { done(ok); });
+        return;
+    }
+    [UIApplication.sharedApplication openURL:url options:@{}
+        completionHandler:^(BOOL ok) { done(ok); }];
 }
 
 - (void)performAction:(NSInteger)action rect:(CGRect)rect {
@@ -1341,6 +1419,28 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         // 与 URL 开关判断）；自定义链接只影响外部打开方式，按钮直达动作。
         BOOL isFrame = action == STActionURLFrame;
         CFPreferencesAppSynchronize(ST_DOMAIN);
+        // 自定义链接优先：填了就打开该 URL 呼出别的插件，不走套壳/编辑，
+        // 也不受 URL套壳/URL编辑开关限制。空链接保持原行为。
+        NSString *customLink = isFrame ? STURLButtonTapLink() : STURLButtonLongLink();
+        if (customLink.length) {
+            NSURL *url = [NSURL URLWithString:customLink];
+            if (!url || !url.scheme.length) {
+                [self showToast:@"URL链接格式不正确，请在设置→URL按键修改"];
+                return;
+            }
+            [self cancelCropNotifying:YES];
+            NSUInteger gen = _sessionGeneration;
+            _window.hidden = YES;
+            [CATransaction flush];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                STSnapManager *strong = weakSelf;
+                if (!strong || gen != strong->_sessionGeneration) return;
+                [strong openCustomURL:url];
+            });
+            return;
+        }
         if (!STMasterEnabled() || !STFlag(isFrame ? ST_URL_FRAME_KEY : ST_URL_EDIT_KEY, NO)) {
             [self showToast:isFrame ? @"URL套壳未开启，请在设置中开启"
                                     : @"URL编辑未开启，请在设置中开启"];
@@ -1395,8 +1495,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 [strong refreshWindowVisibility];
                 return;
             }
-            UIImage *shot = STCaptureScreenNow();
-            shot = STNormalizedScreenImage(shot, bounds.size);
+            UIImage *shot = STNormalizedScreenImage(STCaptureScreenNow(), bounds.size);
+            if (!shot.CGImage || STImageIsMostlyBlack(shot))
+                shot = strong->_sessionImage; // 黑图回退触发时整屏图
             if (!shot.CGImage) {
                 [strong exitCropAnimated:NO];
                 [strong showToast:@"截图失败"];
