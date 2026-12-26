@@ -62,7 +62,7 @@ static uint32_t checksum(const STFrameHeader *h, const void *png, const void *cf
 int STPublishFrame(const char *path, const char *uuid, const void *png, size_t pngLength,
                    const void *cfg, size_t cfgLength) {
     if (!path || pngLength>ST_PNG_LIMIT || cfgLength>ST_ACTIVE_CFG_MAX) return fail(EINVAL);
-    STFrameHeader h={.magic="STF1",.kind=uuid?STFrameCustom:STFrameBuiltin,
+    STFrameHeader h={.magic={'S','T','F','1'},.kind=uuid?STFrameCustom:STFrameBuiltin,
                      .pngLength=(uint32_t)pngLength,.cfgLength=(uint32_t)cfgLength};
     if (uuid) {
         if (!validID(uuid) || !png || !cfg || !pngLength || !cfgLength) return fail(EINVAL);

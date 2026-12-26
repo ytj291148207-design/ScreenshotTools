@@ -11,7 +11,8 @@ bool STValidQuad(STQuad q, double w, double h) {
     for (int i=0; i<4; i++) {
         STPixel a=q.p[i], b=q.p[(i+1)%4], c=q.p[(i+2)%4];
         if (!(a.x>=0 && a.y>=0 && a.x<=w && a.y<=h)) return false;
-        if (hypot(b.x-a.x,b.y-a.y)<4 || (b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x)<16) return false;
+        double dx=b.x-a.x, dy=b.y-a.y;
+        if (dx*dx+dy*dy<16 || dx*(c.y-b.y)-dy*(c.x-b.x)<16) return false;
     }
     return true;
 }
