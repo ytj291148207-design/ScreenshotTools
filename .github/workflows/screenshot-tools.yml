@@ -23,7 +23,11 @@ jobs:
       - name: Install package and archive tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg xz-utils libarchive-dev clang zlib1g-dev build-essential fakeroot rsync curl perl git libxml2-utils libtinfo6 libplist-2.0-4 libz3-4 libedit2 libxml2 libffi8 libzstd1 zlib1g
+          sudo apt-get install -y wget gnupg ca-certificates software-properties-common
+          sudo wget -qO /etc/apt/trusted.gpg.d/llvm-snapshot.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo "deb [signed-by=/etc/apt/trusted.gpg.d/llvm-snapshot.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble main" | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list
+          sudo apt-get update
+          sudo apt-get install -y dpkg xz-utils libarchive-dev clang zlib1g-dev build-essential fakeroot rsync curl perl git libxml2-utils libtinfo6 libplist-2.0-4 libz3-4 libedit2 libxml2 libffi8 libzstd1 zlib1g clang-24
 
       - name: Check CFG import, export and streaming ZIP
         run: |
@@ -59,12 +63,26 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 5 -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
           tar -xf sdk.tar.xz; rm sdk.tar.xz; ls -d iPhoneOS16.5.sdk
 
+      - name: Install LLVM 24 snapshot lld (supports arm64e chained fixups)
+        run: |
+          set -euo pipefail
+          mkdir -p ScreenshotTools/tools/lldroot ScreenshotTools/tools/pkg
+          cd ScreenshotTools/tools/pkg
+          curl -fsSL --retry 3 -O "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-snapshot/lld-24_24~++20261219082410+f11cb31a3155-1~exp1~20261219202423.2003_amd64.deb"
+          curl -fsSL --retry 3 -O "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-snapshot/libllvm24_24~++20261219082410+f11cb31a3155-1~exp1~20261219202423.2003_amd64.deb"
+          curl -fsSL --retry 3 -O "http://archive.ubuntu.com/ubuntu/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb"
+          curl -fsSL --retry 3 -O "http://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3.3_amd64.deb"
+          for f in *.deb; do dpkg-deb -x "$f" ../lldroot; done
+          cd ../../..
+          test -x ScreenshotTools/tools/lldroot/usr/lib/llvm-24/bin/ld64.lld
+
       - name: Build Rootless and RootHide packages
         run: |
           set -euo pipefail
           cd ScreenshotTools
+          chmod 0755 tools/clang-wrap.sh tools/clangxx-wrap.sh tools/ld64-lld-wrapper.sh tools/lld-bin.sh
           make clean || true
-          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 DEBUG=0
+          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 DEBUG=0 TARGET_CC="$PWD/tools/clang-wrap.sh" TARGET_CXX="$PWD/tools/clangxx-wrap.sh" TARGET_LD="$PWD/tools/ld64-lld-wrapper.sh"
           mkdir -p dist
           VERSION="$(python3 -c 'print(next(x.split()[1] for x in open("control") if x.startswith("Version:")))')"
           echo "ST_VERSION=$VERSION" >> "$GITHUB_ENV"
