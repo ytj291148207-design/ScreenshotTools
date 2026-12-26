@@ -18,7 +18,7 @@
 #import "STAlbumSaver.h"
 #import "STEditor.h"
 #import "STFrame.h"
-#import "STSolarIcons.h"
+#import "STMingCuteIcons.h"
 #import <Vision/Vision.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -280,29 +280,18 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史"];
-    NSArray<NSString *> *solar = @[@"pin", @"copy", @"save", @"share", @"edit", @"frame"];
-    NSArray<NSString *> *symbols = @[@"text.viewfinder", @"qrcode.viewfinder",
-                                     @"clock.arrow.circlepath"];
+    NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
+                                   @"frame", @"ocr", @"qrcode", @"history"];
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = (NSInteger)i;
         btn.frame = CGRectMake(i * bw, 0, bw, barH);
-        UIImage *icon = nil;
-        if (i < solar.count) {
-            icon = STSolarIcon(solar[i]);
-        } else {
-            UIImageSymbolConfiguration *cfg =
-                [UIImageSymbolConfiguration configurationWithPointSize:20
-                                                                weight:UIImageSymbolWeightRegular];
-            icon = [UIImage systemImageNamed:symbols[i - solar.count] withConfiguration:cfg];
-            btn.tintColor = UIColor.whiteColor;
-        }
+        UIImage *icon = STMingCuteIcon(icons[i]);
         UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
         iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
-        if (i >= solar.count) iv.tintColor = UIColor.whiteColor;
         [btn addSubview:iv];
         UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 18, bw, 13)];
         lb.text = titles[i];
