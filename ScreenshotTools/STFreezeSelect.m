@@ -961,10 +961,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         self.multipleTouchEnabled = YES;
         _imageView = [[UIImageView alloc] initWithImage:image];
         _imageView.frame = self.bounds;
-        _imageView.contentMode = UIViewContentModeScaleAspectFill;
+        // 与复制/保存同一张裁图 1:1 呈现：精确铺满、不裁切、不圆角切角。
+        _imageView.contentMode = UIViewContentModeScaleToFill;
         _imageView.clipsToBounds = YES;
-        _imageView.layer.cornerRadius = 8;
-        _imageView.layer.cornerCurve = kCACornerCurveContinuous;
+        _imageView.layer.cornerRadius = 0;
+        _imageView.layer.contentsScale = UIScreen.mainScreen.scale;
+        _imageView.layer.minificationFilter = kCAFilterLinear;
+        _imageView.layer.magnificationFilter = kCAFilterLinear;
         _imageView.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _imageView.userInteractionEnabled = NO;
@@ -1001,7 +1004,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     self.layer.shadowRadius = 12;
     self.layer.shadowOffset = CGSizeMake(0, 4);
     self.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:8].CGPath;
+        [UIBezierPath bezierPathWithRect:self.bounds].CGPath;
 }
 
 - (void)setShadowOn:(BOOL)shadowOn {
@@ -1342,12 +1345,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     [self clearSession];
     if (!crop) { [self refreshWindowVisibility]; return; }
     if (animated) {
-        [UIView animateWithDuration:0.28 animations:^{
-            crop.alpha = 0;
-        } completion:^(BOOL finished) {
-            [crop removeFromSuperview];
-            [self refreshWindowVisibility];
-        }];
+        // 压暗层立即移除：淡出会盖在贴图上让贴图短暂变暗/偏移感。
+        [crop removeFromSuperview];
         [self refreshWindowVisibility];
     } else {
         [crop removeFromSuperview];
@@ -1587,10 +1586,15 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 - (CGRect)clampedPinFrame:(CGRect)frame image:(UIImage *)image {
     CGSize bounds = _window.bounds.size;
     CGRect f = frame;
-    if (f.size.width < 1 || f.size.height < 1) {
+    if (image.size.width >= 1 && image.size.height >= 1) {
+        // 贴图尺寸 = 裁图点尺寸（与复制/保存像素一致），中心对齐选区中心；
+        // 选区 rect 因向内取整与裁图差 <1pt，用 rect 尺寸会拉伸/裁切。
+        CGPoint center = (f.size.width >= 1 && f.size.height >= 1)
+            ? CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f))
+            : CGPointMake(bounds.width / 2, bounds.height / 2);
         f.size = image.size;
-        f.origin = CGPointMake((bounds.width - f.size.width) / 2,
-                               (bounds.height - f.size.height) / 2);
+        f.origin = CGPointMake(center.x - f.size.width / 2,
+                               center.y - f.size.height / 2);
     }
     // 保持原始大小；仅当超出屏幕才等比缩小到屏内
     CGFloat scale = MIN(1.0, MIN(bounds.width / MAX(1, f.size.width),
@@ -1619,17 +1623,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     [_pins addObject:pin];
     [_pinContainer addSubview:pin];
     [self refreshWindowVisibility];
-    if (animated) {
-        pin.alpha = 0;
-        pin.transform = CGAffineTransformMakeScale(0.98, 0.98);
-        [UIView animateWithDuration:0.28 delay:0
-             usingSpringWithDamping:0.85 initialSpringVelocity:0.4
-                            options:UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-                             pin.alpha = 1;
-                             pin.transform = CGAffineTransformIdentity;
-                         } completion:nil];
-    }
+    // 贴图立即以原始大小/位置呈现，不做缩放/淡入（与选区画面一致）。
+    (void)animated;
 }
 
 - (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record {

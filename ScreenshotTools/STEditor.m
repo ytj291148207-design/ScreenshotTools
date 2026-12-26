@@ -14,7 +14,7 @@
 
 // Editor-only preview cap. The source and final save remain full resolution; only the
 // in-memory canvas/undo working copy is reduced to keep SpringBoard memory bounded.
-static const size_t kSTEditorPreviewMaxSide = 1600;
+static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈现与复制/保存同清晰度
 static UIImage *STEditorPreviewImage(UIImage *image) {
     CGImageRef cg = image.CGImage;
     if (!cg) return image;
@@ -1920,14 +1920,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.imageView = [[STZoomImageView alloc] initWithImage:self.baseImage];
     self.imageView.contentMode = UIViewContentModeScaleToFill;
     self.imageView.backgroundColor = UIColor.clearColor;
-    self.imageView.layer.cornerRadius = 14;
+    self.imageView.layer.cornerRadius = 0;
     self.imageView.layer.cornerCurve = kCACornerCurveContinuous;
     self.imageView.layer.shadowColor = UIColor.blackColor.CGColor;
     self.imageView.layer.shadowOpacity = 0.22;
     self.imageView.layer.shadowRadius = 18;
     self.imageView.layer.shadowOffset = CGSizeMake(0, 7);
     self.imageView.clipsToBounds = NO;
-    self.imageView.layer.borderWidth = 0.5;
+    self.imageView.layer.borderWidth = 0;
     self.imageView.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
     [self.stageView addSubview:self.imageView];
 
@@ -1935,7 +1935,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.canvas.delegate = self;
     self.canvas.sampler = self.sampler;
     self.canvas.baseImage = self.baseImage;
-    self.canvas.layer.cornerRadius = 14;
+    self.canvas.layer.cornerRadius = 0;
     self.canvas.clipsToBounds = YES;
     [self.stageView addSubview:self.canvas];
     self.zoomBadge = [[UILabel alloc] init];
@@ -2133,11 +2133,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.imageView.image = self.baseImage;
         CGRect imageRect = CGRectMake((bounds.size.width-dw)/2.0,(clipH-dh)/2.0,dw,dh);
         self.imageView.frame = imageRect;
-        self.imageView.layer.cornerRadius = freeze ? 0.0 : 14.0;
+        self.imageView.layer.cornerRadius = 0.0; // 不圆角切角，与复制/保存一致
         self.imageView.layer.shadowOpacity = freeze ? 0.0 : 0.22;
         self.imageView.layer.masksToBounds = YES;
         self.canvas.frame = imageRect;
-        self.canvas.layer.cornerRadius = freeze ? 0.0 : 14.0;
+        self.canvas.layer.cornerRadius = 0.0;
         [self clampZoomOffset];
         [self applyZoomTransform];
     }
@@ -3155,9 +3155,8 @@ static const NSInteger kSTEditorUndoLimit = 8;
     if (self.didAnimateIn) return;
     self.didAnimateIn = YES;
     [self.view layoutIfNeeded];
-    self.stageClip.alpha = 0.0;
-    CGFloat entrance = 0.95;
-    self.zoomScale = entrance;
+    self.stageClip.alpha = 1.0;
+    self.zoomScale = 1.0; // 图片初始完整呈现，不做缩放/淡入
     [self applyZoomTransform];
     self.toolBar.transform = CGAffineTransformMakeTranslation(0, 24);
     self.toolBar.alpha = 0.0;
@@ -3420,10 +3419,16 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
         }];
     }];
     if (capturedScreen) gEditorVC.capturedScreen = YES;
-    // 冻结模式：点击「编辑」后直接把当前画面冻结铺满整屏并立即显示编辑工具条，
-    // 不再进入带虚化背景/圆角卡片的独立编辑页（保留套壳、文字等全部编辑功能）。
-    gEditorVC.freezeMode = YES;
-    gEditorWindow.backgroundColor = UIColor.blackColor;
+    // 只有整屏图才冻结铺满；选区裁图必须完整显示在顶栏与工具条之间，
+    // 否则会被工具条遮挡/放大，与复制/保存看到的图不一致。
+    CGSize screenSize = UIScreen.mainScreen.bounds.size;
+    CGFloat imageAspect = image.size.height > 0 ? image.size.width / image.size.height : 0;
+    CGFloat screenAspect = screenSize.height > 0 ? screenSize.width / screenSize.height : 0;
+    BOOL fullScreenImage = imageAspect > 0 && screenAspect > 0 &&
+        fabs(imageAspect - screenAspect) / screenAspect < 0.01 &&
+        image.size.width >= screenSize.width * 0.9;
+    gEditorVC.freezeMode = fullScreenImage;
+    if (fullScreenImage) gEditorWindow.backgroundColor = UIColor.blackColor;
     gEditorWindow.rootViewController = gEditorVC;
     gEditorWindow.alpha = 0;
     // 编辑窗口成为 key window：触摸与键盘焦点都归编辑器，
