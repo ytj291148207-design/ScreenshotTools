@@ -2198,7 +2198,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。";
-    if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认薄荷绿。";
+    if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。";
     return @"改色后下次触发框选即生效。";
 }
 - (CFStringRef)keyForSection:(NSInteger)section {
@@ -2212,7 +2212,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue([self keyForSection:section], ST_DOMAIN));
     if ([stored isKindOfClass:NSString.class] && [stored length] == 6)
         return [@"#" stringByAppendingString:[(NSString *)stored uppercaseString]];
-    return section == 0 ? @"默认白色 #FFFFFF" : @"默认薄荷绿 #2EE6C8";
+    return section == 0 ? @"默认白色 #FFFFFF" : @"默认霞红 #F65A5B";
 }
 - (void)saveColor:(UIColor *)color forSection:(NSInteger)section {
     CGFloat r = 0, g = 0, b = 0, a = 0;
@@ -2228,7 +2228,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSString *> *)presetHexesForSection:(NSInteger)section {
     return section == 0
         ? @[@"FFFFFF", @"F2F2F7", @"FFE9EC", @"E8FFF8", @"FFF4E0", @"1C1C1E", @"2C2C2E", @"0A84FF"]
-        : @[@"2EE6C8", @"FF3B30", @"0A84FF", @"FF9500", @"BF5AF2", @"FF2D55", @"30D158", @"FFD60A"];
+        : @[@"F65A5B", @"2EE6C8", @"FF3B30", @"0A84FF", @"FF9500", @"BF5AF2", @"FF2D55", @"30D158"];
 }
 - (UIColor *)colorFromHex:(NSString *)hex {
     unsigned int rgb = 0;

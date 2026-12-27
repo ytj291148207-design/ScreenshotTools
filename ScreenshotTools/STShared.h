@@ -166,9 +166,9 @@ static inline UIColor *STActionCardBackgroundColor(void) {
     return STHexColorValue(ST_CARD_BG_COLOR_KEY, UIColor.whiteColor);
 }
 static inline UIColor *STSelectionFrameColor(void) {
-    // 默认薄荷绿 #2EE6C8（参考样式），设置「外观」可改回红色等任意颜色。
+    // 默认霞红 #F65A5B，设置「外观」可改成薄荷绿等任意颜色。
     return STHexColorValue(ST_SELECTION_COLOR_KEY,
-        [UIColor colorWithRed:0x2E / 255.0 green:0xE6 / 255.0 blue:0xC8 / 255.0 alpha:1.0]);
+        [UIColor colorWithRed:0xF6 / 255.0 green:0x5A / 255.0 blue:0x5B / 255.0 alpha:1.0]);
 }
 static inline CGFloat STColorLuminance(UIColor *color) {
     CGFloat r = 0, g = 0, b = 0, a = 0;

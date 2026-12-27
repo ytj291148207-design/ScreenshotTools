@@ -494,7 +494,7 @@ static const CGFloat STCardButtonW = 54.0;
     _border.strokeColor = frame.CGColor;
     _handles.strokeColor = frame.CGColor;
     _guides.strokeColor = [frame colorWithAlphaComponent:0.45].CGColor;
-    // 尺寸文字跟随框色；框色太浅（如薄荷绿）在浅底上压暗保可读。
+    // 尺寸文字跟随框色；框色太浅（如改成薄荷绿时）在浅底上压暗保可读。
     UIColor *accent = frame;
     if (STColorLuminance(frame) > 0.55 && STColorLuminance(cardBG) > 0.6) {
         CGFloat r = 0, g = 0, b = 0, a = 0;
