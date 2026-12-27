@@ -4,6 +4,7 @@
 #import "STTextServices.h"
 #import "STShared.h"
 #import <Vision/Vision.h>
+#import <CoreImage/CoreImage.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 
@@ -129,48 +130,72 @@ static NSArray<NSString *> *STVisionLanguages(STOCRLanguage language) {
     }
 }
 
-// 同步执行，调用方放后台队列。
+// 图片归一化：方向摆正、透明底垫白、不透明重绘（脱离 IOSurface 背衬），
+// 保证 Vision 拿到的是标准位图。scaleFactor>1 时放大（小字兜底）。
+static UIImage *STVisionNormalizedImage(UIImage *image, CGFloat scaleFactor) {
+    if (!image.CGImage) return nil;
+    CGFloat w = CGImageGetWidth(image.CGImage) * scaleFactor;
+    CGFloat h = CGImageGetHeight(image.CGImage) * scaleFactor;
+    if (w < 1 || h < 1) return nil;
+    if (MAX(w, h) > 6000) {
+        CGFloat f = 6000 / MAX(w, h);
+        w *= f; h *= f;
+    }
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(floor(w), floor(h)) format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGRect full = CGRectMake(0, 0, floor(w), floor(h));
+        [[UIColor whiteColor] setFill];
+        CGContextFillRect(ctx.CGContext, full);
+        [image drawInRect:full]; // drawInRect 按 imageOrientation 摆正
+    }];
+}
+
+// 灰度 + 对比增强版（深色底/低对比截图兜底）。
+static UIImage *STVisionEnhancedImage(UIImage *image) {
+    if (!image.CGImage) return nil;
+    CIImage *input = [CIImage imageWithCGImage:image.CGImage];
+    CIFilter *mono = [CIFilter filterWithName:@"CIColorControls"];
+    [mono setValue:input forKey:kCIInputImageKey];
+    [mono setValue:@0.0 forKey:kCIInputSaturationKey];
+    [mono setValue:@1.35 forKey:kCIInputContrastKey];
+    [mono setValue:@0.05 forKey:kCIInputBrightnessKey];
+    CIImage *output = mono.outputImage;
+    if (!output) return nil;
+    static CIContext *context;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
+    CGImageRef cg = [context createCGImage:output fromRect:output.extent];
+    if (!cg) return nil;
+    UIImage *result = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return result;
+}
+
+// 同步执行，调用方放后台队列。image 须已归一化（方向 Up）。
 static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
+                                       VNRequestTextRecognitionLevel level,
+                                       NSInteger revision,
+                                       NSArray<NSString *> *languages,
                                        NSString **errorMessage) {
     if (!image.CGImage) {
         if (errorMessage) *errorMessage = @"图片无效";
         return nil;
     }
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    // 先定 revision 再查支持语言：默认 revision 可能落到不支持中文的
-    // Revision1，zh-Hans 会被静默过滤、中文必然识别为空。
-    if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16,0,0}]) request.revision = VNRecognizeTextRequestRevision3;
-    else request.revision = VNRecognizeTextRequestRevision2;
-    // 主修复：minimumTextHeight 默认 1/32，截图正文（14-17pt）相对
-    // 选区高度低于阈值被整行忽略。设 0 不设下限。
+    request.recognitionLevel = level;
+    if (revision > 0) request.revision = (NSUInteger)revision;
+    // minimumTextHeight 默认 1/32 会吞掉截图正文小字，设 0 不设下限。
     request.minimumTextHeight = 0.0f;
-    NSError *supportedError = nil;
-    NSArray<NSString *> *supported = [VNRecognizeTextRequest
-        supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
-        revision:request.revision error:&supportedError] ?: @[];
-    NSMutableArray<NSString *> *languages = [NSMutableArray array];
-    for (NSString *lang in STVisionLanguages(STOCRLanguageValue()))
-        if ([supported containsObject:lang]) [languages addObject:lang];
-    if (!languages.count && supported.count) [languages addObject:supported.firstObject];
     if (languages.count) request.recognitionLanguages = languages;
-    else if (supportedError && errorMessage)
-        *errorMessage = [NSString stringWithFormat:@"OCR 语言查询失败：%@",
-                         supportedError.localizedDescription];
+    // 中文不支持语言校正，开启会让整请求报错/为空；调用方按语言决定。
     request.usesLanguageCorrection = correction;
-    CGImagePropertyOrientation orientation = kCGImagePropertyOrientationUp;
-    switch (image.imageOrientation) {
-        case UIImageOrientationDown: orientation = kCGImagePropertyOrientationDown; break;
-        case UIImageOrientationLeft: orientation = kCGImagePropertyOrientationLeft; break;
-        case UIImageOrientationRight: orientation = kCGImagePropertyOrientationRight; break;
-        case UIImageOrientationUpMirrored: orientation = kCGImagePropertyOrientationUpMirrored; break;
-        case UIImageOrientationDownMirrored: orientation = kCGImagePropertyOrientationDownMirrored; break;
-        case UIImageOrientationLeftMirrored: orientation = kCGImagePropertyOrientationLeftMirrored; break;
-        case UIImageOrientationRightMirrored: orientation = kCGImagePropertyOrientationRightMirrored; break;
-        default: break;
-    }
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:image.CGImage orientation:orientation options:@{}];
+        initWithCGImage:image.CGImage
+            orientation:kCGImagePropertyOrientationUp options:@{}];
     NSError *performError = nil;
     if (![handler performRequests:@[request] error:&performError]) {
         if (errorMessage)
@@ -188,13 +213,90 @@ static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
 }
 
 static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
-    NSString *text = STVisionRecognizeOnce(image, YES, errorMessage);
+    UIImage *base = STVisionNormalizedImage(image, 1.0);
+    if (!base.CGImage) {
+        if (errorMessage) *errorMessage = @"图片无效（无像素数据）";
+        return nil;
+    }
+    BOOL ios16 = [NSProcessInfo.processInfo
+        isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
+    NSInteger primaryRevision = ios16 ? (NSInteger)VNRecognizeTextRequestRevision3
+                                      : (NSInteger)VNRecognizeTextRequestRevision2;
+    // 语言：与当前 revision 支持表取交集；查不到表时直接用期望语言，
+    // 绝不因查询失败把语言清空（旧版清空后默认英文，中文必空）。
+    NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
+    NSError *supportedError = nil;
+    NSArray<NSString *> *supported = [VNRecognizeTextRequest
+        supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
+        revision:(NSUInteger)primaryRevision error:&supportedError];
+    NSMutableArray<NSString *> *languages = [NSMutableArray array];
+    if (supported.count) {
+        for (NSString *lang in wanted)
+            if ([supported containsObject:lang]) [languages addObject:lang];
+    }
+    if (!languages.count) languages = [wanted mutableCopy];
+    BOOL chinese = NO;
+    for (NSString *lang in languages)
+        if ([lang hasPrefix:@"zh"]) chinese = YES;
+
+    NSString *lastError = nil;
+    NSString *text = nil;
+    // 兜底链：原图精确（中文关校正）→ 原图开校正 → 2x 放大 →
+    // 灰度增强 → 快速级别 → 旧 revision。任一出字即返回。
+    text = STVisionRecognizeOnce(base, !chinese,
+        VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
     if (text.length) return text;
-    // 二段重试：关语言校正（中文不支持校正）再识别一次。
-    NSString *retryError = nil;
-    text = STVisionRecognizeOnce(image, NO, &retryError);
+    text = STVisionRecognizeOnce(base, chinese,
+        VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
     if (text.length) return text;
-    if (errorMessage && !*errorMessage) *errorMessage = retryError;
+    UIImage *big = STVisionNormalizedImage(image, 2.0);
+    if (big.CGImage) {
+        text = STVisionRecognizeOnce(big, !chinese,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
+        if (text.length) return text;
+    }
+    UIImage *enhanced = STVisionEnhancedImage(base);
+    if (enhanced.CGImage) {
+        text = STVisionRecognizeOnce(enhanced, NO,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
+        if (text.length) return text;
+        // 深底白字反转再试。
+        CIFilter *invert = [CIFilter filterWithName:@"CIColorInvert"];
+        [invert setValue:[CIImage imageWithCGImage:enhanced.CGImage]
+                  forKey:kCIInputImageKey];
+        CIImage *inverted = invert.outputImage;
+        if (inverted) {
+            static CIContext *context;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
+            CGImageRef cg = [context createCGImage:inverted fromRect:inverted.extent];
+            if (cg) {
+                UIImage *inv = [UIImage imageWithCGImage:cg];
+                CGImageRelease(cg);
+                text = STVisionRecognizeOnce(inv, NO,
+                    VNRequestTextRecognitionLevelAccurate, primaryRevision,
+                    languages, &lastError);
+                if (text.length) return text;
+            }
+        }
+    }
+    text = STVisionRecognizeOnce(base, NO,
+        VNRequestTextRecognitionLevelFast, primaryRevision, languages, &lastError);
+    if (text.length) return text;
+    if (primaryRevision != (NSInteger)VNRecognizeTextRequestRevision2) {
+        text = STVisionRecognizeOnce(base, !chinese,
+            VNRequestTextRecognitionLevelAccurate,
+            (NSInteger)VNRecognizeTextRequestRevision2, languages, &lastError);
+        if (text.length) return text;
+    }
+    if (errorMessage) {
+        *errorMessage = lastError.length ? lastError :
+            [NSString stringWithFormat:
+             @"未识别到文字（图 %dx%d，语言 %@，已试放大/增强/反转）",
+             (int)CGImageGetWidth(base.CGImage),
+             (int)CGImageGetHeight(base.CGImage),
+             [languages componentsJoinedByString:@"/"]];
+    }
     return nil;
 }
 

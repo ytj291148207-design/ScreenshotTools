@@ -276,6 +276,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     dispatch_block_t _pendingTap;
     UIImageView *_bg;
     CAShapeLayer *_dim, *_borderDark, *_border, *_handles, *_guides, *_branch;
+    CAShapeLayer *_borderGlow, *_handlesGlow; // 发光辉光层（框色，设置开关）
     UIView *_bar;                     // 动作卡片（顶行尺寸/历史/关闭 + 工具行）
     UIView *_cardClip;                // 卡片内裁剪层（圆角裁剪，_bar 本身留阴影）
     UILabel *_cardSizeLabel;          // 顶行左：选区像素尺寸（实时）
@@ -330,6 +331,24 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _borderDark.strokeColor = [UIColor colorWithWhite:0 alpha:0.4].CGColor;
         _borderDark.lineWidth = 3.0;
         [self.layer addSublayer:_borderDark];
+
+        // 发光层在边框/圆点之下：同路径宽描边 + shadow 辉光，颜色跟随框色，
+        // applyAppearance 按设置开关显隐。shadowPath 随 updateLayers 同步。
+        _borderGlow = [CAShapeLayer layer];
+        _borderGlow.fillColor = UIColor.clearColor.CGColor;
+        _borderGlow.lineWidth = 5.0;
+        _borderGlow.shadowOffset = CGSizeZero;
+        _borderGlow.shadowRadius = 10.0;
+        _borderGlow.shadowOpacity = 0.95;
+        [self.layer addSublayer:_borderGlow];
+
+        _handlesGlow = [CAShapeLayer layer];
+        _handlesGlow.fillColor = UIColor.clearColor.CGColor;
+        _handlesGlow.lineWidth = 4.0;
+        _handlesGlow.shadowOffset = CGSizeZero;
+        _handlesGlow.shadowRadius = 9.0;
+        _handlesGlow.shadowOpacity = 0.95;
+        [self.layer addSublayer:_handlesGlow];
 
         _border = [CAShapeLayer layer];
         _border.fillColor = UIColor.clearColor.CGColor;
@@ -493,6 +512,13 @@ static const CGFloat STCardButtonW = 54.0;
     UIColor *fg = STContrastingForegroundColor(cardBG);
     _border.strokeColor = frame.CGColor;
     _handles.strokeColor = frame.CGColor;
+    // 发光：辉光层描边+阴影同框色；关则整层隐藏（updateLayers 同步 path）。
+    BOOL glow = STSelectionFrameGlowEnabled();
+    _borderGlow.hidden = _handlesGlow.hidden = !glow;
+    _borderGlow.strokeColor = [frame colorWithAlphaComponent:0.55].CGColor;
+    _borderGlow.shadowColor = frame.CGColor;
+    _handlesGlow.strokeColor = [frame colorWithAlphaComponent:0.55].CGColor;
+    _handlesGlow.shadowColor = frame.CGColor;
     _guides.strokeColor = [frame colorWithAlphaComponent:0.45].CGColor;
     // 尺寸文字跟随框色；框色太浅（如改成薄荷绿时）在浅底上压暗保可读。
     UIColor *accent = frame;
@@ -713,12 +739,17 @@ static const CGFloat STCardButtonW = 54.0;
     _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
     _dim.hidden = NO;
     _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
+    if (!_hasSel) _borderGlow.hidden = _handlesGlow.hidden = YES;
+    else if (STSelectionFrameGlowEnabled())
+        _borderGlow.hidden = _handlesGlow.hidden = NO;
     _guides.hidden = !(_hasSel && _dragging);
     if (!_hasSel) { _branch.hidden = YES; return; }
 
     UIBezierPath *rectPath = [UIBezierPath bezierPathWithRect:_sel];
     _border.path = rectPath.CGPath;
     _borderDark.path = rectPath.CGPath;
+    _borderGlow.path = rectPath.CGPath;
+    _borderGlow.shadowPath = rectPath.CGPath;
 
     // 四角 + 四边中点手柄（白心圆点 + 框色描边）
     UIBezierPath *h = [UIBezierPath bezierPath];
@@ -737,6 +768,8 @@ static const CGFloat STCardButtonW = 54.0;
             CGRectMake(hx - hs / 2, hy - hs / 2, hs, hs)]];
     }
     _handles.path = h.CGPath;
+    _handlesGlow.path = h.CGPath;
+    _handlesGlow.shadowPath = h.CGPath;
 
     // 三分辅助线（拖动时显示）
     UIBezierPath *g = [UIBezierPath bezierPath];
@@ -1701,32 +1734,55 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionScreenshotFull) {
         // 底部条「截图」：系统原版截屏（闪光+左下预览+进相册），
-        // 不再整屏贴图、不记历史。当前屏幕原样入镜：不隐藏窗口、
-        // 不先退出框选，已拉的选区框/圆点手柄/动作卡片/底部条
-        // 全部带进图里（无选区时底部条同样入镜）。框选层平时带
-        // 抓屏排除标记，截图前解除；布局 flush 后经一次性 bypass
-        // 调原版入口（不被源头拦截 hook 吞掉）。抓屏完成后短延迟
-        // 再干净退出框选（贴图保留），预览动画时框选 UI 已消失、
-        // 不盖系统预览缩略图。
+        // 不再整屏贴图、不记历史。两条路径：
+        // - 已拉框：选区框/圆点/动作卡片/底部条全部入镜（解除抓屏
+        //   排除标记后经一次性 bypass 调原版入口）。
+        // - 未拉框：干净截图——整窗隐藏（压暗层/底部条都不入镜），
+        //   等合成器下屏后再截；贴图同属本窗一并隐藏，截后恢复。
+        // 抓屏完成后短延迟干净退出框选（贴图保留），预览动画时
+        // 框选 UI 已消失、不盖系统预览缩略图。
         _actionInFlight = YES; // 防连点叠两次系统截图
         NSUInteger generation = _sessionGeneration;
-        STIncludeInSnapshotRecursive(_cropView);
-        [_window layoutIfNeeded];
-        [CATransaction flush];
-        if (!STPerformSystemScreenshotWithPreview()) {
-            _actionInFlight = NO;
-            STExcludeFromSnapshotRecursive(_cropView); // 恢复排除，留在会话
-            [self showToast:@"截图失败，请重试"];
-            return;
-        }
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
+        void (^finishShot)(void) = ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;
             if (generation != strong->_sessionGeneration || !strong->_cropView) return;
             [strong cancelCropNotifying:YES]; // 贴图保留，refresh 恢复其可见
-        });
+        };
+        if (_cropView.hasSelection) {
+            STIncludeInSnapshotRecursive(_cropView);
+            [_window layoutIfNeeded];
+            [CATransaction flush];
+            if (!STPerformSystemScreenshotWithPreview()) {
+                _actionInFlight = NO;
+                STExcludeFromSnapshotRecursive(_cropView); // 恢复排除，留在会话
+                [self showToast:@"截图失败，请重试"];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), finishShot);
+        } else {
+            _window.hidden = YES;
+            [CATransaction flush];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                STSnapManager *strong = weakSelf;
+                if (!strong) return;
+                if (generation != strong->_sessionGeneration || !strong->_cropView) {
+                    [strong refreshWindowVisibility];
+                    return;
+                }
+                if (!STPerformSystemScreenshotWithPreview()) {
+                    strong->_actionInFlight = NO;
+                    [strong refreshWindowVisibility]; // 恢复窗口，留在会话
+                    [strong showToast:@"截图失败，请重试"];
+                    return;
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), finishShot);
+            });
+        }
         return;
     }
     if (action == STActionHistory) {

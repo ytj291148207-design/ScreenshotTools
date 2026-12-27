@@ -148,27 +148,66 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 // 框选外观：动作卡片/底部条背景色、选区框色（边框/圆点/尺寸文字），存 6 位 hex。
 #define ST_CARD_BG_COLOR_KEY CFSTR("STActionCardBackgroundColor")
 #define ST_SELECTION_COLOR_KEY CFSTR("STSelectionFrameColor")
+#define ST_CARD_BG_ALPHA_KEY CFSTR("STActionCardBackgroundAlpha")
+#define ST_SELECTION_ALPHA_KEY CFSTR("STSelectionFrameAlpha")
+#define ST_SELECTION_GLOW_KEY CFSTR("STSelectionFrameGlow")
+// 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
+// 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
-    if ([stored isKindOfClass:NSString.class] && [stored length] == 6) {
-        unsigned int rgb = 0;
+    if ([stored isKindOfClass:NSString.class] &&
+        ([stored length] == 6 || [stored length] == 8)) {
+        unsigned int rgba = 0;
         NSScanner *scanner = [NSScanner scannerWithString:stored];
-        if ([scanner scanHexInt:&rgb]) {
-            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
-                                   green:((rgb >> 8) & 0xFF) / 255.0
-                                    blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+        if ([scanner scanHexInt:&rgba]) {
+            if ([stored length] == 8)
+                return [UIColor colorWithRed:((rgba >> 24) & 0xFF) / 255.0
+                                       green:((rgba >> 16) & 0xFF) / 255.0
+                                        blue:((rgba >> 8) & 0xFF) / 255.0
+                                       alpha:(rgba & 0xFF) / 255.0];
+            return [UIColor colorWithRed:((rgba >> 16) & 0xFF) / 255.0
+                                   green:((rgba >> 8) & 0xFF) / 255.0
+                                    blue:(rgba & 0xFF) / 255.0 alpha:1.0];
         }
     }
     return fallback;
 }
+static inline CGFloat STAppearanceAlphaValue(CFStringRef key) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    CGFloat alpha = [stored isKindOfClass:NSNumber.class]
+        ? [stored doubleValue] : 1.0;
+    return MAX(0.1, MIN(1.0, alpha));
+}
+static inline UIColor *STColorWithAppearanceAlpha(UIColor *color, CFStringRef key) {
+    CGFloat slider = STAppearanceAlphaValue(key);
+    if (slider >= 0.999) return color;
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat white = 0;
+        if ([color getWhite:&white alpha:&a]) { r = g = b = white; }
+    }
+    return [UIColor colorWithRed:r green:g blue:b alpha:a * slider];
+}
 static inline UIColor *STActionCardBackgroundColor(void) {
-    return STHexColorValue(ST_CARD_BG_COLOR_KEY, UIColor.whiteColor);
+    return STColorWithAppearanceAlpha(
+        STHexColorValue(ST_CARD_BG_COLOR_KEY, UIColor.whiteColor),
+        ST_CARD_BG_ALPHA_KEY);
 }
 static inline UIColor *STSelectionFrameColor(void) {
     // 默认霞红 #F65A5B，设置「外观」可改成薄荷绿等任意颜色。
-    return STHexColorValue(ST_SELECTION_COLOR_KEY,
-        [UIColor colorWithRed:0xF6 / 255.0 green:0x5A / 255.0 blue:0x5B / 255.0 alpha:1.0]);
+    return STColorWithAppearanceAlpha(
+        STHexColorValue(ST_SELECTION_COLOR_KEY,
+            [UIColor colorWithRed:0xF6 / 255.0 green:0x5A / 255.0
+                             blue:0x5B / 255.0 alpha:1.0]),
+        ST_SELECTION_ALPHA_KEY);
+}
+// 选区框发光开关，默认开（辉光跟随框色）。
+static inline BOOL STSelectionFrameGlowEnabled(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_SELECTION_GLOW_KEY, ST_DOMAIN));
+    return [stored isKindOfClass:NSNumber.class] ? [stored boolValue] : YES;
 }
 static inline CGFloat STColorLuminance(UIColor *color) {
     CGFloat r = 0, g = 0, b = 0, a = 0;

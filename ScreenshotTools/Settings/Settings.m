@@ -333,6 +333,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_ORDER_KEY,
             ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_ORDER_KEY,
             ST_CARD_BG_COLOR_KEY, ST_SELECTION_COLOR_KEY,
+            ST_CARD_BG_ALPHA_KEY, ST_SELECTION_ALPHA_KEY, ST_SELECTION_GLOW_KEY,
             ST_OCR_SERVICE_KEY, ST_OCR_LANGUAGE_KEY,
             ST_OCR_BAIDU_API_KEY, ST_OCR_BAIDU_SECRET_KEY,
             ST_OCR_TENCENT_SECRET_ID_KEY, ST_OCR_TENCENT_SECRET_KEY_KEY,
@@ -2189,7 +2190,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return section == 2 ? 1 : 2; // 每组：取色行 + 预设色块行
+    if (section == 2) return 1;
+    // 每组：取色行 + 预设色块行 + 不透明度滑杆；选区框组另加发光开关。
+    return section == 1 ? 4 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片背景颜色";
@@ -2197,8 +2200,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。";
-    if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。";
+    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。不透明度滑杆实时预览。";
+    if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。发光开启后边框与圆点带框色辉光。";
     return @"改色后下次触发框选即生效。";
 }
 - (CFStringRef)keyForSection:(NSInteger)section {
@@ -2207,23 +2210,72 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (UIColor *)colorForSection:(NSInteger)section {
     return section == 0 ? STActionCardBackgroundColor() : STSelectionFrameColor();
 }
+- (CFStringRef)alphaKeyForSection:(NSInteger)section {
+    return section == 0 ? ST_CARD_BG_ALPHA_KEY : ST_SELECTION_ALPHA_KEY;
+}
 - (NSString *)hexTextForSection:(NSInteger)section {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue([self keyForSection:section], ST_DOMAIN));
-    if ([stored isKindOfClass:NSString.class] && [stored length] == 6)
-        return [@"#" stringByAppendingString:[(NSString *)stored uppercaseString]];
-    return section == 0 ? @"默认白色 #FFFFFF" : @"默认霞红 #F65A5B";
+    NSString *base = nil;
+    if ([stored isKindOfClass:NSString.class] &&
+        ([stored length] == 6 || [stored length] == 8))
+        base = [@"#" stringByAppendingString:
+            [[(NSString *)stored substringToIndex:6] uppercaseString]];
+    else base = section == 0 ? @"默认白色 #FFFFFF" : @"默认霞红 #F65A5B";
+    int percent = (int)lround(STAppearanceAlphaValue([self alphaKeyForSection:section]) * 100);
+    return [NSString stringWithFormat:@"%@ · 不透明度 %d%%", base, percent];
 }
 - (void)saveColor:(UIColor *)color forSection:(NSInteger)section {
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![color getRed:&r green:&g blue:&b alpha:&a]) return;
-    NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X",
-        (int)round(r * 255), (int)round(g * 255), (int)round(b * 255)];
+    // 取色器灰阶色块（白/灰/黑）是 grayscale 色彩空间，getRed 返回 NO，
+    // 旧版在此静默丢弃导致「选了颜色没保存」。改走 CGColor 分量兜底。
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat white = 0;
+        if ([color getWhite:&white alpha:&a]) { r = g = b = white; }
+        else {
+            CGColorRef cg = color.CGColor;
+            const CGFloat *comp = cg ? CGColorGetComponents(cg) : NULL;
+            size_t count = cg ? CGColorGetNumberOfComponents(cg) : 0;
+            if (!comp || count < 2) return;
+            if (count >= 4) { r = comp[0]; g = comp[1]; b = comp[2]; a = comp[3]; }
+            else { r = g = b = comp[0]; a = comp[1]; }
+        }
+    }
+    r = MAX(0, MIN(1, r)); g = MAX(0, MIN(1, g));
+    b = MAX(0, MIN(1, b)); a = MAX(0, MIN(1, a));
+    NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X%02X",
+        (int)round(r * 255), (int)round(g * 255),
+        (int)round(b * 255), (int)round(a * 255)];
     CFPreferencesSetAppValue([self keyForSection:section],
                              (__bridge CFPropertyListRef)hex, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [self.tableView reloadData];
+}
+- (void)alphaSliderChanged:(UISlider *)slider {
+    NSInteger section = slider.tag;
+    CFPreferencesSetAppValue([self alphaKeyForSection:section],
+        (__bridge CFPropertyListRef)@((double)slider.value), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    // 实时预览：只刷新该组取色行色块与副标题，不整表 reload 打断拖动。
+    NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:section];
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:path];
+    if (cell) {
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = section == 0 ? @"背景颜色" : @"框颜色";
+        content.image = [UIImage systemImageNamed:@"paintpalette"];
+        content.imageProperties.tintColor = [self colorForSection:section];
+        content.secondaryText = [self hexTextForSection:section];
+        cell.contentConfiguration = content;
+        cell.accessoryView.backgroundColor = [self colorForSection:section];
+    }
+}
+- (void)glowSwitchChanged:(UISwitch *)toggle {
+    CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
 }
 - (NSArray<NSString *> *)presetHexesForSection:(NSInteger)section {
     return section == 0
@@ -2271,6 +2323,39 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.accessoryView = swatch;
         return cell;
     }
+    if (path.row == 2) {
+        // 不透明度滑杆行：左标签 + 滑杆，色块在取色行实时预览。
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 76, 54)];
+        label.text = @"不透明度";
+        label.font = [UIFont systemFontOfSize:15];
+        [cell.contentView addSubview:label];
+        UISlider *slider = [[UISlider alloc]
+            initWithFrame:CGRectMake(96, 12, table.bounds.size.width - 96 - 56, 30)];
+        slider.minimumValue = 0.1;
+        slider.maximumValue = 1.0;
+        slider.value = (float)STAppearanceAlphaValue([self alphaKeyForSection:path.section]);
+        slider.tag = path.section;
+        slider.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [slider addTarget:self action:@selector(alphaSliderChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        [cell.contentView addSubview:slider];
+        return cell;
+    }
+    if (path.row == 3) {
+        // 选区框发光开关（仅选区框组）。
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"选区框发光";
+        content.secondaryText = @"边框与圆点带框色辉光";
+        cell.contentConfiguration = content;
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = STSelectionFrameGlowEnabled();
+        [toggle addTarget:self action:@selector(glowSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
     // 预设色块行
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     NSArray<NSString *> *presets = [self presetHexesForSection:path.section];
@@ -2297,6 +2382,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (path.section == 2) {
         CFPreferencesSetAppValue(ST_CARD_BG_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_COLOR_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_CARD_BG_ALPHA_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_SELECTION_ALPHA_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY, NULL, ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];
@@ -2306,7 +2394,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.colorTarget = path.section;
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
     picker.selectedColor = [self colorForSection:path.section];
-    picker.supportsAlpha = NO;
+    picker.supportsAlpha = YES; // 取色器自带透明度，与滑杆相乘
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
