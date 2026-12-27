@@ -277,6 +277,20 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
                                green:0.66 + 0.20 * wave
                                 blue:0.96 + 0.04 * wave alpha:1.0];
     }
+    // 芋紫档：本体芋头紫淡紫粉（以 0.78/0.65/0.85 为中心随波
+    // 起伏），流光浅芋紫白。
+    if (tier == 4) {
+        return [UIColor colorWithRed:0.71 + 0.14 * wave
+                               green:0.58 + 0.14 * wave
+                                blue:0.79 + 0.12 * wave alpha:1.0];
+    }
+    // 纯金档：本体纯正金黄（以 1.0/0.84/0.0 为中心随波起伏，
+    // 蓝通道近零），流光亮金白。
+    if (tier == 6) {
+        return [UIColor colorWithRed:0.94 + 0.06 * wave
+                               green:0.76 + 0.16 * wave
+                                blue:0.00 + 0.10 * wave alpha:1.0];
+    }
     CGFloat sat = tier == 9 ? 1.0 : 0.88 + 0.12 * wave;
     CGFloat bri = 0.82 + 0.18 * wave;
     return [UIColor colorWithHue:hue saturation:sat
@@ -340,7 +354,13 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
                 : (tier == 3
                     ? [UIColor colorWithRed:0.86 green:0.96 blue:1.0
                                       alpha:1.0]
-                    : UIColor.whiteColor);
+                    : (tier == 4
+                        ? [UIColor colorWithRed:0.93 green:0.88
+                                           blue:0.98 alpha:1.0]
+                        : (tier == 6
+                            ? [UIColor colorWithRed:1.0 green:0.95
+                                               blue:0.75 alpha:1.0]
+                            : UIColor.whiteColor)));
             CGColorSpaceRef bSpace = CGColorSpaceCreateDeviceRGB();
             NSArray *bColors = @[
                 (id)[bandColor colorWithAlphaComponent:0].CGColor,
