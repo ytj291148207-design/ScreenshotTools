@@ -1713,7 +1713,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @implementation STToolButton
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        // 圆角背景块常驻（参考图：浅灰块+深灰双调图标）；选中时变系统蓝。
+        // 圆角背景块常驻（参考图：浅灰块+深灰双调图标）；选中时仅背景块加深。
         _selectionBackground = [[UIView alloc] init];
         _selectionBackground.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
             return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithRed:0.17 green:0.17 blue:0.19 alpha:1.0] : [UIColor colorWithRed:0.91 green:0.91 blue:0.925 alpha:1.0];
@@ -1743,7 +1743,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     self.selectionBackground.frame = CGRectInset(self.bounds, 2.0, 3.0);
-    CGFloat iconSize = 22.0;
+    CGFloat iconSize = 26.0;
     CGFloat labelHeight = 11.0;
     CGFloat total = iconSize + 1.0 + labelHeight;
     CGFloat top = floor((h - total) / 2.0);
@@ -1751,9 +1751,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.captionLabel.frame = CGRectMake(0, top + iconSize + 1.0, w, labelHeight);
 }
 - (void)setIcon:(UIImage *)icon title:(NSString *)title selected:(BOOL)selected enabled:(BOOL)enabled {
-    UIColor *fg = selected ? UIColor.whiteColor : (self.lightForeground ? UIColor.whiteColor : [UIColor colorWithRed:0.27 green:0.27 blue:0.27 alpha:1.0]);
-    self.selectionBackground.backgroundColor = selected ? UIColor.systemBlueColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithRed:0.17 green:0.17 blue:0.19 alpha:1.0] : [UIColor colorWithRed:0.91 green:0.91 blue:0.925 alpha:1.0];
+    // 选中只加深背景块，图标/文字颜色选中前后不变。
+    UIColor *fg = self.lightForeground ? UIColor.whiteColor : [UIColor colorWithRed:0.27 green:0.27 blue:0.27 alpha:1.0];
+    self.selectionBackground.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        if (trait.userInterfaceStyle == UIUserInterfaceStyleDark)
+            return selected ? [UIColor colorWithRed:0.34 green:0.34 blue:0.37 alpha:1.0]
+                            : [UIColor colorWithRed:0.17 green:0.17 blue:0.19 alpha:1.0];
+        return selected ? [UIColor colorWithRed:0.80 green:0.80 blue:0.83 alpha:1.0]
+                        : [UIColor colorWithRed:0.91 green:0.91 blue:0.925 alpha:1.0];
     }];
     self.iconView.image = icon;
     self.iconView.tintColor = fg;
@@ -2717,7 +2722,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         BOOL enabled = ![self editorBusy];
         if (code == STToolUndo) enabled = enabled && self.undoStack.count > 0;
         else if (code == STToolRedo) enabled = enabled && self.redoStack.count > 0;
-        UIImage *icon = STIconNamedSized(items[i][1], 22.0) ?: [UIImage systemImageNamed:@"circle"];
+        UIImage *icon = STIconNamedSized(items[i][1], 26.0) ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
             toolButton.lightForeground = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
             [toolButton setIcon:icon title:items[i][0] selected:selected enabled:enabled];
@@ -2726,9 +2731,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
             style.image = icon;
             style.title = items[i][0];
             style.imagePlacement = NSDirectionalRectEdgeTop;
-            style.baseForegroundColor = selected ? UIColor.whiteColor : UIColor.labelColor;
+            style.baseForegroundColor = UIColor.labelColor;
             button.configuration = style;
-            button.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.clearColor;
+            button.backgroundColor = selected ? [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+                return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithRed:0.34 green:0.34 blue:0.37 alpha:1.0] : [UIColor colorWithRed:0.80 green:0.80 blue:0.83 alpha:1.0];
+            }] : UIColor.clearColor;
             button.enabled = enabled;
             button.alpha = enabled ? 1.0 : 0.32;
         }
