@@ -8,6 +8,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 
 static const NSTimeInterval STTextServiceTimeout = 15.0;
 
@@ -1039,27 +1040,122 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
     });
 }
 
-// 系统翻译：iOS 17.4+ Translation 框架（SwiftUI translationTask 驱动，
-// 无 ObjC 公开 API）。动态探测框架类；不可用时明确提示并回退谷歌。
-static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
-    BOOL ios174 = [NSProcessInfo.processInfo
-        isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){17, 4, 0}];
-    Class sessionClass = ios174
-        ? NSClassFromString(@"Translation.TranslationSession") : Nil;
-    if (!sessionClass) {
-        STGoogleTranslate(text, ^(NSString *result, NSString *errorMessage) {
-            STTranslateFinish(completion, result, result.length
-                ? @"系统翻译不可用（需 iOS 17.4+），已用谷歌翻译"
-                : (errorMessage ?: @"系统翻译不可用，谷歌翻译也失败"));
-        });
-        return;
+// 系统翻译（Clippa 做法）：Apple 原生私有 Translation 框架
+// LTTranslator + LTParagraphTranslationRequest，iOS 15 起可用，
+// 无需 17.4。全部动态探测 + @try 兜底，失败/超时回退谷歌并说明。
+static NSString *STAppleTargetLocaleId(void) {
+    switch (STTranslateTargetValue()) {
+        case STTranslateTargetEnglish: return @"en-US";
+        case STTranslateTargetJapanese: return @"ja-JP";
+        case STTranslateTargetKorean: return @"ko-KR";
+        case STTranslateTargetZhHant: return @"zh-TW";
+        case STTranslateTargetZhHans:
+        default: return @"zh-CN";
     }
-    // 框架存在但无 ObjC 入口时同样回退并说明，不假装已用系统翻译。
+}
+
+static void STAppleTranslateFallback(NSString *text,
+                                     STTranslateCompletion completion,
+                                     NSString *reason) {
     STGoogleTranslate(text, ^(NSString *result, NSString *errorMessage) {
         STTranslateFinish(completion, result, result.length
-            ? @"系统翻译无可用入口，已用谷歌翻译"
+            ? [NSString stringWithFormat:@"%@，已用谷歌翻译", reason]
             : (errorMessage ?: @"翻译失败"));
     });
+}
+
+static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
+               RTLD_LAZY);
+    });
+    Class translatorClass = NSClassFromString(@"LTTranslator");
+    Class requestClass = NSClassFromString(@"LTParagraphTranslationRequest");
+    if (!translatorClass || !requestClass) {
+        STAppleTranslateFallback(text, completion, @"系统翻译框架不可用");
+        return;
+    }
+    __block BOOL finished = NO;
+    void (^finishOnce)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
+        if (finished) return;
+        finished = YES;
+        if (result.length) STTranslateFinish(completion, result, nil);
+        else STAppleTranslateFallback(text, completion,
+                                      err ?: @"系统翻译未返回译文");
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        finishOnce(nil, @"系统翻译超时");
+    });
+    @try {
+        NSLocale *target = [NSLocale localeWithLocaleIdentifier:STAppleTargetLocaleId()];
+        id translator = nil;
+        SEL initSel = @selector(initWithSourceLocale:targetLocale:);
+        if ([translatorClass instancesRespondToSelector:initSel]) {
+            translator = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                [translatorClass alloc], initSel, nil, target);
+        } else {
+            translator = [[translatorClass alloc] init];
+            if ([translator respondsToSelector:@selector(setTargetLocale:)])
+                [translator setValue:target forKey:@"targetLocale"];
+        }
+        id request = nil;
+        NSArray *paragraphs = [text componentsSeparatedByString:@"\n"];
+        SEL reqInit = @selector(initWithParagraphs:sourceLocale:targetLocale:);
+        if ([requestClass instancesRespondToSelector:reqInit]) {
+            request = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+                [requestClass alloc], reqInit, paragraphs, nil, target);
+        } else {
+            request = [[requestClass alloc] init];
+            if ([request respondsToSelector:@selector(setParagraphs:)])
+                [request setValue:paragraphs forKey:@"paragraphs"];
+            if ([request respondsToSelector:@selector(setTargetLocale:)])
+                [request setValue:target forKey:@"targetLocale"];
+        }
+        if (!translator || !request) {
+            finishOnce(nil, @"系统翻译初始化失败");
+            return;
+        }
+        // Clippa 用的入口：translate:useDedicatedTextMachPort:，
+        // 结果经 delegate/completion 回调；多签名探测。
+        void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
+            if (error) { finishOnce(nil, error.localizedDescription); return; }
+            NSMutableArray *lines = [NSMutableArray array];
+            id paras = nil;
+            @try { paras = [result valueForKey:@"paragraphs"]; } @catch (__unused NSException *e) {}
+            if ([paras isKindOfClass:NSArray.class]) {
+                for (id para in (NSArray *)paras) {
+                    NSString *t = nil;
+                    if ([para isKindOfClass:NSString.class]) t = para;
+                    else @try { t = [para valueForKey:@"translatedText"]; }
+                         @catch (__unused NSException *e) {}
+                    if (t.length) [lines addObject:t];
+                }
+            }
+            if (!lines.count && [result isKindOfClass:NSString.class])
+                [lines addObject:result];
+            finishOnce([lines componentsJoinedByString:@"\n"], nil);
+        };
+        SEL withCompletion = @selector(translate:useDedicatedTextMachPort:completion:);
+        SEL plain = @selector(translate:useDedicatedTextMachPort:);
+        if ([translator respondsToSelector:withCompletion]) {
+            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+                translator, withCompletion, request, NO, handleResult);
+        } else if ([translator respondsToSelector:plain]) {
+            if ([translator respondsToSelector:@selector(setDelegate:)])
+                [translator setValue:(id)handleResult forKey:@"delegate"];
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                translator, plain, request, NO);
+        } else {
+            finishOnce(nil, @"系统翻译入口不可用");
+        }
+        // 保活到回调/超时
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ (void)translator; (void)request; });
+    } @catch (NSException *e) {
+        finishOnce(nil, [NSString stringWithFormat:@"系统翻译异常：%@", e.reason ?: e.name]);
+    }
 }
 
 void STTranslateText(NSString *text, STTranslateCompletion completion) {
