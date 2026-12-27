@@ -39,10 +39,10 @@ chmod 0755 "$OCRTOOL"
 DAEMON_PLIST="$PAYLOAD/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist"
 [ -f "$DAEMON_PLIST" ] || { echo "missing ocrd LaunchDaemon plist"; exit 1; }
 python3 - "$DAEMON_PLIST" <<'PY'
-import pathlib,sys
-p=pathlib.Path(sys.argv[1]); s=p.read_text()
-s=s.replace('/var/jb/usr/bin/stocrtool','/usr/bin/stocrtool')
-p.write_text(s)
+import pathlib,plistlib,sys
+p=pathlib.Path(sys.argv[1]); d=plistlib.loads(p.read_bytes())
+d['Program']='/usr/bin/stocrtool'
+p.write_bytes(plistlib.dumps(d))
 PY
 DYLIB_ID="$(otool -D "$DYLIB" | tail -n +2 | head -n 1 || true)"
 if [ -n "$DYLIB_ID" ]; then install_name_tool -id '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib' "$DYLIB"; fi
