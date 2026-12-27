@@ -140,7 +140,7 @@ static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     // 先定 revision 再查支持语言：默认 revision 可能落到不支持中文的
     // Revision1，zh-Hans 会被静默过滤、中文必然识别为空。
-    if (@available(iOS 16.0, *)) request.revision = VNRecognizeTextRequestRevision3;
+    if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16,0,0}]) request.revision = VNRecognizeTextRequestRevision3;
     else request.revision = VNRecognizeTextRequestRevision2;
     // 主修复：minimumTextHeight 默认 1/32，截图正文（14-17pt）相对
     // 选区高度低于阈值被整行忽略。设 0 不设下限。
