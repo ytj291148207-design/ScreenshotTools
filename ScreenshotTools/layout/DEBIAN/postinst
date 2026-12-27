@@ -7,69 +7,39 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
 mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
 chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null
 chmod 755 "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
-# OCR 独立进程工具副本落共享目录作兜底（运行时优先 jbroot 原件）：
-# platform-application 工具须 root 所有，mobile 所有/可写的副本
-# 在 jbroot 外可能被 AMFI/sandbox 拒绝 entitlements 直接杀掉，
-# 故先 chown 目录再单独把工具 chown root:wheel，顺序不可反。
+# OCR/扫码/系统翻译守护进程：plist 随包发布在
+# Library/LaunchDaemons（学 Clippa clippad / Snapper3 snapper3ocrd），
+# Program 写 /usr/bin/stocrtool（roothide 的 jbroot 相对路径）。
+# rootless 下实际路径是 /var/jb/usr/bin/stocrtool，就地改写 plist；
+# roothide 下 /var/jb 不存在、不改写。旧版靠 postinst 现场生成
+# plist 并猜 jbroot，roothide 下猜不到（JBROOT 未设置、/var/jb
+# 不存在）导致守护进程从未安装，是 OCR 全败的根因。
 SHARED="/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"
 mkdir -p "$SHARED" 2>/dev/null
 chown mobile:mobile "$SHARED" 2>/dev/null
 chmod 755 "$SHARED" 2>/dev/null
-for SRC in "${JB}/usr/bin/stocrtool" /var/jb/usr/bin/stocrtool /usr/bin/stocrtool; do
-  if [ -f "$SRC" ]; then
-    rm -f "$SHARED/stocrtool" 2>/dev/null
-    cp -f "$SRC" "$SHARED/stocrtool" 2>/dev/null
-    chmod 755 "$SRC" "$SHARED/stocrtool" 2>/dev/null
-    chown root:wheel "$SHARED/stocrtool" 2>/dev/null
-    break
+# 清掉旧守护进程的心跳/残留请求/共享目录工具副本，防 SB 误判存活。
+rm -f "$SHARED/ocr_daemon.alive" "$SHARED"/ocr_req_*.req "$SHARED/stocrtool" 2>/dev/null
+PLIST=""
+for P in "${JB}/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist" \
+         /var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist \
+         /Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist; do
+  if [ -f "$P" ]; then PLIST="$P"; break; fi
+done
+if [ -n "$PLIST" ]; then
+  if [ -f /var/jb/usr/bin/stocrtool ]; then
+    sed -i 's|/usr/bin/stocrtool|/var/jb/usr/bin/stocrtool|g' "$PLIST" 2>/dev/null
+    chmod 755 /var/jb/usr/bin/stocrtool 2>/dev/null
   fi
-done
-# OCR 守护进程（学 Snapper3 snapper3ocrd / Clippa clippad）：
-# launchd 拉起、无 SpringBoard 沙盒继承，Vision perform 才不
-# 全败（SB 直接 spawn 子进程继承沙盒，真机退出码 4 实证）。
-# plist 按实际 jbroot 生成（rootless /var/jb、roothide .jbroot），
-# mobile 用户运行（Clippa 同款），KeepAlive 保活。
-TOOL=""
-for SRC in "${JB}/usr/bin/stocrtool" /var/jb/usr/bin/stocrtool /usr/bin/stocrtool; do
-  if [ -f "$SRC" ]; then TOOL="$SRC"; break; fi
-done
-if [ -n "$TOOL" ]; then
-  DAEMON_DIR="${JB}/Library/LaunchDaemons"
-  mkdir -p "$DAEMON_DIR" 2>/dev/null
-  PLIST="$DAEMON_DIR/com.netskao.screenshottools.ocrd.plist"
-  cat > "$PLIST" <<PLISTEOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.netskao.screenshottools.ocrd</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>$TOOL</string>
-		<string>--daemon</string>
-	</array>
-	<key>UserName</key>
-	<string>mobile</string>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>StandardOutPath</key>
-	<string>/dev/null</string>
-	<key>StandardErrorPath</key>
-	<string>/dev/null</string>
-</dict>
-</plist>
-PLISTEOF
   chmod 644 "$PLIST" 2>/dev/null
   chown root:wheel "$PLIST" 2>/dev/null
-  # 先卸旧再装新（升级时换新二进制）；launchctl 在 rootless 下
-  # 位于 ${JB}/usr/bin，roothide 同理，找不到再试系统路径。
-  LAUNCHCTL=""
-  for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl launchctl; do
-    if [ -x "$LC" ] || [ "$LC" = "launchctl" ]; then LAUNCHCTL="$LC"; break; fi
-  done
+  # 立即拉起（不等下次重启/重新越狱）：先卸旧再装新，best-effort。
+  LAUNCHCTL="$(command -v launchctl 2>/dev/null)"
+  if [ -z "$LAUNCHCTL" ]; then
+    for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
+      if [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
+    done
+  fi
   if [ -n "$LAUNCHCTL" ]; then
     "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
     "$LAUNCHCTL" bootstrap system "$PLIST" 2>/dev/null

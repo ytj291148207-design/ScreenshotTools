@@ -9,7 +9,9 @@ TWEAK_NAME = ScreenshotTools
 ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m STScrollCapture.m STLongScrollStitcher.mm STFreezeSelect.m STTextServices.m
 ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
-ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal Vision
+# 注意：tweak 不链接 Vision——OCR/扫码/系统翻译全在 stocrtool 守护
+# 进程跑，SpringBoard 内跑 Vision 会 ANE dealloc 崩进安全模式。
+ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
 
 BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCCFrame ScreenshotToolsCCEdit ScreenshotToolsCCLong
 ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m STWatermark.m
@@ -49,9 +51,10 @@ ScreenshotToolsCCLong_FRAMEWORKS = Foundation UIKit CoreFoundation
 ScreenshotToolsCCLong_LDFLAGS = -undefined dynamic_lookup
 ScreenshotToolsCCLong_INSTALL = 1
 
-# 独立进程 OCR 工具（学 Snapper3 snapper3ocrd）：Vision 不进 SpringBoard，
-# ANE dealloc 崩溃只死工具进程。rootless 装 /var/jb/usr/bin，
-# roothide 转换后 /usr/bin（.jbroot 下），运行时按 dylib 位置解析。
+# OCR/扫码/系统翻译守护进程（学 Snapper3 snapper3ocrd / Clippa
+# clippad）：LaunchDaemon plist 随包发布在 layout/Library/LaunchDaemons，
+# mobile 用户、KeepAlive。rootless 装 /var/jb/usr/bin（postinst 把
+# plist 的 Program 改写为该路径），roothide 转换后 /usr/bin。
 # 工具只编 arm64（Procursus CLI 惯例）：arm64e 主程序切片在
 # iOS 15-16 越狱下有指针认证/AMFI 异常退出风险，arm64 在
 # A12+ 全兼容且 Vision 性能无损；tweak dylib 仍双切片。
@@ -72,3 +75,5 @@ before-package::
 	chmod 0755 $(THEOS_STAGING_DIR)/DEBIAN/prerm 2>/dev/null || true
 	chmod 0755 $(THEOS_STAGING_DIR)/usr/bin/stocrtool 2>/dev/null || true
 	chmod 0755 $(THEOS_STAGING_DIR)/var/jb/usr/bin/stocrtool 2>/dev/null || true
+	chmod 0644 $(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
+	chmod 0644 $(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true

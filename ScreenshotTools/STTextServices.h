@@ -18,4 +18,11 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
+// 扫码（条码/二维码）：同样走守护进程 Vision，SpringBoard 内不跑
+// Vision。payloads 为全部识别结果；为空时 message 为需 toast 的原因。
+// completion 在主线程回调。
+typedef void (^STScanCompletion)(NSArray<NSString *> *payloads,
+                                 NSString * _Nullable message);
+FOUNDATION_EXPORT void STScanBarcodes(UIImage *image, STScanCompletion completion);
+
 NS_ASSUME_NONNULL_END

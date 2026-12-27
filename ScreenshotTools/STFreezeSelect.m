@@ -14,7 +14,7 @@
 //       三击保存并关闭/长按菜单/甩到极限边缘出关闭图标。
 // 套壳成品保存成功后另以适配尺寸（宽≤62%、高≤55%）弹簧弹出悬浮贴图；
 // 长图结果可经监控窗「贴图」以适配尺寸贴出并带「长」角标。
-// 另含历史（上限 50）、OCR 与扫码（Vision）、Darwin 通知入口。
+// 另含历史（上限 50）、OCR 与扫码（守护进程 Vision）、Darwin 通知入口。
 
 #import "STFreezeSelect.h"
 #import "STShared.h"
@@ -25,7 +25,6 @@
 #import "STScrollCapture.h"
 #import "STTextServices.h"
 #import "STWatermark.h"
-#import <Vision/Vision.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -173,20 +172,6 @@ static void STStoreSelection(CGRect rect) {
     if (rect.size.width < STMinSelection || rect.size.height < STMinSelection) return;
     [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(rect)
                                               forKey:STLastRectKey];
-}
-
-static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
-    switch (o) {
-        case UIImageOrientationUp: return kCGImagePropertyOrientationUp;
-        case UIImageOrientationDown: return kCGImagePropertyOrientationDown;
-        case UIImageOrientationLeft: return kCGImagePropertyOrientationLeft;
-        case UIImageOrientationRight: return kCGImagePropertyOrientationRight;
-        case UIImageOrientationUpMirrored: return kCGImagePropertyOrientationUpMirrored;
-        case UIImageOrientationDownMirrored: return kCGImagePropertyOrientationDownMirrored;
-        case UIImageOrientationLeftMirrored: return kCGImagePropertyOrientationLeftMirrored;
-        case UIImageOrientationRightMirrored: return kCGImagePropertyOrientationRightMirrored;
-    }
-    return kCGImagePropertyOrientationUp;
 }
 
 // ------------------------------------------------ 穿透容器 / 窗口
@@ -3874,83 +3859,7 @@ static BOOL STEditorIsOpen(void) {
     if (![self presentViewController:sheet]) [self showToast:@"无法打开菜单"];
 }
 
-// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（系统 Vision） ----------
-
-// 扫码单路：归一化后跑系统 Vision 条码请求，返回全部 payload。
-static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
-                                       BOOL invert) {
-    if (!image.CGImage) return @[];
-    CGFloat w = image.size.width * image.scale * scaleFactor;
-    CGFloat h = image.size.height * image.scale * scaleFactor;
-    if (w < 1 || h < 1) return @[];
-    if (MAX(w, h) > 2048) { CGFloat f = 2048 / MAX(w, h); w *= f; h *= f; }
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1; fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
-        initWithSize:CGSizeMake(floor(w), floor(h)) format:fmt];
-    UIImage *normalized = [renderer imageWithActions:^
-        (UIGraphicsImageRendererContext *ctx) {
-        CGRect full = CGRectMake(0, 0, floor(w), floor(h));
-        [[UIColor whiteColor] setFill];
-        CGContextFillRect(ctx.CGContext, full);
-        [image drawInRect:full];
-        if (invert) {
-            CGContextSetBlendMode(ctx.CGContext, kCGBlendModeDifference);
-            [[UIColor whiteColor] setFill];
-            CGContextFillRect(ctx.CGContext, full);
-        }
-    }];
-    if (!normalized.CGImage) return @[];
-    VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
-    // symbologies 默认即全部系统码制（QR/Aztec/PDF417/DataMatrix/一维码）。
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:normalized.CGImage
-            orientation:kCGImagePropertyOrientationUp options:@{}];
-    if ([request respondsToSelector:@selector(setPreferBackgroundProcessing:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setPreferBackgroundProcessing:), YES);
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-    // 同 OCR：请求/处理器永不释放，避 ANE 模型 dealloc 信号量崩溃。
-    static NSMutableArray *scanPool;
-    static dispatch_once_t scanOnce;
-    dispatch_once(&scanOnce, ^{ scanPool = [NSMutableArray array]; });
-    @synchronized (scanPool) {
-        [scanPool addObject:request];
-        [scanPool addObject:handler];
-    }
-    NSError *error = nil;
-    BOOL performed = NO;
-    @try {
-        performed = [handler performRequests:@[request] error:&error];
-    } @catch (NSException *exception) {
-        performed = NO;
-    }
-    (void)handler; (void)request;
-    if (!performed) return @[];
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    for (VNBarcodeObservation *obs in request.results ?: @[]) {
-        NSString *payload = obs.payloadStringValue;
-        if (!payload.length && [obs respondsToSelector:@selector(payloadData)]) {
-            NSData *raw = [obs valueForKey:@"payloadData"];
-            if (raw.length) payload = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
-        }
-        if (payload.length && ![out containsObject:payload])
-            [out addObject:payload];
-    }
-    return out;
-}
-static NSArray<NSString *> *STScanPayloads(UIImage *image) {
-    // 单次识别防 ANE 模型反复建毁崩溃（同 OCR）；小图放大一次到位。
-    CGFloat pixelLong = MAX(image.size.width * image.scale,
-                            image.size.height * image.scale);
-    CGFloat factor = pixelLong < 1024
-        ? MIN(2.0, 1024.0 / MAX(pixelLong, 1)) : 1.0;
-    return STScanOnce(image, factor, NO);
-}
-
-
+// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（守护进程 Vision） ----------
 
 - (void)runOCR:(UIImage *)image {
     if (!image.CGImage) { [self showToast:@"图片无效，无法 OCR"]; return; }
@@ -4140,53 +4049,49 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 - (void)runScan:(UIImage *)image {
     if (!image.CGImage || _scanInFlight) return; // 连点守卫
     _scanInFlight = YES;
-    // 系统 Vision VNDetectBarcodesRequest 识别二维码/条码（非第三方）。
-    // 多路兜底：原图 -> 2x 放大 -> 反转（深底码），方向摆正、透明垫白。
-    UIImage *img = image;
+    // 扫码走守护进程 Vision（原图 + 反色兜底在守护进程内），
+    // SpringBoard 内不跑 Vision（ANE dealloc 崩安全模式）。
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<NSString *> *payloads = STScanPayloads(img);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            STSnapManager *strong = weakSelf;
-            if (!strong) return;
-            strong->_scanInFlight = NO;
-            if (!payloads.count) {
-                [strong showToast:@"未识别到条码/二维码，请框住完整的码再试"];
-                return;
-            }
-            NSString *payload = [payloads componentsJoinedByString:@"\n"];
-            UIPasteboard.generalPasteboard.string = payload;
-            NSString *first = payloads.firstObject;
-            BOOL isURL = payloads.count == 1 &&
-                ([first hasPrefix:@"http://"] || [first hasPrefix:@"https://"]);
-            if (!isURL) {
-                NSString *shown = payload.length > 40
-                    ? [[payload substringToIndex:40] stringByAppendingString:@"…"]
-                    : payload;
-                [strong showToast:[NSString stringWithFormat:@"已复制：%@", shown]];
-                return;
-            }
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:@"识别到链接"
-                                 message:first
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"打开"
-                style:UIAlertActionStyleDefault
-              handler:^(UIAlertAction *a) {
-                  NSURL *url = [NSURL URLWithString:first];
-                  if (url) [UIApplication.sharedApplication openURL:url
-                                                           options:@{}
-                                                 completionHandler:nil];
-                  [strong refreshWindowVisibility];
-              }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"仅复制"
-                style:UIAlertActionStyleCancel
-              handler:^(UIAlertAction *a) {
-                  [strong showToast:@"已复制链接"];
-              }]];
-            if (![strong presentViewController:alert])
-                [strong showToast:@"已复制链接"];
-        });
+    STScanBarcodes(image, ^(NSArray<NSString *> *payloads, NSString *message) {
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        strong->_scanInFlight = NO;
+        if (!payloads.count) {
+            [strong showToast:message ?: @"未识别到条码/二维码，请框住完整的码再试"];
+            return;
+        }
+        NSString *payload = [payloads componentsJoinedByString:@"\n"];
+        UIPasteboard.generalPasteboard.string = payload;
+        NSString *first = payloads.firstObject;
+        BOOL isURL = payloads.count == 1 &&
+            ([first hasPrefix:@"http://"] || [first hasPrefix:@"https://"]);
+        if (!isURL) {
+            NSString *shown = payload.length > 40
+                ? [[payload substringToIndex:40] stringByAppendingString:@"…"]
+                : payload;
+            [strong showToast:[NSString stringWithFormat:@"已复制：%@", shown]];
+            return;
+        }
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"识别到链接"
+                             message:first
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"打开"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *a) {
+              NSURL *url = [NSURL URLWithString:first];
+              if (url) [UIApplication.sharedApplication openURL:url
+                                                       options:@{}
+                                             completionHandler:nil];
+              [strong refreshWindowVisibility];
+          }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"仅复制"
+            style:UIAlertActionStyleCancel
+          handler:^(UIAlertAction *a) {
+              [strong showToast:@"已复制链接"];
+          }]];
+        if (![strong presentViewController:alert])
+            [strong showToast:@"已复制链接"];
     });
 }
 

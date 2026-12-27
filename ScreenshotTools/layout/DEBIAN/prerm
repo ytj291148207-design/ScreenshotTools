@@ -2,10 +2,13 @@
 # 卸载/升级前停 OCR 守护进程，避免旧二进制残留运行。
 JB="${JBROOT:-}"
 if [ -z "$JB" ] && [ -d /var/jb ]; then JB=/var/jb; fi
-for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl launchctl; do
-  if [ -x "$LC" ] || [ "$LC" = "launchctl" ]; then
-    "$LC" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
-    break
-  fi
-done
+LAUNCHCTL="$(command -v launchctl 2>/dev/null)"
+if [ -z "$LAUNCHCTL" ]; then
+  for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
+    if [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
+  done
+fi
+if [ -n "$LAUNCHCTL" ]; then
+  "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
+fi
 exit 0

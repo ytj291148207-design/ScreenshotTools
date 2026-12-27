@@ -35,6 +35,15 @@ def check(root):
     else:
         slices = [struct.unpack_from('<II', data, 4)]
     assert slices == [(0x0100000c, 0)], ('stocrtool must be arm64-only', slices)
+    # OCR 守护进程 plist 必须随包发布（rootless 在 var/jb 下、roothide
+    # 在根下），Program 指向 stocrtool、mobile 用户、RunAtLoad+KeepAlive
+    daemon = lib/'LaunchDaemons/com.netskao.screenshottools.ocrd.plist'
+    if not daemon.is_file(): daemon = Path(root)/'var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist'
+    assert daemon.is_file(), 'ocrd LaunchDaemon plist missing'
+    d = plist(daemon)
+    assert d['Label'] == 'com.netskao.screenshottools.ocrd', d
+    assert d['ProgramArguments'][0].endswith('/usr/bin/stocrtool'), d
+    assert d.get('UserName') == 'mobile' and d.get('RunAtLoad') and d.get('KeepAlive'), d
     for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform','STScrollStitcher','scroll.start']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频']),
                          (ccf/'ScreenshotToolsCCFrame',['STScreenshotToolsCCModule','STCCFrameButtonController']),
