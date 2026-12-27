@@ -5,10 +5,10 @@
 // 其余触摸穿透到下面的 App —— 贴图浮在屏幕上不挡操作。
 //
 // 模式：1 标准 = 透明层看实时画面，确认/动作时隐藏整窗重新抓屏裁剪；
-//       2 即时 = 有上次选区直接贴图，无则定格框选、松手贴图；
+//       2 即时 = 定格框选，每次自己拉框、松手贴图（不直贴上次选区）；
 //       3 冻结 = 传入截图作定格背景框选。
 // 框选：每次重新框（不恢复上次位置），拖动拉新框、框内移动、边/角缩放、
-//       框外拖动重新框；点框内贴图、点框外取消、双击全屏；
+//       框外拖动重新框；点框内贴图、点关闭键取消（点框外不取消）、双击全屏；
 //       动作条跟随选区（下方优先），带分支线连接。
 // 贴图：保持选区原始大小与中心，多张共存，拖动/捏合/双击关闭/
 //       三击保存并关闭/长按菜单/甩出关闭。
@@ -116,11 +116,22 @@ static UIImage *STCropImage(UIImage *image, CGRect rect, CGSize boundsSize) {
     if (px.size.width < 1 || px.size.height < 1) return nil;
     CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, px);
     if (!cropped) return nil;
-    UIImage *crop = [UIImage imageWithCGImage:cropped
-                                        scale:pw / boundsSize.width
-                                  orientation:image.imageOrientation];
+    CGFloat cropScale = pw / boundsSize.width;
+    UIImage *sub = [UIImage imageWithCGImage:cropped
+                                       scale:cropScale
+                                 orientation:UIImageOrientationUp];
     CGImageRelease(cropped);
-    return crop;
+    // 必须把裁图重绘成独立位图：抓屏图是 IOSurface 后备，子图直接给
+    // UIImageView 显示（贴图/编辑）会黑屏/只剩顶部一条，而复制/保存
+    // 编码时强制渲染所以正常（run #268 冻结贴图/编辑黑图）。
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = cropScale;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:sub.size format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [sub drawInRect:CGRectMake(0, 0, sub.size.width, sub.size.height)];
+    }];
 }
 
 // 把抓屏图归一化为 boundsSize（点）x 屏幕 scale、方向 Up 的图，
@@ -130,12 +141,9 @@ static UIImage *STNormalizedScreenImage(UIImage *image, CGSize boundsSize) {
     CGFloat scale = UIScreen.mainScreen.scale;
     CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
     CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
-    BOOL upright = image.imageOrientation == UIImageOrientationUp;
-    if (upright && fabs(pw - boundsSize.width * scale) < 2 &&
-        fabs(ph - boundsSize.height * scale) < 2) {
-        return [UIImage imageWithCGImage:image.CGImage scale:scale
-                             orientation:UIImageOrientationUp];
-    }
+    (void)pw; (void)ph;
+    // 不走早返回：抓屏图是 IOSurface 后备，原样保留会让后续裁图子图
+    // 在 UIImageView 里显示黑屏；统一重绘成独立位图再裁。
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = scale;
     fmt.opaque = YES;
@@ -284,7 +292,10 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
                          mode:(STSnapMode)mode instant:(BOOL)instant {
     if ((self = [super initWithFrame:frame])) {
         _image = image; _mode = mode; _instant = instant;
-        self.backgroundColor = UIColor.clearColor;
+        // alpha 0.01 的底色保证合成器把触摸路由给本窗口：标准模式无背景图、
+        // 无选区不压暗时整层全透明，触摸会漏到下层 App 无法拉框（run #268）。
+        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
+        self.userInteractionEnabled = YES;
         self.multipleTouchEnabled = NO;
         self.exclusiveTouch = YES;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -569,16 +580,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)updateLayers {
     [self layoutBottomBar]; // 选区有无变化时同步底部条置灰状态
     CGRect b = self.bounds;
-    // 无选区不压暗（标准模式看实时画面、冻结看定格图，拖出选区后才压暗框外）。
-    if (_hasSel) {
-        UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
-        [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
-        _dim.path = dimPath.CGPath;
-        _dim.hidden = NO;
-    } else {
-        _dim.path = nil;
-        _dim.hidden = YES;
-    }
+    // 无选区不压暗（标准看实时、冻结看定格），但保留 alpha 0.01 的
+    // 全屏层吃触摸，否则标准模式全透明层触摸漏下层、无法拉框。
+    UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
+    if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
+    _dim.path = dimPath.CGPath;
+    _dim.fillColor = [UIColor colorWithWhite:0 alpha:_hasSel ? 0.35 : 0.01].CGColor;
+    _dim.hidden = NO;
     _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
     _guides.hidden = !(_hasSel && _dragging);
     _sizeLabel.hidden = !_hasSel;
@@ -760,7 +768,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     CGPoint p = [self boundedPoint:[touches.anyObject locationInView:self]];
     // 落在动作条/底部常驻条区域的触摸只响应按键（含置灰键），
-    // 不触发框外取消/新框选/双击全屏。
+    // 不触发新框选/双击全屏。
     if ((!_bar.hidden && CGRectContainsPoint(CGRectInset(_bar.frame, -4, -4), p)) ||
         (_bottomBar && !_bottomBar.hidden &&
          CGRectContainsPoint(CGRectInset(_bottomBar.frame, -4, -4), p))) {
@@ -770,9 +778,10 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     }
     NSTimeInterval now = CACurrentMediaTime();
     // 双击 = 全屏选区（先取消上一次单击的延迟动作）
-    if (_pendingTap && now - _lastTapTime < 0.35 &&
+    if (_lastTapTime > 0 && now - _lastTapTime < 0.35 &&
         hypot(p.x - _lastTapPoint.x, p.y - _lastTapPoint.y) < 44) {
         [self cancelPendingTap];
+        _lastTapTime = 0;
         _ignoreTouch = YES;
         _sel = self.bounds;
         _hasSel = YES;
@@ -891,18 +900,19 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
             else if (self.onCancel) self.onCancel();
             return;
         }
-        // 单击：框内确认贴图，框外取消。延迟 0.32s 等双击（全屏）判定。
+        // 单击：框内确认贴图（延迟 0.32s 等双击全屏判定）；框外不取消，
+        // 标准/冻结只能点关闭按键取消（用户要求）。框外单击仅记录时刻
+        // 供双击全屏判定，拖动框外仍重新拉框。
         _lastTapTime = CACurrentMediaTime();
         _lastTapPoint = p;
-        BOOL inside = _touchInside && _hasSel;
+        if (!(_touchInside && _hasSel)) return;
         CGRect rect = _sel;
         __weak typeof(self) weakSelf = self;
         _pendingTap = dispatch_block_create(0, ^{
             STCropView *strong = weakSelf;
             if (!strong) return;
             strong->_pendingTap = nil;
-            if (inside) { if (strong.onConfirm) strong.onConfirm(rect); }
-            else if (strong.onCancel) strong.onCancel();
+            if (strong.onConfirm) strong.onConfirm(rect);
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), _pendingTap);
@@ -919,6 +929,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [self showBar];
         return;
     }
+    _lastTapTime = 0;
     STStoreSelection(_sel);
     [self updateLayers];
     if (_instant) { if (self.onConfirm) self.onConfirm(_sel); }
@@ -1383,7 +1394,13 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             });
         });
     } else {
-        completion(STCropImage(sessionImage, rect, boundsSize));
+        // 冻结/即时裁定格图；裁图黑则重抓当前画面裁一次，仍黑返回 nil
+        // 由调用方 toast，绝不贴黑图/进黑编辑。
+        UIImage *crop = STCropImage(sessionImage, rect, boundsSize);
+        if (crop && !STImageIsMostlyBlack(crop)) { completion(crop); return; }
+        UIImage *shot = STNormalizedScreenImage(STCaptureScreenNow(), boundsSize);
+        UIImage *retry = shot.CGImage ? STCropImage(shot, rect, boundsSize) : nil;
+        completion((retry && !STImageIsMostlyBlack(retry)) ? retry : nil);
     }
 }
 
@@ -1414,7 +1431,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 - (void)performAction:(NSInteger)action rect:(CGRect)rect {
     if (!_cropView) return; // 已退出框选（防动作条连点/延迟单击重复触发）
     if (action == STActionCloseCrop) {
-        [self cancelCropNotifying:YES]; // 与点框外取消一致，贴图保留
+        [self cancelCropNotifying:YES]; // 关闭按键取消，贴图保留
         return;
     }
     if (action == STActionURLFrame || action == STActionURLEdit) {
@@ -1529,9 +1546,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         strong->_actionInFlight = NO;
         if (generation != strong->_sessionGeneration) return; // 已取消/新会话
         if (!crop) {
-            [strong exitCropAnimated:NO];
-            [strong showToast:@"截图失败"];
-            return;
+            [strong refreshWindowVisibility]; // 标准模式抓屏时窗口被隐藏
+            [strong showToast:@"截图失败，请重试"];
+            return; // 保留框选会话，不贴黑图/不进黑编辑
         }
         // 历史记三类：贴图/复制/保存（套壳是保存的一种）。
         // 分享/编辑/OCR/扫码不记（编辑保存时由编辑器记「保存」）。
@@ -1775,18 +1792,32 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (![self presentViewController:vc]) [self showToast:@"无法打开分享"];
 }
 
+// 选区套壳（Clippa 式）：取选区裁图 -> 套壳渲染 -> 保存相册 -> toast，
+// 退出框选在动作分发处已完成；渲染放后台队列不卡界面，素材不可用
+// 回退内置套壳（与 URL 套壳一致），成品黑图不保存。
 - (void)applyFrameAndSave:(UIImage *)image {
-    STActiveFrame *frame = [STActiveFrame openWithError:NULL];
-    UIImage *out = frame ? [frame applyOnce:image] : nil;
-    if (!out) {
-        [self showToast:@"套壳失败：素材不可用"];
-        return;
-    }
     __weak typeof(self) weakSelf = self;
-    STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf showToast:success ? @"已套壳并保存" : @"保存失败，请重试"];
-        });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
+            if (!frame) {
+                STSetSelectedFrame(ST_BUILTIN_ID, NULL);
+                frame = [STActiveFrame openWithError:NULL];
+            }
+            UIImage *out = frame ? [frame applyOnce:image] : nil;
+            if (!out) out = STApplyBuiltinDeviceFrame(image);
+            if (!out || STImageIsMostlyBlack(out)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf showToast:@"套壳失败：素材不可用"];
+                });
+                return;
+            }
+            STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf showToast:success ? @"已套壳并保存" : @"保存失败，请重试"];
+                });
+            });
+        }
     });
 }
 

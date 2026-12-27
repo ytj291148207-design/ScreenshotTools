@@ -2181,12 +2181,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"iOS 原生截图：使用系统截图（音量上 + 电源键），截图后出现悬浮按键。\n\n标准模式：在实时画面上拖动框选（画面不冻结），点框内贴图、点框外取消，双击全屏；动作条跟随选区，可贴图/复制/保存/分享/编辑/套壳/OCR/扫码/历史。\n\n即时模式：有上次选区时直接按该区域贴图；没有则框选一次，松手立即贴图。\n\n冻结模式：先定格当前画面，再拖动框选，其余操作与标准模式相同。\n\n贴图可拖动、捏合缩放、双击关闭、三击保存并关闭、长按打开菜单、甩出屏幕关闭；多张贴图共存且不挡下面 App 的触摸。";
+    return @"iOS 原生截图：使用系统截图（音量上 + 电源键），截图后出现悬浮按键。\n\n标准模式：在实时画面上拖动框选（画面不冻结），点框内贴图、点关闭按键取消（点框外不取消），双击全屏；动作条跟随选区，可贴图/复制/保存/分享/编辑/套壳/OCR/扫码/历史。\n\n即时模式：每次触发都要自己拖动拉框，松手立即贴图。\n\n冻结模式：先定格当前画面，再拖动框选，点关闭按键取消，其余操作与标准模式相同。\n\n贴图可拖动、捏合缩放、双击关闭、三击保存并关闭、长按打开菜单、甩出屏幕关闭；多张贴图共存且不挡下面 App 的触摸。";
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     NSArray<NSString *> *titles = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
-    NSArray<NSString *> *subs = @[@"使用系统截图（音量上 + 电源键）", @"实时画面框选，点框内贴图、点框外取消", @"有上次选区直接贴图，没有则框选松手贴图", @"定格画面框选，点框内贴图、点框外取消"];
+    NSArray<NSString *> *subs = @[@"使用系统截图（音量上 + 电源键）", @"实时画面框选，点框内贴图、关闭键取消", @"每次自己拉框，松手立即贴图", @"定格画面框选，点框内贴图、关闭键取消"];
     NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
     cell.textLabel.text = titles[(NSUInteger)path.row];
     cell.detailTextLabel.text = subs[(NSUInteger)path.row];
