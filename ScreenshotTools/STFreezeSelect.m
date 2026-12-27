@@ -824,8 +824,10 @@ static const char STGlowOriginalImageKey;
     if (sender.tag == STActionURLFrame &&
         CACurrentMediaTime() - _urlLongPressTime < 1.0) return;
     [self cancelPendingTap];
-    // 底部按键全部全屏作用（截图/套壳/长截图/OCR/翻译/URL/编辑/关闭），
+    // 底部按键全部全屏作用（套壳/长截图/OCR/翻译/URL/编辑/关闭），
     // 无论是否已拉框都按整屏 rect，与动作卡片的选区作用区分。
+    // 例外「截图」：已拉框带选区框+动作按键入镜，未拉框纯净原生截图，
+    // 由 handleAction 按 hasSelection 分流（rect 仍传整屏）。
     if (self.onAction) self.onAction(sender.tag, self.bounds);
 }
 
@@ -1948,9 +1950,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     }
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionScreenshotFull) {
-        // 底部条「截图」：全屏干净系统截屏（闪光+左下预览+进相册）。
-        // 底部按键全部全屏作用：已拉框也不带选区框/卡片/底部条入镜，
-        // 整窗隐藏等合成器下屏后再截；贴图同属本窗一并隐藏，截后恢复。
+        // 底部条「截图」例外（其余底部键全屏作用不变）：
+        // 已拉框：系统截屏带选区框+动作按键入镜，窗口保持可见直接截；
+        // 未拉框：纯净原生截图，整窗隐藏等合成器下屏后再截，
+        // 无压暗/底部条/贴图等任何工具画面，截后恢复贴图。
+        BOOL withSelection = _cropView.hasSelection;
         _actionInFlight = YES; // 防连点叠两次系统截图
         NSUInteger generation = _sessionGeneration;
         __weak typeof(self) weakSelf = self;
@@ -1960,9 +1964,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             if (generation != strong->_sessionGeneration || !strong->_cropView) return;
             [strong cancelCropNotifying:YES]; // 贴图保留，refresh 恢复其可见
         };
-        _window.hidden = YES;
-        [CATransaction flush];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+        if (!withSelection) {
+            _window.hidden = YES;
+            [CATransaction flush];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                       (int64_t)((withSelection ? 0.05 : 0.16) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;

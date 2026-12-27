@@ -9,8 +9,6 @@
 #import "../STWatermark.h"
 #import "../STFrame.h"
 #import "STFrameUI.h"
-#import "STOrder.h"
-#import "STOverlayStyle.h"
 
 static inline NSString *STSettingsDiagLogPath(void) { return STDiagLogFilePath(); }
 static inline void STSettingsDiagLogClear(void) { STDiagLogClear(); }
@@ -45,14 +43,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)drawTextInRect:(CGRect)rect {
     [super drawTextInRect:UIEdgeInsetsInsetRect(rect, self.contentInsets)];
 }
-@end
-
-@interface STKeyFeaturesController : UITableViewController
-@property(nonatomic, strong) UISwitch *frameSwitch;
-@property(nonatomic, strong) UISwitch *pairSwitch;
-@property(nonatomic, strong) UISwitch *longSwitch;
-@property(nonatomic, strong) UISwitch *editSwitch;
-@property(nonatomic, strong) UISwitch *pairFrameSwitch;
 @end
 
 @interface STTriggerModeController : UITableViewController
@@ -283,7 +273,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 14;
+    if (section == 1) return 13;
     if (section == 2) return 1;
     return 1;
 }
@@ -302,16 +292,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 1) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 2) next = [[STAskSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 3) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 4) next = [[STKeyFeaturesController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 5) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 6) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 7) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 8) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 9) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 10) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 11) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 12) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 13) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 4) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 5) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 6) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 7) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 8) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 9) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 10) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 11) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 12) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -380,15 +369,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         STAskDeleteOption(ST_ASK_DELETE_LONG_KEY) || STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) [parts addObject:@"询问删除原图"];
     return parts.count ? [parts componentsJoinedByString:@" · "] : @"全部关闭";
 }
-- (NSString *)keyFeatureSummary {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    NSMutableArray<NSString *> *on = [NSMutableArray array];
-    if (STRawEnabled(ST_FRAME_KEY)) [on addObject:@"套壳"];
-    if (STRawEnabled(ST_LONG_KEY)) [on addObject:@"长截图"];
-    if (STRawEnabled(ST_EDIT_KEY)) [on addObject:@"图片编辑"];
-    if (!on.count) return @"全部关闭";
-    return [on componentsJoinedByString:@" · "];
-}
 - (NSString *)frameFeatureSummary {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSString *uid = STSelectedFrame();
@@ -449,27 +429,23 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.image = STSettingIconNamed(@"danger", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
         } else if (path.row == 4) {
-            content.text = @"按键功能显示与调整";
-            content.image = STSettingIconNamed(@"keys", 26.0);
-            content.imageProperties.tintColor = UIColor.systemBlueColor;
-        } else if (path.row == 5) {
             content.text = @"控制中心图标";
             content.image = STSettingIconNamed(@"editorFrame", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"套壳 / 编辑模块图标大小";
-        } else if (path.row == 6) {
+        } else if (path.row == 5) {
             content.text = @"调试与诊断";
             content.image = STSettingIconNamed(@"chart", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
             content.secondaryText = @"查看 / 复制添加文字键盘诊断日志";
-        } else if (path.row == 7) {
+        } else if (path.row == 6) {
             content.text = @"触发模式";
             content.image = STSettingIconNamed(@"magic", 26.0) ?: [UIImage systemImageNamed:@"wand.and.stars"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
             NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
             NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
             content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
-        } else if (path.row == 8) {
+        } else if (path.row == 7) {
             content.text = @"动作条按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.3.group"];
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
@@ -480,7 +456,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
                  (unsigned long)shown, ST_ACTION_BAR_COUNT];
-        } else if (path.row == 9) {
+        } else if (path.row == 8) {
             content.text = @"底部按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.bottomthird.inset.filled"];
             content.imageProperties.tintColor = UIColor.systemTealColor;
@@ -491,14 +467,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / 7 个按键 · 关闭固定最后",
                  (unsigned long)shown];
-        } else if (path.row == 10) {
+        } else if (path.row == 9) {
             content.text = @"OCR 服务";
             content.image = [UIImage systemImageNamed:@"text.viewfinder"];
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             content.secondaryText = [NSString stringWithFormat:@"%@ · %@",
                 STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()],
                 STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()]];
-        } else if (path.row == 11) {
+        } else if (path.row == 10) {
             content.text = @"翻译服务";
             content.image = [UIImage systemImageNamed:@"character.bubble"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
@@ -508,7 +484,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 : [NSString stringWithFormat:@"%@ · 译为%@",
                    STTranslateServiceTitles()[(NSUInteger)service],
                    STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
-        } else if (path.row == 12) {
+        } else if (path.row == 11) {
             content.text = @"URL 按键";
             content.image = [UIImage systemImageNamed:@"link"];
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
@@ -697,98 +673,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
 }
 @end
-
-@implementation STKeyFeaturesController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"按键功能显示与调整";
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 52;
-    self.frameSwitch = [self makeSwitch:@"显示套壳按键"];
-    self.longSwitch = [self makeSwitch:@"显示长截图按键"];
-    self.editSwitch = [self makeSwitch:@"显示图片编辑按键"];
-    [self refreshSwitches];
-}
-- (UISwitch *)makeSwitch:(NSString *)label {
-    UISwitch *toggle = [UISwitch new];
-    toggle.accessibilityLabel = label;
-    [toggle addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
-    return toggle;
-}
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self refreshSwitches];
-    [self.tableView reloadData];
-}
-- (void)refreshSwitches {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    self.frameSwitch.on = STRawEnabled(ST_FRAME_KEY);
-    self.longSwitch.on = STRawEnabled(ST_LONG_KEY);
-    self.editSwitch.on = STRawEnabled(ST_EDIT_KEY);
-}
-- (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = ST_FRAME_KEY;
-    if (sender == self.longSwitch) key = ST_LONG_KEY;
-    else if (sender == self.editSwitch) key = ST_EDIT_KEY;
-    CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 5; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
-- (NSString *)orderSummary {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ORDER_KEY, ST_DOMAIN));
-    NSArray *order = [stored isKindOfClass:NSArray.class] ? stored : @[@"frame", @"edit", @"long"];
-    NSDictionary *names = @{@"frame": @"套壳", @"edit": @"编辑", @"long": @"长截图"};
-    NSMutableArray *parts = [NSMutableArray array];
-    for (id key in order) if (names[key]) [parts addObject:names[key]];
-    return [parts componentsJoinedByString:@" › "];
-}
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.row < 3) {
-        NSArray<NSString *> *titles = @[@"显示套壳按键", @"显示长截图按键", @"显示图片编辑按键"];
-        NSArray<NSString *> *icons = @[@"frame", @"long", @"edit"];
-        NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor, UIColor.systemTealColor, UIColor.systemOrangeColor];
-        NSArray<UISwitch *> *switches = @[self.frameSwitch, self.longSwitch, self.editSwitch];
-        content.text = titles[(NSUInteger)path.row];
-        content.image = STSettingIconNamed(icons[(NSUInteger)path.row], 26.0);
-        content.imageProperties.tintColor = colors[(NSUInteger)path.row];
-        cell.contentConfiguration = content;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.accessoryView = switches[(NSUInteger)path.row];
-        return cell;
-    }
-    if (path.row == 1) {
-        content.text = @"按键排序";
-        content.image = STSettingIconNamed(@"sort", 26.0);
-        content.imageProperties.tintColor = UIColor.systemGrayColor;
-        content.secondaryText = [self orderSummary];
-    } else {
-        content.text = @"按键位置与背景";
-        content.image = STSettingIconNamed(@"tuning", 26.0);
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
-        content.secondaryText = @"位置 · 颜色 · 动画";
-    }
-    cell.contentConfiguration = content;
-    cell.accessoryView = STDisclosureAccessoryView();
-    return cell;
-}
-- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [table deselectRowAtIndexPath:path animated:YES];
-    if (path.row == 1) {
-        STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:order animated:YES];
-    } else if (path.row == 4) {
-        STOverlayStyleController *style = [[STOverlayStyleController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:style animated:YES];
-    }
-}
-@end
-
 
 @implementation STAskSettingsController
 - (void)viewDidLoad {
@@ -1508,7 +1392,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (path.row == 8) {
         STWatermarkLibraryController *library = [[STWatermarkLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
-    } else if (path.row == 9) {
+    } else if (path.row == 8) {
         [self showWatermarkPreview];
     }
 }
