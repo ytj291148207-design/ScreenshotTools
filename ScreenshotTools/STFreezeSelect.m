@@ -547,37 +547,8 @@ static const char STGlowOriginalImageKey;
     if (hit) return hit;
     if (cache.count > 600) [cache removeAllObjects];
     CGSize size = CGSizeMake(26, 26);
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 3.0; fmt.opaque = NO;
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
     CGFloat basePhase = step / 24.0;
-    UIImage *img = [renderer imageWithActions:
-        ^(UIGraphicsImageRendererContext *ctx) {
-        CGContextRef cg = ctx.CGContext;
-        // 横向流动渐变（9 档锚点色带，相位偏移）
-        NSMutableArray *colors = [NSMutableArray array];
-        for (int i = 0; i <= 9; i++)
-            [colors addObject:(id)STButtonGlowTierColor(tier,
-                basePhase + i / 9.0).CGColor];
-        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        CGGradientRef gradient = CGGradientCreateWithColors(space,
-            (__bridge CFArrayRef)colors, NULL);
-        CGContextDrawLinearGradient(cg, gradient,
-            CGPointMake(0, 0), CGPointMake(size.width, size.height), 0);
-        CGGradientRelease(gradient);
-        CGColorSpaceRelease(space);
-        // 白色高光带
-        CGFloat bandX = size.width * (0.25 + 0.5 * basePhase);
-        CGContextSetBlendMode(cg, kCGBlendModeOverlay);
-        [[UIColor colorWithWhite:1 alpha:0.55] setFill];
-        CGContextFillRect(cg, CGRectMake(bandX - 3, 0, 6, size.height));
-        CGContextSetBlendMode(cg, kCGBlendModeNormal);
-        // 以图标 alpha 为蒙版裁出图标形状
-        CGContextSetBlendMode(cg, kCGBlendModeDestinationIn);
-        [original drawInRect:CGRectMake(0, 0, size.width, size.height)];
-        CGContextSetBlendMode(cg, kCGBlendModeNormal);
-    }];
+    UIImage *img = STButtonGlowIconImage(original, tier, basePhase, size);
     img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     if (img) cache[key] = img;
     return img ?: original;
@@ -1308,6 +1279,7 @@ static const char STGlowOriginalImageKey;
     UIButton *_edgeCloseButton;
     CGPoint _panStartCenter;
     CGSize _pinchStartSize;
+    BOOL _edgeCloseArmed; // 松手/甩停后才允许显示，拖动中不显示
 }
 
 - (instancetype)initWithImage:(UIImage *)image frame:(CGRect)frame {
@@ -1441,23 +1413,29 @@ static const char STGlowOriginalImageKey;
     if (self.onAction) self.onAction(STActionClosePin, self);
 }
 
-// 极限边缘判定：贴图任一侧只剩 <=48pt 在屏内（拖/甩到极限）时显示
-// 关闭图标，定位在可见区域内侧；离开边缘（可见更多）立即隐藏。
+// 极限边缘判定（收紧）：仅当贴图某侧真正抵达拖动钳制极限——该轴
+// 尺寸 >45 且只剩 <=45pt 在屏内（boundedCenter 保留 44pt）——才
+// 显示关闭图标。矮/窄贴图本身 <=45 的轴不参与判定（旧版矮图高度
+// <=48 在屏中央也误出关闭键）。且须松手/甩停后（_edgeCloseArmed），
+// 普通拖动/捏合过程中不显示。
 - (void)updateEdgeCloseButton {
     UIView *parent = self.superview;
     if (!parent || !_edgeCloseButton) return;
     CGRect b = parent.bounds;
     CGRect f = self.frame;
     CGRect visible = CGRectIntersection(f, b);
-    if (CGRectIsEmpty(visible)) { _edgeCloseButton.hidden = YES; return; }
-    BOOL atLimit = visible.size.width <= 48.0 || visible.size.height <= 48.0 ||
-                   f.origin.x < -f.size.width + 48.0 ||
-                   f.origin.y < -f.size.height + 48.0 ||
-                   CGRectGetMaxX(f) > b.size.width + f.size.width - 48.0 ||
-                   CGRectGetMaxY(f) > b.size.height + f.size.height - 48.0;
-    // 贴图本身小于 48 时以是否出屏为准，避免小图常驻图标。
-    if (f.size.width <= 48.0 && f.size.height <= 48.0)
-        atLimit = !CGRectContainsRect(b, f);
+    if (!_edgeCloseArmed || CGRectIsEmpty(visible)) {
+        _edgeCloseButton.hidden = YES;
+        return;
+    }
+    CGFloat limit = 45.0; // 钳制保留 44pt + 1pt 容差
+    BOOL atLimitX = f.size.width > limit &&
+        visible.size.width <= limit &&
+        (CGRectGetMinX(f) < 0 || CGRectGetMaxX(f) > b.size.width);
+    BOOL atLimitY = f.size.height > limit &&
+        visible.size.height <= limit &&
+        (CGRectGetMinY(f) < 0 || CGRectGetMaxY(f) > b.size.height);
+    BOOL atLimit = atLimitX || atLimitY;
     _edgeCloseButton.hidden = !atLimit;
     if (!atLimit) return;
     CGFloat side = 32.0;
@@ -1496,11 +1474,13 @@ static const char STGlowOriginalImageKey;
     if (g.state == UIGestureRecognizerStateBegan) {
         [parent bringSubviewToFront:self]; // 点中置顶
         _panStartCenter = self.center;
+        _edgeCloseArmed = NO; // 拖动中不显示关闭键
+        _edgeCloseButton.hidden = YES;
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [g translationInView:parent];
         self.center = [self boundedCenter:
             CGPointMake(_panStartCenter.x + t.x, _panStartCenter.y + t.y)];
-        [self updateEdgeCloseButton]; // 拖到极限边缘即出关闭图标，拖回即消失
+        _edgeCloseButton.hidden = YES; // 拖动中不显示，松手停稳再判定
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled) {
         CGPoint v = [g velocityInView:parent];
@@ -1522,9 +1502,11 @@ static const char STGlowOriginalImageKey;
                                 options:UIViewAnimationOptionCurveEaseOut
                              animations:^{ self.center = target; }
                              completion:^(BOOL finished) {
+                                 _edgeCloseArmed = YES;
                                  [self updateEdgeCloseButton];
                              }];
         } else {
+            _edgeCloseArmed = YES; // 松手停稳后才判定极限边缘
             [self updateEdgeCloseButton];
         }
     }
@@ -1536,6 +1518,8 @@ static const char STGlowOriginalImageKey;
     if (g.state == UIGestureRecognizerStateBegan) {
         [parent bringSubviewToFront:self];
         _pinchStartSize = self.bounds.size;
+        _edgeCloseArmed = NO;
+        _edgeCloseButton.hidden = YES;
     } else if (g.state == UIGestureRecognizerStateChanged) {
         if (_pinchStartSize.width < 1 || _pinchStartSize.height < 1) return;
         CGFloat maxW = parent.bounds.size.width * 2;
@@ -1544,6 +1528,10 @@ static const char STGlowOriginalImageKey;
         CGPoint center = self.center; // 以中心缩放（pinchCenter/pinchSize 式）
         self.bounds = CGRectMake(0, 0, w, _pinchStartSize.height * ratio);
         self.center = [self boundedCenter:center];
+        _edgeCloseButton.hidden = YES; // 捏合中不显示
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled) {
+        _edgeCloseArmed = YES;
         [self updateEdgeCloseButton];
     }
 }

@@ -245,7 +245,7 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
             @selector(setAutomaticallyDetectsLanguage:), NO);
     if (languages.count) request.recognitionLanguages = languages;
-    // 中文不支持语言校正，开启会让整请求报错/为空；调用方按语言决定。
+    // 语言校正由调用方决定（现统一开，中文也开）。
     request.usesLanguageCorrection = correction;
     STVisionApplySafeConfig(request);
     NSLog(@"[ScreenshotTools OCR] revision=%ld level=%ld correction=%d "
@@ -460,10 +460,15 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
         if (errorMessage) *errorMessage = @"图片无效（无像素数据）";
         return nil;
     }
-    // Revision2 + Fast（Snapper/Clippa 同款低负载组合）：Revision3
-    // Accurate 在 iOS 16.3.1 SB 内走 ANE 大模型，dealloc 信号量崩溃
-    // 反复实证；Rev2/Fast 模型小、CPU 路径稳，中文识别足够。
-    NSInteger primaryRevision = (NSInteger)VNRecognizeTextRequestRevision2;
+    // Accurate + Revision3（iOS 16+；iOS 15 无 Rev3 用 Rev2）：Fast+
+    // Rev2 中文乱码实证（「系统 Vision（本地）」→拉丁乱码）。防崩靠
+    // 请求/处理器永不释放 + 单次 + 串行 + 钳制 + preferBackground，
+    // 不再靠降级识别质量。
+    BOOL rev3 = [NSProcessInfo.processInfo
+        isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
+    NSInteger primaryRevision = rev3
+        ? (NSInteger)VNRecognizeTextRequestRevision3
+        : (NSInteger)VNRecognizeTextRequestRevision2;
     // 语言：与当前 revision 支持表取交集；查不到表时直接用期望语言，
     // 绝不因查询失败把语言清空（旧版清空后默认英文，中文必空）。
     NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
@@ -472,7 +477,7 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
     if ([VNRecognizeTextRequest respondsToSelector:
             @selector(supportedRecognitionLanguagesForTextRecognitionLevel:revision:error:)])
         supported = [VNRecognizeTextRequest
-            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelFast
+            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
             revision:(NSUInteger)primaryRevision error:&supportedError];
     NSMutableArray<NSString *> *languages = [NSMutableArray array];
     if (supported.count) {
@@ -534,14 +539,14 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
         primaryLanguages = @[singleLanguage];
     double score = 0;
     STDiagLog([NSString stringWithFormat:
-        @"OCR begin lang=%@ rev=%ld fast=1 img=%dx%d",
+        @"OCR begin lang=%@ rev=%ld accurate=1 img=%dx%d",
         [primaryLanguages componentsJoinedByString:@","],
         (long)primaryRevision,
         (int)CGImageGetWidth(sized.CGImage),
         (int)CGImageGetHeight(sized.CGImage)]);
-    // 中文关语言校正（校正模型额外负载，中文亦不受益）。
-    text = STVisionRecognizeScored(sized, !chinese,
-        VNRequestTextRecognitionLevelFast, primaryRevision,
+    // 语言校正开（中文也开，Snapper 同款；关校正中文乱码）。
+    text = STVisionRecognizeScored(sized, YES,
+        VNRequestTextRecognitionLevelAccurate, primaryRevision,
         primaryLanguages, &lastError, &score, chinese);
     STDiagLog(text.length ? @"OCR end ok" : @"OCR end empty/fail");
     if (text.length) return text;

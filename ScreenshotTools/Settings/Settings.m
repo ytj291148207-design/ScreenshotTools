@@ -2349,7 +2349,20 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         btn.layer.borderColor = isSel ? UIColor.systemBlueColor.CGColor
                                       : UIColor.separatorColor.CGColor;
         UIImageView *iv = [btn viewWithTag:8002];
-        iv.tintColor = tier == 0 ? UIColor.secondaryLabelColor : solid;
+        if (tier == 0) {
+            iv.image = [[UIImage systemImageNamed:@"camera.viewfinder"]
+                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            iv.tintColor = UIColor.secondaryLabelColor;
+        } else {
+            // 样本同按键：只 logo 笔画渐变着色，底透明不发光
+            static UIImage *sample = nil;
+            if (!sample)
+                sample = [UIImage systemImageNamed:@"camera.viewfinder"];
+            iv.image = STButtonGlowIconImage(sample, tier, _glowPhase,
+                                             CGSizeMake(34, 34));
+            iv.tintColor = nil;
+        }
+        (void)solid;
         iv.layer.shadowOpacity = 0;
         iv.layer.shadowRadius = 0;
         UILabel *check = [btn viewWithTag:8004];
@@ -2750,7 +2763,7 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     switch (section) {
-        case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥；系统翻译需 iOS 17.4+，不可用时提示并回退谷歌。翻译时识别文本会发送到对应服务器。";
+        case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥；系统翻译走系统 Translation 框架，iOS 15+ 即可用（首次使用可能需下载语言包），不可用时提示并回退谷歌。系统 Vision 只负责识别文字、不做翻译。谷歌/有道/百度翻译时识别文本会发送到对应服务器。";
         case 2: return @"在有道智云控制台创建文本翻译应用后获取应用 ID（appKey）与应用密钥（appSecret）。密钥只保存在本机。";
         case 3: return @"在百度翻译开放平台获取 APP ID 与密钥。密钥只保存在本机。";
         default: return nil;

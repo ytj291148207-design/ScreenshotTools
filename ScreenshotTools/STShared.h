@@ -249,6 +249,56 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
                       saturation:tier == 1 ? 0.10 : 1.0
                       brightness:1.0 alpha:1.0];
 }
+// 炫彩只给 logo 笔画像素着色：先以 AlwaysOriginal 画原图（保留其
+// alpha 笔画），再用 SourceIn 渐变上色——SourceIn 只在已有像素
+// （笔画）处落色，透明底保持透明。旧法渐变打底 + DestinationIn
+// 画 template 图，真机 template 绘制不按 alpha 裁剪，成彩虹方块。
+static inline UIImage *STButtonGlowIconImage(UIImage *original,
+                                             NSInteger tier,
+                                             CGFloat phase, CGSize size) {
+    if (!original || size.width < 1 || size.height < 1) return original;
+    UIGraphicsImageRendererFormat *fmt =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 3.0;
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+    UIImage *plain = [original
+        imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    UIImage *img = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        // 等比居中（SF 样本等非方形图标不变形）
+        CGFloat iw = MAX(plain.size.width, 1), ih = MAX(plain.size.height, 1);
+        CGFloat fit = MIN(size.width / iw, size.height / ih);
+        CGRect rect = CGRectMake((size.width - iw * fit) / 2,
+                                 (size.height - ih * fit) / 2,
+                                 iw * fit, ih * fit);
+        [plain drawInRect:rect];
+        // SourceIn：渐变只落在 logo 笔画像素上，其余透明
+        NSMutableArray *colors = [NSMutableArray array];
+        for (int i = 0; i <= 9; i++)
+            [colors addObject:(id)STButtonGlowTierColor(tier,
+                phase + i / 9.0).CGColor];
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGGradientRef gradient = CGGradientCreateWithColors(space,
+            (__bridge CFArrayRef)colors, NULL);
+        CGContextSetBlendMode(cg, kCGBlendModeSourceIn);
+        CGContextDrawLinearGradient(cg, gradient, CGPointZero,
+            CGPointMake(size.width, size.height), 0);
+        CGGradientRelease(gradient);
+        CGColorSpaceRelease(space);
+        // 高光带 SourceAtop：只提亮笔画，不溢到透明底
+        CGFloat t = fmod(fmod(phase, 1.0) + 1.0, 1.0);
+        CGFloat bandX = size.width * (0.25 + 0.5 * t);
+        CGContextSetBlendMode(cg, kCGBlendModeSourceAtop);
+        [[UIColor colorWithWhite:1 alpha:0.35] setFill];
+        CGContextFillRect(cg, CGRectMake(bandX - 3, 0, 6, size.height));
+        CGContextSetBlendMode(cg, kCGBlendModeNormal);
+    }];
+    return img ? [img imageWithRenderingMode:
+        UIImageRenderingModeAlwaysOriginal] : original;
+}
 // 套壳结果去向：0 相册（默认）1 粘贴板 2 每次询问。不再悬浮贴图。
 #define ST_FRAME_RESULT_KEY CFSTR("STFrameResultDestination")
 typedef NS_ENUM(NSInteger, STFrameResultDestination) {
