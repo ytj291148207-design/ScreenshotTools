@@ -18,17 +18,19 @@
 static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈现与复制/保存同清晰度
 // 工具布局：背景块严格正方形带圆弧，图标在块内水平垂直居中，文字在块正下方居中。
 // 未选底砖 32×32、图标 22pt；选中底砖 42×42、图标 29pt，底边与未选齐平、向上
-// 长高站起（故意效果），选中槽位加宽 12pt 挤开左右邻居（邻居各让 4pt、其余均摊，
-// 工具栏总宽/contentSize 不变）。文字行选中前后位置不动，整排基线对齐。
+// 长高站起（故意效果），选中槽位同步加宽挤开左右邻居、间隙不变。
+// 文字行选中前后位置不动，整排基线对齐。
 // 工具行高 61pt：选中底砖 y=5..47、未选 y=15..47，文字 y=50..60（块下间距 3pt）。
-// 底砖 32pt 略宽于被挤压邻居槽位（约 29.6pt），居中溢出到槽间空隙但不与相邻
-// 底砖重叠（槽位中心距 ≥33pt），故按钮不裁切。
+// 相邻底砖间隙严格等距固定 6pt，不许贴合连体、不许有的宽有的窄：槽位宽=
+// 该工具底砖边长+6，选中底砖 32→42 放大 10pt 时其槽位同步加宽 10pt，左右
+// 邻居被挤开恰好放大增量，间隙全程（弹簧过冲含）恒为 6pt。总宽随选中增长
+// 10pt（未选 418/选中 428pt），超出工具栏内宽（≤384pt）由横向滚动容纳，
+// 保底砖尺寸与等距间隙优先于一屏放全。按钮不裁切。
 static const CGFloat kSTToolIconSize = 22.0;
 static const CGFloat kSTToolSelectedIconSize = 29.0;
 static const CGFloat kSTToolTileSize = 32.0;
 static const CGFloat kSTToolSelectedTileSize = 42.0;
-static const CGFloat kSTToolSelectedExtraWidth = 12.0;
-static const CGFloat kSTToolNeighborSqueeze = 4.0;
+static const CGFloat kSTToolTileGap = 6.0; // 相邻底砖固定等距间隙
 static const CGFloat kSTToolSlotHeight = 61.0;
 static const CGFloat kSTToolCaptionHeight = 10.0;
 static const CGFloat kSTToolCaptionGap = 3.0; // 背景块下沿到文字
@@ -2048,12 +2050,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
         _captionLabel.minimumScaleFactor = 0.62;
         _captionLabel.userInteractionEnabled = NO;
         [self addSubview:_captionLabel];
-        // 不裁切：32pt 底砖居中时略宽于被挤压的邻居槽位，溢出部分落在槽间空隙。
+        // 不裁切：选中 42pt 底砖居中时略宽于槽间，溢出部分落在与邻居的间隙里。
         self.clipsToBounds = NO;
     }
     return self;
 }
-// 按钮尺寸只由工具栏槽位 frame 决定（选中槽位加宽、邻居让位，总宽不变），
+// 按钮尺寸只由工具栏槽位 frame 决定（选中槽位加宽挤开邻居、间隙恒定），
 // 禁止 UIButton 按 title/image 的 intrinsic 尺寸参与布局，否则宽度会失控。
 - (CGSize)intrinsicContentSize {
     return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
@@ -2870,7 +2872,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat toolsTop = styleH - 1;
     CGFloat toolsH = toolH - toolsTop - 2;
     self.toolScroll.frame = CGRectMake(4, toolsTop, toolW - 8, toolsH);
-    // 槽位 frame 由选中态决定（选中加宽、邻居让位、总宽不变）；目标未变时
+    // 槽位 frame 由选中态决定（选中加宽挤开邻居、间隙恒定）；目标未变时
     // apply 内部直接返回，不打断正在跑的站起弹簧；尺寸真变了才瞬间重排。
     [self applyToolButtonLayoutAnimated:NO];
 
@@ -3062,11 +3064,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 #pragma mark toolbar UI
 
-// 工具槽位 frame：基准等宽 itemW（窄屏保底 33pt、超出可滚动，宽屏封顶 54pt），
-// 选中槽位加宽 kSTToolSelectedExtraWidth，左右邻居各让 kSTToolNeighborSqueeze、
-// 其余槽位均摊剩余（选中在首位时只有右邻居，剩余由其余槽位均摊）。
-// 各槽位首尾相接平铺、总宽恒为 itemW*count：邻居是真实让位不是被覆盖，
-// 工具栏总宽与 contentSize 选中前后不变、不溢出。
+// 工具槽位 frame：槽位宽 = 该工具底砖边长 + 固定间隙 kSTToolTileGap，
+// 底砖在槽位内水平居中，故任意相邻底砖间隙恒为 kSTToolTileGap（等距固定）。
+// 选中底砖 32→42 放大 10pt、槽位同步加宽 10pt，左右邻居被挤开恰好放大
+// 增量、间隙不变；总宽随选中增长 10pt，超出内宽由横向滚动容纳，内容放得
+// 下时整排居中。槽位首尾相接平铺，邻居是真实让位不是被覆盖。
 // 纵向：全部槽位占满工具行高 61pt，站起感只在按钮内的正方形背景块上
 // （选中块底边齐平、向上长高），文字行整排对齐不动。
 - (NSArray<NSValue *> *)toolButtonFrames {
@@ -3074,48 +3076,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat innerW = self.toolScroll.bounds.size.width;
     CGFloat toolsH = self.toolScroll.bounds.size.height;
     if (!count || innerW <= 0.0 || toolsH <= 0.0) return @[];
-    CGFloat minItemW = count > 9 ? 33.0 : (count > 7 ? 36.0 : 44.0);
-    CGFloat itemW = MIN(MAX(minItemW, innerW / (CGFloat)count), 54.0);
-    NSInteger selectedIndex = -1;
+    NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:count];
+    CGFloat totalW = 0.0;
     for (NSUInteger i = 0; i < count; i++) {
         NSInteger code = self.toolButtons[i].tag;
-        if (STToolIsStyleTool((STTool)code) && code == (NSInteger)self.currentTool) {
-            selectedIndex = (NSInteger)i;
-            break;
-        }
-    }
-    NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:count];
-    for (NSUInteger i = 0; i < count; i++) [widths addObject:@(itemW)];
-    if (selectedIndex >= 0 && count > 1) {
-        widths[(NSUInteger)selectedIndex] = @(itemW + kSTToolSelectedExtraWidth);
-        NSMutableArray<NSNumber *> *neighbors = [NSMutableArray array];
-        NSMutableArray<NSNumber *> *others = [NSMutableArray array];
-        for (NSUInteger i = 0; i < count; i++) {
-            if ((NSInteger)i == selectedIndex) continue;
-            if (labs((NSInteger)i - selectedIndex) == 1) [neighbors addObject:@(i)];
-            else [others addObject:@(i)];
-        }
-        CGFloat remaining = kSTToolSelectedExtraWidth;
-        if (neighbors.count) {
-            CGFloat take = MIN(kSTToolNeighborSqueeze, remaining / (CGFloat)neighbors.count);
-            for (NSNumber *index in neighbors)
-                widths[index.unsignedIntegerValue] = @(itemW - take);
-            remaining -= take * (CGFloat)neighbors.count;
-        }
-        if (remaining > 0.0) {
-            // 其余槽位均摊；没有其余槽位时（槽位极少）改由邻居继续让出，总宽仍不变。
-            NSArray<NSNumber *> *funders = others.count ? others : neighbors;
-            if (funders.count) {
-                CGFloat share = remaining / (CGFloat)funders.count;
-                for (NSNumber *index in funders) {
-                    NSUInteger i = index.unsignedIntegerValue;
-                    widths[i] = @(widths[i].doubleValue - share);
-                }
-            }
-        }
+        BOOL selected = STToolIsStyleTool((STTool)code) &&
+                        code == (NSInteger)self.currentTool;
+        CGFloat tile = selected ? kSTToolSelectedTileSize : kSTToolTileSize;
+        CGFloat width = tile + kSTToolTileGap;
+        [widths addObject:@(width)];
+        totalW += width;
     }
     NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:count];
-    CGFloat x = 0.0;
+    CGFloat x = MAX(0.0, (innerW - totalW) / 2.0); // 放得下整排居中，放不下靠左滚动
     for (NSUInteger i = 0; i < count; i++) {
         CGFloat width = widths[i].doubleValue;
         // 全部槽位同高占满工具行；toolsH 异常偏小时钳制不越界。
@@ -3128,7 +3101,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 // 把槽位 frame 落到按钮上。animated 且已有旧布局、窗口在屏时用弹簧过渡：
 // 全部按钮 frame 与按钮内图标/标题/背景几何在同一动画块内改到目标值，
-// 同一弹簧曲线下槽位全程首尾相接（过冲时选中更宽更高、邻居更窄，仍不重叠不留缝）；
+// 同一弹簧曲线下槽位全程首尾相接、底砖间隙恒为固定值（过冲时选中更宽更高、
+// 邻居被挤得更远，间隙仍不变）；
 // 槽位宽度与背景块/图标同曲线过渡，文字 y 全程不动不跳。
 // 目标 frame 与已落位相同直接返回，频繁的 refresh/layout 不打断动画。
 - (void)applyToolButtonLayoutAnimated:(BOOL)animated {
