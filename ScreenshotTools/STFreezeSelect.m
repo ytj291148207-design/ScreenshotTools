@@ -2050,7 +2050,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 break;
             case STActionEdit:
                 [strong exitCropAnimated:NO];
-                STShowEditorInWindowCaptured(crop);
+                // 已拉框进编辑：套壳与拉框直点套壳一致走区域套壳；
+                // 未拉框（全屏编辑）整屏 cfg+png。
+                STShowEditorInWindowCapturedRegion(crop,
+                    !CGRectEqualToRect(rect, strong->_window.bounds));
                 break;
             case STActionFrame: {
                 // 未拉框（rect=全屏）整屏截图套壳 cfg+png 原合成；
@@ -2260,7 +2263,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             [self shareImage:image sourceRect:pin.frame];
             break;
         case STActionEdit:
-            STShowEditorInWindowCaptured(image);
+            STShowEditorInWindowCapturedRegion(image, YES); // 贴图编辑按区域套壳
             break;
         case STActionFrame:
             [self addHistoryImage:image rect:pin.frame kind:@"save"];

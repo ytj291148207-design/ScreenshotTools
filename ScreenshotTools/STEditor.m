@@ -10,6 +10,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <math.h>
 
 // Editor-only preview cap. The source and final save remain full resolution; only the
@@ -1900,6 +1901,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CGFloat cropAspectRatio;
 @property(nonatomic) BOOL cropping;
 @property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
+@property(nonatomic) BOOL sourceIsRegion;    // 选区图进入编辑：套壳走区域套壳，与拉框直点一致
+@property(nonatomic) BOOL framingInFlight;   // 套壳后台合成中，防重入
 @property(nonatomic,strong) UITextView *inlineTextView;   // 编辑界面内文字输入框
 @property(nonatomic,strong) UIView *inlineTextBackdrop;   // 点空白处确认落字
 @property(nonatomic) CGPoint inlineTextPoint;              // 归一化落字位置
@@ -2495,7 +2498,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)refreshFrameButton {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.image = STIconNamedSized(self.framed ? @"editorCheck" : @"editorFrame", 15.0) ?: [UIImage systemImageNamed:self.framed ? @"checkmark" : @"iphone"];
-    style.title = self.framed ? @"已套壳" : @"套壳";
+    style.title = self.framingInFlight ? @"套壳中" : (self.framed ? @"已套壳" : @"套壳");
     style.imagePadding = 4;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
@@ -2509,6 +2512,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         return d;
     };
     self.frameButton.configuration = style;
+    self.frameButton.enabled = !self.framingInFlight;
 }
 
 - (void)addStyleSliderKey:(NSString *)key label:(NSString *)label min:(CGFloat)min max:(CGFloat)max value:(CGFloat)value sliderWidth:(CGFloat)sliderWidth x:(CGFloat *)xPtr {
@@ -3175,6 +3179,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)framePressed {
+    if (self.framingInFlight) return;
     if (self.framed) {
         if (self.preFrameSnapshot) {
             [self pushUndoState];
@@ -3186,54 +3191,85 @@ static const NSInteger kSTEditorUndoLimit = 8;
         [self undoPressed];
         return;
     }
-    STActiveFrame *selection = [STActiveFrame openWithError:NULL];
-    if (!selection) {
-        [self showAlertTitle:@"套壳" message:@"请先在 设置 → 截图工具 → 套壳选择 中选用素材。"];
-        return;
-    }
-    // 编辑工具条只持有低清预览；套壳时从原图/临时全分辨率源重新合成，避免保存降像素。
-    UIImage *fullInput = self.fullResolutionBaseImagePath.length
-        ? STEditorLoadFullImage(self.fullResolutionBaseImagePath, self.baseImage)
-        : ((self.baseImageIsSourcePreview && !self.framed)
-           ? STEditorLoadFullImage(self.originalSourceImagePath, self.originalSourceImage)
-           : self.baseImage);
-    if (!fullInput.CGImage) fullInput = self.baseImage;
-    UIImage *current = STEditorRenderImage(fullInput, [self.canvas.annotations copy]) ?: fullInput;
-    // 水印：编辑器「套壳」同样按 截图水印 + 套壳水印 开关与模式处理。
-    UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
-    BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
-    if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
-    UIImage *output = nil;
-    if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
-    else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
-    if (!output) {
-        [self showAlertTitle:@"套壳失败" message:@"当前套壳素材无法合成，请重新选择。"];
-        return;
-    }
-    if (watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
+    // 与拉框直点套壳同一路径：选区图走区域套壳（居中 aspect-fit、
+    // 不拉伸、无背景填充、透明空白），整屏图走 cfg+png 原合成。
+    // 重活（读全分辨率源、标注渲染、水印、素材解码合成、写临时 PNG）
+    // 全部后台执行，主线程只切换预览，避免点套壳卡住界面。
+    BOOL region = self.sourceIsRegion;
+    NSString *fullPathIn = self.fullResolutionBaseImagePath;
+    NSString *origPathIn = self.originalSourceImagePath;
+    BOOL sourcePreview = self.baseImageIsSourcePreview;
+    UIImage *baseIn = self.baseImage;
+    UIImage *origIn = self.originalSourceImage;
+    NSArray<STEditorAnnotation *> *annotations = STCopyAnnotations(self.canvas.annotations);
     STEditorSnapshot *before = [self makeSnapshot];
-    [self pushUndoState];
-    [self haptic:UIImpactFeedbackStyleMedium];
-    self.preFrameSnapshot = before;
-    // Keep a full-resolution result on disk; show only a bounded preview in SpringBoard.
-    NSString *fullPath = STEditorWriteTempPNG(output);
-    self.fullResolutionBaseImagePath = fullPath;
-    if (fullPath.length) [self.temporaryImagePaths addObject:fullPath];
-    // 若磁盘暂存失败，宁可短暂保留全分辨率内存图，也不能让最终保存意外降像素。
-    self.baseImage = fullPath.length ? STEditorPreviewImage(output) : output;
-    self.baseImageIsSourcePreview = NO;
-    self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
-    self.canvas.sampler = self.sampler;
-    self.canvas.baseImage = self.baseImage;
-    [self.canvas.annotations removeAllObjects];
-    self.canvas.selectedIndex = -1;
-    self.imageView.image = self.baseImage;
-    self.framed = YES;
-    [self.view setNeedsLayout];
-    [self.canvas setNeedsDisplay];
+    self.framingInFlight = YES;
     [self refreshFrameButton];
-    [self refreshToolButtons];
-    [self showToast:selection.kind == STFrameBuiltin ? @"已应用内置套壳" : @"已应用自定义套壳"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *frameError = nil;
+            STActiveFrame *selection = [STActiveFrame openWithError:&frameError];
+            if (!selection && frameError.code == ENOENT) {
+                STSetSelectedFrame(ST_BUILTIN_ID, NULL);
+                selection = [STActiveFrame openWithError:&frameError];
+            }
+            UIImage *output = nil;
+            NSString *fullPath = nil;
+            UIImage *preview = nil;
+            STEditorImageSampler *sampler = nil;
+            BOOL builtin = selection.kind == STFrameBuiltin;
+            if (selection) {
+                UIImage *fullInput = fullPathIn.length
+                    ? STEditorLoadFullImage(fullPathIn, baseIn)
+                    : ((sourcePreview)
+                       ? STEditorLoadFullImage(origPathIn, origIn)
+                       : baseIn);
+                if (!fullInput.CGImage) fullInput = baseIn;
+                UIImage *current = STEditorRenderImage(fullInput, annotations) ?: fullInput;
+                UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+                BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
+                if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
+                output = [selection applyOnce:current region:region];
+                if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
+                if (output) {
+                    fullPath = STEditorWriteTempPNG(output);
+                    preview = fullPath.length ? STEditorPreviewImage(output) : output;
+                    sampler = [[STEditorImageSampler alloc] initWithImage:preview];
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STEditorViewController *strong = weakSelf;
+                if (!strong) return;
+                strong.framingInFlight = NO;
+                if (strong.finished) { [strong refreshFrameButton]; return; }
+                if (!output) {
+                    [strong refreshFrameButton];
+                    [strong showAlertTitle:@"套壳失败" message:@"当前套壳素材无法合成，请重新选择。"];
+                    return;
+                }
+                [strong pushUndoState];
+                [strong haptic:UIImpactFeedbackStyleMedium];
+                strong.preFrameSnapshot = before;
+                strong.fullResolutionBaseImagePath = fullPath;
+                if (fullPath.length) [strong.temporaryImagePaths addObject:fullPath];
+                strong.baseImage = preview;
+                strong.baseImageIsSourcePreview = NO;
+                strong.sampler = sampler;
+                strong.canvas.sampler = sampler;
+                strong.canvas.baseImage = preview;
+                [strong.canvas.annotations removeAllObjects];
+                strong.canvas.selectedIndex = -1;
+                strong.imageView.image = preview;
+                strong.framed = YES;
+                [strong.view setNeedsLayout];
+                [strong.canvas setNeedsDisplay];
+                [strong refreshFrameButton];
+                [strong refreshToolButtons];
+                [strong showToast:builtin ? @"已应用内置套壳" : @"已应用自定义套壳"];
+            });
+        }
+    });
 }
 
 #pragma mark crop
@@ -3381,6 +3417,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     if (!result) { [self showToast:@"裁切失败"]; return; }
     [self pushUndoState];
     [self haptic:UIImpactFeedbackStyleMedium];
+    if (!self.framed) self.sourceIsRegion = YES; // 裁切后是区域图，套壳走区域套壳不拉伸
     NSString *fullPath = STEditorWriteTempPNG(result);
     self.fullResolutionBaseImagePath = fullPath;
     if (fullPath.length) [self.temporaryImagePaths addObject:fullPath];
@@ -3673,7 +3710,7 @@ static UIWindowScene *STEditorScene(void) {
     return active ?: other;
 }
 
-static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capturedScreen) {
+static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capturedScreen, BOOL region) {
     if (!image) return;
     // 重入保护：编辑器已打开时忽略新的打开请求，避免重复创建编辑器窗口叠加全尺寸图片。
     if (gEditorWindow && !gEditorWindow.hidden && gEditorVC) return;
@@ -3695,6 +3732,7 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
         }];
     }];
     if (capturedScreen) gEditorVC.capturedScreen = YES;
+    gEditorVC.sourceIsRegion = region;
     // 只有整屏图才冻结铺满；选区裁图必须完整显示在顶栏与工具条之间，
     // 否则会被工具条遮挡/放大，与复制/保存看到的图不一致。
     CGSize screenSize = UIScreen.mainScreen.bounds.size;
@@ -3716,13 +3754,17 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
 }
 
 void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
-    STShowEditorInternal(image, scene, NO);
+    STShowEditorInternal(image, scene, NO, NO);
 }
 
 void STShowEditorInWindow(UIImage *image) {
-    STShowEditorInternal(image, nil, NO);
+    STShowEditorInternal(image, nil, NO, NO);
 }
 
 void STShowEditorInWindowCaptured(UIImage *image) {
-    STShowEditorInternal(image, nil, YES);
+    STShowEditorInternal(image, nil, YES, NO);
+}
+
+void STShowEditorInWindowCapturedRegion(UIImage *image, BOOL region) {
+    STShowEditorInternal(image, nil, YES, region);
 }
