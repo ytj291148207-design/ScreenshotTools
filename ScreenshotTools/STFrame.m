@@ -219,6 +219,17 @@ static void STFrameCacheClear(void) {
                     shot.size.width,shot.size.height,shell.size.width,shell.size.height);
     return out;
 }
+- (UIImage *)applyOnceLong:(UIImage *)shot {
+    if (self.kind==STFrameBuiltin)
+        return STApplyBuiltinDeviceFrameLong(shot);
+    UIImage *shell=nil;
+    STQuad quad;
+    if (![self loadShell:&shell quad:&quad reason:NULL]) return nil;
+    UIImage *out=STCompositeLong(shot,shell,quad);
+    if (!out) NSLog(@"[ScreenshotTools] long frame composite failed shot=%.0fx%.0f shell=%.0fx%.0f",
+                    shot.size.width,shot.size.height,shell.size.width,shell.size.height);
+    return out;
+}
 - (BOOL)readOverlayImage:(UIImage **)outImage quad:(STQuad *)outQuad {
     if (self.kind==STFrameBuiltin) return STBuiltinFrameShell(outImage,outQuad);
     if (self.kind!=STFrameCustom) return NO;
@@ -471,6 +482,238 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, B
     return output;
 }
 
+// ------------------------------------------------ 长图套壳
+// 壳身纵向拉长拼接：cfg 屏幕区须近矩形（透视素材退化区域套壳）。
+// 顶段（0..屏幕区上边，含顶边框/灵动岛区）与底段（屏幕区下边..
+// 壳底，含底边框）原样保留；中段不整段拉伸（侧键会被拉成长条），
+// 而是扫描屏幕区行带、挑左右边框列逐行变化最小的一带（安静带，
+// 通常是无按键的直边框段）纵向平铺到长图高度，平铺接缝落在边框
+// 均匀处不可见。长图内容按屏幕区宽等比缩放、高度完整贴合延伸后
+// 的屏幕区，内容不裁切不拉伸；壳外透明区保持透明。
+// 内存守卫：输出像素上限 40MP、单边上限 60000px，超限整体降采样
+// （长图本身已受拼接画布预算约束，正常不触发）；绘制按 2048px
+// 横带分段裁剪，避免整幅中间栅格。
+
+// 扫描壳图边框列，返回中段安静带起始行（壳像素坐标）。
+// 失败/无边框列时返回屏幕区中部行带。
+static CGFloat STLongFrameQuietBandY(CGImageRef shellCG, CGFloat shellW,
+                                     CGFloat shellH, CGRect screen,
+                                     CGFloat bandH) {
+    CGFloat fallback = screen.origin.y +
+        MAX(0, (screen.size.height - bandH) / 2);
+    NSUInteger w = (NSUInteger)shellW, h = (NSUInteger)shellH;
+    if (!shellCG || w < 8 || h < 8 || w * h > 20000000) return fallback;
+    NSUInteger sx = (NSUInteger)MAX(0, floor(screen.origin.x));
+    NSUInteger ex = (NSUInteger)MIN((CGFloat)w,
+        ceil(screen.origin.x + screen.size.width));
+    if (sx < 2 && ex > w - 2) return fallback; // 满幅壳无边框列可扫
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) return fallback;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), shellCG);
+    const uint8_t *px = CGBitmapContextGetData(ctx);
+    if (!px) { CGContextRelease(ctx); return fallback; }
+    // 上下文原点左下：像素行 r（自上而下）对应内存行 h-1-r。
+    NSUInteger y0 = (NSUInteger)MAX(0, floor(screen.origin.y));
+    NSUInteger y1 = (NSUInteger)MIN((CGFloat)h,
+        ceil(screen.origin.y + screen.size.height));
+    NSUInteger bh = (NSUInteger)MAX(4, floor(bandH));
+    if (y1 - y0 <= bh) { CGContextRelease(ctx); return fallback; }
+    double bestScore = DBL_MAX;
+    NSUInteger bestY = (NSUInteger)fallback;
+    for (NSUInteger cand = y0; cand + bh <= y1; cand += 4) {
+        double score = 0;
+        for (NSUInteger r = cand + 1; r < cand + bh; r += 2) {
+            const uint8_t *rowA = px + (h - r) * w * 4;
+            const uint8_t *rowB = px + (h - 1 - r) * w * 4;
+            for (NSUInteger x = 0; x < w; x += 2) {
+                if (x >= sx && x < ex) continue; // 只看边框列
+                const uint8_t *a = rowA + x * 4, *b = rowB + x * 4;
+                score += abs(a[0] - b[0]) + abs(a[1] - b[1]) +
+                         abs(a[2] - b[2]) + abs(a[3] - b[3]);
+            }
+        }
+        // 平铺接缝：带尾行接带首行，差异加权，防按键在接缝处断开。
+        const uint8_t *tail = px + (h - (cand + bh - 1) - 1) * w * 4;
+        const uint8_t *head = px + (h - cand - 1) * w * 4;
+        for (NSUInteger x = 0; x < w; x += 2) {
+            if (x >= sx && x < ex) continue;
+            const uint8_t *a = tail + x * 4, *b = head + x * 4;
+            score += 4.0 * (abs(a[0] - b[0]) + abs(a[1] - b[1]) +
+                            abs(a[2] - b[2]) + abs(a[3] - b[3]));
+        }
+        if (score < bestScore) { bestScore = score; bestY = cand; }
+        if (bestScore == 0) break;
+    }
+    CGContextRelease(ctx);
+    return (CGFloat)bestY;
+}
+
+static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
+                                        STQuad q, CGFloat maxWidth) {
+    if (!shot.CGImage || !overlay.CGImage) return nil;
+    CGFloat shellW = CGImageGetWidth(overlay.CGImage);
+    CGFloat shellH = CGImageGetHeight(overlay.CGImage);
+    if (!STValidQuad(q, shellW, shellH)) return nil;
+    // 近矩形校验：左右边竖直、上下边水平（容差 1% 壳尺寸或 4px）。
+    CGFloat tolX = MAX(4.0, shellW * 0.01), tolY = MAX(4.0, shellH * 0.01);
+    if (fabs(q.p[0].x - q.p[3].x) > tolX ||
+        fabs(q.p[1].x - q.p[2].x) > tolX ||
+        fabs(q.p[0].y - q.p[1].y) > tolY ||
+        fabs(q.p[3].y - q.p[2].y) > tolY) {
+        NSLog(@"[ScreenshotTools] long frame: quad not rectangular "
+              @"(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) shell=%.0fx%.0f, "
+              @"caller falls back to region frame",
+              q.p[0].x, q.p[0].y, q.p[1].x, q.p[1].y,
+              q.p[2].x, q.p[2].y, q.p[3].x, q.p[3].y, shellW, shellH);
+        return nil;
+    }
+    CGRect screen = CGRectMake(MIN(q.p[0].x, q.p[3].x),
+                               MIN(q.p[0].y, q.p[1].y),
+                               fabs(q.p[1].x - q.p[0].x),
+                               fabs(q.p[3].y - q.p[0].y));
+    if (screen.size.width < shellW * 0.3 ||
+        screen.size.height < shellH * 0.3) {
+        NSLog(@"[ScreenshotTools] long frame: screen rect too small %@",
+              NSStringFromCGRect(screen));
+        return nil;
+    }
+    CGFloat shotW = CGImageGetWidth(shot.CGImage);
+    CGFloat shotH = CGImageGetHeight(shot.CGImage);
+    if (shot.imageOrientation == UIImageOrientationLeft ||
+        shot.imageOrientation == UIImageOrientationRight ||
+        shot.imageOrientation == UIImageOrientationLeftMirrored ||
+        shot.imageOrientation == UIImageOrientationRightMirrored) {
+        CGFloat t = shotW; shotW = shotH; shotH = t;
+    }
+    if (shotW < 8 || shotH < 8) return nil;
+    // 输出缩放：内容宽对齐屏幕区宽保细节（k=shotW/屏幕区宽），
+    // 壳随之放大但封顶 3 倍防糊；像素/单边上限触发整体降采样。
+    CGFloat k = MIN(shotW / screen.size.width, 3.0);
+    if (maxWidth > 0) k = MIN(k, maxWidth / shellW);
+    CGFloat outW = shellW * k;
+    CGFloat contentH = shotH * (screen.size.width * k / shotW);
+    CGFloat outH = (shellH - screen.size.height) * k + contentH;
+    const double pixelCap = 40000000.0;
+    double shrink = 1.0;
+    if (outW * outH > pixelCap) shrink = sqrt(pixelCap / (outW * outH));
+    if (outH * shrink > 60000.0) shrink = MIN(shrink, 60000.0 / outH);
+    if (shrink < 1.0) {
+        NSLog(@"[ScreenshotTools] long frame: output %.0fx%.0f over cap, "
+              @"downsample x%.3f", outW, outH, shrink);
+        k *= shrink; outW *= shrink; contentH *= shrink; outH *= shrink;
+    }
+    outW = floor(outW); outH = floor(outH);
+    if (outW < 16 || outH < 16) return nil;
+    CGFloat topH = screen.origin.y * k;
+    CGFloat bottomY = topH + contentH;
+    CGFloat bottomH = outH - bottomY;
+    CGFloat bandH = MIN(128.0, MAX(16.0, screen.size.height / 8.0));
+    bandH = MIN(bandH, screen.size.height);
+    // 安静带扫描结果按壳图缓存：监控窗预览每 3 帧合成一次，
+    // 不能每次重扫壳像素拖住拼接队列。壳图来自素材缓存指针稳定；
+    // 换素材指针/尺寸/屏幕区变化即失效重扫。
+    static UIImage *cachedShell = nil; // 强引用防指针复用串话
+    static CGRect cachedScreen;
+    static CGFloat cachedBandY = 0, cachedBandH = 0;
+    static NSLock *bandLock = nil;
+    static dispatch_once_t bandOnce;
+    dispatch_once(&bandOnce, ^{ bandLock = [NSLock new]; });
+    CGFloat bandY;
+    [bandLock lock];
+    if (cachedShell == overlay &&
+        CGRectEqualToRect(cachedScreen, screen) && cachedBandH == bandH) {
+        bandY = cachedBandY;
+        [bandLock unlock];
+    } else {
+        [bandLock unlock];
+        bandY = STLongFrameQuietBandY(overlay.CGImage, shellW, shellH,
+                                      screen, bandH);
+        [bandLock lock];
+        cachedShell = overlay;
+        cachedScreen = screen;
+        cachedBandY = bandY;
+        cachedBandH = bandH;
+        [bandLock unlock];
+    }
+    CGImageRef topCG = screen.origin.y > 0.5
+        ? CGImageCreateWithImageInRect(overlay.CGImage,
+              CGRectMake(0, 0, shellW, screen.origin.y)) : NULL;
+    CGImageRef bandCG = CGImageCreateWithImageInRect(overlay.CGImage,
+        CGRectMake(0, bandY, shellW, bandH));
+    CGFloat bottomSrcY = screen.origin.y + screen.size.height;
+    CGImageRef bottomCG = shellH - bottomSrcY > 0.5
+        ? CGImageCreateWithImageInRect(overlay.CGImage,
+              CGRectMake(0, bottomSrcY, shellW, shellH - bottomSrcY))
+        : NULL;
+    if (!bandCG) {
+        if (topCG) CGImageRelease(topCG);
+        if (bottomCG) CGImageRelease(bottomCG);
+        return nil;
+    }
+    UIImage *topImg = topCG ? [UIImage imageWithCGImage:topCG] : nil;
+    UIImage *bandImg = [UIImage imageWithCGImage:bandCG];
+    UIImage *bottomImg = bottomCG ? [UIImage imageWithCGImage:bottomCG] : nil;
+    if (topCG) CGImageRelease(topCG);
+    CGImageRelease(bandCG);
+    if (bottomCG) CGImageRelease(bottomCG);
+
+    UIGraphicsImageRendererFormat *fmt =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1; fmt.opaque = NO; // 壳外透明保持透明
+    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(outW, outH) format:fmt];
+    CGRect contentRect = CGRectMake(screen.origin.x * k, topH,
+                                    screen.size.width * k, contentH);
+    UIImage *out = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
+        // 内容分横带绘制（裁剪带内画整图）， bound 中间栅格内存。
+        const CGFloat sliceH = 2048.0;
+        for (CGFloat y = contentRect.origin.y;
+             y < CGRectGetMaxY(contentRect); y += sliceH) {
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg, CGRectMake(contentRect.origin.x, y,
+                contentRect.size.width,
+                MIN(sliceH, CGRectGetMaxY(contentRect) - y)));
+            [shot drawInRect:contentRect];
+            CGContextRestoreGState(cg);
+        }
+        // 壳三段叠上：顶/底原样，中段安静带平铺（末带裁剪不压扁）。
+        if (topImg) [topImg drawInRect:CGRectMake(0, 0, outW, topH)];
+        CGFloat bandOutH = bandH * k;
+        for (CGFloat y = topH; y < bottomY; y += bandOutH) {
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg,
+                CGRectMake(0, y, outW, MIN(bandOutH, bottomY - y)));
+            [bandImg drawInRect:CGRectMake(0, y, outW, bandOutH)];
+            CGContextRestoreGState(cg);
+        }
+        if (bottomImg && bottomH > 0)
+            [bottomImg drawInRect:CGRectMake(0, bottomY, outW, bottomH)];
+    }];
+    if (!out.CGImage) return nil;
+    if (maxWidth > 0) return out; // 预览小图不刷日志
+    NSLog(@"[ScreenshotTools] long frame ok shot=%.0fx%.0f shell=%.0fx%.0f "
+          @"screen=%@ bandY=%.0f bandH=%.0f out=%.0fx%.0f",
+          shotW, shotH, shellW, shellH, NSStringFromCGRect(screen),
+          bandY, bandH, outW, outH);
+    return out;
+}
+
+UIImage *STCompositeLong(UIImage *shot, UIImage *overlay, STQuad q) {
+    return STCompositeLongInternal(shot, overlay, q, 0);
+}
+UIImage *STCompositeLongPreview(UIImage *shot, UIImage *overlay,
+                                STQuad q, CGFloat maxWidth) {
+    return STCompositeLongInternal(shot, overlay, q,
+                                   maxWidth > 0 ? maxWidth : 570.0);
+}
+
 static UIImage *gSTBuiltinShell = nil;
 static STQuad gSTBuiltinQuad;
 static BOOL gSTBuiltinReady = NO;
@@ -528,4 +771,11 @@ UIImage *STApplyBuiltinDeviceFrameRegion(UIImage *image) {
     STQuad quad;
     if (!STBuiltinFrameShell(&shell, &quad)) return nil;
     return STCompositeRegion(image, shell, quad);
+}
+UIImage *STApplyBuiltinDeviceFrameLong(UIImage *image) {
+    if (!image.CGImage) return nil;
+    UIImage *shell = nil;
+    STQuad quad;
+    if (!STBuiltinFrameShell(&shell, &quad)) return nil;
+    return STCompositeLong(image, shell, quad);
 }

@@ -4,14 +4,16 @@
 #import "STWatermark.h"
 #import "STAlbumSaver.h"
 #import "STFreezeSelect.h"
+#import "STFrame.h"
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <string.h>
 
 // 滚动长截图（仅 SpringBoard 进程）
 // 控制中心「长截图」模块 → Darwin 通知 ST_SCROLL_START → STScrollCaptureStart()
-// 逻辑对齐滚动长截图 1.1.3：60fps 快速采集源直通像素进拼接器
-// （STLongScrollStitcher：ZNCC+profile 回退、反向滚动补图、首帧可成图），
+// 逻辑对齐滚动长截图 1.1.5：60fps 快速采集源直通像素进拼接器
+// （STLongScrollStitcher v2：降采样匹配+速度预测+全分辨率精修+硬拼、
+// 上下快滑、写入带 25%–75%、预览 570×1140 抽样、首帧可成图），
 // DisplayLink 30-60fps，系统 UI（控制中心/通知中心/锁屏等）遮挡时跳帧
 // 不拼入；监控窗复制/保存/贴图/删除从开始常驻，录制中点复制/保存/贴图
 // = 排空待处理帧后成图并立即执行（finishWhenDrained 式）；guide 引导
@@ -21,8 +23,8 @@
 
 static const NSTimeInterval kSTScrollTickInterval = 1.0 / 60.0;   // 60fps 采集+预览
 static const NSTimeInterval kSTScrollFallbackInterval = 0.12;    // 快速源未就绪时的截图兜底
-static const CGFloat kSTScrollPreviewMaxPixelW = 240.0;
-static const CGFloat kSTScrollPreviewMaxPixelH = 450.0;
+static const CGFloat kSTScrollPreviewMaxPixelW = 570.0;  // 对齐 1.1.5 预览抽样
+static const CGFloat kSTScrollPreviewMaxPixelH = 1140.0;
 // 预览降频：每 3 帧或高度较上次预览增长 >=240px 才生成预览图，
 // 不再逐帧在拼接队列同步生成拖住下一帧采集（拼接本身仍逐帧）。
 static const NSUInteger kSTScrollPreviewFrameStride = 3;
@@ -249,6 +251,13 @@ static CFStringRef STDlsymCFString(void *handle, const char *name) {
 @property(nonatomic, strong) STLongScrollStitcher *stitcher;
 @property(nonatomic, strong) UIImage *pendingImage;
 @property(nonatomic, strong) UIButton *duplicateButton;
+@property(nonatomic, strong) UIButton *frameButton;
+// 监控窗套壳预览素材缓存（拼接队列首张预览时加载一次）：
+// 已选素材才套壳预览，未选/素材不可用保持裸长图。
+@property(nonatomic, strong) UIImage *previewOverlay;
+@property(nonatomic) STQuad previewQuad;
+@property(nonatomic) BOOL previewOverlayLoaded;
+@property(nonatomic) BOOL previewOverlayOK;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) CADisplayLink *displayLink;
 @property(nonatomic, strong) STFastScreenSource *fastSource;
@@ -310,14 +319,12 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.view.backgroundColor = UIColor.clearColor;
 
     self.monitorPanel = [[UIView alloc] initWithFrame:CGRectZero];
-    self.monitorPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.86];
+    // 监控窗容器透明：套壳预览壳外透明、不填黑背景（用户定版），
+    // 只留标题/预览/按键本身浮在画面上。
+    self.monitorPanel.backgroundColor = UIColor.clearColor;
     self.monitorPanel.layer.cornerRadius = 14.0;
-    self.monitorPanel.layer.borderWidth = 1.0;
-    self.monitorPanel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-    self.monitorPanel.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.monitorPanel.layer.shadowOpacity = 0.35;
-    self.monitorPanel.layer.shadowRadius = 10.0;
-    self.monitorPanel.layer.shadowOffset = CGSizeMake(0, 4);
+    self.monitorPanel.layer.borderWidth = 0.0;
+    self.monitorPanel.layer.shadowOpacity = 0.0;
     [self.view addSubview:self.monitorPanel];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(monitorPanned:)];
     [self.monitorPanel addGestureRecognizer:pan];
@@ -326,13 +333,17 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.titleLabel.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
     self.titleLabel.textColor = UIColor.whiteColor;
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
+    self.titleLabel.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.titleLabel.layer.shadowOpacity = 0.7;
+    self.titleLabel.layer.shadowRadius = 3.0;
+    self.titleLabel.layer.shadowOffset = CGSizeMake(0, 1);
     self.titleLabel.adjustsFontSizeToFitWidth = YES;
     self.titleLabel.minimumScaleFactor = 0.7;
     [self.monitorPanel addSubview:self.titleLabel];
 
     self.previewView = [[UIImageView alloc] initWithFrame:CGRectZero];
     self.previewView.contentMode = UIViewContentModeScaleAspectFit;
-    self.previewView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.65];
+    self.previewView.backgroundColor = UIColor.clearColor; // 壳外透明不填黑
     self.previewView.layer.cornerRadius = 8.0;
     self.previewView.clipsToBounds = YES;
     [self.monitorPanel addSubview:self.previewView];
@@ -341,15 +352,21 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.sizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.0 weight:UIFontWeightMedium];
     self.sizeLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
     self.sizeLabel.textAlignment = NSTextAlignmentCenter;
+    self.sizeLabel.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.sizeLabel.layer.shadowOpacity = 0.7;
+    self.sizeLabel.layer.shadowRadius = 3.0;
+    self.sizeLabel.layer.shadowOffset = CGSizeMake(0, 1);
     [self.monitorPanel addSubview:self.sizeLabel];
 
     self.duplicateButton = [self smallButtonWithTitle:@"复制" tintColor:UIColor.systemBlueColor];
     self.keepButton = [self smallButtonWithTitle:@"保存" tintColor:UIColor.systemGreenColor];
     self.pinButton = [self smallButtonWithTitle:@"贴图" tintColor:UIColor.systemPurpleColor];
+    self.frameButton = [self smallButtonWithTitle:@"套壳" tintColor:UIColor.systemIndigoColor];
     self.deleteButton = [self smallButtonWithTitle:@"删除" tintColor:UIColor.systemRedColor];
     [self.monitorPanel addSubview:self.duplicateButton];
     [self.monitorPanel addSubview:self.keepButton];
     [self.monitorPanel addSubview:self.pinButton];
+    [self.monitorPanel addSubview:self.frameButton];
     [self.monitorPanel addSubview:self.deleteButton];
 
     self.controlBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -427,7 +444,7 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.cancelButton.frame = CGRectMake(119.0, btnY, btnSide, btnSide);
 
     // 监控窗
-    CGFloat panelW = 140.0;
+    CGFloat panelW = 160.0;
     CGFloat previewH = 240.0;
     CGFloat panelH = 24.0 + previewH + 3.0 + 12.0 + 5.0 + 30.0 + 8.0;
     CGPoint center;
@@ -450,11 +467,12 @@ static STScrollCaptureController *gSTScrollController = nil;
     {
         CGFloat by = 24.0 + previewH + 3.0 + 12.0 + 5.0;
         CGFloat gap = 4.0;
-        CGFloat bw = (panelW - 12.0 - gap * 3.0) / 4.0;
+        CGFloat bw = (panelW - 12.0 - gap * 4.0) / 5.0;
         self.duplicateButton.frame = CGRectMake(6.0, by, bw, 30.0);
         self.keepButton.frame = CGRectMake(6.0 + bw + gap, by, bw, 30.0);
         self.pinButton.frame = CGRectMake(6.0 + (bw + gap) * 2.0, by, bw, 30.0);
-        self.deleteButton.frame = CGRectMake(6.0 + (bw + gap) * 3.0, by, bw, 30.0);
+        self.frameButton.frame = CGRectMake(6.0 + (bw + gap) * 3.0, by, bw, 30.0);
+        self.deleteButton.frame = CGRectMake(6.0 + (bw + gap) * 4.0, by, bw, 30.0);
     }
 }
 
@@ -513,16 +531,19 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.duplicateButton.hidden = NO;
     self.keepButton.hidden = NO;
     self.pinButton.hidden = NO;
+    self.frameButton.hidden = NO;
     self.deleteButton.hidden = NO;
     // 排空待处理帧期间复制/保存/贴图仍可改点（只换待执行动作）。
     BOOL actionable = ready && (!saving || self.finishPending);
     self.duplicateButton.enabled = actionable;
     self.keepButton.enabled = actionable;
     self.pinButton.enabled = actionable;
+    self.frameButton.enabled = actionable;
     self.deleteButton.enabled = YES;
     self.duplicateButton.alpha = self.duplicateButton.enabled ? 1.0 : 0.4;
     self.keepButton.alpha = self.keepButton.enabled ? 1.0 : 0.4;
     self.pinButton.alpha = self.pinButton.enabled ? 1.0 : 0.4;
+    self.frameButton.alpha = self.frameButton.enabled ? 1.0 : 0.4;
     self.deleteButton.alpha = 1.0;
     if (self.scrollPaused) {
         [self.pauseButton setImage:[UIImage systemImageNamed:@"play.fill" withConfiguration:
@@ -542,7 +563,7 @@ static STScrollCaptureController *gSTScrollController = nil;
     switch (hintBucket) {
         case 0: [self setHintText:@"正在排空待处理帧并生成长图…"]; break;
         case 1: [self setHintText:@"正在生成长图…"]; break;
-        case 2: [self setHintText:@"点击监控窗选择 复制 / 保存 / 贴图 / 删除"]; break;
+        case 2: [self setHintText:@"点击监控窗选择 复制 / 保存 / 贴图 / 套壳 / 删除"]; break;
         case 3: [self setHintText:@"已暂停 · 点 ▶ 继续 · 点复制/保存/贴图完成"]; break;
         case 4: [self setHintText:@"系统界面遮挡中 · 已暂停拼接，关闭后继续滑动"]; break;
         case 5: [self setHintText:@"开始滚动 · 向上滑动页面截取长图"]; break;
@@ -604,6 +625,9 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.dispatchedFrameCount = 0;
     self.lastPreviewHeight = 0;
     self.refreshSignatureValid = NO;
+    self.previewOverlay = nil;
+    self.previewOverlayLoaded = NO;
+    self.previewOverlayOK = NO;
     self.savingToken++; // 作废上一会话超时看门狗
     [self refreshUI];
     STDiagLog(@"scroll: begin");
@@ -748,9 +772,39 @@ static BOOL STScrollSystemUIObscured(void) {
             BOOL limit = stitcher.reachedLimit;
             UIImage *preview = (appended && (wantPreview || limit))
                 ? [stitcher previewImageWithMaxSize:
-                       CGSizeMake(kSTScrollPreviewMaxPixelW * 1.5,
-                                  kSTScrollPreviewMaxPixelH * 1.5)]
+                       CGSizeMake(kSTScrollPreviewMaxPixelW,
+                                  kSTScrollPreviewMaxPixelH)]
                 : nil;
+            if (preview) {
+                // 监控窗预览套壳：已选素材时小图抽样合成拉长拼接壳
+                // （壳外透明），与完成套壳一致；未选/素材不可用裸图。
+                // 素材只加载一次，安静带扫描在 STFrame 内缓存，
+                // 预览降频沿用，不拖 60fps 采集（本块在拼接队列）。
+                STScrollCaptureController *ctrl = weakSelf;
+                if (ctrl && !ctrl.previewOverlayLoaded) {
+                    ctrl.previewOverlayLoaded = YES;
+                    if (STSelectedFrame()) {
+                        STActiveFrame *frame =
+                            [STActiveFrame openWithError:NULL];
+                        UIImage *overlay = nil;
+                        STQuad quad;
+                        if (frame &&
+                            [frame readOverlayImage:&overlay quad:&quad] &&
+                            overlay) {
+                            ctrl.previewOverlay = overlay;
+                            ctrl.previewQuad = quad;
+                            ctrl.previewOverlayOK = YES;
+                        }
+                    }
+                }
+                if (ctrl && ctrl.previewOverlayOK) {
+                    UIImage *framed = STCompositeLongPreview(
+                        preview, ctrl.previewOverlay, ctrl.previewQuad,
+                        360.0);
+                    if (framed) preview = framed;
+                    else ctrl.previewOverlayOK = NO; // 透视素材：后续裸图
+                }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 STScrollCaptureController *strong = weakSelf;
                 if (!strong || generation != strong.sessionGeneration) return;
@@ -816,7 +870,7 @@ static BOOL STScrollSystemUIObscured(void) {
     [self finalizeWithAction:0];
 }
 
-// action: 0 仅完成 1 完成后复制 2 完成后保存 3 完成后贴图
+// action: 0 仅完成 1 完成后复制 2 完成后保存 3 完成后贴图 4 完成后套壳
 // （录制中点复制/保存/贴图直达；排空中改点只换待执行动作）
 - (void)finalizeWithAction:(NSInteger)action {
     if (!self.scrollActive) return;
@@ -830,6 +884,7 @@ static BOOL STScrollSystemUIObscured(void) {
             if (action == 1) [self copyPending];
             else if (action == 2) [self keepTapped];
             else if (action == 3) [self pinPending];
+            else if (action == 4) [self framePending];
         } else {
             // 上次成图失败/超时留在完成态：再点任一动作重试成图。
             self.scrollSaving = YES;
@@ -884,6 +939,15 @@ static BOOL STScrollSystemUIObscured(void) {
                     if (marked) finalImage = marked;
                 }
             }
+            // 完成态监控窗预览与套壳成品一致：已选素材时换拉长壳
+            // 预览（透明底），未选保持录制中最后一张裸图预览。
+            UIImage *finalPreview = nil;
+            STScrollCaptureController *ctrl = weakSelf;
+            if (finalImage.CGImage && ctrl && ctrl.previewOverlayOK) {
+                finalPreview = STCompositeLongPreview(
+                    finalImage, ctrl.previewOverlay, ctrl.previewQuad,
+                    360.0);
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 STScrollCaptureController *strong = weakSelf;
                 // 已被重试/删除取代的迟到成图不碰新尝试的 saving 状态；
@@ -898,6 +962,7 @@ static BOOL STScrollSystemUIObscured(void) {
                     return;
                 }
                 strong.pendingImage = finalImage;
+                if (finalPreview) strong.previewView.image = finalPreview;
                 strong.totalHeight = (NSUInteger)MAX(0, stitcher.totalRows);
                 STDiagLog([NSString stringWithFormat:
                     @"scroll: finalize height=%lu",
@@ -906,6 +971,7 @@ static BOOL STScrollSystemUIObscured(void) {
                 if (action == 1) [strong copyPending];
                 else if (action == 2) [strong keepTapped];
                 else if (action == 3) [strong pinPending];
+                else if (action == 4) [strong framePending];
             });
         }
     });
@@ -915,6 +981,7 @@ static BOOL STScrollSystemUIObscured(void) {
     if (sender == self.duplicateButton) { [self finalizeWithAction:1]; return; }
     if (sender == self.keepButton) { [self finalizeWithAction:2]; return; }
     if (sender == self.pinButton) { [self finalizeWithAction:3]; return; }
+    if (sender == self.frameButton) { [self finalizeWithAction:4]; return; }
     if (sender == self.deleteButton) {
         // 删除始终可用：成图/保存卡住时即取消，endSession 作废
         // generation/token，迟到回调不会复活已删会话。
@@ -940,6 +1007,15 @@ static BOOL STScrollSystemUIObscured(void) {
     [self endSession];
     [STPinView pinLongImage:image];
     STShowOverlayToast(@"已贴图 · 双击关闭，长按可保存/复制", YES);
+}
+
+// 长图套壳：壳身纵向拉长拼接，去向/水印/历史走普通套壳入口。
+- (void)framePending {
+    if (!self.pendingImage.CGImage || self.scrollSaving) return;
+    UIImage *image = self.pendingImage;
+    STDiagLog(@"scroll: frame");
+    [self endSession];
+    [STPinView frameLongImage:image];
 }
 
 - (void)keepTapped {

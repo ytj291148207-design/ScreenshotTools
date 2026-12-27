@@ -34,6 +34,9 @@ NS_ASSUME_NONNULL_BEGIN
 // 弹簧弹出、带「长」角标区分（角标仅显示、不进图），记历史 longpin；
 // 拖动/捏合/双击关闭/三击保存并关闭/长按菜单与普通贴图一致。
 + (void)pinLongImage:(UIImage *)image;
+// 长图套壳：壳身纵向拉长拼接（cfg 屏幕区上下段原样、中段边框平铺），
+// 去向/水印/历史与普通套壳一致；透视素材退化区域套壳。
++ (void)frameLongImage:(UIImage *)image;
 + (void)closeAll;
 // 重新贴出最近一张历史贴图（无历史时 toast 提示）。
 + (void)openLastSnap;

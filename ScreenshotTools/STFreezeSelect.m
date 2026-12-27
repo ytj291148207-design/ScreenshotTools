@@ -231,6 +231,9 @@ static void STStoreSelection(CGRect rect) {
 
 @interface STSnapPinView : UIView
 @property(nonatomic, strong, readonly) UIImage *image;
+// 显示图（长图贴图套壳预览）：仅显示层，动作仍用 image 原图；
+// nil 时显示 image。壳外透明，不填黑底。
+@property(nonatomic, strong, nullable) UIImage *displayImage;
 @property(nonatomic) BOOL shadowOn;
 // 左上角标（如长图的「长」）：仅贴图显示层，保存/复制的原图不带角标。
 @property(nonatomic, copy, nullable) NSString *badgeText;
@@ -1456,8 +1459,16 @@ static const char STGlowOriginalImageKey;
     self.layer.shadowOpacity = _shadowOn ? 0.35f : 0.0f;
     self.layer.shadowRadius = 12;
     self.layer.shadowOffset = CGSizeMake(0, 4);
-    self.layer.shadowPath =
-        [UIBezierPath bezierPathWithRect:self.bounds].CGPath;
+    // 套壳显示图壳外透明：矩形 shadowPath 会在透明区投下黑块影，
+    // 改按图 alpha 投影（贴图尺寸小，代价可接受）。
+    self.layer.shadowPath = _displayImage ? nil
+        : [UIBezierPath bezierPathWithRect:self.bounds].CGPath;
+}
+
+- (void)setDisplayImage:(UIImage *)displayImage {
+    _displayImage = displayImage;
+    _imageView.image = displayImage ?: _image;
+    [self applyShadow];
 }
 
 - (void)setShadowOn:(BOOL)shadowOn {
@@ -1704,6 +1715,8 @@ static const char STGlowOriginalImageKey;
 - (void)storeFrameOverlay:(UIImage *)overlay quad:(STQuad)quad
                identifier:(NSString *)identifier;
 - (void)editPin:(STSnapPinView *)pin image:(UIImage *)image;
+- (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region;
+- (void)applyFrameAndSaveLong:(UIImage *)image;
 - (void)saveFramedPNGDataToAlbum:(NSData *)pngData
                       completion:(void (^)(BOOL success))completion;
 - (void)registerDarwinNotifications;
@@ -2462,6 +2475,46 @@ static BOOL STEditorIsOpen(void) {
     // 长图整图预览：高上限放宽到 72% 让窄长条更宽些，捏合可再放大看细节。
     [self addFittedPinImage:image badgeText:@"长" historyKind:@"longpin"
               maxWidthRatio:0.62 maxHeightRatio:0.72];
+    // 已选套壳素材时贴图显示拉长拼接壳预览（壳外透明、不填黑），
+    // 动作（保存/复制/套壳）仍用长图原图；未选素材保持裸图。
+    // 预览小图后台合成，好了再换显示图并按新宽高比重排贴图框。
+    if (!STSelectedFrame()) return;
+    STSnapPinView *pin = _pins.lastObject;
+    if (!pin || pin.image != image) return;
+    __weak typeof(self) weakSelf = self;
+    __weak STSnapPinView *weakPin = pin;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
+            UIImage *overlay = nil;
+            STQuad quad;
+            BOOL read = NO;
+            if (frame) {
+                [STAssetLoadLock() lock];
+                read = [frame readOverlayImage:&overlay quad:&quad];
+                [STAssetLoadLock() unlock];
+            }
+            UIImage *preview = (read && overlay)
+                ? STCompositeLongPreview(image, overlay, quad, 720.0) : nil;
+            if (!preview) return; // 素材不可用/透视 quad：保持裸图显示
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STSnapManager *strong = weakSelf;
+                STSnapPinView *p = weakPin;
+                if (!strong || !p || ![strong->_pins containsObject:p]) return;
+                CGPoint center = p.center;
+                CGRect fitted = [strong fittedPinFrameForImage:preview
+                                               maxWidthRatio:0.62
+                                              maxHeightRatio:0.72];
+                p.displayImage = preview;
+                [UIView animateWithDuration:0.3 animations:^{
+                    p.frame = CGRectMake(center.x - fitted.size.width / 2,
+                                         center.y - fitted.size.height / 2,
+                                         fitted.size.width,
+                                         fitted.size.height);
+                }];
+            });
+        }
+    });
 }
 
 - (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record {
@@ -2558,11 +2611,18 @@ static BOOL STEditorIsOpen(void) {
         case STActionEdit:
             [self editPin:pin image:image];
             break;
-        case STActionFrame:
+        case STActionFrame: {
+            // 长图贴图（「长」角标，或历史长图宽高比>=3）走壳身
+            // 纵向拉长拼接，与监控窗/贴图预览一致；普通贴图区域套壳。
+            BOOL isLong = [pin.badgeText isEqualToString:@"长"] ||
+                (image.size.width > 0 &&
+                 image.size.height / image.size.width >= 3.0);
             [self removePinImmediately:pin];
             [self addHistoryImage:image rect:rect kind:@"save"];
-            [self applyFrameAndSave:image region:YES]; // 贴图按区域套壳
+            if (isLong) [self applyFrameAndSaveLong:image];
+            else [self applyFrameAndSave:image region:YES];
             break;
+        }
         case STActionOCR:
             [self removePinImmediately:pin];
             [self runOCR:image];
@@ -2821,9 +2881,19 @@ static BOOL STEditorIsOpen(void) {
 }
 
 - (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region {
+    [self applyFrameAndSave:image region:region long:NO];
+}
+
+// 长图套壳入口：壳身纵向拉长拼接，去向/水印/历史与普通套壳一致。
+- (void)applyFrameAndSaveLong:(UIImage *)image {
+    [self applyFrameAndSave:image region:YES long:YES];
+}
+
+- (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region
+                     long:(BOOL)isLong {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self applyFrameAndSave:image region:region];
+            [self applyFrameAndSave:image region:region long:isLong];
         });
         return;
     }
@@ -2906,13 +2976,35 @@ static BOOL STEditorIsOpen(void) {
                     else
                         overlay = nil;
                 }
-                if (overlay)
+                if (overlay && isLong) {
+                    // 长图套壳 preview-first：先小图验证素材/quad
+                    // （透视 quad 在此快速失败），再全尺寸后台合成；
+                    // 小图失败退化区域套壳并日志，不丢成品。
+                    NSTimeInterval t0 = CACurrentMediaTime();
+                    UIImage *preview = STCompositeLongPreview(
+                        current, overlay, quad, 570.0);
+                    if (preview) {
+                        out = STCompositeLong(current, overlay, quad);
+                        NSLog(@"[ScreenshotTools] long frame preview %.0fms "
+                              @"full %@",
+                              (CACurrentMediaTime() - t0) * 1000,
+                              out ? @"ok" : @"failed");
+                    }
+                    if (!out) {
+                        NSLog(@"[ScreenshotTools] long frame fell back to "
+                              @"region frame (preview %@)",
+                              preview ? @"ok" : @"nil");
+                        out = STCompositeRegion(current, overlay, quad);
+                    }
+                } else if (overlay) {
                     out = region ? STCompositeRegion(current, overlay, quad)
                                  : STComposite(current, overlay, quad);
+                }
                 if (!out) {
                     // 回退路径同样串行素材加载（内置壳静态缓存无锁）。
                     [STAssetLoadLock() lock];
-                    out = [frame applyOnce:current region:region];
+                    out = isLong ? [frame applyOnceLong:current] : nil;
+                    if (!out) out = [frame applyOnce:current region:region];
                     [STAssetLoadLock() unlock];
                 }
             }
@@ -4176,6 +4268,10 @@ static BOOL STEditorIsOpen(void) {
 
 + (void)pinLongImage:(UIImage *)image {
     [[STSnapManager shared] pinLongImage:image];
+}
+
++ (void)frameLongImage:(UIImage *)image {
+    [[STSnapManager shared] applyFrameAndSaveLong:image];
 }
 
 + (void)closeAll {
