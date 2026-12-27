@@ -10,10 +10,12 @@
 	</array>
 	<key>UserName</key>
 	<string>mobile</string>
+	<key>Disabled</key>
+	<true/>
 	<key>RunAtLoad</key>
-	<true/>
+	<false/>
 	<key>KeepAlive</key>
-	<true/>
+	<false/>
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
 	<key>StandardErrorPath</key>

@@ -22,29 +22,21 @@ def check(root):
     assert plist(ccl/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsLongCCModule'
     assert (ccf/'cc_frame.png').is_file() and (cce/'cc_edit.png').is_file() and (ccl/'cc_long.png').is_file()
     assert (lib/'Application Support/ScreenshotTools').is_dir()
-    # OCR 独立进程工具必须随包（rootless 在 var/jb 下、roothide 在根下），
-    # 且只编 arm64 单切片（arm64e 主程序切片有异常退出风险，见 Makefile）
-    tool = Path(root)/'usr/bin/stocrtool'
-    if not tool.is_file(): tool = Path(root)/'var/jb/usr/bin/stocrtool'
-    assert tool.is_file(), 'stocrtool missing'
-    import struct
-    data = tool.read_bytes()
-    if data[:4] == bytes.fromhex('cafebabe'):
-        count = struct.unpack_from('>I', data, 4)[0]
-        slices = [struct.unpack_from('>II', data, 8 + i * 20) for i in range(count)]
-    else:
-        slices = [struct.unpack_from('<II', data, 4)]
-    assert slices == [(0x0100000c, 0)], ('stocrtool must be arm64-only', slices)
-    # OCR 守护进程 plist 必须随包发布（rootless 在 var/jb 下、roothide
-    # 在根下），Program 指向 stocrtool、mobile 用户、RunAtLoad+KeepAlive
+    # OCR/扫码/系统翻译已改 SpringBoard 内直跑（Vision CPU-only +
+    # _LTTranslator dlopen），stocrtool 守护进程退役：包内不得再有
+    # stocrtool 二进制（rootless/roothide 两处都查）。
+    assert not (Path(root)/'usr/bin/stocrtool').is_file(), 'stocrtool must not ship'
+    assert not (Path(root)/'var/jb/usr/bin/stocrtool').is_file(), 'stocrtool must not ship'
+    # LaunchDaemon plist 保留文件（snapshot push 无法删远端）但必须
+    # Disabled 且不 RunAtLoad/KeepAlive，postinst 还会 bootout 并删
+    # 设备上的副本，launchd 无从拉起旧守护进程。
     daemon = lib/'LaunchDaemons/com.netskao.screenshottools.ocrd.plist'
     if not daemon.is_file(): daemon = Path(root)/'var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist'
     assert daemon.is_file(), 'ocrd LaunchDaemon plist missing'
     d = plist(daemon)
     assert d['Label'] == 'com.netskao.screenshottools.ocrd', d
-    assert d['ProgramArguments'][0].endswith('/usr/bin/stocrtool'), d
-    assert d.get('UserName') == 'mobile' and d.get('RunAtLoad') and d.get('KeepAlive'), d
-    for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform','STScrollStitcher','scroll.start']),
+    assert d.get('Disabled') and not d.get('RunAtLoad') and not d.get('KeepAlive'), d
+    for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform','STScrollStitcher','scroll.start','VNRecognizeTextRequest','VNDetectBarcodesRequest','setUsesCPUOnly:','_LTTranslator','_LTParagraphTranslationRequest','translate:useDedicatedTextMachPort:']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频']),
                          (ccf/'ScreenshotToolsCCFrame',['STScreenshotToolsCCModule','STCCFrameButtonController']),
                          (cce/'ScreenshotToolsCCEdit',['STScreenshotToolsEditCCModule','STCCEditButtonController']),

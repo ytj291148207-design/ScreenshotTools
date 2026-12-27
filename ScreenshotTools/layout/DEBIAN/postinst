@@ -7,43 +7,28 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
 mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
 chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null
 chmod 755 "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
-# OCR/扫码/系统翻译守护进程：plist 随包发布在
-# Library/LaunchDaemons（学 Clippa clippad / Snapper3 snapper3ocrd），
-# Program 写 /usr/bin/stocrtool（roothide 的 jbroot 相对路径）。
-# rootless 下实际路径是 /var/jb/usr/bin/stocrtool，就地改写 plist；
-# roothide 下 /var/jb 不存在、不改写。旧版靠 postinst 现场生成
-# plist 并猜 jbroot，roothide 下猜不到（JBROOT 未设置、/var/jb
-# 不存在）导致守护进程从未安装，是 OCR 全败的根因。
+# OCR/扫码/系统翻译已改 SpringBoard 内直跑（Vision CPU-only +
+# _LTTranslator dlopen），stocrtool 守护进程退役：不再 bootstrap，
+# 只 bootout 旧守护进程并清其 plist/心跳/残留请求，防旧进程残留
+# 运行或 SB 误判。包内 LaunchDaemon plist 保留文件但 Disabled，
+# 装到设备后在此删掉，launchd 无从拉起。
 SHARED="/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"
 mkdir -p "$SHARED" 2>/dev/null
 chown mobile:mobile "$SHARED" 2>/dev/null
 chmod 755 "$SHARED" 2>/dev/null
-# 清掉旧守护进程的心跳/残留请求/共享目录工具副本，防 SB 误判存活。
 rm -f "$SHARED/ocr_daemon.alive" "$SHARED"/ocr_req_*.req "$SHARED/stocrtool" 2>/dev/null
-PLIST=""
+LAUNCHCTL="$(command -v launchctl 2>/dev/null)"
+if [ -z "$LAUNCHCTL" ]; then
+  for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
+    if [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
+  done
+fi
+if [ -n "$LAUNCHCTL" ]; then
+  "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
+fi
 for P in "${JB}/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist" \
          /var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist \
          /Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist; do
-  if [ -f "$P" ]; then PLIST="$P"; break; fi
+  rm -f "$P" 2>/dev/null
 done
-if [ -n "$PLIST" ]; then
-  if [ -f /var/jb/usr/bin/stocrtool ]; then
-    sed -i 's|/usr/bin/stocrtool|/var/jb/usr/bin/stocrtool|g' "$PLIST" 2>/dev/null
-    chmod 755 /var/jb/usr/bin/stocrtool 2>/dev/null
-  fi
-  chmod 644 "$PLIST" 2>/dev/null
-  chown root:wheel "$PLIST" 2>/dev/null
-  # 立即拉起（不等下次重启/重新越狱）：先卸旧再装新，best-effort。
-  LAUNCHCTL="$(command -v launchctl 2>/dev/null)"
-  if [ -z "$LAUNCHCTL" ]; then
-    for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
-      if [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
-    done
-  fi
-  if [ -n "$LAUNCHCTL" ]; then
-    "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
-    "$LAUNCHCTL" bootstrap system "$PLIST" 2>/dev/null
-    "$LAUNCHCTL" kickstart -k system/com.netskao.screenshottools.ocrd 2>/dev/null
-  fi
-fi
 exit 0

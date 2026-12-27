@@ -1,3 +1,9 @@
+// 【已退役·仅留档】stocrtool 守护进程真机多轮拉起失败（组件缺失/
+// 异常退出/退出码 4），OCR/扫码/系统翻译已改 SpringBoard 内直跑
+// （Vision usesCPUOnly=YES 绕 ANE + _LTTranslator dlopen，见
+// STTextServices.m）。本文件不再被 Makefile 编译、不随包发布，
+// 保留作参数对照（Clippa clippad 实查记录在下方原注释）。
+//
 // stocrtool：OCR/扫码/系统翻译守护进程（对齐 Clippa 1.3.1 clippad
 // 实查：LaunchDaemon mobile 用户、RunAtLoad+KeepAlive，SB 内零
 // Vision/LT，共享目录请求文件 + Darwin 通知，单飞 + 截止恢复）。

@@ -18,10 +18,17 @@
 static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈现与复制/保存同清晰度
 // 工具选中态（故意效果）：选中图标 26→34pt 并上移站起，选中槽位加宽挤开左右邻居；
 // 加宽量全部由其余槽位让出（左右邻居各让 4pt，其余均摊），工具栏总宽/contentSize 不变。
+// 选中背景块跟随加高：槽位 51→61pt（工具栏 86→96pt，多出的 10pt 全给选中槽位，
+// 未选中槽位仍 51pt 底对齐），背景块 45→59pt、上沿随图标一起抬，图标上下各留 6pt
+// 边距（背景块内：上边距 6 + 图标 34 + 间距 2 + 标题 11 + 下边距 6 = 59），不撑满。
 static const CGFloat kSTToolIconSize = 26.0;
 static const CGFloat kSTToolSelectedIconSize = 34.0;
 static const CGFloat kSTToolSelectedExtraWidth = 12.0;
 static const CGFloat kSTToolNeighborSqueeze = 4.0;
+static const CGFloat kSTToolSlotHeight = 51.0;
+static const CGFloat kSTToolSelectedSlotHeight = 61.0;
+static const CGFloat kSTToolSelectedBackgroundVerticalInset = 1.0; // 选中背景块距槽位上下沿
+static const CGFloat kSTToolSelectedIconTopPadding = 6.0;          // 选中背景块上沿到图标
 // 透明底必须保留：带 alpha 的图一律 opaque=NO 且不垫黑，否则区域套壳的透明
 // 空白在编辑呈现/复制/保存里会变黑，与套壳直出不一致。无 alpha 才走 opaque 快路径。
 static BOOL STEditorImageHasAlpha(UIImage *image) {
@@ -1821,14 +1828,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UILabel *captionLabel;
 @property(nonatomic,strong) UIView *selectionBackground;
 @property(nonatomic) BOOL lightForeground;   // 冻结模式：未选中的图标/文字也用白色（背景已压暗）
-@property(nonatomic) BOOL toolSelected;      // 选中态：图标放大上移站起（槽位加宽由工具栏布局负责）
+@property(nonatomic) BOOL toolSelected;      // 选中态：图标放大上移站起、背景块跟随加高（槽位加宽/加高由工具栏布局负责）
 - (void)playPressFeedback;
 @end
 @implementation STToolButton
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         // 圆角背景块常驻（参考图：浅灰块+深灰双调图标）；选中时背景块加深，
-        // 图标同时放大上移站起、槽位加宽挤开左右邻居（故意效果）。
+        // 图标同时放大上移站起、背景块跟随加高、槽位加宽挤开左右邻居（故意效果）。
         _selectionBackground = [[UIView alloc] init];
         _selectionBackground.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
             return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithRed:0.17 green:0.17 blue:0.19 alpha:1.0] : [UIColor colorWithRed:0.91 green:0.91 blue:0.925 alpha:1.0];
@@ -1877,22 +1884,35 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    // 背景块内缩恒定 (2,3)，随槽位加宽/让位同步变宽/变窄；标题恒定全宽。
-    // 选中：图标 26→34pt 且上移 5pt 站起（顶部探出背景块上沿），标题下移 3pt 让开；
-    // 未选中恢复 26pt 居中。h=51 时选中图标 y=1、标题 y=36，未选中图标 y=6、标题 y=33。
-    self.selectionBackground.frame = CGRectInset(self.bounds, 2.0, 3.0);
     CGFloat labelHeight = 11.0;
-    CGFloat baseTop = floor((h - (kSTToolIconSize + 1.0 + labelHeight)) / 2.0);
-    CGFloat iconSize = self.toolSelected ? kSTToolSelectedIconSize : kSTToolIconSize;
-    CGFloat iconTop = self.toolSelected ? MAX(0.0, baseTop - 5.0) : baseTop;
-    CGFloat captionTop = self.toolSelected
-        ? MIN(h - labelHeight - 4.0, baseTop + kSTToolIconSize + 4.0)
-        : baseTop + kSTToolIconSize + 1.0;
+    CGFloat iconSize, iconTop, captionTop;
+    if (self.toolSelected) {
+        // 选中：槽位加高到 61pt，背景块跟随加高到 59pt（上下内缩各 1pt）、
+        // 上沿随图标一起抬；图标 34pt 距背景块上沿 6pt，标题距图标 2pt、
+        // 距背景块下沿 6pt，图标不撑满背景块。槽位坐标：背景 y=1..60、
+        // 图标 y=7..41、标题 y=43..54。标题与未选中同高（工具行 y=43），
+        // 切换时标题不跳，站起感全在背景块上沿与图标上。
+        CGFloat bgInset = kSTToolSelectedBackgroundVerticalInset;
+        self.selectionBackground.frame = CGRectMake(2.0, bgInset, MAX(0.0, w - 4.0),
+                                                    MAX(0.0, h - bgInset * 2.0));
+        iconSize = kSTToolSelectedIconSize;
+        iconTop = bgInset + kSTToolSelectedIconTopPadding;
+        captionTop = MIN(iconTop + iconSize + 2.0, MAX(iconTop, h - labelHeight - bgInset));
+    } else {
+        // 未选中：背景块内缩 (2,3) 随槽位让位变窄，图标 26pt 与标题居中。
+        // h=51 时背景 y=3..48、图标 y=6、标题 y=33（槽位在工具行内底对齐，
+        // 换算到工具行即背景 y=13..58、图标 y=16、标题 y=43）。
+        self.selectionBackground.frame = CGRectInset(self.bounds, 2.0, 3.0);
+        CGFloat baseTop = floor((h - (kSTToolIconSize + 1.0 + labelHeight)) / 2.0);
+        iconSize = kSTToolIconSize;
+        iconTop = baseTop;
+        captionTop = baseTop + kSTToolIconSize + 1.0;
+    }
     self.iconView.frame = CGRectMake(floor((w - iconSize) / 2.0), iconTop, iconSize, iconSize);
     self.captionLabel.frame = CGRectMake(0, captionTop, w, labelHeight);
 }
 - (void)setIcon:(UIImage *)icon title:(NSString *)title selected:(BOOL)selected enabled:(BOOL)enabled {
-    // 选中加深背景块 + 图标放大上移站起；图标/文字颜色选中前后不变。
+    // 选中加深并加高背景块 + 图标放大上移站起；图标/文字颜色选中前后不变。
     // 槽位加宽/邻居让位由工具栏布局在同一弹簧动画里改 frame，本方法只记状态。
     _toolSelected = selected;
     self.selected = selected;
@@ -2656,7 +2676,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat frameW = 92;
     self.frameButton.frame = CGRectMake((bounds.size.width - frameW) / 2.0, topY, frameW, topH);
 
-    CGFloat toolH = 86;
+    // 工具栏 86→96pt：多出的 10pt 全给工具行，选中槽位加高到 61pt 让背景块
+    // 跟随加高（未选中槽位仍 51pt 底对齐）；样式行高度与位置不变。
+    CGFloat toolH = 96;
     CGFloat toolW = MIN(bounds.size.width - 12, 392);
     CGFloat toolY = bounds.size.height - safeBottom - 4 - toolH;
     self.toolBar.frame = CGRectMake((bounds.size.width - toolW) / 2.0, toolY, toolW, toolH);
@@ -2863,6 +2885,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 // 其余槽位均摊剩余（选中在首位时只有右邻居，剩余由其余槽位均摊）。
 // 各槽位首尾相接平铺、总宽恒为 itemW*count：邻居是真实让位不是被覆盖，
 // 工具栏总宽与 contentSize 选中前后不变、不溢出。
+// 纵向：工具行高 61pt，选中槽位占满整行（y=0、h=61，背景块随之加高站起），
+// 未选中槽位 h=51 底对齐（y=10）；无选中时全部底对齐，顶部留 10pt 空档。
 - (NSArray<NSValue *> *)toolButtonFrames {
     NSUInteger count = self.toolButtons.count;
     CGFloat innerW = self.toolScroll.bounds.size.width;
@@ -2912,7 +2936,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat x = 0.0;
     for (NSUInteger i = 0; i < count; i++) {
         CGFloat width = widths[i].doubleValue;
-        [frames addObject:[NSValue valueWithCGRect:CGRectMake(x, 0.0, width, toolsH)]];
+        // 选中槽位加高占满工具行、其余底对齐；toolsH 异常偏小时钳制不越界，
+        // 选中高度取 min(61, toolsH)，未选中取 min(51, toolsH)。
+        BOOL isSelected = ((NSInteger)i == selectedIndex);
+        CGFloat slotH = MIN(isSelected ? kSTToolSelectedSlotHeight : kSTToolSlotHeight, toolsH);
+        [frames addObject:[NSValue valueWithCGRect:CGRectMake(x, toolsH - slotH, width, slotH)]];
         x += width;
     }
     return frames;
@@ -2920,7 +2948,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 // 把槽位 frame 落到按钮上。animated 且已有旧布局、窗口在屏时用弹簧过渡：
 // 全部按钮 frame 与按钮内图标/标题/背景几何在同一动画块内改到目标值，
-// 同一弹簧曲线下槽位全程首尾相接（过冲时选中更宽、邻居更窄，仍不重叠不留缝）。
+// 同一弹簧曲线下槽位全程首尾相接（过冲时选中更宽更高、邻居更窄，仍不重叠不留缝）；
+// 槽位 y/高与背景块/图标/标题同曲线过渡，标题合成 y 全程恒为工具行 43 不跳。
 // 目标 frame 与已落位相同直接返回，频繁的 refresh/layout 不打断动画。
 - (void)applyToolButtonLayoutAnimated:(BOOL)animated {
     NSArray<NSValue *> *frames = [self toolButtonFrames];
@@ -2948,7 +2977,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
             button.frame = frames[i].CGRectValue;
             if ([button isKindOfClass:STToolButton.class]) {
                 [button setNeedsLayout];
-                [button layoutIfNeeded]; // 图标放大/上移与槽位同曲线过渡
+                [button layoutIfNeeded]; // 背景加高/图标放大上移与槽位同曲线过渡
             }
         }
     };
@@ -4008,7 +4037,10 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     if (!self.cropBar || CGRectIsEmpty(self.cropBar.bounds)) return;
     CGRect b = self.cropBar.bounds;
     self.cropBarBlur.frame = b;
-    self.cropRatioScroll.frame = CGRectMake(6.0, 4.0, MAX(0.0, b.size.width - 12.0), 30.0);
+    // 裁切条与工具栏同高（96pt）：两行（30+6+34）整体垂直居中，
+    // 不再顶对齐留 22pt 空底。h=96 时比例行 y=13、操作行 y=49。
+    CGFloat groupTop = MAX(4.0, floor((b.size.height - 70.0) / 2.0));
+    self.cropRatioScroll.frame = CGRectMake(6.0, groupTop, MAX(0.0, b.size.width - 12.0), 30.0);
     CGFloat x = 0.0;
     for (UIButton *button in self.cropRatioButtons) {
         CGSize fit = [button sizeThatFits:CGSizeMake(240.0, 30.0)];
@@ -4017,7 +4049,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
         x += w + 6.0;
     }
     self.cropRatioScroll.contentSize = CGSizeMake(x, 30.0);
-    CGFloat rowY = 40.0, rowH = 34.0;
+    CGFloat rowY = groupTop + 36.0, rowH = 34.0;
     self.cropCancelButton.frame = CGRectMake(12.0, rowY, 66.0, rowH);
     self.cropApplyButton.frame = CGRectMake(b.size.width - 12.0 - 66.0, rowY, 66.0, rowH);
     self.cropSizeLabel.frame = CGRectMake(84.0, rowY, MAX(0.0, b.size.width - 168.0), rowH);

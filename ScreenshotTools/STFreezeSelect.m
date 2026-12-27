@@ -14,7 +14,7 @@
 //       三击保存并关闭/长按菜单/甩到极限边缘出关闭图标。
 // 套壳成品保存成功后另以适配尺寸（宽≤62%、高≤55%）弹簧弹出悬浮贴图；
 // 长图结果可经监控窗「贴图」以适配尺寸贴出并带「长」角标。
-// 另含历史（上限 50）、OCR 与扫码（守护进程 Vision）、Darwin 通知入口。
+// 另含历史（上限 50）、OCR 与扫码（SB 内 Vision CPU-only）、Darwin 通知入口。
 
 #import "STFreezeSelect.h"
 #import "STShared.h"
@@ -1728,50 +1728,6 @@ static UIImage *STLoadWatermarkLocked(void) {
     return image;
 }
 
-// OCR 工具候选探测（与 STTextServices 同候选集：dylib 向上找
-// usr/bin/stocrtool、/var/jb 与根目录、共享目录）：access/stat 探测
-// 结果静态缓存 5 分钟，预热时先探一遍暖文件系统缓存，真识别时
-// STTextServices 自己的探测直接命中热路径。只探测不 chmod 不 spawn。
-static NSArray<NSString *> *STProbeOCRToolCandidates(void) {
-    static NSArray<NSString *> *cached;
-    static NSTimeInterval cachedAt;
-    @synchronized ([STSnapManager class]) {
-        if (cached && CACurrentMediaTime() - cachedAt < 300) return cached;
-    }
-    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-    Dl_info info;
-    if (dladdr((const void *)STOCRRecognize, &info) && info.dli_fname) {
-        NSString *dir = [NSString stringWithUTF8String:info.dli_fname]
-            .stringByDeletingLastPathComponent;
-        while (dir.length > 1) {
-            [candidates addObject:[dir stringByAppendingPathComponent:
-                @"usr/bin/stocrtool"]];
-            NSString *parent = dir.stringByDeletingLastPathComponent;
-            if ([parent isEqualToString:dir]) break;
-            dir = parent;
-        }
-    }
-    [candidates addObjectsFromArray:@[
-        @"/var/jb/usr/bin/stocrtool", @"/usr/bin/stocrtool",
-        @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/stocrtool"]];
-    NSMutableArray<NSString *> *usable = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    for (NSString *path in candidates) {
-        if ([seen containsObject:path]) continue;
-        [seen addObject:path];
-        const char *fsPath = path.fileSystemRepresentation;
-        struct stat st = {0};
-        if (access(fsPath, X_OK) == 0 && stat(fsPath, &st) == 0 &&
-            st.st_size > 0)
-            [usable addObject:path];
-    }
-    @synchronized ([STSnapManager class]) {
-        cached = [usable copy];
-        cachedAt = CACurrentMediaTime();
-    }
-    return cached;
-}
-
 // 编辑器是否已打开（其窗口/VC 在任一窗口层级中）：贴图编辑前先查，
 // 已有编辑器时 STShowEditor 会静默忽略新请求，此时绝不能隐藏贴图。
 static BOOL STEditorIsOpen(void) {
@@ -2034,12 +1990,12 @@ static BOOL STEditorIsOpen(void) {
             }];
         }
     });
-    // OCR 候选探测 + 编辑器资源（MingCute 图标表/系统符号缓存；
-    // 编辑器预热在套壳组调 STEditorPrewarm，不预建 VC）
+    // 编辑器资源预热（MingCute 图标表/系统符号缓存；编辑器预热在
+    // 套壳组调 STEditorPrewarm，不预建 VC）。OCR/扫码已改 SB 内
+    // Vision CPU-only 直跑，无守护进程工具需探测。
     dispatch_group_async(group,
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
-            (void)STProbeOCRToolCandidates();
             for (NSString *key in @[@"pin", @"copy", @"save", @"share",
                     @"edit", @"frame", @"ocr", @"qrcode", @"history",
                     @"close", @"camera", @"longshot", @"link", @"translate"])
@@ -3859,7 +3815,7 @@ static BOOL STEditorIsOpen(void) {
     if (![self presentViewController:sheet]) [self showToast:@"无法打开菜单"];
 }
 
-// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（守护进程 Vision） ----------
+// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（SB 内 Vision CPU-only） ----------
 
 - (void)runOCR:(UIImage *)image {
     if (!image.CGImage) { [self showToast:@"图片无效，无法 OCR"]; return; }
@@ -4049,8 +4005,8 @@ static BOOL STEditorIsOpen(void) {
 - (void)runScan:(UIImage *)image {
     if (!image.CGImage || _scanInFlight) return; // 连点守卫
     _scanInFlight = YES;
-    // 扫码走守护进程 Vision（原图 + 反色兜底在守护进程内），
-    // SpringBoard 内不跑 Vision（ANE dealloc 崩安全模式）。
+    // 扫码 SB 内 Vision 直跑（usesCPUOnly=YES 绕 ANE，串行队列+
+    // 单飞，原图 + 反色兜底在 STTextServices 内）。
     __weak typeof(self) weakSelf = self;
     STScanBarcodes(image, ^(NSArray<NSString *> *payloads, NSString *message) {
         STSnapManager *strong = weakSelf;
