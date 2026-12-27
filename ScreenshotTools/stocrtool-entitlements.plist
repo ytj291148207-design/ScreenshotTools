@@ -18,5 +18,10 @@
 	<true/>
 	<key>com.apple.private.translation</key>
 	<true/>
+	<!-- IOSurface: 不加未经实证的 com.apple.iosurface.* 私有键，
+	     未知键可能被 amfi/launchd 拒载导致守护起不来；
+	     platform-application + no-sandbox 已覆盖越狱守护进程
+	     创建 IOSurface/CVPixelBuffer 的权限面。-6662 改由
+	     STOCRTool 多路输入（自建 BGRA 缓冲等）绕开。 -->
 </dict>
 </plist>

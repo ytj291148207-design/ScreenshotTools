@@ -14,9 +14,18 @@
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/var/mobile</string>
+		<key>CFFIXED_USER_HOME</key>
+		<string>/var/mobile</string>
+		<key>TMPDIR</key>
+		<string>/var/mobile/Library/Preferences/com.netskao.screenshottools.frames</string>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
 	<key>StandardErrorPath</key>
-	<string>/dev/null</string>
+	<string>/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/stocrtool-stderr.log</string>
 </dict>
 </plist>

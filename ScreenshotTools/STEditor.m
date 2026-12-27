@@ -67,6 +67,34 @@ static NSString *STEditorWriteTempPNG(UIImage *image) {
     if (!image.CGImage) return nil;
     return STEditorWriteTempPNGData(UIImagePNGRepresentation(image));
 }
+// 交付时快速编码（保存专用）：后台主动 PNG 编码真机实证 5-11 秒
+// 且取消套壳后仍堆积，故套壳后台只算全图、绝不编码；保存时才
+// 编码一次。不透明图走 JPEG 最高质量（编码快、视觉无损），
+// 带透明（区域套壳透明空白）必须 PNG 保 alpha，走 ImageIO 直出。
+static NSData *STEditorFastEncodeImage(UIImage *image) {
+    if (!image.CGImage) return nil;
+    if (!STEditorImageHasAlpha(image))
+        return UIImageJPEGRepresentation(image, 1.0) ?:
+            UIImagePNGRepresentation(image);
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, CFSTR("public.png"), 1, NULL);
+    if (!dest) return UIImagePNGRepresentation(image);
+    CGImageDestinationAddImage(dest, image.CGImage, NULL);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok && data.length ? data : UIImagePNGRepresentation(image);
+}
+// 临时文件扩展名按数据魔数选（JPEG/PNG 混存缓存不串格式）。
+static NSString *STEditorWriteTempImageData(NSData *data) {
+    if (!data.length) return nil;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    BOOL jpeg = data.length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"STEditorFull_%@.%@",
+            NSUUID.UUID.UUIDString, jpeg ? @"jpg" : @"png"]];
+    return [data writeToFile:path atomically:YES] ? path : nil;
+}
 static void STEditorRemoveTempFile(NSString *path) {
     if (path.length) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 }
@@ -3734,10 +3762,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.canvas setNeedsDisplay];
     [self refreshFrameButton];
     [self refreshToolButtons];
-    // 重做/撤销回套壳态且全图未就绪：重启后台全图（单飞认领，
-    // 已在跑不重复；曾被取消的靠保存/复制 delivery 重算兜底）。
-    if (self.framed && self.frameJob && !self.framedFullImage)
-        [self runFrameFullJob:self.frameJob version:self.stateVersion];
+    // 重做/撤销回套壳态：清 cancelled（取消套壳时置的），全图
+    // 未就绪则重启后台全图（单飞认领，已在跑不重复；保存/复制
+    // delivery 仍可等全图兜底）。
+    if (self.framed && self.frameJob) {
+        self.frameJob.cancelled = NO;
+        if (!self.framedFullImage)
+            [self runFrameFullJob:self.frameJob version:self.stateVersion];
+    }
 }
 
 - (void)canvas:(STCanvasView *)canvas didSelectAnnotation:(STEditorAnnotation *)annotation {
@@ -4129,8 +4161,9 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     // 与拉框直点套壳同一路径：选区图走区域套壳（居中 aspect-fit、
     // 不拉伸、无背景填充、透明空白），整屏图走 cfg+png 原合成。
     // 小图预览先行：显示尺寸（宽 ≤ 屏幕宽 2 倍）合成预览立即上屏
-    // 解锁，每个壳素材切换都走此路；全分辨率合成+PNG 后台补，
-    // 保存/复制时等全图不降质。预览期间 busy 锁定防标注被清。
+    // 解锁，每个壳素材切换都走此路；全分辨率合成后台补（只算图、
+    // 不编码），保存/复制时等全图不降质、交付时才快速编码。
+    // 预览期间 busy 锁定防标注被清。
     BOOL region = self.sourceIsRegion;
     BOOL alreadyBaked = self.watermarkBaked;
     BOOL watermarkWanted = !alreadyBaked && STWatermarkShotEnabled() &&
@@ -4215,7 +4248,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 [strong pushUndoState];
                 [strong haptic:UIImpactFeedbackStyleMedium];
                 strong.preFrameSnapshot = before;
-                strong.fullResolutionBaseImagePath = nil; // 全图落盘后回填
+                strong.fullResolutionBaseImagePath = nil; // 全图只在内存，不再后台落盘
                 strong.framedFullImage = nil;             // 全图就绪后回填
                 strong.baseImage = preview;
                 strong.baseImageIsSourcePreview = NO;
@@ -4268,9 +4301,23 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     });
 }
 
-// 后台跑全图+PNG 编码落盘，完成后回填 framedFullImage/全图路径/
-// 渲染缓存。单飞认领防重复；期间取消套壳/换壳（frameJob 已变）
-// 则丢弃临时文件不污染状态。保存/复制不等这里，直接 delivery。
+// 后台只算全分辨率成品图，绝不 PNG 编码/落盘（真机实证编码
+// 5-11 秒且取消后堆积多任务）；编码只在保存交付时快速做一次。
+// 串行队列：连点换壳/反复取消时旧任务排队后见 cancelled 直接
+// 跳过，不再多任务并发抢 CPU。完成回填 framedFullImage/渲染
+// 缓存（图，不含编码数据）；期间取消/换壳则丢弃不污染状态。
+static dispatch_queue_t STEditorFrameFullQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create(
+            "com.netskao.screenshottools.framefull",
+            DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    });
+    return queue;
+}
 - (void)runFrameFullJob:(STEditorFrameFullJob *)job version:(NSUInteger)version {
     if (!job) return;
     @synchronized (job) {
@@ -4278,37 +4325,35 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
         job.backgroundClaimed = YES;
     }
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_async(STEditorFrameFullQueue(), ^{
         @autoreleasepool {
+            if (job.cancelled) {
+                // 排队期间已取消套壳：真正放弃，不算图不编码；
+                // 放回认领，重做回套壳态可重新启动。
+                @synchronized (job) { job.backgroundClaimed = NO; }
+                STDiagLog(@"editor frame full skipped cancelled");
+                return;
+            }
             CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
             UIImage *output = [job fullImage];
-            CFAbsoluteTime tFull = CFAbsoluteTimeGetCurrent();
-            NSData *png = nil;
-            NSString *path = nil;
-            if (output && !job.cancelled) {
-                png = UIImagePNGRepresentation(output);
-                path = STEditorWriteTempPNGData(png);
-            }
-            CFAbsoluteTime tEncode = CFAbsoluteTimeGetCurrent();
             STDiagLog([NSString stringWithFormat:
-                @"editor frame full=%.0fms encode=%.0fms cancelled=%d ok=%d",
-                (tFull - t0) * 1000.0, (tEncode - tFull) * 1000.0,
+                @"editor frame full=%.0fms cancelled=%d ok=%d",
+                (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
                 (int)job.cancelled, (int)(output != nil)]);
+            if (!output) {
+                // 计算被取消/失败：放回认领供重做时重启。
+                @synchronized (job) { job.backgroundClaimed = NO; }
+                return;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 STEditorViewController *editor = weakSelf;
                 if (!editor || editor.finished || !editor.framed ||
-                    editor.frameJob != job) {
-                    STEditorRemoveTempFile(path);
-                    return;
-                }
-                if (output) editor.framedFullImage = output;
-                if (path.length) {
-                    editor.fullResolutionBaseImagePath = path;
-                    [editor.temporaryImagePaths addObject:path];
-                }
+                    editor.frameJob != job || job.cancelled) return;
+                editor.framedFullImage = output;
                 // 期间已加标注则版本已变，缓存不入（保存时以
                 // framedFullImage 为底图重渲染，不降质）。
-                [editor storeRenderedCacheImage:output png:png version:version];
+                [editor storeRenderedCacheImage:output png:nil
+                                        version:version];
             });
         }
     });
@@ -4590,9 +4635,18 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 UIImage *img = cachedImage ?: STEditorRenderFromInputs(fullPathIn, origPathIn,
                                                                        sourcePreview, framed,
                                                                        baseForRender, origIn, annotations);
-                NSData *png = cachedPNG ?: (img ? UIImagePNGRepresentation(img) : nil);
+                // 编码只在交付时做一次：不透明 JPEG 最高质量、
+                // 透明 PNG（STEditorFastEncodeImage），不再等
+                // 后台主动 PNG 编码。
+                CFAbsoluteTime encodeStart = CFAbsoluteTimeGetCurrent();
+                NSData *png = cachedPNG ?: (img ? STEditorFastEncodeImage(img) : nil);
+                STDiagLog([NSString stringWithFormat:
+                    @"editor save encode %.0fms bytes=%lu alpha=%d cached=%d",
+                    (CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0,
+                    (unsigned long)png.length,
+                    (int)STEditorImageHasAlpha(img), (int)(cachedPNG != nil)]);
                 if (!img && png.length) img = [UIImage imageWithData:png];
-                NSString *path = STEditorWriteTempPNGData(png);
+                NSString *path = STEditorWriteTempImageData(png);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     STEditorViewController *strong = weakSelf;
                     if (!strong) { STEditorRemoveTempFile(path); return; }

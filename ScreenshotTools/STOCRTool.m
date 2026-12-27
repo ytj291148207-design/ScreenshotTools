@@ -25,6 +25,8 @@
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
 #import <ImageIO/ImageIO.h>
+#import <CoreVideo/CoreVideo.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -159,6 +161,133 @@ static CGImageRef STToolLoadImage(NSString *path, BOOL invert) {
     return STToolLoadImageScaled(path, invert, 0);
 }
 
+
+// ------------------------------------------------ Vision 多路输入
+// 真机实证：守护 no-fork 后 CGImage 路 perform 仍报 -6662
+// Failed to create CVPixelBuffer 420f（Vision 内部把 CGImage 转
+// 420f 像素缓冲失败）。故 perform 失败/零观测时逐路换输入重试：
+// 自建 BGRA CVPixelBuffer（绕开 Vision 内部转换）、CIImage、
+// fast 级别、rev2、usesCPUOnly 关。任一路出观测即用，逐路日志。
+static void STToolKeepAliveCF(CFTypeRef object) {
+    static NSMutableArray *kept = nil;
+    if (!kept) kept = [[NSMutableArray alloc] init];
+    if (object) [kept addObject:[NSValue valueWithPointer:(void *)object]];
+}
+
+// CGImage → BGRA CVPixelBuffer（IOSurface 背衬，永不释放防 dealloc 面）。
+static CVPixelBufferRef STToolPixelBufferFromCGImage(CGImageRef cgImage) {
+    size_t w = CGImageGetWidth(cgImage);
+    size_t h = CGImageGetHeight(cgImage);
+    if (!w || !h) return NULL;
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+        (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
+    };
+    CVPixelBufferRef buffer = NULL;
+    CVReturn status = CVPixelBufferCreate(
+        kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+        (__bridge CFDictionaryRef)attrs, &buffer);
+    if (status != kCVReturnSuccess || !buffer) {
+        STToolLog(@"pixelbuffer create fail status=%d %zux%zu",
+                  (int)status, w, h);
+        return NULL;
+    }
+    STToolKeepAliveCF(buffer);
+    CVPixelBufferLockBaseAddress(buffer, 0);
+    void *base = CVPixelBufferGetBaseAddress(buffer);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(buffer);
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = base ? CGBitmapContextCreate(
+        base, w, h, 8, bytesPerRow, srgb,
+        (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst |
+                       kCGBitmapByteOrder32Little)) : NULL;
+    if (srgb) CGColorSpaceRelease(srgb);
+    if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImage);
+        CGContextRelease(ctx);
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    if (!ctx) {
+        STToolLog(@"pixelbuffer draw context fail");
+        return NULL;
+    }
+    return buffer;
+}
+
+// kind: 0=CGImage 1=CVPixelBuffer 2=CIImage
+static VNImageRequestHandler *STToolHandlerForKind(int kind,
+                                                   CGImageRef cgImage) {
+    VNImageRequestHandler *handler = nil;
+    if (kind == 1) {
+        CVPixelBufferRef buffer = STToolPixelBufferFromCGImage(cgImage);
+        if (!buffer) return nil;
+        handler = [[VNImageRequestHandler alloc]
+            initWithCVPixelBuffer:buffer
+                orientation:kCGImagePropertyOrientationUp options:@{}];
+    } else if (kind == 2) {
+        CIImage *ciImage = [CIImage imageWithCGImage:cgImage];
+        if (!ciImage) return nil;
+        STToolKeepAlive(ciImage);
+        handler = [[VNImageRequestHandler alloc]
+            initWithCIImage:ciImage
+                orientation:kCGImagePropertyOrientationUp options:@{}];
+    } else {
+        handler = [[VNImageRequestHandler alloc]
+            initWithCGImage:cgImage
+                orientation:kCGImagePropertyOrientationUp options:@{}];
+    }
+    STToolKeepAlive(handler);
+    return handler;
+}
+
+// 单路 perform + 日志。返回是否 perform 成功（零观测也算成功，
+// 由调用方决定是否继续换路找观测）。
+static BOOL STToolPerformRoute(NSString *label,
+                               VNImageRequestHandler *handler,
+                               VNRequest *request) {
+    if (!handler || !request) {
+        STToolLog(@"route %@ handler/request nil", label);
+        return NO;
+    }
+    NSError *error = nil;
+    BOOL performed = NO;
+    @try {
+        performed = [handler performRequests:@[request] error:&error];
+    } @catch (NSException *exception) {
+        STToolLog(@"route %@ exception %@ reason=%@", label,
+                  exception.name ?: @"?", exception.reason ?: @"?");
+    }
+    STToolLog(@"route %@ performed=%d obs=%lu error=%@ code=%ld %@",
+              label, (int)performed,
+              (unsigned long)(request.results ?: @[]).count,
+              error.domain ?: @"-", (long)error.code,
+              error.localizedDescription ?: @"");
+    return performed;
+}
+
+static VNRecognizeTextRequest *STToolMakeOCRRequest(
+        VNRequestTextRecognitionLevel level, NSUInteger revision,
+        NSString *lang, BOOL cpuOnly, float minTextHeight, BOOL rev3) {
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    STToolKeepAlive(request);
+    request.recognitionLevel = level;
+    request.revision = revision;
+    request.recognitionLanguages = @[lang];
+    request.usesLanguageCorrection = YES;
+    if ([request respondsToSelector:@selector(setMinimumTextHeight:)])
+        ((void (*)(id, SEL, float))objc_msgSend)(request,
+            @selector(setMinimumTextHeight:), minTextHeight);
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), cpuOnly);
+    if (rev3 && [request respondsToSelector:
+            @selector(setAutomaticallyDetectsLanguage:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setAutomaticallyDetectsLanguage:), NO);
+    return request;
+}
+
 // ------------------------------------------------ OCR
 
 // 把想要的语言映射为该 revision 支持表的原样字符串（支持表里
@@ -246,25 +375,67 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             @selector(setAutomaticallyDetectsLanguage:)])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
             @selector(setAutomaticallyDetectsLanguage:), NO);
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:cgImage
-            orientation:kCGImagePropertyOrientationUp options:@{}];
-    STToolKeepAlive(handler);
-    NSError *error = nil;
-    BOOL performed = NO;
-    @try {
-        performed = [handler performRequests:@[request] error:&error];
-    } @catch (NSException *exception) {
-        STToolLog(@"ocr exception %@ reason=%@",
-                  exception.name ?: @"?", exception.reason ?: @"?");
-    }
-    if (!performed) {
-        STToolLog(@"ocr perform fail rev=%lu lang=%@ error=%@ code=%ld %@",
-                  (unsigned long)revision, lang, error.domain ?: @"-",
-                  (long)error.code, error.localizedDescription ?: @"");
-        CGImageRelease(cgImage);
-        STToolFail(resultPath, @"系统 Vision 识别失败，请重试");
-        return;
+    BOOL performed = STToolPerformRoute(
+        @"ocr cgimage accurate cpu", STToolHandlerForKind(0, cgImage),
+        request);
+    if (!performed || !(request.results ?: @[]).count) {
+        // 多路重试：perform 报错（-6662 建 420f 缓冲失败）或零观测
+        // 时逐路换输入/配置，任一路出观测即用；全零则保留首个
+        // perform 成功的请求走下面双语兜底，全败才报错。
+        VNRecognizeTextRequest *zeroFallback =
+            performed ? request : nil;
+        struct { const char *label; int kind;
+                 VNRequestTextRecognitionLevel level;
+                 NSUInteger revision; BOOL cpuOnly; } routes[] = {
+            {"ocr pixelbuffer accurate cpu", 1,
+             VNRequestTextRecognitionLevelAccurate, revision, YES},
+            {"ocr ciimage accurate cpu", 2,
+             VNRequestTextRecognitionLevelAccurate, revision, YES},
+            {"ocr cgimage fast cpu", 0,
+             VNRequestTextRecognitionLevelFast, revision, YES},
+            {"ocr cgimage accurate rev2 cpu", 0,
+             VNRequestTextRecognitionLevelAccurate,
+             VNRecognizeTextRequestRevision2, YES},
+            {"ocr cgimage accurate nocpu", 0,
+             VNRequestTextRecognitionLevelAccurate, revision, NO},
+        };
+        BOOL found = NO;
+        for (NSUInteger i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+            if (routes[i].revision == revision && i == 3) {
+                STToolLog(@"route %s skipped (already rev2)",
+                          routes[i].label);
+                continue;
+            }
+            NSString *routeLang = STToolSupportedLanguage(
+                lang, routes[i].revision);
+            VNRecognizeTextRequest *routeRequest = STToolMakeOCRRequest(
+                routes[i].level, routes[i].revision, routeLang,
+                routes[i].cpuOnly, 0.008f,
+                routes[i].revision == VNRecognizeTextRequestRevision3);
+            BOOL routeOK = STToolPerformRoute(
+                [NSString stringWithUTF8String:routes[i].label],
+                STToolHandlerForKind(routes[i].kind, cgImage),
+                routeRequest);
+            if (routeOK && (routeRequest.results ?: @[]).count) {
+                request = routeRequest;
+                performed = YES;
+                found = YES;
+                break;
+            }
+            if (routeOK && !zeroFallback) zeroFallback = routeRequest;
+        }
+        if (!found) {
+            if (zeroFallback) {
+                request = zeroFallback;
+                performed = YES;
+            } else {
+                STToolLog(@"ocr all routes failed rev=%lu lang=%@",
+                          (unsigned long)revision, lang);
+                CGImageRelease(cgImage);
+                STToolFail(resultPath, @"系统 Vision 识别失败，请重试");
+                return;
+            }
+        }
     }
     STToolLog(@"ocr perform ok rawObs=%lu",
               (unsigned long)(request.results ?: @[]).count);
@@ -283,23 +454,13 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         if ([retry respondsToSelector:@selector(setMinimumTextHeight:)])
             ((void (*)(id, SEL, float))objc_msgSend)(retry,
                 @selector(setMinimumTextHeight:), 0.0f);
-        VNImageRequestHandler *retryHandler =
-            [[VNImageRequestHandler alloc] initWithCGImage:cgImage
-                orientation:kCGImagePropertyOrientationUp options:@{}];
-        STToolKeepAlive(retryHandler);
-        NSError *retryError = nil;
-        BOOL retryOK = NO;
-        @try {
-            retryOK = [retryHandler performRequests:@[retry]
-                                              error:&retryError];
-        } @catch (NSException *exception) {
-            STToolLog(@"ocr retry exception %@ reason=%@",
-                      exception.name ?: @"?", exception.reason ?: @"?");
-        }
-        STToolLog(@"ocr retry ok=%d rawObs=%lu error=%@ code=%ld",
-                  (int)retryOK,
-                  (unsigned long)(retry.results ?: @[]).count,
-                  retryError.domain ?: @"-", (long)retryError.code);
+        BOOL retryOK = STToolPerformRoute(
+            @"ocr zero-retry pixelbuffer dual-lang",
+            STToolHandlerForKind(1, cgImage), retry);
+        if (!retryOK || !(retry.results ?: @[]).count)
+            retryOK = STToolPerformRoute(
+                @"ocr zero-retry cgimage dual-lang",
+                STToolHandlerForKind(0, cgImage), retry) || retryOK;
         if (retryOK && (retry.results ?: @[]).count)
             request = retry;
     }
@@ -380,24 +541,30 @@ static void STToolOCR(NSString *imagePath, NSString *language,
 // ------------------------------------------------ 扫码
 
 static NSArray<NSString *> *STToolScanOnce(CGImageRef cgImage) {
-    VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
-    STToolKeepAlive(request);
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:cgImage
-            orientation:kCGImagePropertyOrientationUp options:@{}];
-    STToolKeepAlive(handler);
-    NSError *error = nil;
-    BOOL performed = NO;
-    @try {
-        performed = [handler performRequests:@[request] error:&error];
-    } @catch (NSException *exception) {
-        STToolLog(@"scan exception %@ reason=%@",
-                  exception.name ?: @"?", exception.reason ?: @"?");
+    // 与 OCR 同路：CGImage perform 若报 -6662，逐路换
+    // CVPixelBuffer / CIImage / 关 CPU-only，任一路出码即用。
+    struct { const char *label; int kind; BOOL cpuOnly; } routes[] = {
+        {"scan cgimage cpu", 0, YES},
+        {"scan pixelbuffer cpu", 1, YES},
+        {"scan ciimage cpu", 2, YES},
+        {"scan cgimage nocpu", 0, NO},
+    };
+    VNDetectBarcodesRequest *request = nil;
+    for (NSUInteger i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        VNDetectBarcodesRequest *routeRequest =
+            [[VNDetectBarcodesRequest alloc] init];
+        STToolKeepAlive(routeRequest);
+        if ([routeRequest respondsToSelector:@selector(setUsesCPUOnly:)])
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(routeRequest,
+                @selector(setUsesCPUOnly:), routes[i].cpuOnly);
+        BOOL routeOK = STToolPerformRoute(
+            [NSString stringWithUTF8String:routes[i].label],
+            STToolHandlerForKind(routes[i].kind, cgImage), routeRequest);
+        // perform 成功即停（零码可能是真没码，反色兜底在外层）；
+        // 只有报错才换下一路。
+        if (routeOK) { request = routeRequest; break; }
     }
-    if (!performed) return @[];
+    if (!request) return @[];
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (VNBarcodeObservation *obs in request.results ?: @[]) {
         NSString *payload = obs.payloadStringValue;
@@ -461,14 +628,17 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
         dominant = ((id (*)(id, SEL, id))objc_msgSend)(recognizerClass,
             @selector(dominantLanguageForString:), text);
     }
+    // 源语言只给语言码（中文保留脚本）：en-US->zh-CN 真机实证
+    // TranslationErrorDomain code=11 不支持，框架认 en->zh-Hans
+    // 这类语言/脚本级 locale，地区后缀反而被拒。
     NSDictionary<NSString *, NSString *> *map = @{
-        @"zh-Hans": @"zh-CN", @"zh-Hant": @"zh-TW",
-        @"en": @"en-US", @"ja": @"ja-JP", @"ko": @"ko-KR",
-        @"fr": @"fr-FR", @"de": @"de-DE", @"es": @"es-ES",
-        @"it": @"it-IT", @"pt": @"pt-BR", @"ru": @"ru-RU",
-        @"ar": @"ar-AE", @"hi": @"hi-IN", @"id": @"id-ID",
-        @"nl": @"nl-NL", @"pl": @"pl-PL", @"th": @"th-TH",
-        @"tr": @"tr-TR", @"uk": @"uk-UA", @"vi": @"vi-VN",
+        @"zh-Hans": @"zh-Hans", @"zh-Hant": @"zh-Hant",
+        @"en": @"en", @"ja": @"ja", @"ko": @"ko",
+        @"fr": @"fr", @"de": @"de", @"es": @"es",
+        @"it": @"it", @"pt": @"pt", @"ru": @"ru",
+        @"ar": @"ar", @"hi": @"hi", @"id": @"id",
+        @"nl": @"nl", @"pl": @"pl", @"th": @"th",
+        @"tr": @"tr", @"uk": @"uk", @"vi": @"vi",
     };
     STToolLog(@"translate detect dominant=%@", dominant ?: @"-");
     NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
@@ -485,9 +655,9 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
             if (c >= 0x4E00 && c <= 0x9FFF) { hasCJK = YES; break; }
         }
         if (hasCJK && ![targetLocaleId hasPrefix:@"zh"])
-            source = @"zh-CN";
+            source = @"zh-Hans";
         else if (hasLatin && ![targetLocaleId hasPrefix:@"en"])
-            source = @"en-US";
+            source = @"en";
     }
     return source;
 }
@@ -529,49 +699,80 @@ static NSString *STToolExtractTranslation(id result) {
     return nil;
 }
 
-static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
-                            NSString *resultPath) {
-    NSString *text = [NSString stringWithContentsOfFile:textPath
-        encoding:NSUTF8StringEncoding error:nil];
-    if (!text.length) {
-        STToolFail(resultPath, @"没有可翻译的文字");
-        return;
+
+// locale 候选链：en->zh-Hans、en-US->zh-Hans-CN、en->zh-CN…
+// 逐个试、逐个日志，成功即停（code=11 时换下一组）。
+static NSArray<NSArray<NSString *> *> *STToolLocaleCandidates(
+        NSString *sourceId, NSString *targetId) {
+    NSString *srcLang = [sourceId componentsSeparatedByString:@"-"].firstObject
+        ?: sourceId;
+    NSString *tgtLang = [targetId componentsSeparatedByString:@"-"].firstObject
+        ?: targetId;
+    NSMutableArray<NSString *> *srcVariants = [NSMutableArray array];
+    void (^addSrc)(NSString *) = ^(NSString *v) {
+        if (v.length && ![srcVariants containsObject:v])
+            [srcVariants addObject:v];
+    };
+    if ([sourceId hasPrefix:@"zh-Hans"]) {
+        addSrc(@"zh-Hans"); addSrc(@"zh-CN"); addSrc(@"zh");
+    } else if ([sourceId hasPrefix:@"zh-Hant"]) {
+        addSrc(@"zh-Hant"); addSrc(@"zh-TW"); addSrc(@"zh");
+    } else {
+        addSrc(srcLang); addSrc(sourceId);
+        // 带地区的完整版兜底（en-US）：候选链第二组要用。
+        NSDictionary<NSString *, NSString *> *region = @{
+            @"en": @"en-US", @"ja": @"ja-JP", @"ko": @"ko-KR",
+            @"fr": @"fr-FR", @"de": @"de-DE", @"es": @"es-ES",
+        };
+        addSrc(region[srcLang]);
     }
-    NSString *targetId = targetLocaleId.length ? targetLocaleId : @"zh-CN";
-    NSString *sourceId = STToolSourceLocaleId(text, targetId);
-    if (!sourceId.length) {
-        STToolFail(resultPath, @"系统翻译无法判断源语言");
-        return;
+    NSMutableArray<NSString *> *tgtVariants = [NSMutableArray array];
+    void (^addTgt)(NSString *) = ^(NSString *v) {
+        if (v.length && ![tgtVariants containsObject:v])
+            [tgtVariants addObject:v];
+    };
+    if ([targetId hasPrefix:@"zh"] &&
+        ![targetId containsString:@"Hant"] &&
+        ![targetId isEqualToString:@"zh-TW"] &&
+        ![targetId isEqualToString:@"zh-HK"]) {
+        addTgt(@"zh-Hans"); addTgt(@"zh-Hans-CN");
+        addTgt(@"zh-CN"); addTgt(@"zh");
+    } else if ([targetId hasPrefix:@"zh"]) {
+        addTgt(@"zh-Hant"); addTgt(@"zh-Hant-TW");
+        addTgt(@"zh-TW"); addTgt(@"zh");
+    } else {
+        addTgt(targetId); addTgt(tgtLang);
     }
-    if ([sourceId isEqualToString:targetId] ||
-        ([sourceId hasPrefix:@"zh"] && [targetId hasPrefix:@"zh"] &&
-         [sourceId isEqualToString:targetId])) {
-        // 源=目标：Clippa 直接返回原文。
-        if (!STToolWriteResult(resultPath, text))
-            STToolFail(resultPath, @"译文写入失败");
-        return;
-    }
-    if (!dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
-                RTLD_LAZY))
-        dlopen("/System/Library/Frameworks/Translation.framework/Translation",
-               RTLD_LAZY);
-    // 类名多候选探测：Clippa 实查带下划线版优先，DeepSeek 方案
-    // 的无下划线版（LTTranslator/LTTextTranslationRequest）兜底，
-    // 各系统版本类名会漂。命中哪个写 diag 日志便于真机核对。
-    Class translatorClass = NSClassFromString(@"_LTTranslator") ?:
-        NSClassFromString(@"LTTranslator");
-    Class requestClass =
-        NSClassFromString(@"_LTParagraphTranslationRequest") ?:
-        (NSClassFromString(@"LTParagraphTranslationRequest") ?:
-         NSClassFromString(@"LTTextTranslationRequest"));
-    STToolLog(@"translate classes translator=%@ request=%@ %@->%@",
-              translatorClass ? NSStringFromClass(translatorClass) : @"-",
-              requestClass ? NSStringFromClass(requestClass) : @"-",
-              sourceId, targetId);
-    if (!translatorClass || !requestClass) {
-        STToolFail(resultPath, @"系统翻译框架不可用");
-        return;
-    }
+    NSMutableArray<NSArray<NSString *> *> *pairs = [NSMutableArray array];
+    void (^addPair)(NSString *, NSString *) =
+        ^(NSString *src, NSString *tgt) {
+        if (!src.length || !tgt.length) return;
+        if ([src isEqualToString:tgt]) return;
+        for (NSArray<NSString *> *pair in pairs)
+            if ([pair[0] isEqualToString:src] &&
+                [pair[1] isEqualToString:tgt]) return;
+        [pairs addObject:@[src, tgt]];
+    };
+    // 优先顺序：语言码->脚本、完整->脚本+地区、语言码->原目标。
+    addPair(srcVariants.firstObject, tgtVariants.firstObject);
+    if (srcVariants.count > 1 && tgtVariants.count > 1)
+        addPair(srcVariants[1], tgtVariants[1]);
+    addPair(srcVariants.firstObject, targetId);
+    for (NSString *src in srcVariants)
+        for (NSString *tgt in tgtVariants)
+            addPair(src, tgt);
+    return pairs;
+}
+
+// 单组 locale 尝试：新建 request/translator（旧组失败状态不带入），
+// 最多等 waitSeconds。成功返回译文，失败写 *failureOut 并日志。
+static NSString *STToolTranslateAttempt(Class translatorClass,
+                                        Class requestClass,
+                                        NSString *text,
+                                        NSString *sourceId,
+                                        NSString *targetId,
+                                        NSTimeInterval waitSeconds,
+                                        NSString **failureOut) {
     NSLocale *source = [NSLocale localeWithLocaleIdentifier:sourceId];
     NSLocale *target = [NSLocale localeWithLocaleIdentifier:targetId];
     __block NSString *translated = nil;
@@ -581,42 +782,34 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     id request = nil;
     @try {
         SEL reqInit = @selector(initWithSourceLocale:targetLocale:);
-        if (![requestClass instancesRespondToSelector:@selector(setText:)] ||
-            ![requestClass instancesRespondToSelector:
-                @selector(setCompletionHandler:)]) {
-            STToolLog(@"translate request %@ missing setText/completion",
-                      NSStringFromClass(requestClass));
-            STToolFail(resultPath, @"系统翻译入口不可用");
-            return;
-        }
         if ([requestClass instancesRespondToSelector:reqInit]) {
             request = ((id (*)(id, SEL, id, id))objc_msgSend)(
                 [requestClass alloc], reqInit, source, target);
         } else {
-            // 无双 locale 构造的变体：alloc/init 后 KVC 塞 locale。
             request = [[requestClass alloc] init];
             @try {
                 [request setValue:source forKey:@"sourceLocale"];
                 [request setValue:target forKey:@"targetLocale"];
             } @catch (__unused NSException *e) {}
-            STToolLog(@"translate request %@ plain init + KVC locale",
-                      NSStringFromClass(requestClass));
         }
         translator = [[translatorClass alloc] init];
         STToolKeepAlive(request);
         STToolKeepAlive(translator);
         if (!request || !translator) {
-            STToolFail(resultPath, @"系统翻译入口不可用");
-            return;
+            if (failureOut) *failureOut = @"系统翻译入口不可用";
+            STToolLog(@"translate try %@->%@ nil entry",
+                      sourceId, targetId);
+            return nil;
         }
         ((void (*)(id, SEL, id))objc_msgSend)(request,
             @selector(setText:), text);
         void (^handler)(id, NSError *) = ^(id result, NSError *error) {
             if (error) {
-                STToolLog(@"translate error domain=%@ code=%ld %@",
-                          error.domain ?: @"-", (long)error.code,
-                          error.localizedDescription ?: @"");
                 failure = error.localizedDescription ?: @"系统翻译失败";
+                STToolLog(@"translate try %@->%@ error=%@ code=%ld %@",
+                          sourceId, targetId, error.domain ?: @"-",
+                          (long)error.code,
+                          error.localizedDescription ?: @"");
             } else {
                 NSString *t = STToolExtractTranslation(result);
                 NSString *trimmed = [t stringByTrimmingCharactersInSet:
@@ -637,20 +830,22 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
             ((void (*)(id, SEL, id))objc_msgSend)(
                 translator, plain, request);
         } else {
-            STToolFail(resultPath, @"系统翻译入口不可用");
-            return;
+            if (failureOut) *failureOut = @"系统翻译入口不可用";
+            return nil;
         }
-        // 回调可能落在主队列：转 runloop 等，最多 8 秒（首次可能
-        // 要下载语言包，超时由 SB 侧回退谷歌）。
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:waitSeconds];
         while (!finished && deadline.timeIntervalSinceNow > 0) {
             [[NSRunLoop currentRunLoop]
                 runMode:NSDefaultRunLoopMode
                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
         }
+        if (!finished)
+            STToolLog(@"translate try %@->%@ timeout %.1fs",
+                      sourceId, targetId, waitSeconds);
     } @catch (NSException *exception) {
-        STToolLog(@"translate exception %@ reason=%@",
-                  exception.name ?: @"?", exception.reason ?: @"?");
+        STToolLog(@"translate try %@->%@ exception %@ reason=%@",
+                  sourceId, targetId, exception.name ?: @"?",
+                  exception.reason ?: @"?");
         failure = @"系统翻译异常";
     }
     // Clippa clearRequest：先摘 completion 再 cleanup translator。
@@ -662,6 +857,92 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
             ((void (*)(id, SEL))objc_msgSend)(translator,
                 @selector(cleanup));
     } @catch (__unused NSException *e) {}
+    if (translated.length)
+        STToolLog(@"translate try %@->%@ ok chars=%lu",
+                  sourceId, targetId, (unsigned long)translated.length);
+    if (failureOut) *failureOut = failure;
+    return translated;
+}
+
+static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
+                            NSString *resultPath) {
+    NSString *text = [NSString stringWithContentsOfFile:textPath
+        encoding:NSUTF8StringEncoding error:nil];
+    if (!text.length) {
+        STToolFail(resultPath, @"没有可翻译的文字");
+        return;
+    }
+    NSString *targetId = targetLocaleId.length ? targetLocaleId : @"zh-CN";
+    NSString *sourceId = STToolSourceLocaleId(text, targetId);
+    if (!sourceId.length) {
+        STToolFail(resultPath, @"系统翻译无法判断源语言");
+        return;
+    }
+    BOOL sameChinese = ([sourceId isEqualToString:@"zh-Hans"] &&
+                        [targetId isEqualToString:@"zh-CN"]) ||
+                       ([sourceId isEqualToString:@"zh-Hant"] &&
+                        [targetId isEqualToString:@"zh-TW"]);
+    if ([sourceId isEqualToString:targetId] || sameChinese) {
+        // 源=目标：Clippa 直接返回原文。
+        if (!STToolWriteResult(resultPath, text))
+            STToolFail(resultPath, @"译文写入失败");
+        return;
+    }
+    if (!dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
+                RTLD_LAZY))
+        dlopen("/System/Library/Frameworks/Translation.framework/Translation",
+               RTLD_LAZY);
+    // 类名多候选探测：Clippa 实查带下划线版优先，无下划线版兜底。
+    Class translatorClass = NSClassFromString(@"_LTTranslator") ?:
+        NSClassFromString(@"LTTranslator");
+    Class requestClass =
+        NSClassFromString(@"_LTParagraphTranslationRequest") ?:
+        (NSClassFromString(@"LTParagraphTranslationRequest") ?:
+         NSClassFromString(@"LTTextTranslationRequest"));
+    STToolLog(@"translate classes translator=%@ request=%@ %@->%@",
+              translatorClass ? NSStringFromClass(translatorClass) : @"-",
+              requestClass ? NSStringFromClass(requestClass) : @"-",
+              sourceId, targetId);
+    if (!translatorClass || !requestClass) {
+        STToolFail(resultPath, @"系统翻译框架不可用");
+        return;
+    }
+    if (![requestClass instancesRespondToSelector:@selector(setText:)] ||
+        ![requestClass instancesRespondToSelector:
+            @selector(setCompletionHandler:)]) {
+        STToolLog(@"translate request %@ missing setText/completion",
+                  NSStringFromClass(requestClass));
+        STToolFail(resultPath, @"系统翻译入口不可用");
+        return;
+    }
+    // 候选链逐个试：code=11 之类秒拒的换下一组；总预算 8.5 秒
+    //（看门狗 10 秒、SB 侧 12 秒），单组最多 3 秒防一组挂死吃光。
+    NSArray<NSArray<NSString *> *> *candidates =
+        STToolLocaleCandidates(sourceId, targetId);
+    STToolLog(@"translate candidates=%lu first=%@->%@",
+              (unsigned long)candidates.count,
+              candidates.firstObject.firstObject ?: @"-",
+              candidates.firstObject.lastObject ?: @"-");
+    NSString *translated = nil;
+    NSString *failure = nil;
+    NSDate *budgetEnd = [NSDate dateWithTimeIntervalSinceNow:8.5];
+    for (NSArray<NSString *> *pair in candidates) {
+        NSTimeInterval left = budgetEnd.timeIntervalSinceNow;
+        if (left <= 0.2) {
+            STToolLog(@"translate budget exhausted");
+            break;
+        }
+        NSString *attemptFailure = nil;
+        translated = STToolTranslateAttempt(
+            translatorClass, requestClass, text, pair[0], pair[1],
+            MIN(3.0, left), &attemptFailure);
+        if (translated.length) {
+            sourceId = pair[0];
+            targetId = pair[1];
+            break;
+        }
+        if (attemptFailure.length) failure = attemptFailure;
+    }
     if (translated.length) {
         STToolLog(@"translate ok %@->%@ chars=%lu", sourceId, targetId,
                   (unsigned long)translated.length);

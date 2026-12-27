@@ -53,13 +53,14 @@ ScreenshotToolsCCLong_LDFLAGS = -undefined dynamic_lookup
 ScreenshotToolsCCLong_INSTALL = 1
 
 # stocrtool 守护进程（Clippa clippad 模式）：Vision/系统翻译只在
-# 这里跑，每请求 fork 子进程处理后 _exit，崩溃不进 SpringBoard。
+# 这里跑，主进程串行处理（不 fork，fork 损坏 IOSurface 状态），
+# 崩溃只死守护进程 KeepAlive 拉起，不进 SpringBoard。
 # LaunchDaemon plist 随包发布（Program 为 rootless 占位路径），
 # postinst 探测实际 jbroot 后重写 plist 的 Program 并拉起。
 TOOL_NAME = stocrtool
 stocrtool_FILES = STOCRTool.m
 stocrtool_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
-stocrtool_FRAMEWORKS = Foundation Vision ImageIO CoreGraphics
+stocrtool_FRAMEWORKS = Foundation UIKit Vision ImageIO CoreGraphics CoreVideo CoreImage
 stocrtool_INSTALL_PATH = /usr/bin
 stocrtool_CODESIGN_FLAGS = -Sstocrtool-entitlements.plist
 
