@@ -112,7 +112,8 @@ static void STToolFail(NSString *resultPath, NSString *message) {
 
 // PNG → 标准 sRGB 不透明位图（排除 P3/alpha 格式干扰 Vision）；
 // invert 时反色（深底码扫码兜底）。
-static CGImageRef STToolLoadImage(NSString *path, BOOL invert) {
+static CGImageRef STToolLoadImageScaled(NSString *path, BOOL invert,
+                                        size_t maxWidth) {
     CGImageSourceRef source = CGImageSourceCreateWithURL(
         (__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
     if (!source) return NULL;
@@ -121,6 +122,14 @@ static CGImageRef STToolLoadImage(NSString *path, BOOL invert) {
     if (!image) return NULL;
     size_t w = CGImageGetWidth(image);
     size_t h = CGImageGetHeight(image);
+    // 大图先缩到宽 2000 内再喂 Vision（DeepSeek 方案 1600-2000：
+    // 截图原宽 1170-1290 不触发，长图/拼图大图提速且精度掉得少）。
+    if (maxWidth && w > maxWidth && w > 0) {
+        h = (size_t)((double)h * (double)maxWidth / (double)w);
+        if (h < 1) h = 1;
+        w = maxWidth;
+        STToolLog(@"image downscale to %zux%zu", w, h);
+    }
     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(
         NULL, w, h, 8, w * 4, srgb,
@@ -139,6 +148,10 @@ static CGImageRef STToolLoadImage(NSString *path, BOOL invert) {
     CGImageRef result = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return result;
+}
+
+static CGImageRef STToolLoadImage(NSString *path, BOOL invert) {
+    return STToolLoadImageScaled(path, invert, 0);
 }
 
 // ------------------------------------------------ OCR
@@ -163,7 +176,7 @@ static NSString *STToolSupportedLanguage(NSString *wanted, NSUInteger revision) 
 
 static void STToolOCR(NSString *imagePath, NSString *language,
                       NSString *resultPath) {
-    CGImageRef cgImage = STToolLoadImage(imagePath, NO);
+    CGImageRef cgImage = STToolLoadImageScaled(imagePath, NO, 2000);
     if (!cgImage) {
         STToolFail(resultPath, @"图片读取失败");
         return;
@@ -206,7 +219,11 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             request.recognitionLanguages = @[lang];
         }
     }
-    if ([request respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
+    // automaticallyDetectsLanguage 仅 revision3 有（iOS 16+）：
+    // rev2 上不存在该属性，靠 recognitionLanguages 手动塞语种。
+    // 保持关闭：自动检测会让英文模型抢走中文（拉丁乱码实证）。
+    if (rev3 && [request respondsToSelector:
+            @selector(setAutomaticallyDetectsLanguage:)])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
             @selector(setAutomaticallyDetectsLanguage:), NO);
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
@@ -232,9 +249,10 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         [NSMutableArray array];
     for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        // Clippa 不设置信度门槛：小字中文 confidence 可低于 0.1，
-        // 设门槛会整行丢失。只丢空串。
-        if (top.string.length)
+        // 置信度只滤极低垃圾（<0.05 多为噪点误识）：Clippa 不设
+        // 门槛因小字中文 confidence 可低于 0.1，DeepSeek 方案的
+        // 0.3 门槛会整行丢中文，故取 0.05 保行去噪。
+        if (top.string.length && top.confidence >= 0.05f)
             [obsList addObject:obs];
     }
     // 按行排序：同行（纵向重叠过半）左→右，否则上→下
@@ -252,6 +270,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             ? NSOrderedAscending : NSOrderedDescending;
     }];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<NSValue *> *lineBoxes = [NSMutableArray array];
     CGRect lineBox = CGRectNull;
     for (VNRecognizedTextObservation *obs in obsList) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
@@ -271,8 +290,23 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             lines[lines.count - 1] = [prev stringByAppendingFormat:
                 @"%@%@", needSpace ? @" " : @"", top.string];
             lineBox = CGRectUnion(lineBox, box);
+            lineBoxes[lineBoxes.count - 1] =
+                [NSValue valueWithCGRect:lineBox];
         } else {
+            // 段落组装：与上一行纵向间距超过约一行高视为新段落，
+            // 插入空行分隔（Vision 原点左下，上一行 minY 在本行
+            // maxY 之上，gap 为正）。
+            if (lineBoxes.count) {
+                CGRect prevBox = lineBoxes.lastObject.CGRectValue;
+                CGFloat gap = CGRectGetMinY(prevBox) - CGRectGetMaxY(box);
+                CGFloat lineH = MIN(prevBox.size.height, box.size.height);
+                if (lineH > 0 && gap > lineH * 0.9) {
+                    [lines addObject:@""];
+                    [lineBoxes addObject:[NSValue valueWithCGRect:box]];
+                }
+            }
             [lines addObject:top.string];
+            [lineBoxes addObject:[NSValue valueWithCGRect:box]];
             lineBox = box;
         }
     }
@@ -373,6 +407,7 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
         @"nl": @"nl-NL", @"pl": @"pl-PL", @"th": @"th-TH",
         @"tr": @"tr-TR", @"uk": @"uk-UA", @"vi": @"vi-VN",
     };
+    STToolLog(@"translate detect dominant=%@", dominant ?: @"-");
     NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
     if (!source.length) {
         // Clippa englishContext 兜底：检测不到且含拉丁字母按英文，
@@ -404,6 +439,20 @@ static NSString *STToolExtractTranslation(id result) {
         return nil;
     }
     if (result) {
+        // LTTextTranslationRequest 结果可能带 sentences 数组，
+        // 每句取 translatedText/formattedString 拼接。
+        @try {
+            id sentences = [result valueForKey:@"sentences"];
+            if ([sentences isKindOfClass:NSArray.class] &&
+                [(NSArray *)sentences count]) {
+                NSMutableString *joined = [NSMutableString string];
+                for (id sentence in (NSArray *)sentences) {
+                    NSString *t = STToolExtractTranslation(sentence);
+                    if (t.length) [joined appendString:t];
+                }
+                if (joined.length) return joined;
+            }
+        } @catch (__unused NSException *e) {}
         for (NSString *key in @[@"formattedString", @"translatedText",
                                 @"text", @"string"]) {
             id value = nil;
@@ -443,9 +492,19 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
                 RTLD_LAZY))
         dlopen("/System/Library/Frameworks/Translation.framework/Translation",
                RTLD_LAZY);
-    // Clippa 类名带下划线，只认下划线版。
-    Class translatorClass = NSClassFromString(@"_LTTranslator");
-    Class requestClass = NSClassFromString(@"_LTParagraphTranslationRequest");
+    // 类名多候选探测：Clippa 实查带下划线版优先，DeepSeek 方案
+    // 的无下划线版（LTTranslator/LTTextTranslationRequest）兜底，
+    // 各系统版本类名会漂。命中哪个写 diag 日志便于真机核对。
+    Class translatorClass = NSClassFromString(@"_LTTranslator") ?:
+        NSClassFromString(@"LTTranslator");
+    Class requestClass =
+        NSClassFromString(@"_LTParagraphTranslationRequest") ?:
+        (NSClassFromString(@"LTParagraphTranslationRequest") ?:
+         NSClassFromString(@"LTTextTranslationRequest"));
+    STToolLog(@"translate classes translator=%@ request=%@ %@->%@",
+              translatorClass ? NSStringFromClass(translatorClass) : @"-",
+              requestClass ? NSStringFromClass(requestClass) : @"-",
+              sourceId, targetId);
     if (!translatorClass || !requestClass) {
         STToolFail(resultPath, @"系统翻译框架不可用");
         return;
@@ -459,15 +518,27 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     id request = nil;
     @try {
         SEL reqInit = @selector(initWithSourceLocale:targetLocale:);
-        if (![requestClass instancesRespondToSelector:reqInit] ||
-            ![requestClass instancesRespondToSelector:@selector(setText:)] ||
+        if (![requestClass instancesRespondToSelector:@selector(setText:)] ||
             ![requestClass instancesRespondToSelector:
                 @selector(setCompletionHandler:)]) {
+            STToolLog(@"translate request %@ missing setText/completion",
+                      NSStringFromClass(requestClass));
             STToolFail(resultPath, @"系统翻译入口不可用");
             return;
         }
-        request = ((id (*)(id, SEL, id, id))objc_msgSend)(
-            [requestClass alloc], reqInit, source, target);
+        if ([requestClass instancesRespondToSelector:reqInit]) {
+            request = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                [requestClass alloc], reqInit, source, target);
+        } else {
+            // 无双 locale 构造的变体：alloc/init 后 KVC 塞 locale。
+            request = [[requestClass alloc] init];
+            @try {
+                [request setValue:source forKey:@"sourceLocale"];
+                [request setValue:target forKey:@"targetLocale"];
+            } @catch (__unused NSException *e) {}
+            STToolLog(@"translate request %@ plain init + KVC locale",
+                      NSStringFromClass(requestClass));
+        }
         translator = [[translatorClass alloc] init];
         STToolKeepAlive(request);
         STToolKeepAlive(translator);
@@ -479,6 +550,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
             @selector(setText:), text);
         void (^handler)(id, NSError *) = ^(id result, NSError *error) {
             if (error) {
+                STToolLog(@"translate error domain=%@ code=%ld %@",
+                          error.domain ?: @"-", (long)error.code,
+                          error.localizedDescription ?: @"");
                 failure = error.localizedDescription ?: @"系统翻译失败";
             } else {
                 NSString *t = STToolExtractTranslation(result);
