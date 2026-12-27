@@ -14,8 +14,9 @@
 #import <sys/stat.h>
 #import <errno.h>
 #import <string.h>
+#import <fcntl.h>
+#import <stdlib.h>
 
-extern char **environ;
 
 static const NSTimeInterval STTextServiceTimeout = 15.0;
 
@@ -164,25 +165,32 @@ static UIImage *STVisionNormalizedImage(UIImage *image, CGFloat scaleFactor) {
     }];
 }
 
-// 工具路径解析：真机报「组件缺失」= 旧版只试 dylib 后缀推导 +
-// /var/jb + /usr/bin 且用 NSFileManager isExecutableFileAtPath 判定，
-// 隐根（roothide）下 jbroot 路径对 SpringBoard 可能不可 stat，
-// 后缀不匹配时也直接落空。现多路探测：
-// 1. postinst 落到共享目录的副本（/var/mobile/...，SB 必可达）；
-// 2. dylib 每个祖先目录下的 usr/bin/stocrtool；
-// 3. dylib 路径首个 /Library/ 前缀（STJBRootPrefix 同法）；
-// 4. 固定 /var/jb、/usr/bin。
-// 判定用 access()，存在但不可执行时尝试 chmod；全部候选与 errno
-// 写诊断日志。找到 jbroot 原件时顺手复制一份到共享目录供下次直达。
-static NSString *STOCRSharedToolPath(void) {
-    return @"/var/mobile/Library/Preferences/"
-           @"com.netskao.screenshottools.frames/stocrtool";
+// 工具路径解析与启动。真机两连报：先「组件缺失」（旧版只试后缀
+// 推导 + /var/jb + /usr/bin，隐根 jbroot 路径对 SpringBoard 不可
+// stat 时落空），后「组件异常退出」（postinst 共享目录副本被优先
+// spawn）。异常退出的首要嫌疑正是这份副本：它落在
+// /var/mobile/Library/Preferences 且被 chown 成 mobile 所有，
+// platform-application 工具在 jbroot 外、非 root 所有时 AMFI/
+// sandbox 可能不认其 entitlements 直接 SIGKILL；其次 arm64e
+// 主程序切片（Makefile 已改工具只编 arm64）与继承 SpringBoard
+// 环境里的 DYLD_* 注入变量。现策略：
+// 1. jbroot 原件优先（dylib 祖先 usr/bin、/Library 前缀根、
+//    /var/jb、/usr/bin），共享目录副本只作最后兜底；
+// 2. 首选被信号杀/启动失败时自动换下一个候选重试；
+// 3. spawn 用净化环境（剥 DYLD_*，补 HOME/TMPDIR/PATH），
+//    stdout/stderr 重定向到共享目录 stocrtool-spawn.log，
+//    工具自身阶段日志在 stocrtool.log，异常退出 toast 带
+//    解码后的退出状态与最后阶段。
+static NSString *STOCRSharedDir(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
 }
-static NSString *STOCRToolPath(void) {
+static NSString *STOCRSharedToolPath(void) {
+    return [STOCRSharedDir() stringByAppendingPathComponent:@"stocrtool"];
+}
+static NSArray<NSString *> *STOCRToolCandidates(void) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-    [candidates addObject:STOCRSharedToolPath()];
     Dl_info info;
-    if (dladdr((const void *)STOCRToolPath, &info) && info.dli_fname) {
+    if (dladdr((const void *)STOCRToolCandidates, &info) && info.dli_fname) {
         NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
         STDiagLog([NSString stringWithFormat:@"OCR dylib=%@", dylibPath]);
         NSString *dir = dylibPath.stringByDeletingLastPathComponent;
@@ -201,44 +209,159 @@ static NSString *STOCRToolPath(void) {
         }
     }
     [candidates addObjectsFromArray:@[@"/var/jb/usr/bin/stocrtool",
-                                      @"/usr/bin/stocrtool"]];
-    NSString *existing = nil;
+                                      @"/usr/bin/stocrtool",
+                                      STOCRSharedToolPath()]];
+    NSMutableArray<NSString *> *usable = [NSMutableArray array];
+    NSMutableArray<NSString *> *existing = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSString *path in candidates) {
         if ([seen containsObject:path]) continue;
         [seen addObject:path];
         const char *fsPath = path.fileSystemRepresentation;
         if (access(fsPath, X_OK) == 0) {
-            // 原件可达时复制到共享目录（隐根下次免走 jbroot）
-            if (![path isEqualToString:STOCRSharedToolPath()] &&
-                access(STOCRSharedToolPath().fileSystemRepresentation,
-                       X_OK) != 0) {
-                NSFileManager *fm = NSFileManager.defaultManager;
-                NSString *sharedDir = STOCRSharedToolPath()
-                    .stringByDeletingLastPathComponent;
-                [fm createDirectoryAtPath:sharedDir
-                    withIntermediateDirectories:YES attributes:nil error:nil];
-                [fm removeItemAtPath:STOCRSharedToolPath() error:nil];
-                if ([fm copyItemAtPath:path
-                                toPath:STOCRSharedToolPath() error:nil])
-                    chmod(STOCRSharedToolPath().fileSystemRepresentation, 0755);
-            }
-            return path;
-        }
-        int accessErrno = errno;
-        if (access(fsPath, F_OK) == 0) {
-            chmod(fsPath, 0755);
-            if (access(fsPath, X_OK) == 0) return path;
-            if (!existing) existing = path;
+            struct stat st = {0};
+            stat(fsPath, &st);
             STDiagLog([NSString stringWithFormat:
-                @"OCR tool exists not exec %@ errno=%d", path, accessErrno]);
+                @"OCR tool candidate %@ uid=%d mode=%o size=%lld",
+                path, (int)st.st_uid, (unsigned)st.st_mode,
+                (long long)st.st_size]);
+            [usable addObject:path];
+        } else if (access(fsPath, F_OK) == 0) {
+            chmod(fsPath, 0755);
+            if (access(fsPath, X_OK) == 0) [usable addObject:path];
+            else {
+                [existing addObject:path];
+                STDiagLog([NSString stringWithFormat:
+                    @"OCR tool exists not exec %@ errno=%d", path, errno]);
+            }
         }
     }
-    STDiagLog([NSString stringWithFormat:
-        @"OCR tool missing candidates=%@", [seen.allObjects componentsJoinedByString:@","]]);
-    // 存在但权限判定不过也尝试 spawn（stat 被拦时 spawn 可能可达），
-    // 失败由调用方报启动失败并带 errno，不再误报组件缺失。
-    return existing;
+    // 存在但权限判定不过也排在最后尝试 spawn（stat 被拦时 spawn
+    // 可能可达），失败由调用方报启动失败并带 errno。
+    [usable addObjectsFromArray:existing];
+    if (!usable.count)
+        STDiagLog([NSString stringWithFormat:
+            @"OCR tool missing candidates=%@",
+            [seen.allObjects componentsJoinedByString:@","]]);
+    return usable;
+}
+
+static NSString *STOCRDescribeStatus(int status) {
+    if (WIFEXITED(status))
+        return [NSString stringWithFormat:@"退出码 %d", WEXITSTATUS(status)];
+    if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        const char *name = "SIG?";
+        switch (sig) {
+            case SIGKILL: name = "SIGKILL"; break;
+            case SIGSEGV: name = "SIGSEGV"; break;
+            case SIGABRT: name = "SIGABRT"; break;
+            case SIGBUS: name = "SIGBUS"; break;
+            case SIGILL: name = "SIGILL"; break;
+            case SIGTRAP: name = "SIGTRAP"; break;
+            default: break;
+        }
+        return [NSString stringWithFormat:@"信号 %s %d", name, sig];
+    }
+    return [NSString stringWithFormat:@"status %d", status];
+}
+
+// 工具阶段日志最后一行（含 stage=），异常退出时并入诊断与 toast。
+static NSString *STOCRToolLogTail(void) {
+    NSString *logPath = [STOCRSharedDir()
+        stringByAppendingPathComponent:@"stocrtool.log"];
+    NSData *data = [NSData dataWithContentsOfFile:logPath];
+    if (!data.length) return nil;
+    if (data.length > 4096)
+        data = [data subdataWithRange:NSMakeRange(data.length - 4096, 4096)];
+    NSString *tail = [[NSString alloc] initWithData:data
+                                           encoding:NSUTF8StringEncoding];
+    NSArray<NSString *> *lines = [tail componentsSeparatedByString:@"\n"];
+    for (NSInteger i = (NSInteger)lines.count - 1; i >= 0; i--) {
+        NSString *line = [lines[i] stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet];
+        if (line.length) return line;
+    }
+    return nil;
+}
+
+// 单次 spawn：净化环境 + stdout/stderr 落日志 + 信号集复位。
+// 返回 YES 表示进程已结束（status 有效）；spawn 失败/超时分别
+// 置 spawnResult/timedOut。
+static BOOL STOCRSpawnOnce(NSString *toolPath, NSString *imagePath,
+                           NSString *languageArg, NSString *resultPath,
+                           int *outStatus, int *outSpawnResult,
+                           BOOL *outTimedOut) {
+    *outStatus = 0;
+    *outSpawnResult = 0;
+    *outTimedOut = NO;
+    NSString *spawnLog = [STOCRSharedDir()
+        stringByAppendingPathComponent:@"stocrtool-spawn.log"];
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
+                                     "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO,
+        spawnLog.fileSystemRepresentation,
+        O_CREAT | O_WRONLY | O_APPEND, 0666);
+    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t allSignals;
+    sigfillset(&allSignals);
+    posix_spawnattr_setsigdefault(&attr, &allSignals);
+    sigset_t emptyMask;
+    sigemptyset(&emptyMask);
+    posix_spawnattr_setsigmask(&attr, &emptyMask);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+
+    // 净化环境：绝不继承 SpringBoard 的 DYLD_*（注入变量进工具
+    // 进程会把 substrate/ElleKit 带进去，是异常退出嫌疑之一）。
+    NSArray<NSString *> *envStrings = @[
+        @"HOME=/var/mobile",
+        [NSString stringWithFormat:@"TMPDIR=%@", STOCRSharedDir()],
+        @"PATH=/var/jb/usr/bin:/usr/bin:/bin",
+        @"LANG=en_US.UTF-8",
+    ];
+    char **envp = calloc(envStrings.count + 1, sizeof(char *));
+    for (NSUInteger i = 0; i < envStrings.count; i++)
+        envp[i] = strdup(envStrings[i].UTF8String);
+    const char *argv[] = {toolPath.fileSystemRepresentation,
+                          imagePath.fileSystemRepresentation,
+                          languageArg.UTF8String,
+                          resultPath.fileSystemRepresentation, NULL};
+    pid_t pid = 0;
+    int spawnResult = posix_spawn(&pid, toolPath.fileSystemRepresentation,
+                                  &actions, &attr, (char *const *)argv, envp);
+    for (NSUInteger i = 0; i < envStrings.count; i++) free(envp[i]);
+    free(envp);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (spawnResult != 0 || pid <= 0) {
+        *outSpawnResult = spawnResult;
+        STDiagLog([NSString stringWithFormat:
+            @"OCR spawn fail path=%@ result=%d %s", toolPath,
+            spawnResult, strerror(spawnResult)]);
+        return NO;
+    }
+    STDiagLog([NSString stringWithFormat:@"OCR spawn pid=%d tool=%@",
+               (int)pid, toolPath]);
+    // 15 秒超时：轮询 waitpid，超时杀进程（工具内有 4 档尝试链）。
+    int status = 0;
+    for (int i = 0; i < 150; i++) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+            *outStatus = status;
+            return YES;
+        }
+        if (done < 0) break;
+        usleep(100000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    *outStatus = status;
+    *outTimedOut = YES;
+    return NO;
 }
 
 // 独立进程 OCR（根治安全模式）：SpringBoard 内绝不跑 Vision，
@@ -262,16 +385,17 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
         if (errorMessage) *errorMessage = @"图片编码失败";
         return nil;
     }
-    NSString *toolPath = STOCRToolPath();
-    if (!toolPath.length) {
+    NSArray<NSString *> *candidates = STOCRToolCandidates();
+    if (!candidates.count) {
         STDiagLog(@"OCR tool missing");
         if (errorMessage)
             *errorMessage = @"OCR 组件缺失，请重装插件后再试";
         return nil;
     }
-    NSString *dir = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+    NSString *dir = STOCRSharedDir();
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
         withIntermediateDirectories:YES attributes:nil error:nil];
+    chmod(dir.fileSystemRepresentation, 0755);
     NSString *stamp = NSUUID.UUID.UUIDString;
     NSString *imagePath = [dir stringByAppendingPathComponent:
         [NSString stringWithFormat:@"ocr_%@.png", stamp]];
@@ -281,49 +405,74 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
         if (errorMessage) *errorMessage = @"临时文件写入失败";
         return nil;
     }
+    chmod(imagePath.fileSystemRepresentation, 0644);
     NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
     NSString *languageArg = [wanted componentsJoinedByString:@","];
     STDiagLog([NSString stringWithFormat:
-        @"OCR spawn tool=%@ lang=%@ img=%dx%d", toolPath, languageArg,
+        @"OCR spawn candidates=%lu lang=%@ img=%dx%d",
+        (unsigned long)candidates.count, languageArg,
         (int)CGImageGetWidth(sized.CGImage),
         (int)CGImageGetHeight(sized.CGImage)]);
-    const char *argv[] = {toolPath.fileSystemRepresentation,
-                          imagePath.fileSystemRepresentation,
-                          languageArg.UTF8String,
-                          resultPath.fileSystemRepresentation, NULL};
-    pid_t pid = 0;
-    int spawnResult = posix_spawn(&pid, toolPath.fileSystemRepresentation,
-                                  NULL, NULL, (char *const *)argv, environ);
+
     NSString *text = nil;
     NSString *failure = nil;
-    if (spawnResult != 0 || pid <= 0) {
+    NSUInteger maxAttempts = MIN(candidates.count, (NSUInteger)3);
+    for (NSUInteger attempt = 0; attempt < maxAttempts; attempt++) {
+        NSString *toolPath = candidates[attempt];
+        [[NSFileManager defaultManager] removeItemAtPath:resultPath error:nil];
+        int status = 0, spawnResult = 0;
+        BOOL timedOut = NO;
+        BOOL finished = STOCRSpawnOnce(toolPath, imagePath, languageArg,
+                                       resultPath, &status, &spawnResult,
+                                       &timedOut);
+        // 结果已落盘就认结果：工具在写完后崩溃（ANE dealloc）也
+        // 不该把已识别的文字丢掉。
+        NSString *resultText = [NSString stringWithContentsOfFile:resultPath
+            encoding:NSUTF8StringEncoding error:nil];
+        resultText = [resultText stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *tail = STOCRToolLogTail();
         STDiagLog([NSString stringWithFormat:
-            @"OCR spawn fail path=%@ result=%d %s", toolPath,
-            spawnResult, strerror(spawnResult)]);
-        failure = [NSString stringWithFormat:
-            @"OCR 组件启动失败（%d）", spawnResult];
-    } else {
-        // 12 秒超时：轮询 waitpid，超时杀进程。
-        int status = 0;
-        BOOL finished = NO;
-        for (int i = 0; i < 120; i++) {
-            pid_t done = waitpid(pid, &status, WNOHANG);
-            if (done == pid) { finished = YES; break; }
-            if (done < 0) break;
-            usleep(100000);
+            @"OCR attempt %lu tool=%@ finished=%d %@ spawn=%d timeout=%d resultChars=%lu tail=%@",
+            (unsigned long)attempt, toolPath, finished,
+            STOCRDescribeStatus(status), spawnResult, timedOut,
+            (unsigned long)resultText.length, tail ?: @"(no tool log)"]);
+        if (resultText.length) {
+            text = resultText;
+            failure = nil;
+            break;
         }
-        if (!finished) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+        if (timedOut) {
             failure = @"OCR 超时，请重试";
-        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            break;
+        }
+        if (finished && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            failure = nil; // 正常退出但没文字
+            break;
+        }
+        if (finished && WIFEXITED(status)) {
+            // 工具内 4 档尝试全败的确定性失败，换候选无意义。
             failure = [NSString stringWithFormat:
-                @"OCR 组件异常退出（status %d）", status];
-        } else {
-            text = [NSString stringWithContentsOfFile:resultPath
-                encoding:NSUTF8StringEncoding error:nil];
-            text = [text stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                @"OCR 组件异常退出（%@）", STOCRDescribeStatus(status)];
+            break;
+        }
+        // spawn 失败或被信号杀：换下一个候选（jbroot 原件 ↔
+        // 共享副本）重试，全部失败才报错。
+        failure = spawnResult != 0
+            ? [NSString stringWithFormat:@"OCR 组件启动失败（%d %s）",
+               spawnResult, strerror(spawnResult)]
+            : [NSString stringWithFormat:@"OCR 组件异常退出（%@）",
+               STOCRDescribeStatus(status)];
+        if (tail.length) {
+            NSRange stageRange = [tail rangeOfString:@"stage="];
+            if (stageRange.location != NSNotFound) {
+                NSString *stage = [[tail substringFromIndex:
+                    stageRange.location + stageRange.length]
+                    componentsSeparatedByString:@"]"].firstObject;
+                if (stage.length)
+                    failure = [failure stringByAppendingFormat:
+                        @" stage=%@", stage];
+            }
         }
     }
     [[NSFileManager defaultManager] removeItemAtPath:imagePath error:nil];

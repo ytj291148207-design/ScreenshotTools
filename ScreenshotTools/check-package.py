@@ -22,6 +22,19 @@ def check(root):
     assert plist(ccl/'Info.plist')['NSPrincipalClass'] == 'STScreenshotToolsLongCCModule'
     assert (ccf/'cc_frame.png').is_file() and (cce/'cc_edit.png').is_file() and (ccl/'cc_long.png').is_file()
     assert (lib/'Application Support/ScreenshotTools').is_dir()
+    # OCR 独立进程工具必须随包（rootless 在 var/jb 下、roothide 在根下），
+    # 且只编 arm64 单切片（arm64e 主程序切片有异常退出风险，见 Makefile）
+    tool = Path(root)/'usr/bin/stocrtool'
+    if not tool.is_file(): tool = Path(root)/'var/jb/usr/bin/stocrtool'
+    assert tool.is_file(), 'stocrtool missing'
+    import struct
+    data = tool.read_bytes()
+    if data[:4] == bytes.fromhex('cafebabe'):
+        count = struct.unpack_from('>I', data, 4)[0]
+        slices = [struct.unpack_from('>II', data, 8 + i * 20) for i in range(count)]
+    else:
+        slices = [struct.unpack_from('<II', data, 4)]
+    assert slices == [(0x0100000c, 0)], ('stocrtool must be arm64-only', slices)
     for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform','STScrollStitcher','scroll.start']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频']),
                          (ccf/'ScreenshotToolsCCFrame',['STScreenshotToolsCCModule','STCCFrameButtonController']),

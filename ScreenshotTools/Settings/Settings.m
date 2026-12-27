@@ -1,5 +1,6 @@
 #import <Preferences/PSViewController.h>
 #import "../STIcons.h"
+#import "../STMingCuteIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
 #import <QuartzCore/QuartzCore.h>
@@ -9,10 +10,6 @@
 #import "../STWatermark.h"
 #import "../STFrame.h"
 #import "STFrameUI.h"
-
-static inline NSString *STSettingsDiagLogPath(void) { return STDiagLogFilePath(); }
-static inline void STSettingsDiagLogClear(void) { STDiagLogClear(); }
-static inline NSString *STSettingsDiagLogText(void) { return STDiagReadAllLogs() ?: @""; }
 
 // 旧版本水印在 /var/mobile/Library/Preferences/...frames/watermark.png，
 // 截图服务进程读不到那个目录；迁移到与 active.stf 同目录的共享支持目录。
@@ -73,17 +70,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)saveOrder:(NSArray<NSNumber *> *)order;
 - (NSString *)footerText;
 - (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（底部条不含固定关闭）
+- (NSArray<NSString *> *)actionIconNames; // 与 actionTitles 同序的 MingCute 图标名
+- (NSInteger)urlActionID; // URL 按键 id（点行身进链接编辑页）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
 @end
 @interface STCCGlyphSettingsController : UITableViewController
 @end
-@interface STKeyboardDiagnosticsController : UITableViewController
-@property(nonatomic,strong) UITextView *logView;
-@property(nonatomic,strong) UILabel *statusLabel;
-@property(nonatomic,strong) NSTimer *refreshTimer;
-@end
-
 @interface STKeepOriginalSettingsController : UITableViewController
 @property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
 @property(nonatomic, strong) UISwitch *pairNoKeepSwitch;
@@ -266,7 +259,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 12;
+    if (section == 1) return 11;
     if (section == 2) return 1;
     return 1;
 }
@@ -285,14 +278,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 1) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 2) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 3) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 4) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 5) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 6) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 7) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 8) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 9) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 10) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 11) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 4) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 5) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 6) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 7) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 8) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 9) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 10) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -414,18 +406,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"套壳 / 编辑模块图标大小";
         } else if (path.row == 4) {
-            content.text = @"调试与诊断";
-            content.image = STSettingIconNamed(@"chart", 26.0);
-            content.imageProperties.tintColor = UIColor.systemTealColor;
-            content.secondaryText = @"查看 / 复制添加文字键盘诊断日志";
-        } else if (path.row == 5) {
             content.text = @"触发模式";
             content.image = STSettingIconNamed(@"magic", 26.0) ?: [UIImage systemImageNamed:@"wand.and.stars"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
             NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
             NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
             content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
-        } else if (path.row == 6) {
+        } else if (path.row == 5) {
             content.text = @"动作条按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.3.group"];
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
@@ -436,7 +423,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
                  (unsigned long)shown, ST_ACTION_BAR_COUNT];
-        } else if (path.row == 7) {
+        } else if (path.row == 6) {
             content.text = @"底部按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.bottomthird.inset.filled"];
             content.imageProperties.tintColor = UIColor.systemTealColor;
@@ -447,14 +434,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / 7 个按键 · 关闭固定最后",
                  (unsigned long)shown];
-        } else if (path.row == 8) {
+        } else if (path.row == 7) {
             content.text = @"OCR 服务";
             content.image = [UIImage systemImageNamed:@"text.viewfinder"];
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             content.secondaryText = [NSString stringWithFormat:@"%@ · %@",
                 STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()],
                 STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()]];
-        } else if (path.row == 9) {
+        } else if (path.row == 8) {
             content.text = @"翻译服务";
             content.image = [UIImage systemImageNamed:@"character.bubble"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
@@ -464,7 +451,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 : [NSString stringWithFormat:@"%@ · 译为%@",
                    STTranslateServiceTitles()[(NSUInteger)service],
                    STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
-        } else if (path.row == 10) {
+        } else if (path.row == 9) {
             content.text = @"URL 按键";
             content.image = [UIImage systemImageNamed:@"link"];
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
@@ -566,95 +553,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
 }
 @end
-
-@implementation STKeyboardDiagnosticsController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"调试与诊断";
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 58;
-    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:0.8 target:self selector:@selector(refreshLog) userInfo:nil repeats:YES];
-    [self refreshLog];
-    STDiagLog(@"diagnostics page opened");
-}
-- (void)dealloc { [self.refreshTimer invalidate]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return section == 0 ? 4 : 1; }
-- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return section == 0 ? @"键盘诊断" : @"实时诊断日志"; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return section == 0 ? @"先点「开始新一轮诊断」，返回编辑器点「文字」复现一次，再回这里点刷新/复制/分享日志。日志只记录进程、scene、窗口、first responder 和键盘是否显示，不记录输入文字。" : @"多个进程会写入同一日志，最大约 64 KB。可长按下方日志文字选择复制。";
-}
-- (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path { return path.section == 1 ? 420.0 : UITableViewAutomaticDimension; }
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (path.section == 0) {
-        NSArray<NSString *> *titles = @[@"开始新一轮诊断（清空旧日志）", @"刷新日志", @"复制日志", @"分享 / 导出日志"];
-        NSArray<NSString *> *icons = @[@"record", @"reset", @"copy", @"download"];
-        NSArray<UIColor *> *colors = @[UIColor.systemRedColor, UIColor.systemBlueColor, UIColor.systemTealColor, UIColor.systemIndigoColor];
-        UIListContentConfiguration *c = [cell defaultContentConfiguration];
-        c.text = titles[path.row]; c.image = STSettingIconNamed(icons[path.row], 24.0); c.imageProperties.tintColor = colors[path.row];
-        cell.contentConfiguration = c; cell.accessoryView = STDisclosureAccessoryView();
-        return cell;
-    }
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0,0,table.bounds.size.width,420)];
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12,4,box.bounds.size.width-24,20)];
-    self.statusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-    self.statusLabel.textColor = UIColor.secondaryLabelColor;
-    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [box addSubview:self.statusLabel];
-    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(8,28,box.bounds.size.width-16,384)];
-    self.logView.editable = NO; self.logView.selectable = YES;
-    self.logView.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
-    self.logView.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.logView.layer.cornerRadius = 10;
-    self.logView.textContainerInset = UIEdgeInsetsMake(8,8,8,8);
-    [box addSubview:self.logView];
-    [cell.contentView addSubview:box];
-    [self refreshLog];
-    return cell;
-}
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self refreshLog]; }
-- (void)refreshLog {
-    NSString *combined = STSettingsDiagLogText();
-    BOOL hasLog = combined.length > 0;
-    NSString *text = hasLog ? combined : @"（暂无日志。点「开始新一轮诊断」，再去编辑器复现一次。）";
-    if (self.statusLabel) self.statusLabel.text = [NSString stringWithFormat:@"%@ · %@", hasLog ? @"监控中" : @"等待事件", STSettingsDiagLogPath()];
-    if (self.logView && ![self.logView.text isEqualToString:text]) {
-        BOOL bottom = self.logView.contentOffset.y + self.logView.bounds.size.height >= self.logView.contentSize.height - 24;
-        self.logView.text = text;
-        if (bottom) [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length,0)];
-    }
-}
-- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section != 0) return;
-    if (path.row == 0) {
-        STSettingsDiagLogClear();
-        STDiagLog(@"=== keyboard diagnostics started ===");
-        [self refreshLog];
-    } else if (path.row == 1) {
-        [self refreshLog];
-    } else {
-        NSString *text = STSettingsDiagLogText();
-        if (!text.length) text = @"（暂无诊断日志）";
-        if (path.row == 2) {
-            UIPasteboard.generalPasteboard.string = text;
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"诊断日志已复制" message:@"请回到编辑器点「文字」复现一次，再回此页复制日志并发送给开发者。" preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:alert animated:YES completion:nil];
-        } else {
-            NSString *exportPath = @"/tmp/screenshottools_diag_export.log";
-            [text writeToFile:exportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:exportPath]] applicationActivities:nil];
-            if (share.popoverPresentationController) share.popoverPresentationController.sourceView = self.view;
-            [self presentViewController:share animated:YES completion:nil];
-        }
-    }
-}
-@end
-
-
 
 @implementation STKeepOriginalSettingsController
 - (void)viewDidLoad {
@@ -1840,8 +1738,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
 - (NSArray<NSNumber *> *)savedOrder { return STActionBarOrder(); }
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STActionBarSaveOrder(order); }
+- (NSArray<NSString *> *)actionIconNames {
+    // 与框选动作卡片同一套 MingCute 图标（STFreezeSelect 工具行）。
+    return @[@"pin", @"copy", @"save", @"share", @"edit",
+             @"frame", @"ocr", @"qrcode", @"history", @"close",
+             @"link", @"translate"];
+}
+- (NSInteger)urlActionID { return 10; }
 - (NSString *)footerText {
-    return @"选择框选动作卡片上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整工具行顺序。历史与关闭显示在卡片顶行右侧，开关同样控制其显示；关闭「关闭」按键后，仍可点底部条关闭键取消框选。";
+    return @"选择框选动作卡片上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整工具行顺序。历史与关闭显示在卡片顶行右侧，开关同样控制其显示；关闭「关闭」按键后，仍可点底部条关闭键取消框选。点 URL 行可编辑点按 / 长按自定义链接（默认空链接 = URL 套壳 / URL 编辑）。";
 }
 - (NSArray<NSNumber *> *)allActionIDs {
     NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
@@ -1872,8 +1777,27 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = [self actionTitles][(NSUInteger)action];
+    // 每行显示对应按键的 MingCute 图标（与动作卡片/底部条同一套，
+    // template 着色随深浅色适配）；预留固定尺寸保证文字左缘对齐。
+    NSString *iconName = [self actionIconNames][(NSUInteger)action];
+    content.image = [STMingCuteIcon(iconName)
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    content.imageProperties.tintColor = [self iconTintColorForName:iconName];
+    content.imageProperties.maximumSize = CGSizeMake(26, 26);
+    content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
+    BOOL isURL = action == [self urlActionID];
+    if (isURL) {
+        NSString *tap = STURLButtonTapLink(), *lng = STURLButtonLongLink();
+        content.secondaryText = (tap.length || lng.length)
+            ? [NSString stringWithFormat:@"点按 %@ · 长按 %@",
+               tap.length ? tap : @"URL套壳", lng.length ? lng : @"URL编辑"]
+            : @"点按 URL套壳 · 长按 URL编辑 · 点此编辑链接";
+        content.secondaryTextProperties.numberOfLines = 1;
+    }
     cell.contentConfiguration = content;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    // 只有 URL 行可点（进链接编辑页）；其余行不响应点按，开关/≡ 照常。
+    cell.selectionStyle = isURL ? UITableViewCellSelectionStyleDefault
+                                : UITableViewCellSelectionStyleNone;
     // 右侧：开关 + 拖动排序条（≡），两者触摸区域分开、互不误触。
     UISwitch *toggle = [UISwitch new];
     toggle.tag = action;
@@ -1902,6 +1826,40 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [accessory addSubview:grabber];
     cell.accessoryView = accessory;
     return cell;
+}
+- (UIColor *)iconTintColorForName:(NSString *)name {
+    static NSDictionary<NSString *, UIColor *> *tints;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tints = @{@"pin": UIColor.systemOrangeColor,
+                  @"copy": UIColor.systemBlueColor,
+                  @"save": UIColor.systemGreenColor,
+                  @"share": UIColor.systemIndigoColor,
+                  @"edit": UIColor.systemPurpleColor,
+                  @"frame": UIColor.systemIndigoColor,
+                  @"ocr": UIColor.systemBlueColor,
+                  @"qrcode": UIColor.systemTealColor,
+                  @"history": UIColor.systemBrownColor,
+                  @"close": UIColor.systemRedColor,
+                  @"link": UIColor.systemOrangeColor,
+                  @"translate": UIColor.systemGreenColor,
+                  @"camera": UIColor.systemBlueColor,
+                  @"longshot": UIColor.systemTealColor};
+    });
+    return tints[name] ?: UIColor.labelColor;
+}
+// 点 URL 行身进自定义链接编辑页（点按/长按链接，复用「URL 按键」
+// 设置页与同一组偏好键，默认空链接）；开关与 ≡ 在 accessory 区，
+// 触摸不触发行选择，开关/排序手势不受影响。
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row < 0 || (NSUInteger)path.row >= self.order.count) return;
+    if (self.order[(NSUInteger)path.row].integerValue != [self urlActionID])
+        return;
+    STURLButtonSettingsController *next =
+        [[STURLButtonSettingsController alloc]
+            initWithStyle:UITableViewStyleInsetGrouped];
+    [self.navigationController pushViewController:next animated:YES];
 }
 - (void)toggleChanged:(UISwitch *)sender {
     NSUInteger mask = [self hiddenMask];
@@ -2022,6 +1980,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     // 按按键 id 索引（5 关闭固定最后，不在本页列出）
     return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译"];
 }
+- (NSArray<NSString *> *)actionIconNames {
+    // 按按键 id 索引（5 关闭固定最后，不在本页列出），与底部条同一套图标。
+    return @[@"camera", @"frame", @"longshot", @"ocr", @"link",
+             @"close", @"edit", @"translate"];
+}
+- (NSInteger)urlActionID { return 4; }
 - (NSInteger)buttonCount { return 7; } // 可调 7 键（不含固定关闭）
 - (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @4, @6, @7]; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
@@ -2041,7 +2005,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STBottomBarSaveOrder(full);
 }
 - (NSString *)footerText {
-    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整顺序。关闭按键固定在底部条最后，不可隐藏、不可排序。底部按键全部按全屏作用（截图/套壳/长截图/OCR/翻译/URL/编辑均整屏，不受选区影响）。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接。";
+    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整顺序。关闭按键固定在底部条最后，不可隐藏、不可排序。底部按键全部按全屏作用（截图/套壳/长截图/OCR/翻译/URL/编辑均整屏，不受选区影响）。点 URL 行可编辑点按 / 长按自定义链接（默认空链接 = URL 套壳 / URL 编辑）。";
 }
 @end
 

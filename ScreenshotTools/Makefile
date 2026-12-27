@@ -52,7 +52,11 @@ ScreenshotToolsCCLong_INSTALL = 1
 # 独立进程 OCR 工具（学 Snapper3 snapper3ocrd）：Vision 不进 SpringBoard，
 # ANE dealloc 崩溃只死工具进程。rootless 装 /var/jb/usr/bin，
 # roothide 转换后 /usr/bin（.jbroot 下），运行时按 dylib 位置解析。
+# 工具只编 arm64（Procursus CLI 惯例）：arm64e 主程序切片在
+# iOS 15-16 越狱下有指针认证/AMFI 异常退出风险，arm64 在
+# A12+ 全兼容且 Vision 性能无损；tweak dylib 仍双切片。
 TOOL_NAME = stocrtool
+stocrtool_ARCHS = arm64
 stocrtool_FILES = STOCRTool.m
 stocrtool_INSTALL_PATH = /usr/bin
 stocrtool_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error

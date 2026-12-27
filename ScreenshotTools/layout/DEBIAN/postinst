@@ -7,16 +7,21 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
 mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
 chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null
 chmod 755 "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
-# OCR 独立进程工具副本落共享目录：隐根下 jbroot 路径对 SpringBoard
-# 可能不可达，共享目录副本保证运行时必能找到并启动。
+# OCR 独立进程工具副本落共享目录作兜底（运行时优先 jbroot 原件）：
+# platform-application 工具须 root 所有，mobile 所有/可写的副本
+# 在 jbroot 外可能被 AMFI/sandbox 拒绝 entitlements 直接杀掉，
+# 故先 chown 目录再单独把工具 chown root:wheel，顺序不可反。
 SHARED="/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"
 mkdir -p "$SHARED" 2>/dev/null
+chown mobile:mobile "$SHARED" 2>/dev/null
+chmod 755 "$SHARED" 2>/dev/null
 for SRC in "${JB}/usr/bin/stocrtool" /var/jb/usr/bin/stocrtool /usr/bin/stocrtool; do
   if [ -f "$SRC" ]; then
+    rm -f "$SHARED/stocrtool" 2>/dev/null
     cp -f "$SRC" "$SHARED/stocrtool" 2>/dev/null
-    chmod 755 "$SHARED/stocrtool" "$SRC" 2>/dev/null
+    chmod 755 "$SRC" "$SHARED/stocrtool" 2>/dev/null
+    chown root:wheel "$SHARED/stocrtool" 2>/dev/null
     break
   fi
 done
-chown -R mobile:mobile "$SHARED" 2>/dev/null
 exit 0

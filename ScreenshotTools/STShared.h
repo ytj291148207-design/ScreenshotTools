@@ -209,7 +209,7 @@ static inline UIColor *STSelectionFrameColor(void) {
                              blue:0x5B / 255.0 alpha:1.0]),
         ST_SELECTION_ALPHA_KEY);
 }
-// 按键图标炫光九档：0 关闭，1 灰白 2 绿 3 蓝 4 紫 5 红 6 金
+// 按键图标炫光九档：0 关闭，1 银白 2 绿 3 蓝 4 紫 5 红 6 金
 // 7 双色（粉青）8 彩色（虹彩）9 亮彩（虹彩外散+闪点）。只作用于
 // 按键图标，文字保持普通颜色。旧开关偏好迁移：开→8 彩色。
 static inline NSInteger STButtonGlowTier(void) {
@@ -250,14 +250,12 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
     if (dh < -0.5) dh += 1.0;
     CGFloat hue = fmod(anchors[tier][i0] + dh * frac + 1.0, 1.0);
     // 流光环绕：亮度/饱和度随相位正弦起伏，渐变各停靠点相位不同，
-    // 形成绕 logo 笔画持续流动的明暗波（不是闪一下）。灰白档做银白
-    // 流光：色相在冷银蓝间漂移、饱和度 0.04-0.38、亮度 0.72-1.0，
-    // 旧版恒定浅灰看不出炫。
+    // 形成绕 logo 笔画持续流动的明暗波（不是闪一下）。银白档纯
+    // 中性银白流光：无色相（不用冷银蓝）、只靠灰-白明暗流动，
+    // 白度 0.55-1.0 随波起伏，笔画上呈银色光泽扫过。
     CGFloat wave = 0.5 + 0.5 * sin((t * 2.0 - 0.25) * 2.0 * M_PI);
     if (tier == 1) {
-        return [UIColor colorWithHue:0.58 + 0.07 * wave
-                          saturation:0.04 + 0.34 * wave
-                          brightness:0.72 + 0.28 * wave alpha:1.0];
+        return [UIColor colorWithWhite:0.55 + 0.45 * wave alpha:1.0];
     }
     CGFloat sat = tier == 9 ? 1.0 : 0.88 + 0.12 * wave;
     CGFloat bri = 0.82 + 0.18 * wave;
@@ -352,7 +350,7 @@ static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
     return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
 }
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
-    return @[@"关闭", @"灰白", @"绿", @"蓝", @"紫", @"红", @"金",
+    return @[@"关闭", @"银白", @"绿", @"蓝", @"紫", @"红", @"金",
              @"双色", @"彩色", @"亮彩"];
 }
 // 选区框发光开关，默认开（辉光跟随框色）。
@@ -886,7 +884,7 @@ static inline NSURL *STBGMFileURL(void) {
 #define ST_REC_NO_KEEP_VIDEO_KEY CFSTR("STRecNoKeepOriginalVideo")
 
 // 轻量跨进程诊断日志：放在 active.stf 同一共享目录（App/SpringBoard/ScreenshotServicesService 均可读写），
-// 并用 flock 保护多进程并发追加。设置→截图工具→调试与诊断 可查看/复制/分享。
+// 并用 flock 保护多进程并发追加。内部诊断日志保留（设置页不再提供查看入口）。
 static inline NSArray<NSString *> *STDiagLogCandidatePaths(void) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     // SpringBoard 沙盒对 /var/tmp 与 /var/jb 下的自定义目录可能不可写；/var/mobile/Library/Preferences 是 SpringBoard 与设置 App 都可写的共享位置。

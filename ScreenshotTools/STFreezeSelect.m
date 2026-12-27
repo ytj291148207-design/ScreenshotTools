@@ -26,6 +26,7 @@
 #import "STTextServices.h"
 #import "STWatermark.h"
 #import <Vision/Vision.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -55,6 +56,7 @@ static NSString *const STLastRectKey = @"STLastSelectionRect";
 static const CGFloat STMinSelection = 20.0;
 static const NSUInteger STHistoryLimit = 50;
 static const char STOCRTextKey;
+static const char STHistoryThumbTokenKey; // cell 复用防错位：缩略图归属文件名
 static const char STOCRTranslatedKey;
 
 // ------------------------------------------------ 工具函数
@@ -1588,7 +1590,7 @@ static const char STGlowOriginalImageKey;
 
 // ------------------------------------------------ 管理器
 
-@interface STSnapManager : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate>
+@interface STSnapManager : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching, UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
               onFinish:(void (^)(UIImage *, CGRect))onFinish
@@ -1638,6 +1640,16 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSUInteger _sessionGeneration;
     BOOL _actionInFlight;
     dispatch_queue_t _historyQueue;
+    NSCache<NSString *, UIImage *> *_historyThumbCache; // 历史缩略图内存缓存
+    dispatch_queue_t _historyThumbQueue;                // 缩略图降采样并发队列
+    CGFloat _historyThumbPixelSize;                     // cell 边长 x scale
+    // 套壳询问模式并行状态：弹窗与合成同时进行，点选后直接交付。
+    NSUInteger _frameGeneration;
+    NSInteger _framePendingChoice; // -1 未选 0 相册 1 粘贴板 2 取消
+    UIImage *_frameReadyImage;
+    NSData *_frameReadyPNG;        // 询问模式预编码 PNG（弹窗期间完成）
+    BOOL _frameAskSheetUp;
+    BOOL _frameAskPresentFailed;
 }
 
 + (instancetype)shared {
@@ -1652,6 +1664,14 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         _pins = [NSMutableArray array];
         _historyQueue = dispatch_queue_create("com.netskao.screenshottools.snaphistory",
                                               DISPATCH_QUEUE_SERIAL);
+        _historyThumbCache = [NSCache new];
+        _historyThumbCache.countLimit = 120;
+        _historyThumbCache.totalCostLimit = 32 * 1024 * 1024;
+        _historyThumbQueue = dispatch_queue_create(
+            "com.netskao.screenshottools.snapthumbs",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+        _framePendingChoice = -1;
     }
     return self;
 }
@@ -2323,60 +2343,106 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 // 选区套壳：取选区裁图 -> 套壳渲染 -> 按设置去向相册/粘贴板/询问
 // （不再悬浮贴图，历史仍记录）；渲染失败只 toast 报错。
-// 退出框选在动作分发处已完成；渲染放后台队列不卡界面，素材不可用
-// toast 报错（与 URL 套壳一致，不静默换内置），成品黑图不保存。
-- (void)deliverFramedImage:(UIImage *)out {
-    NSInteger dest = STFrameResultDestinationValue();
+// 提速：询问模式进入流程即同时弹窗 + 后台合成（素材解码/水印/PNG
+// 预编码都在弹窗期间并行完成），用户点选时成品多半已就绪、直接
+// 交付；点选早于合成完成则记下选择、合成一好立即交付。保存相册
+// 先即时 toast 再后台异步写相册（PNG 编码不在主线程），点完即完成感；
+// 写失败再 toast 覆盖提示。去向三档与水印联动不变。
+- (void)deliverFramedImage:(UIImage *)out
+                    choice:(NSInteger)choice
+                   pngData:(NSData *)pngData {
+    // choice: 0 相册 1 粘贴板
+    _frameReadyImage = nil;
+    _frameReadyPNG = nil;
+    _framePendingChoice = -1;
+    if (choice == 1) {
+        // 预编码 PNG 直接进粘贴板，省一次图片编码；无预编码退回 image。
+        if (pngData.length)
+            [UIPasteboard.generalPasteboard setData:pngData
+                                  forPasteboardType:@"public.png"];
+        else
+            UIPasteboard.generalPasteboard.image = out;
+        [self addHistoryImage:out
+                         rect:CGRectMake(0, 0, out.size.width, out.size.height)
+                         kind:@"copy"];
+        [self showToast:@"已套壳复制到粘贴板"];
+        return;
+    }
+    [self addHistoryImage:out
+                     rect:CGRectMake(0, 0, out.size.width, out.size.height)
+                     kind:@"save"];
+    [self showToast:@"已套壳保存到相册"]; // 即时反馈，写相册在后台
     __weak typeof(self) weakSelf = self;
-    void (^toAlbum)(void) = ^{
-        STSnapManager *strong = weakSelf;
-        if (!strong) return;
-        [strong addHistoryImage:out
-                           rect:CGRectMake(0, 0, out.size.width, out.size.height)
-                           kind:@"save"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
+            if (success) return; // 成功不重复 toast
             dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf showToast:success ? @"已套壳保存到相册"
-                                            : @"保存失败，请重试"];
+                [weakSelf showToast:@"保存失败，请重试"];
             });
         });
-    };
-    void (^toPasteboard)(void) = ^{
-        STSnapManager *strong = weakSelf;
-        if (!strong) return;
-        UIPasteboard.generalPasteboard.image = out;
-        [strong addHistoryImage:out
-                           rect:CGRectMake(0, 0, out.size.width, out.size.height)
-                           kind:@"copy"];
-        [strong showToast:@"已套壳复制到粘贴板"];
-    };
-    if (dest == STFrameResultPasteboard) { toPasteboard(); return; }
+    });
+}
+
+- (void)frameAskChose:(NSInteger)choice generation:(NSUInteger)generation {
+    if (generation != _frameGeneration) return;
+    _frameAskSheetUp = NO;
+    _framePendingChoice = choice;
+    if (choice == 2) { // 取消：成品已就绪直接丢弃，未就绪等合成完丢弃
+        _frameReadyImage = nil;
+        _frameReadyPNG = nil;
+        return;
+    }
+    if (_frameReadyImage)
+        [self deliverFramedImage:_frameReadyImage choice:choice
+                         pngData:_frameReadyPNG];
+    // 未就绪：选择已记下，合成完成回调里直接交付，不再弹窗。
+}
+
+- (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyFrameAndSave:image region:region];
+        });
+        return;
+    }
+    NSInteger dest = STFrameResultDestinationValue();
+    NSUInteger generation = ++_frameGeneration;
+    _framePendingChoice = -1;
+    _frameReadyImage = nil;
+    _frameReadyPNG = nil;
+    _frameAskSheetUp = NO;
+    _frameAskPresentFailed = NO;
+    __weak typeof(self) weakSelf = self;
     if (dest == STFrameResultAsk) {
+        // 先弹窗、合成并行：用户看弹窗的工夫素材已在后台解码合成。
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"套壳完成" message:@"成品去向"
             preferredStyle:UIAlertControllerStyleActionSheet];
         [sheet addAction:[UIAlertAction actionWithTitle:@"保存到相册"
             style:UIAlertActionStyleDefault
-          handler:^(UIAlertAction *a) { toAlbum(); }]];
+          handler:^(UIAlertAction *a) {
+              [weakSelf frameAskChose:0 generation:generation];
+          }]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"复制到粘贴板"
             style:UIAlertActionStyleDefault
-          handler:^(UIAlertAction *a) { toPasteboard(); }]];
+          handler:^(UIAlertAction *a) {
+              [weakSelf frameAskChose:1 generation:generation];
+          }]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-            style:UIAlertActionStyleCancel handler:nil]];
+            style:UIAlertActionStyleCancel
+          handler:^(UIAlertAction *a) {
+              [weakSelf frameAskChose:2 generation:generation];
+          }]];
         if (sheet.popoverPresentationController) {
             sheet.popoverPresentationController.sourceView = [self rootView];
             sheet.popoverPresentationController.sourceRect =
                 CGRectMake(CGRectGetMidX(_window.bounds),
                            _window.bounds.size.height - 80, 1, 1);
         }
-        if ([self presentViewController:sheet]) return;
-        // 弹窗打不开时回退相册，不丢成品
+        // 弹窗打不开时记下，合成完回退相册，不丢成品（原行为）。
+        _frameAskSheetUp = [self presentViewController:sheet];
+        _frameAskPresentFailed = !_frameAskSheetUp;
     }
-    toAlbum();
-}
-
-- (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region {
-    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             // 全屏/选区/贴图套壳共用同一 cfg 素材：仅从未选过素材
@@ -2404,18 +2470,50 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 NSLog(@"[ScreenshotTools] frame apply failed kind=%ld id=%@ err=%ld img=%.0fx%.0f",
                       (long)frame.kind, frame.identifier, (long)frameError.code,
                       image.size.width, image.size.height);
-            if (!out || STImageIsMostlyBlack(out)) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf showToast:@"套壳失败：素材不可用"];
-                });
-                return;
-            }
-            // 套壳结果去向（设置「套壳结果」）：相册/粘贴板/询问，
-            // 不再悬浮贴图；历史仍记录。
+            BOOL failed = !out || STImageIsMostlyBlack(out);
+            // 询问模式预编码 PNG：弹窗期间完成，点粘贴板直接交付、
+            // 点相册也已预热解码。非询问不预编码，toast 更早。
+            NSData *png = (!failed && dest == STFrameResultAsk)
+                ? UIImagePNGRepresentation(out) : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 STSnapManager *strong = weakSelf;
-                if (!strong) return;
-                [strong deliverFramedImage:out];
+                if (!strong || generation != strong->_frameGeneration)
+                    return;
+                if (failed) {
+                    BOOL cancelled = strong->_framePendingChoice == 2;
+                    BOOL sheetUp = strong->_frameAskSheetUp;
+                    strong->_frameAskSheetUp = NO;
+                    strong->_framePendingChoice = -1;
+                    if (cancelled) return; // 用户已取消，不再打扰
+                    if (sheetUp)
+                        [strong->_window.rootViewController
+                                .presentedViewController
+                            dismissViewControllerAnimated:YES completion:nil];
+                    [strong showToast:@"套壳失败：素材不可用"];
+                    return;
+                }
+                // 套壳结果去向（设置「套壳结果」）：相册/粘贴板/询问，
+                // 不再悬浮贴图；历史仍记录。
+                if (dest == STFrameResultPasteboard) {
+                    [strong deliverFramedImage:out choice:1 pngData:nil];
+                } else if (dest == STFrameResultAsk) {
+                    NSInteger choice = strong->_framePendingChoice;
+                    if (choice == 0 || choice == 1) {
+                        [strong deliverFramedImage:out choice:choice
+                                           pngData:png];
+                    } else if (choice == 2) {
+                        strong->_framePendingChoice = -1; // 已取消，丢弃
+                    } else if (strong->_frameAskPresentFailed) {
+                        [strong deliverFramedImage:out choice:0
+                                           pngData:png];
+                    } else {
+                        // 弹窗还在：成品+PNG 预加载就绪，点选即交付。
+                        strong->_frameReadyImage = out;
+                        strong->_frameReadyPNG = png;
+                    }
+                } else {
+                    [strong deliverFramedImage:out choice:0 pngData:nil];
+                }
             });
         }
     });
@@ -2620,6 +2718,79 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     return img;
 }
 
+// 历史缩略图：按 cell 尺寸 x scale 用 ImageIO 降采样解码（不解全图），
+// 并发队列异步加载 + NSCache 内存缓存，图片再多滚动也不卡主线程。
+- (NSString *)historyThumbCacheKey:(NSDictionary *)entry {
+    NSString *file = entry[@"file"];
+    if (![file isKindOfClass:NSString.class] || !file.length) return nil;
+    return [NSString stringWithFormat:@"%@@%d", file,
+            (int)MAX(_historyThumbPixelSize, 1)];
+}
+- (UIImage *)cachedHistoryThumbnailForEntry:(NSDictionary *)entry {
+    NSString *key = [self historyThumbCacheKey:entry];
+    return key ? [_historyThumbCache objectForKey:key] : nil;
+}
+- (void)loadHistoryThumbnailForEntry:(NSDictionary *)entry
+                          completion:(void (^)(UIImage *))completion {
+    NSString *key = [self historyThumbCacheKey:entry];
+    NSString *file = entry[@"file"];
+    if (!key || ![file isEqualToString:file.lastPathComponent]) {
+        if (completion) completion(nil);
+        return;
+    }
+    UIImage *cached = [_historyThumbCache objectForKey:key];
+    if (cached) {
+        if (completion) completion(cached);
+        return;
+    }
+    CGFloat maxPixel = MAX(_historyThumbPixelSize, 160);
+    CGFloat scale = UIScreen.mainScreen.scale;
+    NSString *path = [[STAssetRootFolder()
+        stringByAppendingPathComponent:@"历史记录"]
+        stringByAppendingPathComponent:file];
+    NSCache<NSString *, UIImage *> *cache = _historyThumbCache;
+    dispatch_async(_historyThumbQueue, ^{
+        @autoreleasepool {
+            UIImage *thumb = nil;
+            CGImageSourceRef src = CGImageSourceCreateWithURL(
+                (__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+            if (src) {
+                NSDictionary *options = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                    (id)kCGImageSourceShouldCacheImmediately: @YES,
+                };
+                CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+                    src, 0, (__bridge CFDictionaryRef)options);
+                if (cg) {
+                    thumb = [UIImage imageWithCGImage:cg scale:scale
+                                          orientation:UIImageOrientationUp];
+                    CGImageRelease(cg);
+                }
+                CFRelease(src);
+            }
+            if (thumb) {
+                NSUInteger cost = (NSUInteger)(thumb.size.width * scale) *
+                                  (NSUInteger)(thumb.size.height * scale) * 4;
+                [cache setObject:thumb forKey:key cost:cost];
+            }
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(thumb);
+                });
+            }
+        }
+    });
+}
+- (NSString *)historyKindTitle:(NSDictionary *)entry {
+    NSString *kind = entry[@"kind"];
+    if ([kind isEqualToString:@"copy"]) return @"复制";
+    if ([kind isEqualToString:@"save"]) return @"保存";
+    if ([kind isEqualToString:@"longpin"]) return @"长图";
+    return @"贴图";
+}
+
 - (CGRect)historyRectForEntry:(NSDictionary *)entry image:(UIImage *)image {
     NSString *s = entry[@"rect"];
     if ([s isKindOfClass:NSString.class] && s.length) {
@@ -2647,6 +2818,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)deleteHistoryEntry:(NSDictionary *)entry {
     NSString *file = entry[@"file"];
+    NSString *thumbKey = [self historyThumbCacheKey:entry];
+    if (thumbKey) [_historyThumbCache removeObjectForKey:thumbKey];
     dispatch_async(_historyQueue, ^{
         NSString *dir = [self historyDirectory];
         if (!dir) return;
@@ -2776,6 +2949,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     }
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
     CGFloat itemW = (cardBounds.size.width - 16 * 2 - 6 * 2) / 3.0;
+    // 缩略图降采样目标：cell 边长 x 屏幕 scale，不多解一个像素。
+    _historyThumbPixelSize = ceil(itemW * UIScreen.mainScreen.scale);
     layout.itemSize = CGSizeMake(itemW, itemW); // 干净方形网格（系统相册感），点图查看
     layout.minimumInteritemSpacing = 6;
     layout.minimumLineSpacing = 6;
@@ -2787,6 +2962,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     grid.backgroundColor = UIColor.clearColor;
     grid.dataSource = self;
     grid.delegate = self;
+    grid.prefetchDataSource = self; // 滚动前预取缩略图进缓存
     grid.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [grid registerClass:UICollectionViewCell.class
@@ -2809,23 +2985,92 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         [cv dequeueReusableCellWithReuseIdentifier:@"snap" forIndexPath:indexPath];
     UIImageView *iv = [cell.contentView viewWithTag:1];
     if (!iv) {
+        // 系统相册式卡片：连续圆角 + 发丝描边 + 占位底色。
         iv = [[UIImageView alloc] initWithFrame:cell.contentView.bounds];
         iv.tag = 1;
         iv.contentMode = UIViewContentModeScaleAspectFill;
         iv.clipsToBounds = YES;
-        iv.layer.cornerRadius = 6;
+        iv.layer.cornerRadius = 10;
+        iv.layer.cornerCurve = kCACornerCurveContinuous;
+        iv.layer.borderWidth = 0.5;
+        iv.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
         iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
         iv.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [cell.contentView addSubview:iv];
+        // 来源角标（贴图/复制/保存/长图）：系统薄材质小胶囊。
+        UIVisualEffectView *chip = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect
+                effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+        chip.tag = 2;
+        chip.layer.cornerRadius = 8;
+        chip.layer.cornerCurve = kCACornerCurveContinuous;
+        chip.clipsToBounds = YES;
+        chip.userInteractionEnabled = NO;
+        UILabel *chipLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        chipLabel.tag = 3;
+        chipLabel.font = [UIFont systemFontOfSize:10
+                                           weight:UIFontWeightSemibold];
+        chipLabel.textColor = UIColor.whiteColor;
+        chipLabel.textAlignment = NSTextAlignmentCenter;
+        [chip.contentView addSubview:chipLabel];
+        [cell.contentView addSubview:chip];
     }
     iv.frame = cell.contentView.bounds;
     iv.image = nil;
-    if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count) {
-        NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
-        iv.image = [self historyImageForEntry:entry];
+    UIVisualEffectView *chip = [cell.contentView viewWithTag:2];
+    UILabel *chipLabel = [chip.contentView viewWithTag:3];
+    if (indexPath.item < 0 || (NSUInteger)indexPath.item >= _historyShown.count) {
+        chip.hidden = YES;
+        objc_setAssociatedObject(iv, &STHistoryThumbTokenKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return cell;
+    }
+    NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
+    NSString *kindTitle = [self historyKindTitle:entry];
+    chip.hidden = NO;
+    chipLabel.text = kindTitle;
+    CGFloat chipW = [kindTitle sizeWithAttributes:
+        @{NSFontAttributeName: chipLabel.font}].width + 12;
+    chip.frame = CGRectMake(6, cell.contentView.bounds.size.height - 24,
+                            chipW, 18);
+    chipLabel.frame = chip.bounds;
+    cell.accessibilityLabel = kindTitle;
+    // 缓存命中直接上图；未命中异步降采样，token 防 cell 复用错位。
+    NSString *token = entry[@"file"];
+    objc_setAssociatedObject(iv, &STHistoryThumbTokenKey, token,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIImage *cached = [self cachedHistoryThumbnailForEntry:entry];
+    if (cached) {
+        iv.image = cached;
+    } else {
+        __weak UIImageView *weakIV = iv;
+        [self loadHistoryThumbnailForEntry:entry
+                                completion:^(UIImage *thumb) {
+            UIImageView *strongIV = weakIV;
+            if (!thumb || !strongIV) return;
+            NSString *current = objc_getAssociatedObject(
+                strongIV, &STHistoryThumbTokenKey);
+            if ([current isEqualToString:token])
+                strongIV.image = thumb;
+        }];
     }
     return cell;
+}
+
+// 预取：cell 露出前先把缩略图降采样进缓存，滚动时只剩上图。
+- (void)collectionView:(UICollectionView *)cv
+    prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    for (NSIndexPath *path in indexPaths) {
+        if (path.item < 0 || (NSUInteger)path.item >= _historyShown.count)
+            continue;
+        [self loadHistoryThumbnailForEntry:_historyShown[(NSUInteger)path.item]
+                                completion:nil];
+    }
+}
+- (void)collectionView:(UICollectionView *)cv
+    cancelPrefetchingForItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    // 降采样便宜且结果进缓存可复用，不取消。
 }
 
 // 历史查看页：点图查看（系统相册感）——深色底、图片居中可缩放、
@@ -2853,9 +3098,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     UIImageView *iv = [[UIImageView alloc] initWithImage:image];
     iv.contentMode = UIViewContentModeScaleAspectFit;
     iv.tag = 9202;
+    // 系统相册式适配：按宽高比贴合屏幕（缩略图先行、原图后换时
+    // 尺寸一致不跳动）；双击/捏合缩放照常。
     CGFloat scale = MIN(bounds.size.width / MAX(image.size.width, 1),
                         bounds.size.height / MAX(image.size.height, 1));
-    scale = MIN(scale, 1.0);
     iv.frame = CGRectMake(0, 0, image.size.width * scale,
                           image.size.height * scale);
     iv.center = CGPointMake(bounds.size.width / 2, bounds.size.height / 2);
@@ -2878,15 +3124,21 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         forControlEvents:UIControlEventTouchUpInside];
     [viewer addSubview:close];
 
-    // 底部：系统材质工具条，复制/保存/贴图/删除
+    // 底部四键：系统薄材质工具条（systemThinMaterial）+ 顶部发丝线，
+    // 复制/保存/贴图/删除，与系统相册工具栏一致。
     CGFloat barH = 76;
     UIVisualEffectView *bar = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     bar.frame = CGRectMake(0, bounds.size.height - barH,
                            bounds.size.width, barH);
     bar.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                            UIViewAutoresizingFlexibleTopMargin;
     [viewer addSubview:bar];
+    UIView *hairline = [[UIView alloc]
+        initWithFrame:CGRectMake(0, 0, bounds.size.width, 0.5)];
+    hairline.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
+    hairline.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [bar.contentView addSubview:hairline];
     NSArray<NSArray<NSString *> *> *items = @[
         @[@"doc.on.doc", @"复制"],
         @[@"square.and.arrow.down", @"保存"],
@@ -2999,12 +3251,34 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.item < 0 || (NSUInteger)indexPath.item >= _historyShown.count) return;
     NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
-    UIImage *image = [self historyImageForEntry:entry];
-    if (!image) {
-        [self showToast:@"图片已不存在"];
+    UIImage *thumb = [self cachedHistoryThumbnailForEntry:entry];
+    if (!thumb) {
+        // 无缓存缩略图时同步读原图（少见），行为与旧版一致。
+        UIImage *image = [self historyImageForEntry:entry];
+        if (!image) {
+            [self showToast:@"图片已不存在"];
+            return;
+        }
+        [self showHistoryViewerForEntry:entry image:image];
         return;
     }
-    [self showHistoryViewerForEntry:entry image:image]; // 点图查看，不贴图
+    // 缩略图先行打开查看页（点按即响应），原图后台解码后无缝替换；
+    // 复制/保存/贴图在替换前用缩略图、替换后用原图。
+    [self showHistoryViewerForEntry:entry image:thumb];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *full = [weakSelf historyImageForEntry:entry];
+        if (full) full = [full prepareForDisplay] ?: full;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong || !full) return;
+            if (![strong->_viewerEntry isEqual:entry] ||
+                !strong->_historyViewer) return;
+            strong->_viewerImage = full;
+            UIImageView *iv = [strong->_historyViewer viewWithTag:9202];
+            if ([iv isKindOfClass:UIImageView.class]) iv.image = full;
+        });
+    });
 }
 
 - (void)historyLongPress:(UILongPressGestureRecognizer *)g {
@@ -3014,9 +3288,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!path || path.item < 0 ||
         (NSUInteger)path.item >= _historyShown.count) return;
     NSDictionary *entry = _historyShown[(NSUInteger)path.item];
-    UIImage *image = [self historyImageForEntry:entry];
-    if (!image) { [self showToast:@"图片已不存在"]; return; }
-    // 长按只删除（点图查看，复制/保存/贴图在查看页底部）。
+    // 长按只删除，不解码原图（点图查看，复制/保存/贴图在查看页底部）。
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:nil message:nil
         preferredStyle:UIAlertControllerStyleActionSheet];
