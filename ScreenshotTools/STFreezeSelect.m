@@ -1499,34 +1499,31 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionScreenshotFull) {
         // 底部条「截图」：系统原版截屏（闪光+左下预览+进相册），
-        // 不再整屏贴图、不记历史。干净退出框选（已有贴图保留），
-        // 隐藏整窗（框选层/双条/贴图都不入镜），等合成器下屏后
-        // 经一次性 bypass 调原版入口（不被源头拦截 hook 吞掉），
-        // 预览出现后再恢复贴图可见。
-        [self cancelCropNotifying:YES];
+        // 不再整屏贴图、不记历史。当前屏幕原样入镜：不隐藏窗口、
+        // 不先退出框选，已拉的红框/圆点手柄/尺寸标签/动作条/底部条
+        // 全部带进图里（无选区时底部条同样入镜）。框选层平时带
+        // 抓屏排除标记，截图前解除；布局 flush 后经一次性 bypass
+        // 调原版入口（不被源头拦截 hook 吞掉）。抓屏完成后短延迟
+        // 再干净退出框选（贴图保留），预览动画时框选 UI 已消失、
+        // 不盖系统预览缩略图。
+        _actionInFlight = YES; // 防连点叠两次系统截图
         NSUInteger generation = _sessionGeneration;
-        _window.hidden = YES;
+        STIncludeInSnapshotRecursive(_cropView);
+        [_window layoutIfNeeded];
         [CATransaction flush];
+        if (!STPerformSystemScreenshotWithPreview()) {
+            _actionInFlight = NO;
+            STExcludeFromSnapshotRecursive(_cropView); // 恢复排除，留在会话
+            [self showToast:@"截图失败，请重试"];
+            return;
+        }
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;
-            if (generation != strong->_sessionGeneration) {
-                [strong refreshWindowVisibility]; // 已有新会话，放弃本次
-                return;
-            }
-            if (!STPerformSystemScreenshotWithPreview()) {
-                [strong refreshWindowVisibility];
-                [strong showToast:@"截图失败，请重试"];
-                return;
-            }
-            // 等系统预览上屏后再恢复贴图，避免贴图盖住预览缩略图；
-            // 期间若用户重新触发框选，refresh 按新会话状态处理。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                [weakSelf refreshWindowVisibility];
-            });
+            if (generation != strong->_sessionGeneration || !strong->_cropView) return;
+            [strong cancelCropNotifying:YES]; // 贴图保留，refresh 恢复其可见
         });
         return;
     }

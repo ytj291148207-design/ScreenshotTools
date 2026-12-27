@@ -1028,3 +1028,4 @@ FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
 FOUNDATION_EXPORT BOOL STPerformSystemScreenshotWithPreview(void);
 FOUNDATION_EXPORT void STShowOverlayToast(NSString *text, BOOL ok);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);
+FOUNDATION_EXPORT void STIncludeInSnapshotRecursive(UIView *view);

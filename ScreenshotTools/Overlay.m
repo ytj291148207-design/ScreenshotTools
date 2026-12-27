@@ -69,6 +69,20 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     for (UIView *subview in view.subviews) STExcludeFromSnapshotRecursive(subview);
 }
 
+// 解除抓屏排除（清 bit 1，保留其它位）：底部「截图」键要把当前屏幕
+// 原样入镜（红框/手柄/双条），截图前对框选层调用。
+void STIncludeInSnapshotRecursive(UIView *view) {
+    static NSString *const key = @"disableUpdateMask";
+    SEL selector = NSSelectorFromString(key);
+    if (view.layer && [view.layer respondsToSelector:selector]) {
+        @try {
+            NSUInteger mask = [[view.layer valueForKey:key] unsignedIntegerValue];
+            [view.layer setValue:@(mask & ~(NSUInteger)(1 << 1)) forKey:key];
+        } @catch (__unused NSException *exception) {}
+    }
+    for (UIView *subview in view.subviews) STIncludeInSnapshotRecursive(subview);
+}
+
 // 标准/即时/冻结触发：立即隐藏系统预览（无动画），避免抓屏抓到淡出中的缩略图。
 static void STDismissSystemScreenshotPreviewWindowImmediately(void) {
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
