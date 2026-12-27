@@ -49,8 +49,21 @@ ScreenshotToolsCCLong_FRAMEWORKS = Foundation UIKit CoreFoundation
 ScreenshotToolsCCLong_LDFLAGS = -undefined dynamic_lookup
 ScreenshotToolsCCLong_INSTALL = 1
 
+# 独立进程 OCR 工具（学 Snapper3 snapper3ocrd）：Vision 不进 SpringBoard，
+# ANE dealloc 崩溃只死工具进程。rootless 装 /var/jb/usr/bin，
+# roothide 转换后 /usr/bin（.jbroot 下），运行时按 dylib 位置解析。
+TOOL_NAME = stocrtool
+stocrtool_FILES = STOCRTool.m
+stocrtool_INSTALL_PATH = /usr/bin
+stocrtool_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
+stocrtool_FRAMEWORKS = Foundation CoreGraphics ImageIO Vision
+stocrtool_CODESIGN_FLAGS = -Sstocrtool-entitlements.plist
+
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/bundle.mk
+include $(THEOS_MAKE_PATH)/tool.mk
 
 before-package::
 	chmod 0755 $(THEOS_STAGING_DIR)/DEBIAN/postinst 2>/dev/null || true
+	chmod 0755 $(THEOS_STAGING_DIR)/usr/bin/stocrtool 2>/dev/null || true
+	chmod 0755 $(THEOS_STAGING_DIR)/var/jb/usr/bin/stocrtool 2>/dev/null || true

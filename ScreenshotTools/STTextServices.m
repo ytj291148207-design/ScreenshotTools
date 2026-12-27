@@ -3,12 +3,16 @@
 // 无需额外链接库（HMAC/SHA256/MD5 均可用）。
 #import "STTextServices.h"
 #import "STShared.h"
-#import <Vision/Vision.h>
-#import <CoreImage/CoreImage.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <spawn.h>
+#import <sys/wait.h>
+#import <signal.h>
+#import <unistd.h>
+
+extern char **environ;
 
 static const NSTimeInterval STTextServiceTimeout = 15.0;
 
@@ -118,31 +122,7 @@ static NSString *STImageBase64(UIImage *image) {
     return [jpeg base64EncodedStringWithOptions:0];
 }
 
-// ------------------------------------------------ 系统 Vision（本地）
-
-// Vision 请求/处理器永不释放池：崩溃 .ips 实证为 ANE 模型 dealloc 时
-// _dispatch_semaphore_dispose「Semaphore object deallocated while in
-// use」（iOS 16.3.1 SpringBoard 内）。Snapper3 把 OCR 放独立守护进程
-// snapper3ocrd 避开此坑；进程内最稳妥的等价手段是请求/处理器用完
-// 不 dealloc（OCR 低频，每次多留一份模型引用，换绝不安全模式）。
-static void STVisionRetainForever(id object) {
-    if (!object) return;
-    static NSMutableArray *pool;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ pool = [NSMutableArray array]; });
-    @synchronized (pool) { [pool addObject:object]; }
-}
-// Snapper 守护进程同款参数：preferBackgroundProcessing + usesCPUOnly，
-// 两者都在全部配置完成后最后设置（改 revision/语言可能重置）。
-static void STVisionApplySafeConfig(VNRecognizeTextRequest *request) {
-    if ([request respondsToSelector:@selector(setPreferBackgroundProcessing:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setPreferBackgroundProcessing:), YES);
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-}
-
+// ------------------------------------------------ 系统 Vision（独立进程 stocrtool）
 static NSArray<NSString *> *STVisionLanguages(STOCRLanguage language) {
     switch (language) {
         case STOCRLanguageZhHant: return @[@"zh-Hant", @"en-US"];
@@ -181,352 +161,38 @@ static UIImage *STVisionNormalizedImage(UIImage *image, CGFloat scaleFactor) {
     }];
 }
 
-// 灰度 + 对比增强版（深色底/低对比截图兜底）。
-static UIImage *STVisionEnhancedImage(UIImage *image) {
-    if (!image.CGImage) return nil;
-    CIImage *input = [CIImage imageWithCGImage:image.CGImage];
-    CIFilter *mono = [CIFilter filterWithName:@"CIColorControls"];
-    [mono setValue:input forKey:kCIInputImageKey];
-    [mono setValue:@0.0 forKey:kCIInputSaturationKey];
-    [mono setValue:@1.35 forKey:kCIInputContrastKey];
-    [mono setValue:@0.05 forKey:kCIInputBrightnessKey];
-    CIImage *output = mono.outputImage;
-    if (!output) return nil;
-    static CIContext *context;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
-    CGImageRef cg = [context createCGImage:output fromRect:output.extent];
-    if (!cg) return nil;
-    UIImage *result = [UIImage imageWithCGImage:cg];
-    CGImageRelease(cg);
-    return result;
-}
-
-static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
-    VNRequestTextRecognitionLevel level, NSInteger revision,
-    NSArray<NSString *> *languages, NSString **errorMessage, double *outScore,
-    BOOL preferCJK);
-static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
-    VNRequestTextRecognitionLevel level, NSInteger revision,
-    NSString *language, NSString **errorMessage, double *outScore,
-    BOOL preferCJK);
-// 同步执行，调用方放后台队列。image 须已归一化（方向 Up）。
-static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
-                                       VNRequestTextRecognitionLevel level,
-                                       NSInteger revision,
-                                       NSArray<NSString *> *languages,
-                                       NSString **errorMessage) {
-    return STVisionRecognizeScored(image, correction, level, revision,
-                                   languages, errorMessage, NULL, NO);
-}
-static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
-                                       VNRequestTextRecognitionLevel level,
-                                       NSInteger revision,
-                                       NSArray<NSString *> *languages,
-                                       NSString **errorMessage,
-                                       double *outScore,
-                                       BOOL preferCJK) {
-    if (!image.CGImage) {
-        if (errorMessage) *errorMessage = @"图片无效";
-        return nil;
-    }
-    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = level;
-    if (revision > 0) request.revision = (NSUInteger)revision;
-    // minimumTextHeight 为 iOS 16+ 属性（默认 1/32 会吞掉截图正文
-    // 小字，设 0 不设下限）；iOS 15 无此 setter，必须运行时守卫，
-    // 否则 unrecognized selector 崩溃。iOS 15 靠 2x 放大兜底小字。
-    // 不设 minimumTextHeight（Snapper 守护进程亦不设；0 会让检测器
-    // 走全图小字路径，模型负载与崩溃面都更大）。小字靠放大钳制。
-    // iOS 16+ 自动检测语言会忽略 recognitionLanguages（中文被按英文
-    // 模型识别成拉丁乱码的头号嫌疑），必须显式关掉；语言最后设置，
-    // 避免改 revision/level 时被重置。zh-Hans 必须排第一。
-    if ([request respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setAutomaticallyDetectsLanguage:), NO);
-    if (languages.count) request.recognitionLanguages = languages;
-    // 语言校正由调用方决定（现统一开，中文也开）。
-    request.usesLanguageCorrection = correction;
-    STVisionApplySafeConfig(request);
-    NSLog(@"[ScreenshotTools OCR] revision=%ld level=%ld correction=%d "
-          @"languages=%@ image=%dx%d",
-          (long)revision, (long)level, correction,
-          [request.recognitionLanguages componentsJoinedByString:@","],
-          (int)CGImageGetWidth(image.CGImage),
-          (int)CGImageGetHeight(image.CGImage));
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:image.CGImage
-            orientation:kCGImagePropertyOrientationUp options:@{}];
-    STVisionRetainForever(request);
-    STVisionRetainForever(handler);
-    STDiagLog(@"OCR perform begin");
-    NSError *performError = nil;
-    BOOL performed = NO;
-    // iOS 16.3.1 Vision/ANE 已知崩溃（.ips：VNCRImageReaderDetector
-    // 线程内 _ANEModel dealloc 时 semaphore deallocated while in use）：
-    // 请求/处理器在 autoreleasepool 内保活到结果取完，链路串行化见
-    // STVisionRecognize 入口的串行队列，避免并发 OCR/扫码叠加。
-    @try {
-        performed = [handler performRequests:@[request] error:&performError];
-    } @catch (NSException *exception) {
-        performed = NO;
-        if (!performError)
-            performError = [NSError errorWithDomain:@"STVision" code:-1
-                userInfo:@{NSLocalizedDescriptionKey:
-                    exception.reason ?: @"Vision 异常"}];
-    }
-    (void)handler; (void)request;
-    if (!performed) {
-        if (errorMessage)
-            *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
-                             performError.localizedDescription ?: @"未知错误"];
-        return nil;
-    }
-    // 阅读顺序排序：Vision 结果顺序不保证行序。按 boundingBox
-    // （原点左下）顶边从上到下、同行（纵向重叠过半）从左到右，
-    // 同行碎片合并一行，标点原样保留。低置信噪声（图标误认）过滤。
-    NSMutableArray<VNRecognizedTextObservation *> *obsList =
-        [NSMutableArray array];
-    for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        if (top.string.length && top.confidence >= 0.25) [obsList addObject:obs];
-    }
-    [obsList sortUsingComparator:^NSComparisonResult(
-        VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
-        CGRect ba = a.boundingBox, bb = b.boundingBox;
-        CGFloat overlap = MIN(CGRectGetMaxY(ba), CGRectGetMaxY(bb)) -
-                          MAX(CGRectGetMinY(ba), CGRectGetMinY(bb));
-        CGFloat minH = MIN(ba.size.height, bb.size.height);
-        if (minH > 0 && overlap > minH * 0.5) // 同一行
-            return ba.origin.x < bb.origin.x ? NSOrderedAscending
-                                             : NSOrderedDescending;
-        return CGRectGetMaxY(ba) > CGRectGetMaxY(bb) ? NSOrderedAscending
-                                                      : NSOrderedDescending;
-    }];
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    CGRect lineBox = CGRectNull;
-    double score = 0;
-    for (VNRecognizedTextObservation *obs in obsList) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        double lineScore = (double)top.string.length * (0.5 + top.confidence);
-        if (preferCJK) {
-            // 中文优先择优：CJK 字符加权、纯拉丁乱码降权，防止放大版
-            // 英文模型乱码靠字数赢过正确中文（真机中文全错即此类）。
-            NSUInteger cjk = 0;
-            for (NSUInteger ci = 0; ci < top.string.length; ci++) {
-                unichar ch = [top.string characterAtIndex:ci];
-                if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
-            }
-            lineScore += (double)cjk * 2.0;
-            if (cjk == 0) lineScore *= 0.35;
-        }
-        score += lineScore;
-        CGRect box = obs.boundingBox;
-        BOOL sameLine = !CGRectIsNull(lineBox) &&
-            (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
-             MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box))) >
-                MIN(lineBox.size.height, box.size.height) * 0.5;
-        if (sameLine && lines.count) {
-            NSString *prev = lines.lastObject;
-            BOOL needSpace = prev.length && top.string.length &&
-                ![prev hasSuffix:@" "] &&
-                [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[prev characterAtIndex:prev.length - 1]] &&
-                [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[top.string characterAtIndex:0]];
-            lines[lines.count - 1] = [prev stringByAppendingFormat:@"%@%@",
-                needSpace ? @" " : @"", top.string];
-            lineBox = CGRectUnion(lineBox, box);
-        } else {
-            [lines addObject:top.string];
-            lineBox = box;
+// 工具路径解析：rootless /var/jb/usr/bin；roothide 在 .jbroot/usr/bin。
+// 优先按本 dylib 实际位置推导 jbroot（两种方案都准），再试固定路径。
+static NSString *STOCRToolPath(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    Dl_info info;
+    if (dladdr((const void *)STOCRToolPath, &info) && info.dli_fname) {
+        NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
+        NSString *suffix = @"/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib";
+        if ([dylibPath hasSuffix:suffix]) {
+            NSString *root = [dylibPath substringToIndex:
+                dylibPath.length - suffix.length];
+            [candidates addObject:[root stringByAppendingPathComponent:
+                @"usr/bin/stocrtool"]];
         }
     }
-    if (outScore) *outScore = score;
-    NSString *text = [lines componentsJoinedByString:@"\n"];
-    return text.length ? text : nil;
+    [candidates addObjectsFromArray:@[@"/var/jb/usr/bin/stocrtool",
+                                      @"/usr/bin/stocrtool"]];
+    for (NSString *path in candidates)
+        if ([fm isExecutableFileAtPath:path]) return path;
+    return nil;
 }
 
-// Snapper3 等价配置（反编译行为移植）：原始 CGImage 直喂无 orientation
-// 参数、单语言、usesLanguageCorrection=YES（中文也开）、usesCPUOnly=YES、
-// 不设 minimumTextHeight / automaticallyDetectsLanguage。中文乱码时
-// 这组已验证组合优先，其余增强链随后按 CJK 加权分择优。
-static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
-    VNRequestTextRecognitionLevel level, NSInteger revision,
-    NSString *language, NSString **errorMessage, double *outScore,
-    BOOL preferCJK) {
-    if (!image.CGImage || !language.length) return nil;
-    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = level;
-    request.usesLanguageCorrection = YES;
-    request.recognitionLanguages = @[language];
-    if (revision > 0) request.revision = (NSUInteger)revision;
-    // 改 revision 会重置语言，之后再设一次保证单语言生效。
-    request.recognitionLanguages = @[language];
-    STVisionApplySafeConfig(request);
-    NSLog(@"[ScreenshotTools OCR] snapper-style level=%ld revision=%ld "
-          @"language=%@ image=%dx%d", (long)level, (long)revision, language,
-          (int)CGImageGetWidth(image.CGImage),
-          (int)CGImageGetHeight(image.CGImage));
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:image.CGImage options:@{}];
-    STVisionRetainForever(request);
-    STVisionRetainForever(handler);
-    NSError *performError = nil;
-    BOOL performed = NO;
-    // iOS 16.3.1 Vision/ANE 已知崩溃（.ips：VNCRImageReaderDetector
-    // 线程内 _ANEModel dealloc 时 semaphore deallocated while in use）：
-    // 请求/处理器在 autoreleasepool 内保活到结果取完，链路串行化见
-    // STVisionRecognize 入口的串行队列，避免并发 OCR/扫码叠加。
-    @try {
-        performed = [handler performRequests:@[request] error:&performError];
-    } @catch (NSException *exception) {
-        performed = NO;
-        if (!performError)
-            performError = [NSError errorWithDomain:@"STVision" code:-1
-                userInfo:@{NSLocalizedDescriptionKey:
-                    exception.reason ?: @"Vision 异常"}];
-    }
-    (void)handler; (void)request;
-    if (!performed) {
-        if (errorMessage)
-            *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
-                             performError.localizedDescription ?: @"未知错误"];
-        return nil;
-    }
-    NSMutableArray<VNRecognizedTextObservation *> *obsList =
-        [NSMutableArray array];
-    for (VNRecognizedTextObservation *obs in request.results ?: @[])
-        if ([obs topCandidates:1].firstObject.string.length)
-            [obsList addObject:obs];
-    [obsList sortUsingComparator:^NSComparisonResult(
-        VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
-        CGRect ba = a.boundingBox, bb = b.boundingBox;
-        CGFloat overlap = MIN(CGRectGetMaxY(ba), CGRectGetMaxY(bb)) -
-                          MAX(CGRectGetMinY(ba), CGRectGetMinY(bb));
-        CGFloat minH = MIN(ba.size.height, bb.size.height);
-        if (minH > 0 && overlap > minH * 0.5)
-            return ba.origin.x < bb.origin.x ? NSOrderedAscending
-                                             : NSOrderedDescending;
-        return CGRectGetMaxY(ba) > CGRectGetMaxY(bb) ? NSOrderedAscending
-                                                      : NSOrderedDescending;
-    }];
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    CGRect lineBox = CGRectNull;
-    double score = 0;
-    for (VNRecognizedTextObservation *obs in obsList) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        double lineScore = (double)top.string.length * (0.5 + top.confidence);
-        if (preferCJK) {
-            NSUInteger cjk = 0;
-            for (NSUInteger ci = 0; ci < top.string.length; ci++) {
-                unichar ch = [top.string characterAtIndex:ci];
-                if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
-            }
-            lineScore += (double)cjk * 2.0;
-            if (cjk == 0) lineScore *= 0.35;
-        }
-        score += lineScore;
-        CGRect box = obs.boundingBox;
-        BOOL sameLine = !CGRectIsNull(lineBox) &&
-            (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
-             MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box))) >
-                MIN(lineBox.size.height, box.size.height) * 0.5;
-        if (sameLine && lines.count) {
-            lines[lines.count - 1] = [lines.lastObject
-                stringByAppendingString:top.string];
-            lineBox = CGRectUnion(lineBox, box);
-        } else {
-            [lines addObject:top.string];
-            lineBox = box;
-        }
-    }
-    if (outScore) *outScore = score;
-    NSString *text = [lines componentsJoinedByString:@"\n"];
-    return text.length ? text : nil;
-}
-
-static BOOL STTextContainsCJK(NSString *text) {
-    for (NSUInteger i = 0; i < text.length; i++) {
-        unichar ch = [text characterAtIndex:i];
-        if (ch >= 0x4E00 && ch <= 0x9FFF) return YES;
-    }
-    return NO;
-}
-
+// 独立进程 OCR（根治安全模式）：SpringBoard 内绝不跑 Vision，
+// 选区图写临时 PNG → posix_spawn stocrtool → 读结果文件。
+// 工具崩溃/超时只 toast 失败，SB 不受影响。翻译复用此链。
 static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) {
     UIImage *base = STVisionNormalizedImage(image, 1.0);
     if (!base.CGImage) {
         if (errorMessage) *errorMessage = @"图片无效（无像素数据）";
         return nil;
     }
-    // Accurate + Revision3（iOS 16+；iOS 15 无 Rev3 用 Rev2）：Fast+
-    // Rev2 中文乱码实证（「系统 Vision（本地）」→拉丁乱码）。防崩靠
-    // 请求/处理器永不释放 + 单次 + 串行 + 钳制 + preferBackground，
-    // 不再靠降级识别质量。
-    BOOL rev3 = [NSProcessInfo.processInfo
-        isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
-    NSInteger primaryRevision = rev3
-        ? (NSInteger)VNRecognizeTextRequestRevision3
-        : (NSInteger)VNRecognizeTextRequestRevision2;
-    // 语言：与当前 revision 支持表取交集；查不到表时直接用期望语言，
-    // 绝不因查询失败把语言清空（旧版清空后默认英文，中文必空）。
-    NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
-    NSError *supportedError = nil;
-    NSArray<NSString *> *supported = nil;
-    if ([VNRecognizeTextRequest respondsToSelector:
-            @selector(supportedRecognitionLanguagesForTextRecognitionLevel:revision:error:)])
-        supported = [VNRecognizeTextRequest
-            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
-            revision:(NSUInteger)primaryRevision error:&supportedError];
-    NSMutableArray<NSString *> *languages = [NSMutableArray array];
-    if (supported.count) {
-        // 前缀匹配：支持表写法与期望不一致（如带地区后缀）时旧版精确
-        // 匹配会把 zh-Hans 过滤掉、只剩 en-US，中文必变拉丁乱码。
-        for (NSString *lang in wanted) {
-            for (NSString *sup in supported) {
-                if ([sup isEqualToString:lang] ||
-                    [sup hasPrefix:[lang stringByAppendingString:@"-"]] ||
-                    [lang hasPrefix:[sup stringByAppendingString:@"-"]]) {
-                    if (![languages containsObject:lang])
-                        [languages addObject:lang];
-                    break;
-                }
-            }
-        }
-    }
-    // 期望语言绝不丢：交集缺了中文也把期望列表整体用上（Vision 对
-    // 不支持的语言至多忽略该项，不会把中文降级成英文模型）。
-    if (![languages containsObject:wanted.firstObject])
-        languages = [wanted mutableCopy];
-    NSLog(@"[ScreenshotTools OCR] wanted=%@ supported=%@ using=%@",
-          [wanted componentsJoinedByString:@","],
-          supported.count ? [supported componentsJoinedByString:@","] : @"(nil)",
-          [languages componentsJoinedByString:@","]);
-    BOOL chinese = NO;
-    for (NSString *lang in languages)
-        if ([lang hasPrefix:@"zh"]) chinese = YES;
-
-    NSString *lastError = nil;
-    NSString *text = nil;
-    // Snapper 等价单语言：取支持表原样字符串（不自拼），查不到用期望值。
-    NSString *singleLanguage = wanted.firstObject;
-    for (NSString *sup in supported ?: @[]) {
-        if ([sup isEqualToString:wanted.firstObject] ||
-            [sup hasPrefix:[wanted.firstObject stringByAppendingString:@"-"]]) {
-            singleLanguage = sup;
-            break;
-        }
-    }
-    // 兜底链：原图精确（中文关校正）→ 原图开校正 → 2x 放大 →
-    // 灰度增强 → 快速级别 → 旧 revision。任一出字即返回。
-    // 准确优先：原图与 2x 放大都试，按字数×置信度择优（旧版任一
-    // 出字即返回，小字误认/漏行也直接交差，与原文对不上）。
-    // 单次识别（彻底防崩）：旧链最多 3 次 performRequests 仍在
-    // iOS 16.3.1 触发 Vision ANE 模型 dealloc 信号量崩溃。现只跑
-    // 一次：图片长边钳到 1024–2048（过大降采样防 ANE 内存峰值，
-    // 过小放大保小字），Accurate + 单/主语言 + 校正 + CPU only。
-    // 识别为空直接返回，不再重试叠加模型建毁。
     CGFloat pixelLong = MAX(image.size.width * image.scale,
                             image.size.height * image.scale);
     CGFloat factor = pixelLong > 2048 ? 2048.0 / pixelLong
@@ -534,31 +200,80 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
     UIImage *sized = factor == 1.0 ? base
                                    : STVisionNormalizedImage(image, factor);
     if (!sized.CGImage) sized = base;
-    NSArray<NSString *> *primaryLanguages = languages;
-    if (chinese && languages.count > 1)
-        primaryLanguages = @[singleLanguage];
-    double score = 0;
+    NSData *png = UIImagePNGRepresentation(sized);
+    if (!png.length) {
+        if (errorMessage) *errorMessage = @"图片编码失败";
+        return nil;
+    }
+    NSString *toolPath = STOCRToolPath();
+    if (!toolPath.length) {
+        STDiagLog(@"OCR tool missing");
+        if (errorMessage)
+            *errorMessage = @"OCR 组件缺失，请重装插件后再试";
+        return nil;
+    }
+    NSString *dir = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *stamp = NSUUID.UUID.UUIDString;
+    NSString *imagePath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ocr_%@.png", stamp]];
+    NSString *resultPath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ocr_%@.txt", stamp]];
+    if (![png writeToFile:imagePath atomically:YES]) {
+        if (errorMessage) *errorMessage = @"临时文件写入失败";
+        return nil;
+    }
+    NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
+    NSString *languageArg = [wanted componentsJoinedByString:@","];
     STDiagLog([NSString stringWithFormat:
-        @"OCR begin lang=%@ rev=%ld accurate=1 img=%dx%d",
-        [primaryLanguages componentsJoinedByString:@","],
-        (long)primaryRevision,
+        @"OCR spawn tool=%@ lang=%@ img=%dx%d", toolPath, languageArg,
         (int)CGImageGetWidth(sized.CGImage),
         (int)CGImageGetHeight(sized.CGImage)]);
-    // 语言校正开（中文也开，Snapper 同款；关校正中文乱码）。
-    text = STVisionRecognizeScored(sized, YES,
-        VNRequestTextRecognitionLevelAccurate, primaryRevision,
-        primaryLanguages, &lastError, &score, chinese);
-    STDiagLog(text.length ? @"OCR end ok" : @"OCR end empty/fail");
-    if (text.length) return text;
-    if (errorMessage) {
-        *errorMessage = lastError.length ? lastError :
-            [NSString stringWithFormat:
-             @"未识别到文字（图 %dx%d，语言 %@，revision %ld）",
-             (int)CGImageGetWidth(sized.CGImage),
-             (int)CGImageGetHeight(sized.CGImage),
-             [primaryLanguages componentsJoinedByString:@"/"],
-             (long)primaryRevision];
+    const char *argv[] = {toolPath.fileSystemRepresentation,
+                          imagePath.fileSystemRepresentation,
+                          languageArg.UTF8String,
+                          resultPath.fileSystemRepresentation, NULL};
+    pid_t pid = 0;
+    int spawnResult = posix_spawn(&pid, toolPath.fileSystemRepresentation,
+                                  NULL, NULL, (char *const *)argv, environ);
+    NSString *text = nil;
+    NSString *failure = nil;
+    if (spawnResult != 0 || pid <= 0) {
+        failure = [NSString stringWithFormat:
+            @"OCR 组件启动失败（%d）", spawnResult];
+    } else {
+        // 12 秒超时：轮询 waitpid，超时杀进程。
+        int status = 0;
+        BOOL finished = NO;
+        for (int i = 0; i < 120; i++) {
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == pid) { finished = YES; break; }
+            if (done < 0) break;
+            usleep(100000);
+        }
+        if (!finished) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            failure = @"OCR 超时，请重试";
+        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            failure = [NSString stringWithFormat:
+                @"OCR 组件异常退出（status %d）", status];
+        } else {
+            text = [NSString stringWithContentsOfFile:resultPath
+                encoding:NSUTF8StringEncoding error:nil];
+            text = [text stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        }
     }
+    [[NSFileManager defaultManager] removeItemAtPath:imagePath error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:resultPath error:nil];
+    STDiagLog(text.length ? @"OCR end ok (tool)"
+                          : [NSString stringWithFormat:@"OCR end fail (tool) %@",
+                             failure ?: @"empty"]);
+    if (text.length) return text;
+    if (errorMessage)
+        *errorMessage = failure ?: @"未识别到文字";
     return nil;
 }
 

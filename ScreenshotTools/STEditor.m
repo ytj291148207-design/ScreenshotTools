@@ -713,6 +713,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 @property(nonatomic) CGFloat magnifierRadius;
 @property(nonatomic) CGFloat magnifierZoom;
 @property(nonatomic) NSInteger selectedIndex;
+@property(nonatomic) CGFloat displayZoomScale; // 画布缩放倍数，手柄按此反比保持固定屏幕尺寸
 - (void)commitExternalAnnotation:(STEditorAnnotation *)annotation;
 - (CGRect)canvasRectForTextAnnotation:(STEditorAnnotation *)annotation;
 - (void)clampMagnifierDisplayForAnnotation:(STEditorAnnotation *)annotation;
@@ -744,6 +745,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if ((self = [super initWithFrame:frame])) {
         _annotations = [NSMutableArray array];
         _selectedIndex = -1;
+        _displayZoomScale = 1.0;
         _tool = STToolArrow;
         _strokeColor = STEditorAccentColor();
         _thicknessScale = 1.0;
@@ -1430,7 +1432,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
         STEditorAnnotation *selected = annotations[(NSUInteger)self.selectedIndex];
         NSArray<NSValue *> *handles = [self handlesForAnnotation:selected];
-        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:3.5];
+        // 手柄固定屏幕尺寸（直径约 11pt），不随图片缩放放大；
+        // 画布被 transform 缩放，半径按倍数反比。热区 20pt 不变。
+        CGFloat handleRadius = 5.5 / MAX(1.0, self.displayZoomScale);
+        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:handleRadius];
     }
 }
 
@@ -2376,6 +2381,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.imageView.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
     self.canvas.center = self.imageView.center;
     self.canvas.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
+    if (fabs(self.canvas.displayZoomScale - self.zoomScale) > 0.001) {
+        self.canvas.displayZoomScale = self.zoomScale;
+        [self.canvas setNeedsDisplay];
+    }
     BOOL zoomed = self.zoomScale > 1.02;
     self.zoomBadge.hidden = !zoomed;
     if (zoomed) {
