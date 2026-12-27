@@ -56,7 +56,10 @@ static NSString *STSHA256Hex(NSString *text) {
 static NSString *STMD5Hex(NSString *text) {
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     uint8_t digest[CC_MD5_DIGEST_LENGTH];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CC_MD5(data.bytes, (CC_LONG)data.length, digest);
+#pragma clang diagnostic pop
     return STHexString([NSData dataWithBytes:digest length:sizeof(digest)]);
 }
 
