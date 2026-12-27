@@ -296,6 +296,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     CADisplayLink *_buttonGlowLink;   // 按键文字炫彩发光流动动画（会话结束停）
     CGFloat _buttonGlowPhase;
     BOOL _buttonGlowOn;
+    NSInteger _buttonGlowTier; // 九档炫光（0 关，见 STShared）
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -529,16 +530,31 @@ static const CGFloat STCardButtonW = 54.0;
         if ([v isKindOfClass:UIButton.class]) [targets addObject:(UIButton *)v];
     return targets;
 }
-- (UIColor *)buttonGlowPatternColor:(CGFloat)phase {
+- (UIColor *)buttonGlowPatternColor:(CGFloat)phase tier:(NSInteger)tier {
     // 品质流光：48 档相位缓存九档霓虹配色渐变（粉→紫→蓝→青→绿→
     // 黄→橙循环）+ 移动白色高光带 + 闪点，避免每帧重绘。
-    static NSMutableArray<UIColor *> *cache = nil;
+    static NSMutableDictionary<NSNumber *, NSArray<UIColor *> *> *caches = nil;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cache = [NSMutableArray array];
-        // 九档配色锚点（hue）：玫红/粉/紫/靛/蓝/青/绿/黄/橙
-        static const CGFloat anchors[9] =
-            {0.96, 0.90, 0.78, 0.70, 0.60, 0.50, 0.36, 0.15, 0.07};
+    dispatch_once(&once, ^{ caches = [NSMutableDictionary dictionary]; });
+    NSArray<UIColor *> *cache = caches[@(tier)];
+    if (!cache) {
+        NSMutableArray<UIColor *> *built = [NSMutableArray array];
+        // 九档锚点：1 灰白(低饱和) 2 绿 3 蓝 4 紫 5 红 6 金
+        // 7 双色粉青 8/9 虹彩九色。单色档同色系深浅流动。
+        static const CGFloat tierAnchors[10][9] = {
+            {0,0,0,0,0,0,0,0,0},
+            {0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60},
+            {0.36,0.40,0.33,0.44,0.36,0.40,0.33,0.44,0.36},
+            {0.60,0.64,0.57,0.67,0.60,0.64,0.57,0.67,0.60},
+            {0.78,0.82,0.74,0.85,0.78,0.82,0.74,0.85,0.78},
+            {0.98,0.02,0.96,0.05,0.98,0.02,0.96,0.05,0.98},
+            {0.12,0.15,0.09,0.17,0.12,0.15,0.09,0.17,0.12},
+            {0.92,0.50,0.92,0.50,0.92,0.50,0.92,0.50,0.92},
+            {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
+            {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
+        };
+        const CGFloat *anchors = tierAnchors[MAX(0, MIN(9, tier))];
+        CGFloat sat = tier == 1 ? 0.08 : 1.0;
         for (int step = 0; step < 48; step++) {
             CGFloat offset = step / 48.0;
             UIGraphicsImageRendererFormat *fmt =
@@ -563,22 +579,24 @@ static const CGFloat STCardButtonW = 54.0;
                     CGFloat band = fabs(t - 0.5);
                     CGFloat shine = MAX(0.0, 1.0 - band * 6.0);
                     [[UIColor colorWithHue:hue
-                                saturation:1.0 - shine * 0.55
+                                saturation:sat * (1.0 - shine * 0.55)
                                 brightness:1.0 alpha:1.0] setFill];
                     CGContextFillRect(ctx.CGContext, CGRectMake(x, 0, 1, 20));
                 }
-                // 闪点：伪随机小白点，随相位错位
+                // 闪点：亮彩档最密，其余档少量
                 [[UIColor colorWithWhite:1 alpha:0.95] setFill];
-                for (int k = 0; k < 7; k++) {
+                for (int k = 0; k < (tier == 9 ? 12 : 4); k++) {
                     CGFloat sx = fmod((k * 37 + step * 5) % 96 + 96, 96);
                     CGFloat sy = (k * 11 + step * 3) % 18 + 1;
                     CGContextFillEllipseInRect(ctx.CGContext,
                         CGRectMake(sx, sy, 1.6, 1.6));
                 }
             }];
-            [cache addObject:[UIColor colorWithPatternImage:img]];
+            [built addObject:[UIColor colorWithPatternImage:img]];
         }
-    });
+        caches[@(tier)] = built;
+        cache = built;
+    }
     NSInteger idx = (NSInteger)floor(fmod(phase, 1.0) * 48.0);
     return cache[(NSUInteger)MAX(0, MIN(47, idx))];
 }
@@ -586,28 +604,26 @@ static const CGFloat STCardButtonW = 54.0;
     NSArray<UIButton *> *targets = [self buttonGlowTargets];
     for (NSUInteger i = 0; i < targets.count; i++) {
         CGFloat phase = _buttonGlowPhase + (CGFloat)i * 0.07;
-        UIColor *hueColor = [UIColor colorWithHue:fmod(phase, 1.0)
-                                       saturation:1.0 brightness:1.0 alpha:1.0];
-        targets[i].layer.shadowColor = hueColor.CGColor;
-        targets[i].layer.shadowRadius = 12.0;
-        targets[i].layer.shadowOpacity = 0.55;
-        targets[i].layer.shadowOffset = CGSizeZero;
+        // 炫光只作用于图标：文字保持普通前景色、不发光。
+        UIColor *pattern = [self buttonGlowPatternColor:phase
+                                                   tier:_buttonGlowTier];
+        BOOL bright = _buttonGlowTier == 9;
         for (UIView *sub in targets[i].subviews) {
-            if ([sub isKindOfClass:UILabel.class]) {
-                ((UILabel *)sub).textColor =
-                    [self buttonGlowPatternColor:phase];
-                sub.layer.shadowColor = hueColor.CGColor;
-                sub.layer.shadowRadius = 9.0;
+            if ([sub isKindOfClass:UIImageView.class]) {
+                ((UIImageView *)sub).tintColor = pattern;
+                sub.layer.shadowColor = pattern.CGColor;
+                sub.layer.shadowRadius = bright ? 13.0 : 9.0;
                 sub.layer.shadowOpacity = 1.0;
                 sub.layer.shadowOffset = CGSizeZero;
-            } else if ([sub isKindOfClass:UIImageView.class]) {
-                ((UIImageView *)sub).tintColor = hueColor;
-                sub.layer.shadowColor = hueColor.CGColor;
-                sub.layer.shadowRadius = 9.0;
-                sub.layer.shadowOpacity = 1.0;
-                sub.layer.shadowOffset = CGSizeZero;
+            } else if ([sub isKindOfClass:UILabel.class]) {
+                sub.layer.shadowOpacity = 0;
+                sub.layer.shadowRadius = 0;
             }
         }
+        targets[i].layer.shadowColor = pattern.CGColor;
+        targets[i].layer.shadowRadius = bright ? 16.0 : 10.0;
+        targets[i].layer.shadowOpacity = bright ? 0.6 : 0.35;
+        targets[i].layer.shadowOffset = CGSizeZero;
     }
 }
 - (void)clearButtonGlowShadows {
@@ -704,7 +720,8 @@ static const CGFloat STCardButtonW = 54.0;
     }
     // 按键文字炫彩发光：开则覆盖文字/图标色并起流动动画；
     // 关则清辉光、停动画（上方已恢复普通前景色）。
-    _buttonGlowOn = STButtonTextGlowEnabled();
+    _buttonGlowTier = STButtonGlowTier();
+    _buttonGlowOn = _buttonGlowTier > 0;
     if (_buttonGlowOn) {
         [self refreshButtonGlow];
         if (self.window) [self startButtonGlowAnimation];

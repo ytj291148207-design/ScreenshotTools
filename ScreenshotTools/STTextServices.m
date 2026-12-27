@@ -239,7 +239,16 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
         initWithCGImage:image.CGImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
     NSError *performError = nil;
-    if (![handler performRequests:@[request] error:&performError]) {
+    BOOL performed = NO;
+    // iOS 16.3.1 Vision/ANE 已知崩溃（.ips：VNCRImageReaderDetector
+    // 线程内 _ANEModel dealloc 时 semaphore deallocated while in use）：
+    // 请求/处理器在 autoreleasepool 内保活到结果取完，链路串行化见
+    // STVisionRecognize 入口的串行队列，避免并发 OCR/扫码叠加。
+    @autoreleasepool {
+        performed = [handler performRequests:@[request] error:&performError];
+        (void)handler; (void)request;
+    }
+    if (!performed) {
         if (errorMessage)
             *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
                              performError.localizedDescription ?: @"未知错误"];
@@ -336,7 +345,16 @@ static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:image.CGImage options:@{}];
     NSError *performError = nil;
-    if (![handler performRequests:@[request] error:&performError]) {
+    BOOL performed = NO;
+    // iOS 16.3.1 Vision/ANE 已知崩溃（.ips：VNCRImageReaderDetector
+    // 线程内 _ANEModel dealloc 时 semaphore deallocated while in use）：
+    // 请求/处理器在 autoreleasepool 内保活到结果取完，链路串行化见
+    // STVisionRecognize 入口的串行队列，避免并发 OCR/扫码叠加。
+    @autoreleasepool {
+        performed = [handler performRequests:@[request] error:&performError];
+        (void)handler; (void)request;
+    }
+    if (!performed) {
         if (errorMessage)
             *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
                              performError.localizedDescription ?: @"未知错误"];
@@ -402,7 +420,7 @@ static BOOL STTextContainsCJK(NSString *text) {
     return NO;
 }
 
-static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
+static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) {
     UIImage *base = STVisionNormalizedImage(image, 1.0);
     if (!base.CGImage) {
         if (errorMessage) *errorMessage = @"图片无效（无像素数据）";
@@ -471,21 +489,15 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     NSArray<NSString *> *primaryLanguages = languages;
     if (chinese && languages.count > 1)
         primaryLanguages = @[languages.firstObject];
-    // 1) Snapper 等价组：原始图直喂（方向已正时）、Fast、校正开、单语言。
+    // Snapper 等价组只跑 Accurate 一次：旧链 Fast+Accurate+归一化+
+    // 全语言+放大+增强+反转+Fast+旧 revision 最多 9 次 performRequests，
+    // 每次都建/毁 ANE 模型，iOS 16.3.1 上触发 Vision 内部信号量
+    // dealloc 崩溃（安全模式）。现最多 3 次：Accurate 单语言 →
+    // 归一化对照 → 2x 放大兜底。
     UIImage *raw = image.imageOrientation == UIImageOrientationUp ? image : base;
     text = STVisionRecognizeSnapperStyle(raw,
-        VNRequestTextRecognitionLevelFast, primaryRevision,
+        VNRequestTextRecognitionLevelAccurate, primaryRevision,
         singleLanguage, &lastError, &bestScore, chinese);
-    // 2) Snapper 参数 + Accurate 对照。
-    {
-        double accScore = 0;
-        NSString *accText = STVisionRecognizeSnapperStyle(raw,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision,
-            singleLanguage, &lastError, &accScore, chinese);
-        if (accText.length && accScore > bestScore * 1.05) {
-            text = accText; bestScore = accScore;
-        }
-    }
     // 期望中文却无 CJK（拉丁乱码）时不提前返回，继续跑完整增强链择优。
     if (text.length && (!chinese || STTextContainsCJK(text))) {
         // 仍与下方归一化 Accurate 组比一次分，防漏行。
@@ -525,47 +537,10 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
         }
     }
     if (text.length) return text;
-    text = STVisionRecognizeOnce(base, chinese,
-        VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
-    if (text.length) return text;
-    UIImage *enhanced = STVisionEnhancedImage(base);
-    if (enhanced.CGImage) {
-        text = STVisionRecognizeOnce(enhanced, NO,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
-        if (text.length) return text;
-        // 深底白字反转再试。
-        CIFilter *invert = [CIFilter filterWithName:@"CIColorInvert"];
-        [invert setValue:[CIImage imageWithCGImage:enhanced.CGImage]
-                  forKey:kCIInputImageKey];
-        CIImage *inverted = invert.outputImage;
-        if (inverted) {
-            static CIContext *context;
-            static dispatch_once_t once;
-            dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
-            CGImageRef cg = [context createCGImage:inverted fromRect:inverted.extent];
-            if (cg) {
-                UIImage *inv = [UIImage imageWithCGImage:cg];
-                CGImageRelease(cg);
-                text = STVisionRecognizeOnce(inv, NO,
-                    VNRequestTextRecognitionLevelAccurate, primaryRevision,
-                    languages, &lastError);
-                if (text.length) return text;
-            }
-        }
-    }
-    text = STVisionRecognizeOnce(base, NO,
-        VNRequestTextRecognitionLevelFast, primaryRevision, languages, &lastError);
-    if (text.length) return text;
-    if (primaryRevision != (NSInteger)VNRecognizeTextRequestRevision2) {
-        text = STVisionRecognizeOnce(base, !chinese,
-            VNRequestTextRecognitionLevelAccurate,
-            (NSInteger)VNRecognizeTextRequestRevision2, languages, &lastError);
-        if (text.length) return text;
-    }
     if (errorMessage) {
         *errorMessage = lastError.length ? lastError :
             [NSString stringWithFormat:
-             @"未识别到文字（图 %dx%d，语言 %@，revision %ld，已试放大/增强/反转）",
+             @"未识别到文字（图 %dx%d，语言 %@，revision %ld，已试单语言/归一化/放大）",
              (int)CGImageGetWidth(base.CGImage),
              (int)CGImageGetHeight(base.CGImage),
              [languages componentsJoinedByString:@"/"],
@@ -574,6 +549,24 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     return nil;
 }
 
+// 全部 Vision OCR 串行化：并发 performRequests（OCR+翻译+扫码叠加）
+// 会放大 iOS 16.3.1 ANE 模型 dealloc 信号量崩溃。串行队列同步执行，
+// 调用方本就在后台队列，不阻塞主线程。
+static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
+    static dispatch_queue_t visionQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        visionQueue = dispatch_queue_create("com.netskao.screenshottools.vision",
+                                            DISPATCH_QUEUE_SERIAL);
+    });
+    __block NSString *result = nil;
+    __block NSString *err = nil;
+    dispatch_sync(visionQueue, ^{
+        @autoreleasepool { result = STVisionRecognizeImpl(image, &err); }
+    });
+    if (errorMessage) *errorMessage = err;
+    return result;
+}
 static void STVisionFallback(UIImage *image, NSString *reason, STOCRCompletion completion) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *visionError = nil;

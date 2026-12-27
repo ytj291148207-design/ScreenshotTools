@@ -63,6 +63,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @interface STURLButtonSettingsController : UITableViewController
 @end
 @interface STAppearanceSettingsController : UITableViewController <UIColorPickerViewControllerDelegate>
+@interface STButtonGlowTierController : UITableViewController
+@end
 @property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框
 @end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
@@ -2182,6 +2184,50 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
+@implementation STButtonGlowTierController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"按键图标炫光";
+    self.tableView.rowHeight = 56;
+}
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 10; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return @"只作用于动作卡片与底部条的按键图标，文字保持普通颜色。单色档同色流光，双色粉青流动，彩色虹彩，亮彩虹彩外散加闪点。";
+}
+- (UIColor *)previewColorForTier:(NSInteger)tier {
+    static const CGFloat hues[10] = {0, 0.60, 0.36, 0.60, 0.78, 0.98, 0.12, 0.92, 0.78, 0.78};
+    if (tier == 0) return UIColor.systemGrayColor;
+    return [UIColor colorWithHue:hues[tier]
+                      saturation:tier == 1 ? 0.08 : 1.0
+                      brightness:1.0 alpha:1.0];
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = STButtonGlowTierNames()[(NSUInteger)path.row];
+    // 图标样本预览：样本图标带该档辉光，文字普通色。
+    content.image = [UIImage systemImageNamed:@"camera.viewfinder"];
+    content.imageProperties.tintColor = [self previewColorForTier:path.row];
+    cell.contentConfiguration = content;
+    cell.imageView.layer.shadowColor = [self previewColorForTier:path.row].CGColor;
+    cell.imageView.layer.shadowRadius = path.row == 9 ? 12.0 : 8.0;
+    cell.imageView.layer.shadowOpacity = path.row == 0 ? 0 : 1.0;
+    cell.imageView.layer.shadowOffset = CGSizeZero;
+    cell.accessoryType = path.row == STButtonGlowTier()
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY,
+        (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [table reloadData];
+}
+@end
+
 @implementation STAppearanceSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -2201,7 +2247,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。点按自定义颜色，透明度在取色器里调。按键文字炫彩发光开启后，动作卡片与底部条按键文字/图标呈流动渐变色带辉光。";
+    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。点按自定义颜色，透明度在取色器里调。按键图标炫光九档配色，只亮图标、文字保持普通颜色。";
     if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。发光开启后边框与圆点带框色辉光。";
     return @"改色后下次触发框选即生效。";
 }
@@ -2305,18 +2351,23 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
     if (path.row == 1) {
         // 背景组：按键文字炫彩发光；选区框组：选区框发光。
-        BOOL buttonGlow = path.section == 0;
+        if (path.section == 0) {
+            UIListContentConfiguration *content = [cell defaultContentConfiguration];
+            content.text = @"按键图标炫光";
+            content.secondaryText = [NSString stringWithFormat:@"九档配色 · 当前：%@（只亮图标，文字普通色）",
+                STButtonGlowTierNames()[(NSUInteger)STButtonGlowTier()]];
+            content.image = [UIImage systemImageNamed:@"sparkles"];
+            cell.contentConfiguration = content;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = buttonGlow ? @"按键文字炫彩发光" : @"选区框发光";
-        content.secondaryText = buttonGlow ? @"动作卡片与底部条按键渐变色辉光"
-                                           : @"边框与圆点带框色辉光";
+        content.text = @"选区框发光";
+        content.secondaryText = @"边框与圆点带框色辉光";
         cell.contentConfiguration = content;
         UISwitch *toggle = [UISwitch new];
-        toggle.on = buttonGlow ? STButtonTextGlowEnabled()
-                               : STSelectionFrameGlowEnabled();
-        [toggle addTarget:self
-                   action:buttonGlow ? @selector(buttonGlowSwitchChanged:)
-                                     : @selector(glowSwitchChanged:)
+        toggle.on = STSelectionFrameGlowEnabled();
+        [toggle addTarget:self action:@selector(glowSwitchChanged:)
          forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2333,9 +2384,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         CFPreferencesSetAppValue(ST_SELECTION_ALPHA_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY, NULL, ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];
+        return;
+    }
+    if (path.section == 0 && path.row == 1) {
+        STButtonGlowTierController *next =
+            [[STButtonGlowTierController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:next animated:YES];
         return;
     }
     if (path.row != 0) return;
