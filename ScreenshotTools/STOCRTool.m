@@ -54,10 +54,14 @@
 // autoreleased 数组被释放将连带 dealloc 全部 Vision 对象。
 static void STToolKeepAlive(id object) {
     static NSMutableArray *kept = nil;
-    if (!kept) kept = [[NSMutableArray alloc] init];
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     if (!object) return;
+    // 预热线程与主循环并发调用，数组增删加锁防竞态。
+    pthread_mutex_lock(&lock);
+    if (!kept) kept = [[NSMutableArray alloc] init];
     [kept addObject:object];
     while (kept.count > 2) [kept removeObjectAtIndex:0];
+    pthread_mutex_unlock(&lock);
 }
 
 // phys_footprint（MB）日志用；os_proc_available_memory 对非 app
@@ -265,8 +269,12 @@ static CGImageRef STToolLoadImageScaled(NSString *path, BOOL invert,
     if (!image) return NULL;
     size_t w = CGImageGetWidth(image);
     size_t h = CGImageGetHeight(image);
-    // 大图先缩到宽 2000 内再喂 Vision（DeepSeek 方案 1600-2000：
-    // 截图原宽 1170-1290 不触发，长图/拼图大图提速且精度掉得少）。
+    // 不缩放不反色时直喂解码图：Vision 自行处理 P3/alpha，
+    // 省掉整图 sRGB 重绘（全屏截图一遍像素拷贝+强制解码，
+    // 是 perform 之外最大的一块耗时）。Clippa 亦直喂 CGImage。
+    if (!invert && !(maxWidth && w > maxWidth)) return image;
+    // 大图缩到宽上限内再喂 Vision：截图原宽 1170-1290 不触发；
+    // 上限 2560（原 2000 对长图小字伤精度，2560 仍控住像素量）。
     if (maxWidth && w > maxWidth && w > 0) {
         h = (size_t)((double)h * (double)maxWidth / (double)w);
         if (h < 1) h = 1;
@@ -320,14 +328,16 @@ static BOOL STToolPerform(NSString *label,
     }
     NSError *error = nil;
     BOOL performed = NO;
+    NSDate *performStarted = [NSDate date];
     @try {
         performed = [handler performRequests:@[request] error:&error];
     } @catch (NSException *exception) {
         STToolLog(@"perform %@ exception %@ reason=%@", label,
                   exception.name ?: @"?", exception.reason ?: @"?");
     }
-    STToolLog(@"perform %@ performed=%d obs=%lu error=%@ code=%ld %@ footprintMB=%lld",
+    STToolLog(@"perform %@ performed=%d obs=%lu ms=%.0f error=%@ code=%ld %@ footprintMB=%lld",
               label, (int)performed,
+              -performStarted.timeIntervalSinceNow * 1000.0,
               (unsigned long)(request.results ?: @[]).count,
               error.domain ?: @"-", (long)error.code,
               error.localizedDescription ?: @"", STToolFootprintMB());
@@ -339,24 +349,42 @@ static BOOL STToolPerform(NSString *label,
 // 把想要的语言映射为该 revision 支持表的原样字符串（支持表里
 // 中文可能是 zh-Hans 也可能带地区后缀，传表外字符串 perform 会败）。
 static NSString *STToolSupportedLanguage(NSString *wanted, NSUInteger revision) {
+    // 映射结果缓存：支持表查询每次请求都跑是纯浪费（预热线程
+    // 与主循环并发，@synchronized 护住字典）。
+    static NSMutableDictionary *cache = nil;
+    NSString *cacheKey = [NSString stringWithFormat:@"%lu|%@",
+        (unsigned long)revision, wanted];
+    @synchronized ([VNRecognizeTextRequest class]) {
+        if (!cache) cache = [[NSMutableDictionary alloc] init];
+        NSString *hit = cache[cacheKey];
+        if (hit) return hit;
+    }
     NSArray<NSString *> *supported = nil;
     if ([VNRecognizeTextRequest respondsToSelector:
             @selector(supportedRecognitionLanguagesForTextRecognitionLevel:revision:error:)])
         supported = [VNRecognizeTextRequest
             supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
             revision:revision error:nil];
+    NSString *mapped = wanted;
     for (NSString *lang in supported ?: @[]) {
         if ([lang isEqualToString:wanted] ||
             [lang hasPrefix:[wanted stringByAppendingString:@"-"]] ||
-            [wanted hasPrefix:[lang stringByAppendingString:@"-"]])
-            return lang;
+            [wanted hasPrefix:[lang stringByAppendingString:@"-"]]) {
+            mapped = lang;
+            break;
+        }
     }
-    return wanted;
+    @synchronized ([VNRecognizeTextRequest class]) {
+        cache[cacheKey] = mapped;
+    }
+    return mapped;
 }
 
 static void STToolOCR(NSString *imagePath, NSString *language,
                       NSString *resultPath) {
-    CGImageRef cgImage = STToolLoadImageScaled(imagePath, NO, 2000);
+    NSDate *ocrStarted = [NSDate date];
+    CGImageRef cgImage = STToolLoadImageScaled(imagePath, NO, 2560);
+    double decodeMs = -ocrStarted.timeIntervalSinceNow * 1000.0;
     if (!cgImage) {
         STToolFail(resultPath, @"图片读取失败");
         return;
@@ -374,13 +402,18 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     request.revision = revision;
     // 单语言：多语言列表会让英文模型抢走中文（拉丁乱码）。
     request.recognitionLanguages = @[lang];
-    request.usesLanguageCorrection = YES;
+    // 关语言修正：截图是 UI 文案/专名/数字/中英混排，语言模型
+    // 会把生僻字、英文、代码「修正」成常见词，是错字来源之一；
+    // 截图 OCR 要的是原样转录。Clippa 不设此项（默认开），
+    // Snapper3 把它做成开关（ocrLanguageCorrection）。
+    request.usesLanguageCorrection = NO;
     // minimumTextHeight 默认 1/32 图高：全屏截图正文约 40/2532
     // ≈0.016，低于默认门槛会被整行丢弃（报未识别到文字）。
-    // 压到 0.008 让小字也进观测，噪点靠置信度过滤。
+    // 压到 0.01（约 25px）让小字进观测；再低（旧 0.008）会把
+    // 图标纹理/噪点也捞进来误识，噪点另靠置信度过滤。
     if ([request respondsToSelector:@selector(setMinimumTextHeight:)])
         ((void (*)(id, SEL, float))objc_msgSend)(request,
-            @selector(setMinimumTextHeight:), 0.008f);
+            @selector(setMinimumTextHeight:), 0.01f);
     // Clippa 普通 OCR（非 blocks）设 usesCPUOnly=YES：完全绕开
     // ANE，CPU 识别截图尺寸足够，且无 ANE dealloc 崩溃面。
     if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
@@ -454,76 +487,117 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         if (retryOK && (retry.results ?: @[]).count)
             request = retry;
     }
+    NSDate *assembleStarted = [NSDate date];
     NSMutableArray<VNRecognizedTextObservation *> *obsList =
         [NSMutableArray array];
     for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
         // 置信度只滤极低垃圾（<0.05 多为噪点误识）：Clippa 不设
-        // 门槛因小字中文 confidence 可低于 0.1，DeepSeek 方案的
-        // 0.3 门槛会整行丢中文，故取 0.05 保行去噪。
+        // 门槛因小字中文 confidence 可低于 0.1，0.3 门槛会整行
+        // 丢中文，故取 0.05 保行去噪，不再上调。
         if (top.string.length && top.confidence >= 0.05f)
             [obsList addObject:obs];
     }
-    // 按行排序：同行（纵向重叠过半）左→右，否则上→下
-    //（Vision 坐标原点左下，maxY 大者在上）。
+    // 行聚类组装（旧版两两比较器非传递序，多列/错行时会错序）：
+    // 先按顶边上→下排，再逐个并入纵向重叠过半的已有行（取重叠
+    // 最大者），无匹配开新行；行内左→右，行间上→下，间距超过
+    // 约一行高插空行分段。Vision 坐标原点左下，maxY 大者在上。
     [obsList sortUsingComparator:^NSComparisonResult(
         VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
-        CGRect ba = a.boundingBox, bb = b.boundingBox;
-        CGFloat overlap = MIN(CGRectGetMaxY(ba), CGRectGetMaxY(bb)) -
-                          MAX(CGRectGetMinY(ba), CGRectGetMinY(bb));
-        CGFloat minH = MIN(ba.size.height, bb.size.height);
-        if (minH > 0 && overlap > minH * 0.5)
-            return ba.origin.x < bb.origin.x ? NSOrderedAscending
-                                             : NSOrderedDescending;
-        return CGRectGetMaxY(ba) > CGRectGetMaxY(bb)
+        CGFloat ay = CGRectGetMaxY(a.boundingBox);
+        CGFloat by = CGRectGetMaxY(b.boundingBox);
+        if (ay != by)
+            return ay > by ? NSOrderedAscending : NSOrderedDescending;
+        return a.boundingBox.origin.x < b.boundingBox.origin.x
             ? NSOrderedAscending : NSOrderedDescending;
     }];
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<NSMutableArray<VNRecognizedTextObservation *> *>
+        *lineGroups = [NSMutableArray array];
     NSMutableArray<NSValue *> *lineBoxes = [NSMutableArray array];
-    CGRect lineBox = CGRectNull;
     for (VNRecognizedTextObservation *obs in obsList) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
         CGRect box = obs.boundingBox;
-        BOOL sameLine = !CGRectIsNull(lineBox) &&
-            (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
-             MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box))) >
-                MIN(lineBox.size.height, box.size.height) * 0.5;
-        if (sameLine && lines.count) {
-            NSString *prev = lines.lastObject;
-            BOOL needSpace = prev.length && top.string.length &&
-                ![prev hasSuffix:@" "] &&
-                [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[prev characterAtIndex:prev.length - 1]] &&
-                [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[top.string characterAtIndex:0]];
-            lines[lines.count - 1] = [prev stringByAppendingFormat:
-                @"%@%@", needSpace ? @" " : @"", top.string];
-            lineBox = CGRectUnion(lineBox, box);
-            lineBoxes[lineBoxes.count - 1] =
-                [NSValue valueWithCGRect:lineBox];
-        } else {
-            // 段落组装：与上一行纵向间距超过约一行高视为新段落，
-            // 插入空行分隔（Vision 原点左下，上一行 minY 在本行
-            // maxY 之上，gap 为正）。
-            if (lineBoxes.count) {
-                CGRect prevBox = lineBoxes.lastObject.CGRectValue;
-                CGFloat gap = CGRectGetMinY(prevBox) - CGRectGetMaxY(box);
-                CGFloat lineH = MIN(prevBox.size.height, box.size.height);
-                if (lineH > 0 && gap > lineH * 0.9) {
-                    [lines addObject:@""];
-                    [lineBoxes addObject:[NSValue valueWithCGRect:box]];
-                }
+        NSInteger bestLine = -1;
+        CGFloat bestOverlap = 0;
+        for (NSUInteger i = 0; i < lineBoxes.count; i++) {
+            CGRect lineBox = lineBoxes[i].CGRectValue;
+            CGFloat overlap =
+                MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
+                MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box));
+            CGFloat minH = MIN(lineBox.size.height, box.size.height);
+            if (minH > 0 && overlap > minH * 0.5 &&
+                overlap > bestOverlap) {
+                bestOverlap = overlap;
+                bestLine = (NSInteger)i;
             }
-            [lines addObject:top.string];
-            [lineBoxes addObject:[NSValue valueWithCGRect:box]];
-            lineBox = box;
         }
+        if (bestLine >= 0) {
+            [lineGroups[(NSUInteger)bestLine] addObject:obs];
+            lineBoxes[(NSUInteger)bestLine] = [NSValue valueWithCGRect:
+                CGRectUnion(lineBoxes[(NSUInteger)bestLine].CGRectValue,
+                            box)];
+        } else {
+            [lineGroups addObject:[NSMutableArray arrayWithObject:obs]];
+            [lineBoxes addObject:[NSValue valueWithCGRect:box]];
+        }
+    }
+    NSMutableArray<NSNumber *> *lineOrder = [NSMutableArray array];
+    for (NSUInteger i = 0; i < lineGroups.count; i++)
+        [lineOrder addObject:@(i)];
+    [lineOrder sortUsingComparator:^NSComparisonResult(
+        NSNumber *a, NSNumber *b) {
+        CGFloat ay = CGRectGetMaxY(
+            lineBoxes[a.unsignedIntegerValue].CGRectValue);
+        CGFloat by = CGRectGetMaxY(
+            lineBoxes[b.unsignedIntegerValue].CGRectValue);
+        return ay > by ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    CGRect prevLineBox = CGRectNull;
+    for (NSNumber *index in lineOrder) {
+        NSMutableArray<VNRecognizedTextObservation *> *group =
+            lineGroups[index.unsignedIntegerValue];
+        [group sortUsingComparator:^NSComparisonResult(
+            VNRecognizedTextObservation *a,
+            VNRecognizedTextObservation *b) {
+            return a.boundingBox.origin.x < b.boundingBox.origin.x
+                ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        NSMutableString *line = [NSMutableString string];
+        for (VNRecognizedTextObservation *obs in group) {
+            NSString *piece = [obs topCandidates:1].firstObject.string;
+            if (!piece.length) continue;
+            BOOL needSpace = line.length &&
+                ![line hasSuffix:@" "] &&
+                [[NSCharacterSet alphanumericCharacterSet]
+                    characterIsMember:
+                        [line characterAtIndex:line.length - 1]] &&
+                [[NSCharacterSet alphanumericCharacterSet]
+                    characterIsMember:[piece characterAtIndex:0]];
+            if (needSpace) [line appendString:@" "];
+            [line appendString:piece];
+        }
+        if (!line.length) continue;
+        CGRect lineBox = lineBoxes[index.unsignedIntegerValue].CGRectValue;
+        if (!CGRectIsNull(prevLineBox)) {
+            CGFloat gap = CGRectGetMinY(prevLineBox) -
+                          CGRectGetMaxY(lineBox);
+            CGFloat lineH = MIN(prevLineBox.size.height,
+                                lineBox.size.height);
+            if (lineH > 0 && gap > lineH * 0.9)
+                [lines addObject:@""];
+        }
+        [lines addObject:line];
+        prevLineBox = lineBox;
     }
     CGImageRelease(cgImage);
     NSString *text = [lines componentsJoinedByString:@"\n"];
-    STToolLog(@"ocr ok rev=%lu lang=%@ lines=%lu chars=%lu",
+    STToolLog(@"ocr ok rev=%lu lang=%@ lines=%lu chars=%lu "
+              @"decodeMs=%.0f assembleMs=%.0f totalMs=%.0f",
               (unsigned long)revision, lang,
-              (unsigned long)lines.count, (unsigned long)text.length);
+              (unsigned long)lines.count, (unsigned long)text.length,
+              decodeMs,
+              -assembleStarted.timeIntervalSinceNow * 1000.0,
+              -ocrStarted.timeIntervalSinceNow * 1000.0);
     if (!STToolWriteResult(resultPath, text))
         STToolFail(resultPath, @"识别结果写入失败");
 }
@@ -1012,6 +1086,59 @@ static void STToolProcessRequest(NSString *reqPath) {
               -started.timeIntervalSinceNow * 1000.0);
 }
 
+// Vision 预热：守护启动后后台小图跑一次 accurate 请求，把
+// 模型加载/编译成本提前付掉，首个真实 OCR 不再等冷启动。
+// 独立线程不阻塞主循环与心跳；与真实请求并发 perform 用各自
+// request/handler，KeepAlive 已加锁。预热图画几条黑杠模拟文字
+// 行（纯白图可能走快速路径不加载完整模型）。
+static void *STToolPrewarmThread(void *unused) {
+    (void)unused;
+    @autoreleasepool {
+        NSDate *started = [NSDate date];
+        size_t w = 640, h = 200;
+        CGColorSpaceRef srgb =
+            CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(
+            NULL, w, h, 8, w * 4, srgb,
+            (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst |
+                           kCGBitmapByteOrder32Little));
+        if (srgb) CGColorSpaceRelease(srgb);
+        if (!ctx) return NULL;
+        CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+        CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
+        CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+        for (int row = 0; row < 4; row++)
+            for (int col = 0; col < 12; col++)
+                CGContextFillRect(ctx, CGRectMake(
+                    24 + col * 48, 24 + row * 44, 32, 24));
+        CGImageRef image = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!image) return NULL;
+        BOOL rev3 = [NSProcessInfo.processInfo
+            isOperatingSystemAtLeastVersion:
+                (NSOperatingSystemVersion){16, 0, 0}];
+        NSUInteger revision = rev3 ? VNRecognizeTextRequestRevision3
+                                   : VNRecognizeTextRequestRevision2;
+        VNRecognizeTextRequest *request =
+            [[VNRecognizeTextRequest alloc] init];
+        STToolKeepAlive(request);
+        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        request.revision = revision;
+        request.recognitionLanguages = @[
+            STToolSupportedLanguage(@"zh-Hans", revision)];
+        request.usesLanguageCorrection = NO;
+        if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+                @selector(setUsesCPUOnly:), YES);
+        STToolPerform(@"ocr prewarm", STToolHandler(image), request);
+        CGImageRelease(image);
+        STToolLog(@"ocr prewarm done ms=%.0f footprintMB=%lld",
+                  -started.timeIntervalSinceNow * 1000.0,
+                  STToolFootprintMB());
+    }
+    return NULL;
+}
+
 // 心跳独立线程：主线程串行跑 Vision/翻译时心跳不断，SB 侧
 // 6 秒存活判定不会把忙碌中的守护误判为未运行。
 static void *STToolHeartbeatThread(void *unused) {
@@ -1055,6 +1182,12 @@ int main(int argc, const char *argv[]) {
             pthread_detach(heartbeatThread);
         else
             STToolLog(@"heartbeat thread create fail errno=%d", errno);
+        pthread_t prewarmThread;
+        if (pthread_create(&prewarmThread, NULL,
+                           STToolPrewarmThread, NULL) == 0)
+            pthread_detach(prewarmThread);
+        else
+            STToolLog(@"prewarm thread create fail errno=%d", errno);
         int notifyToken = 0;
         notify_register_check("com.netskao.screenshottools.ocr.request",
                               &notifyToken);

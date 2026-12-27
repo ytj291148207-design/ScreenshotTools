@@ -970,7 +970,7 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
 // 系统翻译走守护进程（Clippa clippad 同款私有框架调用只在守护
 // 主进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
 // locale，载荷为原文），守护判源语言/源=目标返回原文/超时失败
-// 写 .err；失败回退谷歌并 toast 原因。
+// 写 .err；失败回退谷歌，toast/测试页以系统翻译原因为主。
 static NSString *STAppleTargetLocaleId(void) {
     switch (STTranslateTargetValue()) {
         case STTranslateTargetEnglish: return @"en-US";
@@ -999,11 +999,23 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
             STTranslateFinish(completion, result, nil);
             return;
         }
-        NSString *reason = err.length ? err : @"系统翻译未返回译文";
+        // 用户选的是系统翻译：失败原因以系统翻译为主报，谷歌只是
+        // 回退。旧版谷歌也失败时只报谷歌，用户以为选错了服务。
+        NSString *reason = err.length ? err : @"未返回译文";
+        if (![reason hasPrefix:@"系统翻译"])
+            reason = [NSString stringWithFormat:@"系统翻译失败：%@",
+                      reason];
         STGoogleTranslate(text, ^(NSString *translated, NSString *errorMessage) {
-            STTranslateFinish(completion, translated, translated.length
-                ? [NSString stringWithFormat:@"%@，已用谷歌翻译", reason]
-                : (errorMessage ?: @"翻译失败"));
+            if (translated.length) {
+                STTranslateFinish(completion, translated,
+                    [NSString stringWithFormat:@"%@，已用谷歌翻译",
+                     reason]);
+            } else {
+                STTranslateFinish(completion, nil,
+                    [NSString stringWithFormat:
+                        @"%@；谷歌回退也失败（%@）", reason,
+                        errorMessage ?: @"翻译失败"]);
+            }
         });
     });
 }

@@ -2510,35 +2510,56 @@ static BOOL STEditorIsOpen(void) {
     [self refreshWindowVisibility];
 }
 
+// 立即关闭贴图（无动画）：长按菜单「做完一件事」类动作与编辑共用。
+// 调用前须先取好 image/frame，摘除后不再依赖 pin。
+- (void)removePinImmediately:(STSnapPinView *)pin {
+    [_pins removeObject:pin];
+    [pin removeFromSuperview];
+    [self refreshWindowVisibility];
+}
+
 - (void)handlePinAction:(NSInteger)action pin:(STSnapPinView *)pin {
+    // 先取图与位置再关贴图：关完 pin 即脱离层级，动作只用这两份数据。
     UIImage *image = pin.image;
+    CGRect rect = pin.frame;
     switch (action) {
+        // 复制/保存/分享/套壳/OCR/扫码：触发即立即关闭当前贴图
+        //（用户 2026-12-28 定版，与编辑永久关闭同一语义，不等动作
+        // 完成、取消也不恢复）。结果界面/toast 都走 present/toast
+        // 自行 ensureWindow+取消隐藏，不依赖贴图在场。
         case STActionCopy:
+            [self removePinImmediately:pin];
             UIPasteboard.generalPasteboard.image = image;
-            [self addHistoryImage:image rect:pin.frame kind:@"copy"];
+            [self addHistoryImage:image rect:rect kind:@"copy"];
             [self showToast:@"已复制"];
             break;
         case STActionSave:
-            [self addHistoryImage:image rect:pin.frame kind:@"save"];
+            [self removePinImmediately:pin];
+            [self addHistoryImage:image rect:rect kind:@"save"];
             [self saveImage:image];
             break;
         case STActionShare:
-            [self shareImage:image sourceRect:pin.frame];
+            [self removePinImmediately:pin];
+            [self shareImage:image sourceRect:rect];
             break;
         case STActionEdit:
             [self editPin:pin image:image];
             break;
         case STActionFrame:
-            [self addHistoryImage:image rect:pin.frame kind:@"save"];
+            [self removePinImmediately:pin];
+            [self addHistoryImage:image rect:rect kind:@"save"];
             [self applyFrameAndSave:image region:YES]; // 贴图按区域套壳
             break;
         case STActionOCR:
+            [self removePinImmediately:pin];
             [self runOCR:image];
             break;
         case STActionScan:
+            [self removePinImmediately:pin];
             [self runScan:image];
             break;
         case STActionToggleShadow:
+            // 阴影开关是对贴图本身的查看切换，贴图保留。
             pin.shadowOn = !pin.shadowOn;
             break;
         case STActionClosePin:
@@ -2548,7 +2569,7 @@ static BOOL STEditorIsOpen(void) {
             [self closeAllPins];
             break;
         case STActionSaveAndClosePin:
-            [self addHistoryImage:image rect:pin.frame kind:@"save"];
+            [self addHistoryImage:image rect:rect kind:@"save"];
             [self saveImage:image];
             [self closePin:pin];
             break;
@@ -2567,9 +2588,7 @@ static BOOL STEditorIsOpen(void) {
         [self showToast:@"编辑器已打开"];
         return;
     }
-    [_pins removeObject:pin];
-    [pin removeFromSuperview];
-    [self refreshWindowVisibility];
+    [self removePinImmediately:pin];
     STShowEditorInWindowCapturedRegion(image, YES); // 贴图编辑按区域套壳
 }
 
