@@ -196,6 +196,12 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     // 单语言：多语言列表会让英文模型抢走中文（拉丁乱码）。
     request.recognitionLanguages = @[lang];
     request.usesLanguageCorrection = YES;
+    // minimumTextHeight 默认 1/32 图高：全屏截图正文约 40/2532
+    // ≈0.016，低于默认门槛会被整行丢弃（报未识别到文字）。
+    // 压到 0.008 让小字也进观测，噪点靠置信度过滤。
+    if ([request respondsToSelector:@selector(setMinimumTextHeight:)])
+        ((void (*)(id, SEL, float))objc_msgSend)(request,
+            @selector(setMinimumTextHeight:), 0.008f);
     // Clippa 普通 OCR（非 blocks）设 usesCPUOnly=YES：完全绕开
     // ANE，CPU 识别截图尺寸足够，且无 ANE dealloc 崩溃面。
     if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
@@ -213,11 +219,20 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                   (unsigned long)supported.count,
                   (int)[supported containsObject:lang]);
         if (supported.count && ![supported containsObject:lang]) {
-            for (NSString *candidate in supported) {
-                if ([candidate hasPrefix:@"zh"] ||
-                    [candidate hasPrefix:@"en"]) { lang = candidate; break; }
-            }
+            // 想要中文时优先挑 zh 候选：支持表顺序不定，先碰到
+            // en 就选英文会让中文整段识别不到（未识别到文字）。
+            NSString *prefix = [lang hasPrefix:@"zh"] ? @"zh"
+                : [lang substringToIndex:MIN((NSUInteger)2, lang.length)];
+            NSString *picked = nil;
+            for (NSString *candidate in supported)
+                if ([candidate hasPrefix:prefix]) { picked = candidate; break; }
+            if (!picked)
+                for (NSString *candidate in supported)
+                    if ([candidate hasPrefix:@"zh"] ||
+                        [candidate hasPrefix:@"en"]) { picked = candidate; break; }
+            if (picked) lang = picked;
             request.recognitionLanguages = @[lang];
+            STToolLog(@"ocr lang remapped to %@", lang);
         }
     }
     // automaticallyDetectsLanguage 仅 revision3 有（iOS 16+）：
@@ -245,6 +260,43 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                   (long)error.code, error.localizedDescription ?: @"");
         STToolFail(resultPath, @"系统 Vision 识别失败，请重试");
         return;
+    }
+    STToolLog(@"ocr perform ok rawObs=%lu",
+              (unsigned long)(request.results ?: @[]).count);
+    if (!(request.results ?: @[]).count) {
+        // 零观测重试：换一套配置（默认 revision、中英双语、
+        // 关语言修正、不设 CPU-only、minimumTextHeight=0）。
+        // ANE 若崩只死本子进程，父进程补写失败，SB 不受影响。
+        STToolLog(@"ocr zero obs, retry alt config");
+        VNRecognizeTextRequest *retry = [[VNRecognizeTextRequest alloc] init];
+        STToolKeepAlive(retry);
+        retry.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        retry.recognitionLanguages = @[
+            STToolSupportedLanguage(@"zh-Hans", revision),
+            STToolSupportedLanguage(@"en-US", revision)];
+        retry.usesLanguageCorrection = NO;
+        if ([retry respondsToSelector:@selector(setMinimumTextHeight:)])
+            ((void (*)(id, SEL, float))objc_msgSend)(retry,
+                @selector(setMinimumTextHeight:), 0.0f);
+        VNImageRequestHandler *retryHandler =
+            [[VNImageRequestHandler alloc] initWithCGImage:cgImage
+                orientation:kCGImagePropertyOrientationUp options:@{}];
+        STToolKeepAlive(retryHandler);
+        NSError *retryError = nil;
+        BOOL retryOK = NO;
+        @try {
+            retryOK = [retryHandler performRequests:@[retry]
+                                              error:&retryError];
+        } @catch (NSException *exception) {
+            STToolLog(@"ocr retry exception %@ reason=%@",
+                      exception.name ?: @"?", exception.reason ?: @"?");
+        }
+        STToolLog(@"ocr retry ok=%d rawObs=%lu error=%@ code=%ld",
+                  (int)retryOK,
+                  (unsigned long)(retry.results ?: @[]).count,
+                  retryError.domain ?: @"-", (long)retryError.code);
+        if (retryOK && (retry.results ?: @[]).count)
+            request = retry;
     }
     NSMutableArray<VNRecognizedTextObservation *> *obsList =
         [NSMutableArray array];

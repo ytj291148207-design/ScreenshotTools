@@ -26,4 +26,9 @@ typedef void (^STScanCompletion)(NSArray<NSString *> *payloads,
                                  NSString * _Nullable message);
 FOUNDATION_EXPORT void STScanBarcodes(UIImage *image, STScanCompletion completion);
 
+// 守护进程链路诊断（设置页识别/翻译测试用）：共享目录、心跳
+// 年龄与 pid、目录可写探针、stocrtool/postinst/diag 日志尾部，
+// 每步状态一行，断点在哪一步一目了然。
+FOUNDATION_EXPORT NSString *STDaemonDiagnostics(void);
+
 NS_ASSUME_NONNULL_END

@@ -9,6 +9,7 @@
 #import "../STShared.h"
 #import "../STWatermark.h"
 #import "../STFrame.h"
+#import "../STTextServices.h"
 #import "STFrameUI.h"
 
 // 旧版本水印在 /var/mobile/Library/Preferences/...frames/watermark.png，
@@ -45,8 +46,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @interface STTriggerModeController : UITableViewController
 @end
 @interface STOCRSettingsController : UITableViewController
+@property(nonatomic) BOOL testRunning;
 @end
 @interface STTranslateSettingsController : UITableViewController
+@property(nonatomic) BOOL testRunning;
 @end
 @interface STURLButtonSettingsController : UITableViewController
 @end
@@ -2448,6 +2451,111 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     return cell;
 }
 
+
+// ------------------------------------------------ 识别/翻译测试
+// 设置页内走当前选的服务完整链路跑一遍，结果页显示识别/译文、
+// 耗时、失败原因与守护链路诊断（心跳/目录/日志尾部），断点
+// 在哪一步直接看出来。
+
+@interface STServiceTestResultController : UIViewController
+@property(nonatomic, strong) UIImage *testImage;
+@property(nonatomic, copy) NSString *report;
+@end
+@implementation STServiceTestResultController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    CGFloat width = self.view.bounds.size.width;
+    CGFloat top = self.view.safeAreaInsets.top + 16;
+    if (self.testImage) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:self.testImage];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.backgroundColor = UIColor.whiteColor;
+        iv.layer.cornerRadius = 12;
+        iv.layer.masksToBounds = YES;
+        iv.frame = CGRectMake(16, top, width - 32, 140);
+        iv.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [self.view addSubview:iv];
+        top += 156;
+    }
+    UITextView *tv = [[UITextView alloc] initWithFrame:
+        CGRectMake(16, top, width - 32,
+                   self.view.bounds.size.height - top - 16)];
+    tv.text = self.report ?: @"";
+    tv.font = [UIFont monospacedSystemFontOfSize:13
+                                          weight:UIFontWeightRegular];
+    tv.textColor = UIColor.labelColor;
+    tv.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    tv.layer.cornerRadius = 12;
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                          UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:tv];
+}
+@end
+
+static UIImage *STOCRTestImage(void) {
+    CGSize size = CGSizeMake(900, 420);
+    UIGraphicsImageRendererFormat *fmt =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+        [[UIColor whiteColor] setFill];
+        CGContextFillRect(ctx.CGContext, CGRectMake(0, 0, size.width, size.height));
+        NSDictionary *big = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:64],
+            NSForegroundColorAttributeName: UIColor.blackColor,
+        };
+        NSDictionary *mid = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:44],
+            NSForegroundColorAttributeName: UIColor.blackColor,
+        };
+        [@"截图工具识别测试" drawAtPoint:CGPointMake(60, 60)
+                          withAttributes:big];
+        [@"ScreenshotTools 12345" drawAtPoint:CGPointMake(60, 170)
+                               withAttributes:mid];
+        [@"中文与 English 混排识别" drawAtPoint:CGPointMake(60, 260)
+                                  withAttributes:mid];
+    }];
+}
+
+static void STShowTestReport(UIViewController *owner, NSString *title,
+                             UIImage *image, NSString *report) {
+    STServiceTestResultController *vc =
+        [[STServiceTestResultController alloc] init];
+    vc.title = title;
+    vc.testImage = image;
+    vc.report = report;
+    [owner.navigationController pushViewController:vc animated:YES];
+}
+
+static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = running ? @"测试中…" : title;
+    cell.textLabel.textColor = running ? UIColor.secondaryLabelColor
+                                       : UIColor.systemBlueColor;
+    cell.detailTextLabel.text = running
+        ? @"正在走当前服务完整链路，请稍候"
+        : @"点按运行，结果页显示耗时与链路诊断";
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    if (running) {
+        UIActivityIndicatorView *spin = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        [spin startAnimating];
+        cell.accessoryView = spin;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        cell.accessoryView = STDisclosureAccessoryView();
+    }
+    return cell;
+}
+
 @implementation STOCRSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -2455,11 +2563,12 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return (NSInteger)STOCRServiceTitles().count;
         case 1: return (NSInteger)STOCRLanguageTitles().count;
+        case 4: return 1;
         default: return 2;
     }
 }
@@ -2468,7 +2577,8 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
         case 0: return @"识别服务";
         case 1: return @"识别语言";
         case 2: return @"百度 OCR 密钥";
-        default: return @"腾讯 OCR 密钥";
+        case 3: return @"腾讯 OCR 密钥";
+        default: return @"识别测试";
     }
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
@@ -2476,6 +2586,7 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
         case 0: return @"系统 Vision 在本机识别，不联网。选择百度/腾讯后，框选图片会发送到对应服务器识别；未填密钥或识别失败时自动回退系统 Vision 并提示原因。";
         case 2: return @"在百度智能云控制台创建文字识别应用后获取 API Key 与 Secret Key。密钥只保存在本机。";
         case 3: return @"在腾讯云控制台开通文字识别 OCR 后获取 SecretId 与 SecretKey。密钥只保存在本机。";
+        case 4: return @"生成一张中英文测试图，走当前识别服务完整链路识别，结果页显示识别文字、耗时与守护链路诊断。";
         default: return nil;
     }
 }
@@ -2491,6 +2602,8 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
             return path.row == 0
                 ? STServiceSecretCell(@"API Key", ST_OCR_BAIDU_API_KEY)
                 : STServiceSecretCell(@"Secret Key", ST_OCR_BAIDU_SECRET_KEY);
+        case 4:
+            return STServiceTestCell(@"运行识别测试", self.testRunning);
         default:
             return path.row == 0
                 ? STServiceSecretCell(@"SecretId", ST_OCR_TENCENT_SECRET_ID_KEY)
@@ -2501,6 +2614,34 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     [table deselectRowAtIndexPath:path animated:YES];
     __weak typeof(self) weakSelf = self;
     void (^reload)(void) = ^{ [weakSelf.tableView reloadData]; };
+    if (path.section == 4) {
+        if (self.testRunning) return;
+        self.testRunning = YES;
+        [table reloadData];
+        UIImage *image = STOCRTestImage();
+        NSDate *start = [NSDate date];
+        NSString *service = STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()];
+        NSString *language = STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()];
+        STOCRRecognize(image, ^(NSString *text, NSString *message) {
+            NSTimeInterval elapsed = -start.timeIntervalSinceNow;
+            NSMutableString *report = [NSMutableString string];
+            [report appendFormat:@"识别服务：%@\n识别语言：%@\n耗时：%.2f 秒\n\n",
+                service, language, elapsed];
+            if (text.length)
+                [report appendFormat:@"识别结果：\n%@\n", text];
+            else
+                [report appendString:@"识别结果：（未识别到文字）\n"];
+            if (message.length)
+                [report appendFormat:@"\n提示/失败原因：%@\n", message];
+            [report appendFormat:@"\n— 链路诊断 —\n%@", STDaemonDiagnostics()];
+            STOCRSettingsController *strong = weakSelf;
+            if (!strong) return;
+            strong.testRunning = NO;
+            [strong.tableView reloadData];
+            STShowTestReport(strong, @"识别测试", image, report);
+        });
+        return;
+    }
     switch (path.section) {
         case 0:
             CFPreferencesSetAppValue(ST_OCR_SERVICE_KEY,
@@ -2534,11 +2675,12 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return (NSInteger)STTranslateServiceTitles().count;
         case 1: return (NSInteger)STTranslateTargetTitles().count;
+        case 4: return 1;
         default: return 2;
     }
 }
@@ -2547,7 +2689,8 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
         case 0: return @"翻译服务";
         case 1: return @"目标语言";
         case 2: return @"有道翻译密钥";
-        default: return @"百度翻译密钥";
+        case 3: return @"百度翻译密钥";
+        default: return @"翻译测试";
     }
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
@@ -2555,6 +2698,7 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
         case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥；系统翻译走系统 Translation 框架，iOS 15+ 即可用（首次使用可能需下载语言包），不可用时提示并回退谷歌。系统 Vision 只负责识别文字、不做翻译。谷歌/有道/百度翻译时识别文本会发送到对应服务器。";
         case 2: return @"在有道智云控制台创建文本翻译应用后获取应用 ID（appKey）与应用密钥（appSecret）。密钥只保存在本机。";
         case 3: return @"在百度翻译开放平台获取 APP ID 与密钥。密钥只保存在本机。";
+        case 4: return @"用固定英文句走当前翻译服务，结果页显示译文、耗时与守护链路诊断（系统翻译命中的类名/错误见日志尾部）。";
         default: return nil;
     }
 }
@@ -2570,6 +2714,8 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
             return path.row == 0
                 ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
                 : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
+        case 4:
+            return STServiceTestCell(@"运行翻译测试", self.testRunning);
         default:
             return path.row == 0
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
@@ -2580,6 +2726,36 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     [table deselectRowAtIndexPath:path animated:YES];
     __weak typeof(self) weakSelf = self;
     void (^reload)(void) = ^{ [weakSelf.tableView reloadData]; };
+    if (path.section == 4) {
+        if (self.testRunning) return;
+        self.testRunning = YES;
+        [table reloadData];
+        NSString *sample = @"The quick brown fox jumps over the lazy dog.";
+        NSDate *start = [NSDate date];
+        NSString *service =
+            STTranslateServiceTitles()[(NSUInteger)STTranslateServiceValue()];
+        NSString *target =
+            STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()];
+        STTranslateText(sample, ^(NSString *translated, NSString *errorMessage) {
+            NSTimeInterval elapsed = -start.timeIntervalSinceNow;
+            NSMutableString *report = [NSMutableString string];
+            [report appendFormat:@"翻译服务：%@\n目标语言：%@\n耗时：%.2f 秒\n\n原文：\n%@\n\n",
+                service, target, elapsed, sample];
+            if (translated.length)
+                [report appendFormat:@"译文：\n%@\n", translated];
+            else
+                [report appendString:@"译文：（失败）\n"];
+            if (errorMessage.length)
+                [report appendFormat:@"\n提示/失败原因：%@\n", errorMessage];
+            [report appendFormat:@"\n— 链路诊断 —\n%@", STDaemonDiagnostics()];
+            STTranslateSettingsController *strong = weakSelf;
+            if (!strong) return;
+            strong.testRunning = NO;
+            [strong.tableView reloadData];
+            STShowTestReport(strong, @"翻译测试", nil, report);
+        });
+        return;
+    }
     switch (path.section) {
         case 0:
             CFPreferencesSetAppValue(ST_TRANSLATE_SERVICE_KEY,

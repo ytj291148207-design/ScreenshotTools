@@ -409,6 +409,71 @@ void STScanBarcodes(UIImage *image, STScanCompletion completion) {
         });
     });
 }
+
+// ------------------------------------------------ 链路诊断（设置页测试）
+static NSString *STLogTail(NSString *path, NSUInteger maxLines) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) return @"（无）";
+    if (data.length > 32768)
+        data = [data subdataWithRange:
+            NSMakeRange(data.length - 32768, 32768)];
+    NSString *text = [[NSString alloc] initWithData:data
+        encoding:NSUTF8StringEncoding] ?: @"";
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    if (lines.count > maxLines)
+        lines = [lines subarrayWithRange:
+            NSMakeRange(lines.count - maxLines, maxLines)];
+    NSString *joined = [lines componentsJoinedByString:@"\n"];
+    return joined.length ? joined : @"（空）";
+}
+
+NSString *STDaemonDiagnostics(void) {
+    NSString *dir = STDaemonSharedDir();
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"共享目录：%@\n", dir];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+    [out appendFormat:@"目录状态：%@\n",
+        exists && isDir ? @"存在" : @"不存在"];
+    // 可写探针：写一个临时文件再删，验证本进程（设置 App）能
+    // 把请求写进共享目录（沙盒拦截时这里先暴露）。
+    NSString *probe = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".st_probe_%d", (int)getpid()]];
+    BOOL writable = [@"probe" writeToFile:probe atomically:NO
+        encoding:NSUTF8StringEncoding error:nil];
+    if (writable) [fm removeItemAtPath:probe error:nil];
+    [out appendFormat:@"目录可写：%@\n", writable ? @"是" : @"否（沙盒/权限拦截）"];
+    NSString *heartbeat = [dir stringByAppendingPathComponent:
+        @"ocr_daemon.alive"];
+    struct stat st = {0};
+    if (stat(heartbeat.fileSystemRepresentation, &st) == 0) {
+        long age = (long)(time(NULL) - st.st_mtime);
+        NSString *pidText = [[NSString stringWithContentsOfFile:heartbeat
+            encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        [out appendFormat:@"守护心跳：%@（%ld 秒前，pid=%@）\n",
+            age <= 6 ? @"存活" : @"过期（守护未运行）",
+            age, pidText.length ? pidText : @"?"];
+    } else {
+        [out appendString:@"守护心跳：缺失（守护未运行）\n"];
+    }
+    // 残留请求文件：有残留说明守护没在消费请求。
+    NSUInteger pending = 0;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil])
+        if ([name hasPrefix:@"ocr_req_"] && [name hasSuffix:@".req"])
+            pending++;
+    [out appendFormat:@"待处理请求：%lu 个\n", (unsigned long)pending];
+    [out appendFormat:@"\n— stocrtool.log 尾部 —\n%@\n",
+        STLogTail([dir stringByAppendingPathComponent:@"stocrtool.log"], 25)];
+    [out appendFormat:@"\n— postinst-ocrd.log 尾部 —\n%@\n",
+        STLogTail([dir stringByAppendingPathComponent:@"postinst-ocrd.log"], 15)];
+    [out appendFormat:@"\n— diag 日志尾部 —\n%@\n",
+        STLogTail(STDiagLogFilePath(), 15)];
+    return out;
+}
+
 // ------------------------------------------------ 百度 OCR
 
 static NSString *STBaiduOCRLanguageType(STOCRLanguage language) {
