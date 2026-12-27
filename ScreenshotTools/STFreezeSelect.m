@@ -276,11 +276,15 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     dispatch_block_t _pendingTap;
     UIImageView *_bg;
     CAShapeLayer *_dim, *_borderDark, *_border, *_handles, *_guides, *_branch;
-    UILabel *_sizeLabel;
-    UIVisualEffectView *_bar;
+    UIView *_bar;                     // 动作卡片（顶行尺寸/历史/关闭 + 工具行）
+    UIView *_cardClip;                // 卡片内裁剪层（圆角裁剪，_bar 本身留阴影）
+    UILabel *_cardSizeLabel;          // 顶行左：选区像素尺寸（实时）
+    UIButton *_cardHistoryButton;     // 顶行右：历史（设置开关控制）
+    UIButton *_cardCloseButton;       // 顶行右：关闭 ✕（设置开关控制）
+    UIView *_cardDivider;
     UIScrollView *_barScroll;
-    NSUInteger _barButtonCount;
-    UIVisualEffectView *_bottomBar;   // 底部常驻功能条（标准/冻结）
+    NSUInteger _barButtonCount;       // 工具行按键数（不含顶行历史/关闭）
+    UIView *_bottomBar;               // 底部常驻功能条（标准/冻结）
     NSUInteger _bottomBarButtonCount; // 实际显示的底部键数（设置开关后 1..6）
     BOOL _bottomBarPanelHidden;
     NSTimeInterval _urlLongPressTime; // URL 键长按已触发时刻，吞掉随后的点按
@@ -316,7 +320,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [self.layer addSublayer:_dim];
 
         _guides = [CAShapeLayer layer];
-        _guides.strokeColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:0.45].CGColor; // 淡红辅助线
+        _guides.strokeColor = UIColor.clearColor.CGColor; // 框色由 applyAppearance 设置
         _guides.lineWidth = 0.5;
         _guides.hidden = YES;
         [self.layer addSublayer:_guides];
@@ -329,36 +333,26 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
         _border = [CAShapeLayer layer];
         _border.fillColor = UIColor.clearColor.CGColor;
-        _border.strokeColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor; // #FF3B30 红框
+        _border.strokeColor = UIColor.clearColor.CGColor; // 框色由 applyAppearance 设置
         _border.lineWidth = 1.5;
         [self.layer addSublayer:_border];
 
         _handles = [CAShapeLayer layer];
-        _handles.fillColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor;
-        _handles.strokeColor = UIColor.clearColor.CGColor; // 红色实心圆点，无白边
-        _handles.lineWidth = 0;
+        _handles.fillColor = UIColor.whiteColor.CGColor; // 白心圆点 + 框色描边（参考样式）
+        _handles.strokeColor = UIColor.clearColor.CGColor; // 框色由 applyAppearance 设置
+        _handles.lineWidth = 2.0;
         [self.layer addSublayer:_handles];
 
         _branch = [CAShapeLayer layer];
-        _branch.fillColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:1].CGColor;
-        _branch.strokeColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:0.8].CGColor;
+        _branch.fillColor = UIColor.clearColor.CGColor; // 卡片式不再画分支线，保留图层兼容旧路径
+        _branch.strokeColor = UIColor.clearColor.CGColor;
         _branch.lineWidth = 1.5;
         _branch.hidden = YES;
         [self.layer addSublayer:_branch];
 
-        _sizeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _sizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
-        _sizeLabel.textColor = UIColor.whiteColor;
-        _sizeLabel.textAlignment = NSTextAlignmentCenter;
-        _sizeLabel.backgroundColor = [UIColor colorWithRed:1 green:0.23 blue:0.19 alpha:0.92];
-        _sizeLabel.layer.cornerRadius = 8;
-        _sizeLabel.clipsToBounds = YES;
-        _sizeLabel.hidden = YES;
-        _sizeLabel.userInteractionEnabled = NO;
-        [self addSubview:_sizeLabel];
-
         [self buildBar];
         [self buildBottomBar];
+        [self applyAppearance];
 
         // 每次触发都重新框选：不恢复上次选区位置。初始无选区，
         // 底部常驻条先出现，任意位置拖动拉新框，松手定框后动作条才出现。
@@ -371,19 +365,78 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     return self;
 }
 
+// 动作卡片（参考样式）：圆角大卡片，顶行左选区像素尺寸、右历史+关闭✕，
+// 分割线下图标+文字工具行（超出宽度横向滚动）。历史/关闭从工具行移到顶行，
+// 仍受设置「动作条按键选择」开关控制；工具行按设置顺序显示其余按键。
+static const CGFloat STCardHeaderH = 44.0;
+static const CGFloat STCardToolsH = 62.0;
+static const CGFloat STCardButtonW = 54.0;
+
+- (UIButton *)cardHeaderButtonWithIcon:(NSString *)icon title:(NSString *)title
+                                action:(NSInteger)action {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.tag = action;
+    UIImageView *iv = [[UIImageView alloc]
+        initWithImage:[STMingCuteIcon(icon) imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.userInteractionEnabled = NO;
+    [btn addSubview:iv];
+    if (title.length) {
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectZero];
+        lb.text = title;
+        lb.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        lb.userInteractionEnabled = NO;
+        [btn addSubview:lb];
+    }
+    [btn addTarget:self action:@selector(actionTapped:)
+  forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
 - (void)buildBar {
-    [_bar removeFromSuperview]; // 幂等：重建前清旧条，防按钮叠加双影
+    [_bar removeFromSuperview]; // 幂等：重建前清旧卡片，防按钮叠加双影
     _bar = nil; _barScroll = nil;
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
-    _bar = [[UIVisualEffectView alloc] initWithEffect:blur];
-    _bar.layer.cornerRadius = 18;
+    _cardSizeLabel = nil; _cardHistoryButton = nil;
+    _cardCloseButton = nil; _cardDivider = nil;
+    _bar = [[UIView alloc] initWithFrame:CGRectZero];
+    _bar.layer.cornerRadius = 24;
     _bar.layer.cornerCurve = kCACornerCurveContinuous;
-    _bar.clipsToBounds = YES;
+    _bar.layer.shadowColor = UIColor.blackColor.CGColor;
+    _bar.layer.shadowOpacity = 0.18;
+    _bar.layer.shadowRadius = 16;
+    _bar.layer.shadowOffset = CGSizeMake(0, 4);
     _bar.hidden = YES;
+    _cardClip = [[UIView alloc] initWithFrame:CGRectZero];
+    _cardClip.layer.cornerRadius = 24;
+    _cardClip.layer.cornerCurve = kCACornerCurveContinuous;
+    _cardClip.clipsToBounds = YES;
+    [_bar addSubview:_cardClip];
+
+    _cardSizeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _cardSizeLabel.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
+    _cardSizeLabel.userInteractionEnabled = NO;
+    [_cardClip addSubview:_cardSizeLabel];
+
+    NSUInteger hiddenMask = STActionBarHiddenMask();
+    if (!(hiddenMask & (1u << STActionHistory))) {
+        _cardHistoryButton = [self cardHeaderButtonWithIcon:@"history"
+                                                      title:@"历史" action:STActionHistory];
+        [_cardClip addSubview:_cardHistoryButton];
+    }
+    if (!(hiddenMask & (1u << STActionCloseCrop))) {
+        _cardCloseButton = [self cardHeaderButtonWithIcon:@"close"
+                                                    title:nil action:STActionCloseCrop];
+        _cardCloseButton.accessibilityLabel = @"关闭";
+        [_cardClip addSubview:_cardCloseButton];
+    }
+    _cardDivider = [[UIView alloc] initWithFrame:CGRectZero];
+    _cardDivider.userInteractionEnabled = NO;
+    [_cardClip addSubview:_cardDivider];
+
     _barScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
     _barScroll.showsHorizontalScrollIndicator = NO;
     _barScroll.alwaysBounceHorizontal = YES;
-    [_bar.contentView addSubview:_barScroll];
+    [_cardClip addSubview:_barScroll];
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
@@ -391,28 +444,28 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close",
                                    @"link", @"translate"];
-    // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建
-    // （全关时 STActionBarHiddenMask 回退全显；顺序数据损坏时 STActionBarOrder 补齐）。
-    NSUInteger hiddenMask = STActionBarHiddenMask();
-    CGFloat bw = 52, barH = 56;
+    // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建；
+    // 历史/关闭已在顶行，工具行跳过（全关时 mask 回退全显）。
     NSUInteger slot = 0;
     for (NSNumber *actionNumber in STActionBarOrder()) {
         NSUInteger i = (NSUInteger)actionNumber.integerValue;
         if (i >= titles.count || (hiddenMask & (1u << i))) continue;
+        if (i == STActionHistory || i == STActionCloseCrop) continue;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = (NSInteger)i; // tag = STSnapAction，过滤后仍对应原动作
-        btn.frame = CGRectMake(slot * bw, 0, bw, barH);
+        btn.frame = CGRectMake(slot * STCardButtonW, 0, STCardButtonW, STCardToolsH);
         slot++;
-        UIImage *icon = STMingCuteIcon(icons[i]);
-        UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
-        iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
+        UIImageView *iv = [[UIImageView alloc]
+            initWithImage:[STMingCuteIcon(icons[i])
+                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        iv.frame = CGRectMake((STCardButtonW - 26) / 2.0, 8, 26, 26);
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
         [btn addSubview:iv];
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 18, bw, 13)];
+        UILabel *lb = [[UILabel alloc]
+            initWithFrame:CGRectMake(0, STCardToolsH - 22, STCardButtonW, 16)];
         lb.text = titles[i];
-        lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
-        lb.textColor = UIColor.whiteColor;
+        lb.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         lb.textAlignment = NSTextAlignmentCenter;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
@@ -427,8 +480,63 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [_barScroll addSubview:btn];
     }
     _barButtonCount = slot;
-    _barScroll.contentSize = CGSizeMake(slot * bw, barH);
+    _barScroll.contentSize = CGSizeMake(slot * STCardButtonW, STCardToolsH);
     [self addSubview:_bar];
+}
+
+// 外观：卡片/底部条背景色、选区框色（边框/圆点/辅助线/尺寸文字），
+// 图标与文字随背景明暗自动黑白。每次触发 presentAnimated 时刷新，
+// 设置「外观」改色后下次触发即生效。
+- (void)applyAppearance {
+    UIColor *cardBG = STActionCardBackgroundColor();
+    UIColor *frame = STSelectionFrameColor();
+    UIColor *fg = STContrastingForegroundColor(cardBG);
+    _border.strokeColor = frame.CGColor;
+    _handles.strokeColor = frame.CGColor;
+    _guides.strokeColor = [frame colorWithAlphaComponent:0.45].CGColor;
+    // 尺寸文字跟随框色；框色太浅（如薄荷绿）在浅底上压暗保可读。
+    UIColor *accent = frame;
+    if (STColorLuminance(frame) > 0.55 && STColorLuminance(cardBG) > 0.6) {
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if ([frame getRed:&r green:&g blue:&b alpha:&a])
+            accent = [UIColor colorWithRed:r * 0.55 green:g * 0.55 blue:b * 0.55 alpha:1];
+    }
+    _cardClip.backgroundColor = cardBG;
+    _cardSizeLabel.textColor = accent;
+    _cardDivider.backgroundColor = [fg colorWithAlphaComponent:0.12];
+    for (UIButton *btn in @[_cardHistoryButton ?: [NSNull null],
+                            _cardCloseButton ?: [NSNull null]]) {
+        if (![btn isKindOfClass:UIButton.class]) continue;
+        for (UIView *sub in btn.subviews) {
+            if ([sub isKindOfClass:UIImageView.class])
+                ((UIImageView *)sub).tintColor = (btn == _cardHistoryButton) ? accent : fg;
+            else if ([sub isKindOfClass:UILabel.class])
+                ((UILabel *)sub).textColor = accent;
+        }
+    }
+    for (UIView *v in _barScroll.subviews) {
+        if (![v isKindOfClass:UIButton.class]) continue;
+        for (UIView *sub in v.subviews) {
+            if ([sub isKindOfClass:UIImageView.class])
+                ((UIImageView *)sub).tintColor = fg;
+            else if ([sub isKindOfClass:UILabel.class])
+                ((UILabel *)sub).textColor = fg;
+        }
+    }
+    // 底部条与卡片同背景色/前景色，样式协调。
+    _bottomBar.backgroundColor = cardBG;
+    for (UIView *v in _bottomBar.subviews) {
+        if (![v isKindOfClass:UIButton.class]) { // 分隔线
+            v.backgroundColor = [fg colorWithAlphaComponent:0.14];
+            continue;
+        }
+        for (UIView *sub in v.subviews) {
+            if ([sub isKindOfClass:UIImageView.class])
+                ((UIImageView *)sub).tintColor = fg;
+            else if ([sub isKindOfClass:UILabel.class])
+                ((UILabel *)sub).textColor = fg;
+        }
+    }
 }
 
 // 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / URL / 关闭，
@@ -436,11 +544,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 // URL 键：点按 = URL 套壳（ntonia://tk 路径），长按 = URL 编辑（ntonia://bj 路径）。
 - (void)buildBottomBar {
     if (_instant) return;
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
-    _bottomBar = [[UIVisualEffectView alloc] initWithEffect:blur];
-    _bottomBar.layer.cornerRadius = 18;
+    _bottomBar = [[UIView alloc] initWithFrame:CGRectZero];
+    _bottomBar.layer.cornerRadius = 24; // 与动作卡片同圆角/背景色（applyAppearance）
     _bottomBar.layer.cornerCurve = kCACornerCurveContinuous;
-    _bottomBar.clipsToBounds = YES;
+    _bottomBar.layer.shadowColor = UIColor.blackColor.CGColor;
+    _bottomBar.layer.shadowOpacity = 0.18;
+    _bottomBar.layer.shadowRadius = 16;
+    _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
     NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭"];
     NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close"];
@@ -458,15 +568,16 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = tags[bid];
         btn.frame = CGRectMake(i * bw, 0, bw, barH);
-        UIImageView *iv = [[UIImageView alloc] initWithImage:STMingCuteIcon(icons[bid])];
-        iv.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
+        UIImageView *iv = [[UIImageView alloc]
+            initWithImage:[STMingCuteIcon(icons[bid])
+                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        iv.frame = CGRectMake((bw - 26) / 2.0, 7, 26, 26);
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
         [btn addSubview:iv];
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 18, bw, 13)];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 20, bw, 15)];
         lb.text = titles[bid];
-        lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
-        lb.textColor = UIColor.whiteColor;
+        lb.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         lb.textAlignment = NSTextAlignmentCenter;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
@@ -478,13 +589,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
             lp.minimumPressDuration = 0.45;
             [btn addGestureRecognizer:lp];
         }
-        [_bottomBar.contentView addSubview:btn];
+        [_bottomBar addSubview:btn];
         if (i > 0) { // 分隔线
             UIView *sep = [[UIView alloc] initWithFrame:
                 CGRectMake(i * bw - 0.25, 10, 0.5, barH - 20)];
-            sep.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
+            sep.backgroundColor = [UIColor colorWithWhite:0 alpha:0.14]; // applyAppearance 按明暗刷新
             sep.userInteractionEnabled = NO;
-            [_bottomBar.contentView addSubview:sep];
+            [_bottomBar addSubview:sep];
         }
     }
     [self addSubview:_bottomBar];
@@ -506,7 +617,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     CGFloat bw = _bottomBar.bounds.size.width /
         (CGFloat)MAX(_bottomBarButtonCount, (NSUInteger)1), barH = 56;
     NSUInteger btnIndex = 0, sepIndex = 0;
-    for (UIView *v in _bottomBar.contentView.subviews) {
+    for (UIView *v in _bottomBar.subviews) {
         if (![v isKindOfClass:UIButton.class]) { // 分隔线
             sepIndex++;
             v.frame = CGRectMake(sepIndex * bw - 0.25, 10, 0.5, barH - 20);
@@ -516,9 +627,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         btnIndex++;
         for (UIView *sub in v.subviews) {
             if ([sub isKindOfClass:UIImageView.class])
-                sub.frame = CGRectMake((bw - 24) / 2.0, 7, 24, 24);
+                sub.frame = CGRectMake((bw - 26) / 2.0, 7, 26, 26);
             else if ([sub isKindOfClass:UILabel.class])
-                sub.frame = CGRectMake(0, barH - 18, bw, 13);
+                sub.frame = CGRectMake(0, barH - 20, bw, 15);
         }
         // OCR 需有选区；套壳无选区=全屏套壳，其余键无选区也可用。
         BOOL usable = _hasSel || v.tag != STActionOCR;
@@ -559,6 +670,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 - (void)presentAnimated {
+    [self applyAppearance]; // 设置「外观」改色后下次触发即生效
     _dim.opacity = 0;
     [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
     if (!_instant) {
@@ -602,14 +714,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     _dim.hidden = NO;
     _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
     _guides.hidden = !(_hasSel && _dragging);
-    _sizeLabel.hidden = !_hasSel;
     if (!_hasSel) { _branch.hidden = YES; return; }
 
     UIBezierPath *rectPath = [UIBezierPath bezierPathWithRect:_sel];
     _border.path = rectPath.CGPath;
     _borderDark.path = rectPath.CGPath;
 
-    // 四角 + 四边中点手柄（红色实心圆点，无白边）
+    // 四角 + 四边中点手柄（白心圆点 + 框色描边）
     UIBezierPath *h = [UIBezierPath bezierPath];
     CGFloat hs = 10;
     CGPoint pts[8] = {
@@ -639,74 +750,77 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     }
     _guides.path = g.CGPath;
 
+    // 尺寸并入动作卡片顶行左侧，拖动实时更新（不再单独悬浮标签）。
     CGFloat scale = UIScreen.mainScreen.scale;
-    _sizeLabel.text = [NSString stringWithFormat:@"%d × %d",
+    _cardSizeLabel.text = [NSString stringWithFormat:@"%d × %d px",
         (int)lround(_sel.size.width * scale), (int)lround(_sel.size.height * scale)];
-    [_sizeLabel sizeToFit];
-    CGSize ls = CGSizeMake(_sizeLabel.frame.size.width + 16, 20);
-    CGFloat ly = _sel.origin.y - ls.height - 6;
-    if (ly < 8) ly = _sel.origin.y + 6;
-    _sizeLabel.frame = CGRectMake(
-        MAX(4, MIN(b.size.width - ls.width - 4, CGRectGetMidX(_sel) - ls.width / 2)),
-        ly, ls.width, ls.height);
 }
 
-// 动作条跟随选区：下方优先，放不下放上方，再不行叠在选区内底部；
-// 水平居中于选区并钳制屏内，分支线从选区边缘连到动作条。
+// 动作卡片跟随选区：下方优先，放不下放上方，再不行叠在选区内底部；
+// 水平居中于选区并钳制屏内，避让底部常驻条。卡片式无分支线。
 - (void)layoutBarAnimated:(BOOL)animated {
     if (!_bar) return;
-    if (_instant) { _bar.hidden = YES; _branch.hidden = YES; return; }
+    _branch.hidden = YES;
+    if (_instant) { _bar.hidden = YES; return; }
     CGRect b = self.bounds;
-    CGFloat barH = 56, gap = 14;
-    CGFloat barW = MIN(b.size.width - 16, MAX(1, (CGFloat)_barButtonCount) * 52.0);
-    // 动作条避开底部常驻条：可用下界为底部条上沿再留 8pt。
+    CGFloat barH = STCardHeaderH + 1 + STCardToolsH, gap = 12;
+    CGFloat barW = MIN(b.size.width - 16,
+                       MAX(320.0, MIN((CGFloat)_barButtonCount, 7.0) * STCardButtonW + 16));
+    barW = MIN(barW, b.size.width - 16);
     CGRect bb = [self bottomBarFrame];
     CGFloat bottomLimit = CGRectIsNull(bb) ? b.size.height - 8
                                            : bb.origin.y - 8;
-    // 无选区：动作条贴屏幕底部居中，仅关闭/历史可用，其余按钮置灰。
-    for (UIView *v in _barScroll.subviews) {
-        if (![v isKindOfClass:UIButton.class]) continue;
-        BOOL usable = _hasSel || v.tag == STActionCloseCrop || v.tag == STActionHistory;
-        v.alpha = usable ? 1.0 : 0.35;
-        ((UIButton *)v).enabled = usable;
-    }
     if (!_hasSel) {
-        // 无选区不显示动作条（底部常驻条承担关闭/全屏/长截图）。
+        // 无选区不显示动作卡片（底部常驻条承担关闭/全屏/长截图）。
         _bar.hidden = YES;
-        _branch.hidden = YES;
         return;
     }
     CGFloat x = MAX(8, MIN(b.size.width - barW - 8, CGRectGetMidX(_sel) - barW / 2));
     CGFloat yBelow = CGRectGetMaxY(_sel) + gap;
     CGFloat yAbove = _sel.origin.y - gap - barH;
     CGFloat y;
-    BOOL below;
-    if (yBelow + barH <= bottomLimit) { y = yBelow; below = YES; }
-    else if (yAbove >= 8) { y = yAbove; below = NO; }
-    else { y = MAX(8, bottomLimit - barH); below = YES; }
-    CGRect target = CGRectMake(x, y, barW, barH);
-    void (^apply)(void) = ^{
-        self->_bar.frame = target;
-        self->_barScroll.frame = self->_bar.bounds;
-    };
-    // 不做 frame 动画：与 alpha 入场动画叠加时毛玻璃条会出现图标/标签双影。
+    if (yBelow + barH <= bottomLimit) y = yBelow;
+    else if (yAbove >= 8) y = yAbove;
+    else y = MAX(8, bottomLimit - barH);
+    // 不做 frame 动画：与 alpha 入场动画叠加时会出现图标/标签双影。
     [_bar.layer removeAllAnimations];
-    apply();
+    _bar.frame = CGRectMake(x, y, barW, barH);
+    _cardClip.frame = _bar.bounds;
 
-    // 分支线：选区边缘中点 -> 动作条边缘中点，起点带小圆点
-    CGPoint from = CGPointMake(MAX(x + 10, MIN(x + barW - 10, CGRectGetMidX(_sel))),
-                               below ? CGRectGetMaxY(_sel) : _sel.origin.y);
-    CGPoint to = CGPointMake(from.x, below ? y : y + barH);
-    if (fabs(to.y - from.y) < 4 || CGRectIntersectsRect(target, _sel)) {
-        _branch.hidden = YES; return;
+    // 顶行：左尺寸，右历史 + 关闭✕。
+    CGFloat rightX = barW - 8;
+    if (_cardCloseButton) {
+        _cardCloseButton.frame = CGRectMake(rightX - 40, 2, 40, STCardHeaderH - 4);
+        for (UIView *sub in _cardCloseButton.subviews)
+            if ([sub isKindOfClass:UIImageView.class])
+                sub.frame = CGRectMake(9, (STCardHeaderH - 4 - 22) / 2.0, 22, 22);
+        rightX -= 44;
     }
-    UIBezierPath *p = [UIBezierPath bezierPath];
-    [p moveToPoint:from];
-    [p addLineToPoint:to];
-    [p appendPath:[UIBezierPath bezierPathWithOvalInRect:
-        CGRectMake(from.x - 3, from.y - 3, 6, 6)]];
-    _branch.path = p.CGPath;
-    _branch.hidden = _bar.hidden;
+    if (_cardHistoryButton) {
+        _cardHistoryButton.frame = CGRectMake(rightX - 78, 2, 78, STCardHeaderH - 4);
+        for (UIView *sub in _cardHistoryButton.subviews) {
+            if ([sub isKindOfClass:UIImageView.class])
+                sub.frame = CGRectMake(4, (STCardHeaderH - 4 - 22) / 2.0, 22, 22);
+            else if ([sub isKindOfClass:UILabel.class])
+                sub.frame = CGRectMake(30, 0, 48, STCardHeaderH - 4);
+        }
+        rightX -= 82;
+    }
+    _cardSizeLabel.frame = CGRectMake(18, 0, MAX(60, rightX - 18), STCardHeaderH);
+    _cardDivider.frame = CGRectMake(16, STCardHeaderH, barW - 32, 0.5);
+
+    // 工具行：按键少时居中，超出卡片宽度横向滚动。
+    _barScroll.frame = CGRectMake(0, STCardHeaderH + 1, barW, STCardToolsH);
+    CGFloat contentW = (CGFloat)_barButtonCount * STCardButtonW;
+    CGFloat startX = contentW < barW ? (barW - contentW) / 2.0 : 8.0;
+    NSUInteger slot = 0;
+    for (UIView *v in _barScroll.subviews) {
+        if (![v isKindOfClass:UIButton.class]) continue;
+        v.frame = CGRectMake(startX + slot * STCardButtonW, 0,
+                             STCardButtonW, STCardToolsH);
+        slot++;
+    }
+    _barScroll.contentSize = CGSizeMake(startX + contentW + 8, STCardToolsH);
 }
 
 - (void)showBar {
@@ -716,8 +830,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [_bar.layer removeAllAnimations];
         _barScroll.contentOffset = CGPointZero;
         _bar.hidden = NO;
-        _bar.alpha = 1; // 直接显示，不做 alpha 动画（防毛玻璃重影）
-        _branch.hidden = NO;
+        _bar.alpha = 1; // 直接显示，不做 alpha 动画（防重影）
+        _branch.hidden = YES; // 卡片式无分支线
     } else {
         [self layoutBarAnimated:YES];
     }
@@ -1588,7 +1702,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (action == STActionScreenshotFull) {
         // 底部条「截图」：系统原版截屏（闪光+左下预览+进相册），
         // 不再整屏贴图、不记历史。当前屏幕原样入镜：不隐藏窗口、
-        // 不先退出框选，已拉的红框/圆点手柄/尺寸标签/动作条/底部条
+        // 不先退出框选，已拉的选区框/圆点手柄/动作卡片/底部条
         // 全部带进图里（无选区时底部条同样入镜）。框选层平时带
         // 抓屏排除标记，截图前解除；布局 flush 后经一次性 bypass
         // 调原版入口（不被源头拦截 hook 吞掉）。抓屏完成后短延迟

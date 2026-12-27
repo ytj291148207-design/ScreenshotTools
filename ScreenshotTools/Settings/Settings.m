@@ -62,6 +62,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @end
 @interface STURLButtonSettingsController : UITableViewController
 @end
+@interface STAppearanceSettingsController : UITableViewController <UIColorPickerViewControllerDelegate>
+@property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框
+@end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : UITableViewController
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *order; // 按键 id 排列，与顺序偏好一致
@@ -276,7 +279,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 13;
+    if (section == 1) return 14;
     if (section == 2) return 1;
     return 1;
 }
@@ -304,6 +307,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 10) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 11) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 12) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 13) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -328,6 +332,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_CC_FRAME_GLYPH_SCALE_KEY, ST_CC_EDIT_GLYPH_SCALE_KEY, ST_CC_LONG_GLYPH_SCALE_KEY,
             ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_ORDER_KEY,
             ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_ORDER_KEY,
+            ST_CARD_BG_COLOR_KEY, ST_SELECTION_COLOR_KEY,
             ST_OCR_SERVICE_KEY, ST_OCR_LANGUAGE_KEY,
             ST_OCR_BAIDU_API_KEY, ST_OCR_BAIDU_SECRET_KEY,
             ST_OCR_TENCENT_SECRET_ID_KEY, ST_OCR_TENCENT_SECRET_KEY_KEY,
@@ -498,7 +503,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 : [NSString stringWithFormat:@"%@ · 译为%@",
                    STTranslateServiceTitles()[(NSUInteger)service],
                    STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
-        } else {
+        } else if (path.row == 12) {
             content.text = @"URL 按键";
             content.image = [UIImage systemImageNamed:@"link"];
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
@@ -507,6 +512,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 ? [NSString stringWithFormat:@"点按 %@ · 长按 %@",
                    tap.length ? tap : @"URL套壳", lng.length ? lng : @"URL编辑"]
                 : @"点按 URL套壳 · 长按 URL编辑（可自定义链接）";
+        } else {
+            content.text = @"外观";
+            content.image = [UIImage systemImageNamed:@"paintpalette"];
+            content.imageProperties.tintColor = UIColor.systemPinkColor;
+            content.secondaryText = @"动作卡片背景颜色 · 选区框颜色";
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
@@ -1989,7 +1999,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSNumber *> *)savedOrder { return STActionBarOrder(); }
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STActionBarSaveOrder(order); }
 - (NSString *)footerText {
-    return @"选择框选动作条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。含 URL（点按套壳/长按编辑，自定义链接优先）与翻译按键；关闭「关闭」按键后，仍可点底部条关闭键取消框选。";
+    return @"选择框选动作卡片上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整工具行顺序。历史与关闭显示在卡片顶行右侧，开关同样控制其显示；关闭「关闭」按键后，仍可点底部条关闭键取消框选。";
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -2168,6 +2178,143 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STBottomBarSaveOrder(order); }
 - (NSString *)footerText {
     return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接呼出别的插件。";
+}
+@end
+
+@implementation STAppearanceSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"外观";
+    self.tableView.rowHeight = 54;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    return section == 2 ? 1 : 2; // 每组：取色行 + 预设色块行
+}
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"动作卡片背景颜色";
+    if (section == 1) return @"选区框颜色";
+    return nil;
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。";
+    if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认薄荷绿。";
+    return @"改色后下次触发框选即生效。";
+}
+- (CFStringRef)keyForSection:(NSInteger)section {
+    return section == 0 ? ST_CARD_BG_COLOR_KEY : ST_SELECTION_COLOR_KEY;
+}
+- (UIColor *)colorForSection:(NSInteger)section {
+    return section == 0 ? STActionCardBackgroundColor() : STSelectionFrameColor();
+}
+- (NSString *)hexTextForSection:(NSInteger)section {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue([self keyForSection:section], ST_DOMAIN));
+    if ([stored isKindOfClass:NSString.class] && [stored length] == 6)
+        return [@"#" stringByAppendingString:[(NSString *)stored uppercaseString]];
+    return section == 0 ? @"默认白色 #FFFFFF" : @"默认薄荷绿 #2EE6C8";
+}
+- (void)saveColor:(UIColor *)color forSection:(NSInteger)section {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) return;
+    NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X",
+        (int)round(r * 255), (int)round(g * 255), (int)round(b * 255)];
+    CFPreferencesSetAppValue([self keyForSection:section],
+                             (__bridge CFPropertyListRef)hex, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [self.tableView reloadData];
+}
+- (NSArray<NSString *> *)presetHexesForSection:(NSInteger)section {
+    return section == 0
+        ? @[@"FFFFFF", @"F2F2F7", @"FFE9EC", @"E8FFF8", @"FFF4E0", @"1C1C1E", @"2C2C2E", @"0A84FF"]
+        : @[@"2EE6C8", @"FF3B30", @"0A84FF", @"FF9500", @"BF5AF2", @"FF2D55", @"30D158", @"FFD60A"];
+}
+- (UIColor *)colorFromHex:(NSString *)hex {
+    unsigned int rgb = 0;
+    [[NSScanner scannerWithString:hex] scanHexInt:&rgb];
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+}
+- (void)presetTapped:(UIButton *)sender {
+    NSInteger section = sender.tag / 100;
+    NSInteger index = sender.tag % 100;
+    [self saveColor:[self colorFromHex:[self presetHexesForSection:section][(NSUInteger)index]]
+         forSection:section];
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 2) {
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"恢复默认外观";
+        content.image = STSettingIconNamed(@"reset", 26.0);
+        content.imageProperties.tintColor = UIColor.systemRedColor;
+        content.textProperties.color = UIColor.systemRedColor;
+        cell.contentConfiguration = content;
+        return cell;
+    }
+    if (path.row == 0) {
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = path.section == 0 ? @"背景颜色" : @"框颜色";
+        content.image = [UIImage systemImageNamed:@"paintpalette"];
+        content.imageProperties.tintColor = [self colorForSection:path.section];
+        content.secondaryText = [self hexTextForSection:path.section];
+        cell.contentConfiguration = content;
+        // 右侧色块预览 + 箭头，点按打开系统取色器。
+        UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
+        swatch.backgroundColor = [self colorForSection:path.section];
+        swatch.layer.cornerRadius = 17;
+        swatch.layer.borderWidth = 0.5;
+        swatch.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.15].CGColor;
+        swatch.userInteractionEnabled = NO;
+        cell.accessoryView = swatch;
+        return cell;
+    }
+    // 预设色块行
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSArray<NSString *> *presets = [self presetHexesForSection:path.section];
+    CGFloat size = 34, gap = 10;
+    CGFloat totalW = presets.count * size + (presets.count - 1) * gap;
+    CGFloat startX = MAX(16, (table.bounds.size.width - totalW) / 2.0);
+    for (NSUInteger i = 0; i < presets.count; i++) {
+        UIButton *swatch = [UIButton buttonWithType:UIButtonTypeCustom];
+        swatch.frame = CGRectMake(startX + i * (size + gap), 10, size, size);
+        swatch.backgroundColor = [self colorFromHex:presets[i]];
+        swatch.layer.cornerRadius = size / 2.0;
+        swatch.layer.borderWidth = 0.5;
+        swatch.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.15].CGColor;
+        swatch.tag = path.section * 100 + (NSInteger)i;
+        swatch.accessibilityLabel = [@"预设颜色 #" stringByAppendingString:presets[i]];
+        [swatch addTarget:self action:@selector(presetTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+        [cell.contentView addSubview:swatch];
+    }
+    return cell;
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.section == 2) {
+        CFPreferencesSetAppValue(ST_CARD_BG_COLOR_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_SELECTION_COLOR_KEY, NULL, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [self.tableView reloadData];
+        return;
+    }
+    if (path.row != 0) return;
+    self.colorTarget = path.section;
+    UIColorPickerViewController *picker = [UIColorPickerViewController new];
+    picker.selectedColor = [self colorForSection:path.section];
+    picker.supportsAlpha = NO;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)colorPickerViewControllerDidSelectColor:(UIColorPickerViewController *)controller {
+    [self saveColor:controller.selectedColor forSection:self.colorTarget];
+}
+- (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)controller {
+    [self saveColor:controller.selectedColor forSection:self.colorTarget];
 }
 @end
 

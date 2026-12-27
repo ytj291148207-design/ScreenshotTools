@@ -145,6 +145,45 @@ static inline NSArray<NSNumber *> *STBottomBarOrder(void) {
 static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_BOTTOM_BAR_ORDER_KEY, order);
 }
+// 框选外观：动作卡片/底部条背景色、选区框色（边框/圆点/尺寸文字），存 6 位 hex。
+#define ST_CARD_BG_COLOR_KEY CFSTR("STActionCardBackgroundColor")
+#define ST_SELECTION_COLOR_KEY CFSTR("STSelectionFrameColor")
+static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    if ([stored isKindOfClass:NSString.class] && [stored length] == 6) {
+        unsigned int rgb = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:stored];
+        if ([scanner scanHexInt:&rgb]) {
+            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                   green:((rgb >> 8) & 0xFF) / 255.0
+                                    blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+        }
+    }
+    return fallback;
+}
+static inline UIColor *STActionCardBackgroundColor(void) {
+    return STHexColorValue(ST_CARD_BG_COLOR_KEY, UIColor.whiteColor);
+}
+static inline UIColor *STSelectionFrameColor(void) {
+    // 默认薄荷绿 #2EE6C8（参考样式），设置「外观」可改回红色等任意颜色。
+    return STHexColorValue(ST_SELECTION_COLOR_KEY,
+        [UIColor colorWithRed:0x2E / 255.0 green:0xE6 / 255.0 blue:0xC8 / 255.0 alpha:1.0]);
+}
+static inline CGFloat STColorLuminance(UIColor *color) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat white = 0;
+        if ([color getWhite:&white alpha:&a]) return white;
+        return 1.0;
+    }
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+// 背景明暗自动黑白前景（图标/文字）。
+static inline UIColor *STContrastingForegroundColor(UIColor *background) {
+    return STColorLuminance(background) > 0.6
+        ? [UIColor colorWithWhite:0.08 alpha:1.0] : UIColor.whiteColor;
+}
 // OCR / 翻译服务（密钥只存本机 CFPreferences 同域；在线服务会把图片/文本发到对应服务器）。
 #define ST_OCR_SERVICE_KEY CFSTR("STOCRService")
 #define ST_OCR_LANGUAGE_KEY CFSTR("STOCRLanguage")
