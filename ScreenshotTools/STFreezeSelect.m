@@ -2645,9 +2645,10 @@ static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (VNBarcodeObservation *obs in request.results ?: @[]) {
         NSString *payload = obs.payloadStringValue;
-        if (!payload.length && obs.payloadData.length)
-            payload = [[NSString alloc] initWithData:obs.payloadData
-                                            encoding:NSUTF8StringEncoding];
+        if (!payload.length && [obs respondsToSelector:@selector(payloadData)]) {
+            NSData *raw = [obs valueForKey:@"payloadData"];
+            if (raw.length) payload = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+        }
         if (payload.length && ![out containsObject:payload])
             [out addObject:payload];
     }
