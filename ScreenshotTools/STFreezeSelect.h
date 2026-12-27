@@ -20,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)cancelCrop;
 // 记录历史（kind: @"pin" 贴图 / @"copy" 复制 / @"save" 保存）；
 // 同图短时间重复操作去重。编辑器保存等外部路径也走这里。
+// 常驻窗口 toast（编辑器复制退出后提示等）。
++ (void)showToast:(NSString *)text;
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
 @end
 

@@ -292,8 +292,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
                          mode:(STSnapMode)mode instant:(BOOL)instant {
     if ((self = [super initWithFrame:frame])) {
         _image = image; _mode = mode; _instant = instant;
-        // alpha 0.01 的底色保证合成器把触摸路由给本窗口：标准模式无背景图、
-        // 无选区不压暗时整层全透明，触摸会漏到下层 App 无法拉框（run #268）。
+        // alpha 0.01 的底色保证合成器把触摸路由给本窗口（run #268 经验）；
+        // 触发后整屏先压暗（见 updateLayers），触摸层保留不回归。
         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
         self.userInteractionEnabled = YES;
         self.multipleTouchEnabled = NO;
@@ -511,8 +511,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
             else if ([sub isKindOfClass:UILabel.class])
                 sub.frame = CGRectMake(0, barH - 18, bw, 13);
         }
-        // 套壳/OCR 需有选区；截图/长截图/URL/关闭无选区也可用。
-        BOOL usable = _hasSel || (v.tag != STActionFrame && v.tag != STActionOCR);
+        // OCR 需有选区；套壳无选区=全屏套壳，其余键无选区也可用。
+        BOOL usable = _hasSel || v.tag != STActionOCR;
         v.alpha = usable ? 1.0 : 0.35;
         ((UIButton *)v).enabled = usable;
     }
@@ -541,9 +541,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         if (self.onAction) self.onAction(sender.tag, self.bounds);
         return;
     }
-    if (!_hasSel && (sender.tag == STActionFrame || sender.tag == STActionOCR))
+    if (!_hasSel && sender.tag == STActionOCR)
         return;
-    if (self.onAction) self.onAction(sender.tag, _sel);
+    // 底部套壳无选区：整屏套壳（rect=全屏，取图走 obtainCrop 全屏路径，
+    // 标准模式隐藏窗口重抓、冻结/即时裁定格图，均不带框选 UI）。
+    CGRect rect = (!_hasSel && sender.tag == STActionFrame) ? self.bounds : _sel;
+    if (self.onAction) self.onAction(sender.tag, rect);
 }
 
 - (void)presentAnimated {
@@ -580,12 +583,13 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)updateLayers {
     [self layoutBottomBar]; // 选区有无变化时同步底部条置灰状态
     CGRect b = self.bounds;
-    // 无选区不压暗（标准看实时、冻结看定格），但保留 alpha 0.01 的
-    // 全屏层吃触摸，否则标准模式全透明层触摸漏下层、无法拉框。
+    // 三模式触发后整屏先暗下来（与拉框后框外压暗同等 0.35）；
+    // 拉出选区后 even-odd 挖空选区内恢复明亮、框外保持暗。
+    // alpha 0.01 底色触摸层保留，标准模式触摸不漏下层。
     UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
     if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
     _dim.path = dimPath.CGPath;
-    _dim.fillColor = [UIColor colorWithWhite:0 alpha:_hasSel ? 0.35 : 0.01].CGColor;
+    _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
     _dim.hidden = NO;
     _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
     _guides.hidden = !(_hasSel && _dragging);
@@ -1156,6 +1160,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
+- (void)showToast:(NSString *)text;
 @end
 
 static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
@@ -2500,6 +2505,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 + (void)cancelCrop {
     [[STSnapManager shared] cancelCropNotifying:YES];
+}
+
++ (void)showToast:(NSString *)text {
+    [[STSnapManager shared] showToast:text];
 }
 
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind {
