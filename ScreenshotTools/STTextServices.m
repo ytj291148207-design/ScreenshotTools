@@ -866,8 +866,13 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
         }
         // 同 Vision：translator/request 永不释放，防私有框架对象
         // dealloc 时 mach port/信号量崩溃带崩 SpringBoard。
-        STVisionRetainForever(translator);
-        STVisionRetainForever(request);
+        static NSMutableArray *retainedForever;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{ retainedForever = [NSMutableArray array]; });
+        @synchronized (retainedForever) {
+            [retainedForever addObject:translator];
+            [retainedForever addObject:request];
+        }
         STDiagLog(@"system translate begin");
         // Clippa 用的入口：translate:useDedicatedTextMachPort:，
         // 结果经 delegate/completion 回调；多签名探测。
