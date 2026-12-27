@@ -10,3 +10,8 @@ FOUNDATION_EXPORT void STShowEditorInWindowCaptured(UIImage *image);
 // NO 为整屏图，套壳走 cfg+png 原合成。
 FOUNDATION_EXPORT void STShowEditorInWindowCapturedRegion(UIImage *image, BOOL region);
 @end
+
+// 编辑器预热（轻量、异步、自动合并重复调用）：会话开始时调用即可，提前解码
+// 当前套壳素材与水印、预渲染编辑器工具图标，点套壳/打开编辑器时直接复用缓存。
+// 只读不改选择、不打开界面；任意线程可调用。
+FOUNDATION_EXPORT void STEditorPrewarm(void);

@@ -16,6 +16,15 @@
 // Editor-only preview cap. The source and final save remain full resolution; only the
 // in-memory canvas/undo working copy is reduced to keep SpringBoard memory bounded.
 static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈现与复制/保存同清晰度
+// 透明底必须保留：带 alpha 的图一律 opaque=NO 且不垫黑，否则区域套壳的透明
+// 空白在编辑呈现/复制/保存里会变黑，与套壳直出不一致。无 alpha 才走 opaque 快路径。
+static BOOL STEditorImageHasAlpha(UIImage *image) {
+    CGImageRef cg = image.CGImage;
+    if (!cg) return NO;
+    CGImageAlphaInfo alpha = CGImageGetAlphaInfo(cg);
+    return alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst &&
+           alpha != kCGImageAlphaNoneSkipLast;
+}
 static UIImage *STEditorPreviewImage(UIImage *image) {
     CGImageRef cg = image.CGImage;
     if (!cg) return image;
@@ -25,22 +34,149 @@ static UIImage *STEditorPreviewImage(UIImage *image) {
     CGFloat factor = (CGFloat)kSTEditorPreviewMaxSide / (CGFloat)longest;
     CGSize target = CGSizeMake(MAX(1.0, floor((CGFloat)w * factor)), MAX(1.0, floor((CGFloat)h * factor)));
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-    format.scale = 1.0; format.opaque = YES; format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    format.scale = 1.0; format.opaque = !STEditorImageHasAlpha(image);
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        [[UIColor blackColor] setFill];
-        CGContextFillRect(context.CGContext, CGRectMake(0, 0, target.width, target.height));
         [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
     }];
 }
 
-static NSString *STEditorWriteTempPNG(UIImage *image) {
-    if (!image.CGImage) return nil;
-    NSData *data = UIImagePNGRepresentation(image);
+// 已编码的 PNG 直接落盘：套壳/裁切在后台只编码一次，临时文件与保存/复制
+// 复用同一份数据，不再二次 UIImagePNGRepresentation。
+static NSString *STEditorWriteTempPNGData(NSData *data) {
     if (!data.length) return nil;
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"STEditorFull_%@.png", NSUUID.UUID.UUIDString]];
     return [data writeToFile:path atomically:YES] ? path : nil;
+}
+static NSString *STEditorWriteTempPNG(UIImage *image) {
+    if (!image.CGImage) return nil;
+    return STEditorWriteTempPNGData(UIImagePNGRepresentation(image));
+}
+static void STEditorRemoveTempFile(NSString *path) {
+    if (path.length) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+}
+
+// ---------------------------------------------------------------- 套壳素材缓存
+// 自定义素材每次 applyOnce 都要重读 PNG+CFG 并解码壳图；这里按素材 identifier
+// 缓存解码后的壳图+quad（内置素材本就常驻，同样走此路统一合成），套壳与预热
+// 共用。identifier 变化（换素材）立即失效；同 id 重新导入靠 60 秒 TTL 兜底，
+// 预热/套壳时过期自动重读。合成仍走 STComposite/STCompositeRegion，与
+// applyOnce 完全同一路径（区域居中 aspect-fit / 整屏 cfg 合成不变）。
+static NSLock *STEditorShellCacheLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+static NSString *gSTEditorShellIdentifier;
+static UIImage *gSTEditorShellImage;
+static STQuad gSTEditorShellQuad;
+static NSDate *gSTEditorShellDate;
+static const NSTimeInterval kSTEditorShellCacheTTL = 60.0;
+
+static BOOL STEditorCachedShell(STActiveFrame *selection, UIImage **outImage, STQuad *outQuad) {
+    NSString *identifier = selection.identifier;
+    if (!identifier.length) return NO;
+    NSLock *lock = STEditorShellCacheLock();
+    [lock lock]; // 持锁解码：预热与套壳并发时只解码一次，后到者直接命中
+    BOOL fresh = gSTEditorShellImage && [gSTEditorShellIdentifier isEqualToString:identifier] &&
+                 gSTEditorShellDate && fabs(gSTEditorShellDate.timeIntervalSinceNow) < kSTEditorShellCacheTTL;
+    if (!fresh) {
+        UIImage *shell = nil;
+        STQuad quad;
+        if ([selection readOverlayImage:&shell quad:&quad] && shell.CGImage) {
+            // 后台线程同步解码，合成时不再等懒解码（预热时这步提前完成）。
+            shell = [shell prepareForDisplay] ?: shell;
+            gSTEditorShellIdentifier = [identifier copy];
+            gSTEditorShellImage = shell;
+            gSTEditorShellQuad = quad;
+            gSTEditorShellDate = [NSDate date];
+            fresh = YES;
+        } else if (![gSTEditorShellIdentifier isEqualToString:identifier]) {
+            gSTEditorShellIdentifier = nil;
+            gSTEditorShellImage = nil;
+            gSTEditorShellDate = nil;
+        }
+    }
+    if (fresh) {
+        if (outImage) *outImage = gSTEditorShellImage;
+        if (outQuad) *outQuad = gSTEditorShellQuad;
+    }
+    [lock unlock];
+    return fresh;
+}
+static void STEditorClearShellCache(void) {
+    NSLock *lock = STEditorShellCacheLock();
+    [lock lock];
+    gSTEditorShellIdentifier = nil;
+    gSTEditorShellImage = nil;
+    gSTEditorShellDate = nil;
+    [lock unlock];
+}
+static UIImage *STEditorApplyFrame(STActiveFrame *selection, UIImage *image, BOOL region) {
+    UIImage *shell = nil;
+    STQuad quad;
+    if (STEditorCachedShell(selection, &shell, &quad)) {
+        UIImage *output = region ? STCompositeRegion(image, shell, quad)
+                                 : STComposite(image, shell, quad);
+        if (output) return output;
+    }
+    return [selection applyOnce:image region:region]; // 缓存路径失败回退原路径
+}
+
+// 水印加载内部是无锁全局缓存：编辑器侧（预热/套壳）串行化调用，避免并发竞态。
+static UIImage *STEditorWatermarkImage(void) {
+    NSLock *lock = STEditorShellCacheLock();
+    [lock lock];
+    UIImage *image = STWatermarkLoadImage();
+    [lock unlock];
+    return image;
+}
+
+void STEditorPrewarm(void) {
+    static BOOL warming;
+    NSLock *lock = STEditorShellCacheLock();
+    [lock lock];
+    if (warming) { [lock unlock]; return; } // 合并重复预热
+    warming = YES;
+    [lock unlock];
+    // 图标缓存非线程安全，主线程异步预渲染编辑器工具图标（不阻塞调用方）。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSString *name in @[@"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
+                                 @"mkHighlight", @"mkText", @"mkMagnifier", @"mkEditCrop",
+                                 @"mkUndo", @"mkRedo", @"mkCopy"])
+            (void)STIconNamedSized(name, 19.0);
+        (void)STIconNamedSized(@"editorFrame", 15.0);
+        (void)STIconNamedSized(@"editorCheck", 15.0);
+        (void)STIconNamedSized(@"mkSave", 15.0);
+        (void)STIconNamedSized(@"mkCancel", 15.0);
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            STActiveFrame *selection = [STActiveFrame openWithError:NULL];
+            if (selection) {
+                UIImage *shell = nil;
+                STQuad quad;
+                (void)STEditorCachedShell(selection, &shell, &quad);
+            } else {
+                // 无已选素材时套壳会回退内置壳，预热它即可；不改动选择文件。
+                UIImage *shell = nil;
+                STQuad quad;
+                if (STBuiltinFrameShell(&shell, &quad) && shell)
+                    (void)[shell prepareForDisplay];
+            }
+            if (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) {
+                UIImage *watermark = STEditorWatermarkImage(); // 内部按路径+mtime 缓存
+                if (watermark) (void)[watermark prepareForDisplay];
+            }
+            NSLock *doneLock = STEditorShellCacheLock();
+            [doneLock lock];
+            warming = NO;
+            [doneLock unlock];
+        }
+    });
 }
 
 static UIImage *STEditorLoadFullImage(NSString *path, UIImage *fallback) {
@@ -1415,6 +1551,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:veil].CGColor);
         CGContextFillRect(ctx, self.bounds);
         CGContextSetBlendMode(ctx, kCGBlendModeClear);
+        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:1].CGColor); // 全 alpha 挖空，洞内与复制/保存一致
         for (STEditorAnnotation *highlight in highlights) {
             CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), self.bounds);
             if (CGRectIsEmpty(hole)) continue;
@@ -1462,17 +1599,31 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
     CGFloat highlightAlpha = STHighlightAlphaForAnnotations(highlights);
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1;
-    format.opaque = YES;
+    format.opaque = !STEditorImageHasAlpha(image); // 透明底保留，不垫黑
     format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext *rendererContext) {
         CGContextRef ctx = rendererContext.CGContext;
         [image drawInRect:full];
         if (highlights.count) {
+            CGFloat minSide = MIN(size.width, size.height);
             CGContextSaveGState(ctx);
             CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:highlightAlpha].CGColor);
             CGContextFillRect(ctx, full);
-            CGFloat minSide = MIN(size.width, size.height);
+            // 与画布呈现一致：先把高亮洞连同底图一起 Clear 挖空，再重绘底图，
+            // 半透明/透明底在洞内与呈现完全一致（直接盖绘会被面纱污染）。
+            CGContextSetBlendMode(ctx, kCGBlendModeClear);
+            CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:1].CGColor);
+            for (STEditorAnnotation *highlight in highlights) {
+                CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
+                if (CGRectIsEmpty(hole)) continue;
+                CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
+                UIBezierPath *holePath = radius > 0.5 ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
+                                                      : [UIBezierPath bezierPathWithRect:hole];
+                CGContextAddPath(ctx, holePath.CGPath);
+                CGContextFillPath(ctx);
+            }
+            CGContextRestoreGState(ctx);
             for (STEditorAnnotation *highlight in highlights) {
                 CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
                 if (CGRectIsEmpty(hole)) continue;
@@ -1488,7 +1639,6 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
                 [image drawInRect:full];
                 CGContextRestoreGState(ctx);
             }
-            CGContextRestoreGState(ctx);
         }
         for (STEditorAnnotation *annotation in annotations) {
             STDrawAnnotation(ctx, annotation, size, renderSampler, image);
@@ -1503,7 +1653,19 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
 @property(nonatomic) BOOL baseImageIsSourcePreview;
 @property(nonatomic,copy) NSArray<STEditorAnnotation *> *annotations;
 @property(nonatomic) BOOL framed;
+@property(nonatomic) BOOL sourceIsRegion;  // 撤销/重做后套壳仍走对的区域/整屏路径
+@property(nonatomic) BOOL watermarkBaked;  // 水印已烘进底图，再套壳不重复叠水印
 @property(nonatomic,strong) STEditorSnapshot *preFrameSnapshot;
+// 样式全集：滑杆/取色改选中标注后撤销，滑杆值与颜色一并回到改前。
+@property(nonatomic,copy) NSArray<UIColor *> *toolColors;
+@property(nonatomic,copy) NSArray<NSNumber *> *thicknessValues;
+@property(nonatomic) CGFloat highlightStrength;
+@property(nonatomic) CGFloat highlightCornerRadius;
+@property(nonatomic) CGFloat rectCornerRadius;
+@property(nonatomic) CGFloat mosaicStrength;
+@property(nonatomic) CGFloat magnifierSize;
+@property(nonatomic) CGFloat magnifierZoom;
+@property(nonatomic) BOOL arrowNumberingEnabled;
 @end
 @implementation STEditorSnapshot
 @end
@@ -1512,13 +1674,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (!image.CGImage) return nil;
     CGFloat w = CGImageGetWidth(image.CGImage), h = CGImageGetHeight(image.CGImage);
     if (w <= 0 || h <= 0) return nil;
+    // 已是 scale=1 正方向像素图：原样保留（透明与像素都不动，也省一次全图重绘）。
+    if (image.scale == 1.0 && image.imageOrientation == UIImageOrientationUp) return image;
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1; fmt.opaque = YES;
+    fmt.scale = 1; fmt.opaque = !STEditorImageHasAlpha(image); // 透明底保留，不垫黑
     fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:fmt];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [[UIColor blackColor] setFill];
-        CGContextFillRect(ctx.CGContext, CGRectMake(0, 0, w, h));
         [image drawInRect:CGRectMake(0, 0, w, h)];
     }];
 }
@@ -1913,6 +2075,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
 @property(nonatomic) BOOL sourceIsRegion;    // 选区图进入编辑：套壳走区域套壳，与拉框直点一致
 @property(nonatomic) BOOL framingInFlight;   // 套壳后台合成中，防重入
+@property(nonatomic) BOOL savingInFlight;    // 保存/删原图询问全程，防取消/复制/套壳并发
+@property(nonatomic) BOOL deliveringInFlight; // 复制交付中，防连点双交付
+@property(nonatomic) BOOL watermarkBaked;    // 水印已烘进当前底图（裁切保留，再套壳跳过）
+@property(nonatomic) BOOL styleUndoPushed;   // 本轮滑杆连调已入撤销栈（只入一次）
+@property(nonatomic) NSInteger styleUndoGeneration; // 滑杆停顿判定，过期回调不误清
+@property(nonatomic) BOOL colorUndoPushed;   // 本次取色已入撤销栈（只入一次）
+// 预编码复用：stateVersion 每次内容变更递增，渲染图/PNG 缓存按版本命中，
+// 套壳/裁切后台编码一次后，紧接着的保存/复制不再重渲染重编码。
+@property(nonatomic) NSUInteger stateVersion;
+@property(nonatomic,strong) UIImage *renderedImageCache;
+@property(nonatomic) NSUInteger renderedImageVersion;
+@property(nonatomic,strong) NSData *renderedPNGCache;
+@property(nonatomic) NSUInteger renderedPNGVersion;
 @property(nonatomic,strong) UITextView *inlineTextView;   // 编辑界面内文字输入框
 @property(nonatomic,strong) UIView *inlineTextBackdrop;   // 点空白处确认落字
 @property(nonatomic) CGPoint inlineTextPoint;              // 归一化落字位置
@@ -1992,6 +2167,35 @@ static UIImage *STEditorNormalize(UIImage *image) {
     NSInteger tool = (NSInteger)self.currentTool;
     if (tool < 0 || tool >= 7) return 1.0;
     return _thicknessValues[tool];
+}
+
+#pragma mark busy guard
+
+// 统一忙碌守卫：套壳/保存/复制任一异步进行中，锁定画布与全部出口
+// （取消/保存/套壳/工具栏含滑杆取色/裁切条），回调判 finished 后再解锁。
+// 否则期间新标注会被套壳回调清掉、保存会存旧图、取消会让临时文件与
+// 删原图询问丢失甚至误删。入口方法另有 editorBusy 判断兜底连点。
+- (BOOL)editorBusy {
+    return self.framingInFlight || self.savingInFlight || self.deliveringInFlight;
+}
+- (void)refreshBusyState {
+    BOOL busy = [self editorBusy];
+    self.canvas.userInteractionEnabled = !busy;
+    self.toolBar.userInteractionEnabled = !busy;
+    self.cropBar.userInteractionEnabled = !busy;
+    if (self.cropOverlay) self.cropOverlay.userInteractionEnabled = !busy;
+    self.cancelButton.enabled = !busy;
+    self.saveButton.enabled = !busy;
+    self.cancelButton.alpha = busy ? 0.45 : 1.0;
+    self.saveButton.alpha = busy ? 0.45 : 1.0;
+    [self refreshFrameButton];
+    [self refreshToolButtons];
+}
+- (void)noteStateChanged {
+    self.stateVersion++;
+    // 旧版本缓存立即释放全分辨率图/PNG，版本不符本就不会命中。
+    self.renderedImageCache = nil;
+    self.renderedPNGCache = nil;
 }
 
 - (void)haptic:(UIImpactFeedbackStyle)style {
@@ -2434,6 +2638,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)handlePinch:(UIPinchGestureRecognizer *)gesture {
+    if ([self editorBusy]) return; // 忙碌中锁定画布：捏合改字号/缩放都不进
     if (gesture.state == UIGestureRecognizerStateBegan) {
         self.pinchTextAnnotation = nil;
         // 捏合落在选中文字上 = 缩放字号（滑杆实时跟随）；否则缩放图片。
@@ -2484,7 +2689,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)handleTwoFingerPan:(UIPanGestureRecognizer *)gesture {
-    if (self.zoomScale <= 1.001) return;
+    if ([self editorBusy] || self.zoomScale <= 1.001) return;
     CGPoint translation = [gesture translationInView:self.stageClip];
     self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x, self.zoomOffset.y + translation.y);
     [gesture setTranslation:CGPointZero inView:self.stageClip];
@@ -2506,9 +2711,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
         NSInteger code = button.tag;
         BOOL drawing = STToolIsStyleTool((STTool)code);
         BOOL selected = drawing && (code == (NSInteger)self.currentTool);
-        BOOL enabled = YES;
-        if (code == STToolUndo) enabled = self.undoStack.count > 0;
-        else if (code == STToolRedo) enabled = self.redoStack.count > 0;
+        BOOL enabled = ![self editorBusy];
+        if (code == STToolUndo) enabled = enabled && self.undoStack.count > 0;
+        else if (code == STToolRedo) enabled = enabled && self.redoStack.count > 0;
         UIImage *icon = STIconNamedSized(items[i][1], 19.0) ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
             toolButton.lightForeground = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
@@ -2530,7 +2735,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)refreshFrameButton {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.image = STIconNamedSized(self.framed ? @"editorCheck" : @"editorFrame", 15.0) ?: [UIImage systemImageNamed:self.framed ? @"checkmark" : @"iphone"];
-    style.title = self.framingInFlight ? @"套壳中" : (self.framed ? @"已套壳" : @"套壳");
+    style.title = self.framingInFlight ? @"套壳中" : (self.savingInFlight ? @"保存中" : (self.framed ? @"已套壳" : @"套壳"));
     style.imagePadding = 4;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
@@ -2544,7 +2749,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
         return d;
     };
     self.frameButton.configuration = style;
-    self.frameButton.enabled = !self.framingInFlight;
+    self.frameButton.enabled = ![self editorBusy];
+    self.frameButton.alpha = [self editorBusy] && !self.framingInFlight && !self.savingInFlight ? 0.45 : 1.0;
 }
 
 - (void)addStyleSliderKey:(NSString *)key label:(NSString *)label min:(CGFloat)min max:(CGFloat)max value:(CGFloat)value sliderWidth:(CGFloat)sliderWidth x:(CGFloat *)xPtr {
@@ -2749,7 +2955,23 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self syncStyleSliderValues];
 }
 
+// 滑杆是否会改到当前选中标注（与 styleSliderChanged 的分支一一对应）。
+- (BOOL)styleKey:(NSString *)key affectsAnnotation:(STEditorAnnotation *)annotation {
+    if (!annotation) return NO;
+    if ([key isEqualToString:@"thickness"])
+        return annotation.kind == STAnnotationKindArrow || annotation.kind == STAnnotationKindRectangle;
+    if ([key isEqualToString:@"font"]) return annotation.kind == STAnnotationKindText;
+    if ([key isEqualToString:@"hlDepth"] || [key isEqualToString:@"hlRadius"])
+        return annotation.kind == STAnnotationKindHighlight;
+    if ([key isEqualToString:@"rectRadius"]) return annotation.kind == STAnnotationKindRectangle;
+    if ([key isEqualToString:@"mosaic"]) return annotation.kind == STAnnotationKindMosaic;
+    if ([key isEqualToString:@"magSize"] || [key isEqualToString:@"magZoom"])
+        return annotation.kind == STAnnotationKindMagnifier;
+    return NO;
+}
+
 - (void)styleSliderChanged:(UISlider *)slider {
+    if ([self editorBusy]) return;
     NSString *key = slider.accessibilityIdentifier;
     if (!key.length) return;
     NSInteger toolIndex = (NSInteger)self.currentTool;
@@ -2757,6 +2979,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
     STEditorAnnotation *selected = nil;
     NSInteger sel = self.canvas.selectedIndex;
     if (sel >= 0 && sel < (NSInteger)self.canvas.annotations.count) selected = self.canvas.annotations[(NSUInteger)sel];
+    // 改选中标注前先入撤销栈：连调只入一次，停顿 0.8 秒后下一轮再入。
+    if ([self styleKey:key affectsAnnotation:selected]) {
+        if (!self.styleUndoPushed) {
+            [self pushUndoState];
+            self.styleUndoPushed = YES;
+        }
+        NSInteger generation = ++self.styleUndoGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STEditorViewController *strong = weakSelf;
+            if (strong && strong.styleUndoGeneration == generation)
+                strong.styleUndoPushed = NO;
+        });
+    }
     BOOL redraw = NO;
     if ([key isEqualToString:@"thickness"]) {
         if (toolIndex >= 0 && toolIndex < 7) _thicknessValues[toolIndex] = slider.value;
@@ -2830,10 +3067,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }
     [self formatSliderValueKey:key];
     [self applyCanvasStyle];
-    if (redraw) [self.canvas setNeedsDisplay];
+    if (redraw) {
+        [self noteStateChanged];
+        [self.canvas setNeedsDisplay];
+    }
 }
 
 - (void)colorPickerTapped:(UIButton *)sender {
+    if ([self editorBusy]) return;
+    self.colorUndoPushed = NO;
     self.pickingTool = (NSInteger)self.currentTool;
     [self haptic:UIImpactFeedbackStyleLight];
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
@@ -2844,22 +3086,32 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)applyPickedColor:(UIColor *)color {
-    if (!color) return;
+    if (!color || [self editorBusy]) return;
     NSInteger tool = self.pickingTool >= 0 ? self.pickingTool : (NSInteger)self.currentTool;
     if (tool < 0 || tool >= 7 || tool >= (NSInteger)self.toolColors.count) return;
+    STEditorAnnotation *annotation = nil;
+    NSInteger sel = self.canvas.selectedIndex;
+    if (sel >= 0 && sel < (NSInteger)self.canvas.annotations.count) {
+        STEditorAnnotation *candidate = self.canvas.annotations[(NSUInteger)sel];
+        if (candidate.kind == STAnnotationKindArrow || candidate.kind == STAnnotationKindRectangle ||
+            candidate.kind == STAnnotationKindMagnifier || candidate.kind == STAnnotationKindText)
+            annotation = candidate;
+    }
+    // 改选中标注（及工具色）前入撤销栈：取色器连续回调只入一次，
+    // 快照里标注色与工具色都是改前值，撤销一并还原。
+    if (annotation && !self.colorUndoPushed) {
+        [self pushUndoState];
+        self.colorUndoPushed = YES;
+    }
     self.toolColors[(NSUInteger)tool] = color;
     if ((NSInteger)self.currentTool == tool) {
         self.canvas.strokeColor = color;
         [self refreshStylePanelSelection];
     }
-    NSInteger sel = self.canvas.selectedIndex;
-    if (sel >= 0 && sel < (NSInteger)self.canvas.annotations.count) {
-        STEditorAnnotation *annotation = self.canvas.annotations[(NSUInteger)sel];
-        if (annotation.kind == STAnnotationKindArrow || annotation.kind == STAnnotationKindRectangle ||
-            annotation.kind == STAnnotationKindMagnifier || annotation.kind == STAnnotationKindText) {
-            annotation.color = color;
-            [self.canvas setNeedsDisplay];
-        }
+    if (annotation) {
+        annotation.color = color;
+        [self noteStateChanged];
+        [self.canvas setNeedsDisplay];
     }
 }
 
@@ -2869,10 +3121,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)controller {
     [self applyPickedColor:controller.selectedColor];
+    self.colorUndoPushed = NO;
     self.pickingTool = -1;
 }
 
 - (void)sequenceButtonPressed:(UIButton *)sender {
+    if ([self editorBusy]) return;
     self.arrowNumberingEnabled = !self.arrowNumberingEnabled;
     [self haptic:UIImpactFeedbackStyleLight];
     [self bounceButton:sender];
@@ -2881,6 +3135,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)toolButtonPressed:(UIButton *)sender {
+    if ([self editorBusy]) return; // 含复制/裁切/撤销/重做入口，忙碌中全锁
     NSInteger tag = sender.tag;
     if (tag == STToolUndo) { [self undoPressed]; return; }
     if (tag == STToolRedo) { [self redoPressed]; return; }
@@ -2911,7 +3166,20 @@ static UIImage *STEditorNormalize(UIImage *image) {
     snapshot.baseImageIsSourcePreview = self.baseImageIsSourcePreview;
     snapshot.annotations = STCopyAnnotations(self.canvas.annotations);
     snapshot.framed = self.framed;
+    snapshot.sourceIsRegion = self.sourceIsRegion;
+    snapshot.watermarkBaked = self.watermarkBaked;
     snapshot.preFrameSnapshot = self.preFrameSnapshot;
+    snapshot.toolColors = [self.toolColors copy];
+    NSMutableArray<NSNumber *> *thickness = [NSMutableArray arrayWithCapacity:7];
+    for (NSInteger i = 0; i < 7; i++) [thickness addObject:@(_thicknessValues[i])];
+    snapshot.thicknessValues = thickness;
+    snapshot.highlightStrength = self.highlightStrength;
+    snapshot.highlightCornerRadius = self.highlightCornerRadius;
+    snapshot.rectCornerRadius = self.rectCornerRadius;
+    snapshot.mosaicStrength = self.mosaicStrength;
+    snapshot.magnifierSize = self.magnifierSize;
+    snapshot.magnifierZoom = self.magnifierZoom;
+    snapshot.arrowNumberingEnabled = self.arrowNumberingEnabled;
     return snapshot;
 }
 
@@ -2921,13 +3189,30 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.fullResolutionBaseImagePath = snapshot.fullResolutionBaseImagePath;
     self.baseImageIsSourcePreview = snapshot.baseImageIsSourcePreview;
     self.framed = snapshot.framed;
+    self.sourceIsRegion = snapshot.sourceIsRegion;
+    self.watermarkBaked = snapshot.watermarkBaked;
     self.preFrameSnapshot = snapshot.preFrameSnapshot;
+    if (snapshot.toolColors.count) self.toolColors = [snapshot.toolColors mutableCopy];
+    for (NSInteger i = 0; i < 7 && i < (NSInteger)snapshot.thicknessValues.count; i++)
+        _thicknessValues[i] = snapshot.thicknessValues[(NSUInteger)i].doubleValue;
+    self.highlightStrength = snapshot.highlightStrength;
+    self.highlightCornerRadius = snapshot.highlightCornerRadius;
+    self.rectCornerRadius = snapshot.rectCornerRadius;
+    self.mosaicStrength = snapshot.mosaicStrength;
+    self.magnifierSize = snapshot.magnifierSize;
+    self.magnifierZoom = snapshot.magnifierZoom;
+    self.arrowNumberingEnabled = snapshot.arrowNumberingEnabled;
+    self.styleUndoPushed = NO;
+    self.colorUndoPushed = NO;
+    [self noteStateChanged];
     self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
     self.canvas.sampler = self.sampler;
     self.canvas.baseImage = self.baseImage;
     [self.canvas.annotations setArray:STCopyAnnotations(snapshot.annotations)];
     self.canvas.selectedIndex = -1;
     self.imageView.image = self.baseImage;
+    [self applyCanvasStyle];
+    [self rebuildStylePanel]; // 滑杆/颜色/编号开关与恢复的样式一致
     [self.view setNeedsLayout];
     [self.canvas setNeedsDisplay];
     [self refreshFrameButton];
@@ -2991,7 +3276,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)undoPressed {
-    if (!self.undoStack.count) return;
+    if ([self editorBusy] || !self.undoStack.count) return;
     [self haptic:UIImpactFeedbackStyleLight];
     STEditorSnapshot *current = [self makeSnapshot];
     STEditorSnapshot *snapshot = self.undoStack.lastObject;
@@ -3004,7 +3289,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)redoPressed {
-    if (!self.redoStack.count) return;
+    if ([self editorBusy] || !self.redoStack.count) return;
     [self haptic:UIImpactFeedbackStyleLight];
     STEditorSnapshot *current = [self makeSnapshot];
     STEditorSnapshot *snapshot = self.redoStack.lastObject;
@@ -3019,6 +3304,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 - (void)canvas:(STCanvasView *)canvas didLiveEditAnnotation:(STEditorAnnotation *)annotation {
     // 手势改字号/放大镜时滑杆与数值实时跟随（不重建面板，只同步值）。
     if (!annotation) return;
+    [self noteStateChanged];
     CGFloat minSide = MAX(1.0, MIN(canvas.bounds.size.width, canvas.bounds.size.height));
     if (annotation.kind == STAnnotationKindText) {
         CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
@@ -3039,6 +3325,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)canvasDidChange:(STCanvasView *)canvas {
+    [self noteStateChanged];
     [self refreshToolButtons];
 }
 
@@ -3046,7 +3333,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     // 编辑界面内直接输入：文本框就出现在图片上、同一编辑窗口内弹系统键盘，
     // 输入实时预览；点「完成」/空白处确认落字，「取消」放弃。
     // 不再退出编辑界面去别的进程输入（旧跨进程路径已停用）。
-    if (self.inlineTextView) return; // 已在输入中，不重复开
+    if (self.inlineTextView || [self editorBusy]) return; // 已在输入中/忙碌锁定，不重复开
     self.inlineTextPoint = point;
 
     // 编辑窗口挂前台活跃 scene（STShowEditorInternal 已选）并成为 key window，
@@ -3184,34 +3471,104 @@ static const NSInteger kSTEditorUndoLimit = 8;
 
 #pragma mark rendering / actions
 
-- (UIImage *)renderedImage {
-    UIImage *fullBase = self.fullResolutionBaseImagePath.length
-        ? STEditorLoadFullImage(self.fullResolutionBaseImagePath, self.baseImage)
-        : ((self.baseImageIsSourcePreview && !self.framed)
-           ? STEditorLoadFullImage(self.originalSourceImagePath, self.originalSourceImage)
-           : self.baseImage);
-    if (!fullBase.CGImage) fullBase = self.baseImage;
+// 纯输入渲染：主线程捕获状态、后台执行，保存/复制/套壳共用，不碰 VC 状态。
+static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
+                                         BOOL sourcePreview, BOOL framed,
+                                         UIImage *baseImage, UIImage *origImage,
+                                         NSArray<STEditorAnnotation *> *annotations) {
+    UIImage *fullBase = fullPath.length
+        ? STEditorLoadFullImage(fullPath, baseImage)
+        : ((sourcePreview && !framed)
+           ? STEditorLoadFullImage(origPath, origImage)
+           : baseImage);
+    if (!fullBase.CGImage) fullBase = baseImage;
     // 未套壳、未裁切时保留输入截图原始像素；套壳预览则从磁盘临时 PNG 读回原分辨率再合成。
-    return STEditorRenderImage(fullBase, [self.canvas.annotations copy]) ?: fullBase;
+    return STEditorRenderImage(fullBase, annotations) ?: fullBase;
+}
+
+- (UIImage *)renderedImage {
+    if (self.renderedImageCache && self.renderedImageVersion == self.stateVersion)
+        return self.renderedImageCache;
+    UIImage *image = STEditorRenderFromInputs(self.fullResolutionBaseImagePath,
+                                              self.originalSourceImagePath,
+                                              self.baseImageIsSourcePreview, self.framed,
+                                              self.baseImage, self.originalSourceImage,
+                                              [self.canvas.annotations copy]);
+    if (image) {
+        self.renderedImageCache = image;
+        self.renderedImageVersion = self.stateVersion;
+    }
+    return image;
+}
+// 当前版本已缓存的渲染图/PNG（无则 nil，后台补算后回填）。
+- (UIImage *)cachedRenderedImage {
+    return (self.renderedImageCache && self.renderedImageVersion == self.stateVersion)
+        ? self.renderedImageCache : nil;
+}
+- (NSData *)cachedRenderedPNG {
+    return (self.renderedPNGCache && self.renderedPNGVersion == self.stateVersion)
+        ? self.renderedPNGCache : nil;
+}
+- (void)storeRenderedCacheImage:(UIImage *)image png:(NSData *)png version:(NSUInteger)version {
+    if (version != self.stateVersion) return; // 期间内容已变，旧结果不入缓存
+    if (image) {
+        self.renderedImageCache = image;
+        self.renderedImageVersion = version;
+    }
+    if (png) {
+        self.renderedPNGCache = png;
+        self.renderedPNGVersion = version;
+    }
 }
 
 - (void)copyPressed {
-    UIImage *image = [self renderedImage];
-    if (!image) { [self showToast:@"复制失败，请重试"]; return; }
-    UIPasteboard.generalPasteboard.image = image;
-    [STFreezeSelectController recordHistoryImage:image kind:@"copy"];
-    [self haptic:UIImpactFeedbackStyleMedium];
-    // 与保存一致：复制后退出编辑界面，toast 在框选常驻窗口上显示。
-    [self finishEditor];
-    [STFreezeSelectController showToast:@"已复制"];
+    if ([self editorBusy] || self.finished) return; // 连点只交付一次
+    self.deliveringInFlight = YES;
+    [self refreshBusyState];
+    NSUInteger version = self.stateVersion;
+    UIImage *cached = [self cachedRenderedImage];
+    NSString *fullPathIn = self.fullResolutionBaseImagePath;
+    NSString *origPathIn = self.originalSourceImagePath;
+    BOOL sourcePreview = self.baseImageIsSourcePreview;
+    BOOL framed = self.framed;
+    UIImage *baseIn = self.baseImage;
+    UIImage *origIn = self.originalSourceImage;
+    NSArray<STEditorAnnotation *> *annotations = STCopyAnnotations(self.canvas.annotations);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            UIImage *image = cached ?: STEditorRenderFromInputs(fullPathIn, origPathIn,
+                                                                sourcePreview, framed,
+                                                                baseIn, origIn, annotations);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STEditorViewController *strong = weakSelf;
+                if (!strong) return;
+                strong.deliveringInFlight = NO;
+                if (strong.finished) return; // 已退出：不交付、不重复关界面
+                if (!image) {
+                    [strong refreshBusyState];
+                    [strong showToast:@"复制失败，请重试"];
+                    return;
+                }
+                [strong storeRenderedCacheImage:image png:nil version:version];
+                UIPasteboard.generalPasteboard.image = image;
+                [STFreezeSelectController recordHistoryImage:image kind:@"copy"];
+                [strong haptic:UIImpactFeedbackStyleMedium];
+                // 与保存一致：复制后退出编辑界面，toast 在框选常驻窗口上显示。
+                [strong finishEditor];
+                [STFreezeSelectController showToast:@"已复制"];
+            });
+        }
+    });
 }
 
 - (void)cancelPressed {
+    if ([self editorBusy]) return; // 套壳/保存/复制中不取消，避免回调落空与临时文件泄漏
     [self finishEditor];
 }
 
 - (void)framePressed {
-    if (self.framingInFlight) return;
+    if ([self editorBusy] || self.finished) return;
     if (self.framed) {
         if (self.preFrameSnapshot) {
             [self pushUndoState];
@@ -3225,9 +3582,11 @@ static const NSInteger kSTEditorUndoLimit = 8;
     }
     // 与拉框直点套壳同一路径：选区图走区域套壳（居中 aspect-fit、
     // 不拉伸、无背景填充、透明空白），整屏图走 cfg+png 原合成。
-    // 重活（读全分辨率源、标注渲染、水印、素材解码合成、写临时 PNG）
-    // 全部后台执行，主线程只切换预览，避免点套壳卡住界面。
+    // 重活（读全分辨率源、标注渲染、水印、素材合成、PNG 编码写临时文件）
+    // 全部后台执行，主线程只切换预览；期间 busy 锁定画布与全部出口，
+    // 回调清标注不会抹掉期间新标注，保存/取消也不会抢跑存旧图/泄漏。
     BOOL region = self.sourceIsRegion;
+    BOOL alreadyBaked = self.watermarkBaked;
     NSString *fullPathIn = self.fullResolutionBaseImagePath;
     NSString *origPathIn = self.originalSourceImagePath;
     BOOL sourcePreview = self.baseImageIsSourcePreview;
@@ -3236,7 +3595,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     NSArray<STEditorAnnotation *> *annotations = STCopyAnnotations(self.canvas.annotations);
     STEditorSnapshot *before = [self makeSnapshot];
     self.framingInFlight = YES;
-    [self refreshFrameButton];
+    [self refreshBusyState];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
@@ -3248,9 +3607,11 @@ static const NSInteger kSTEditorUndoLimit = 8;
             }
             UIImage *output = nil;
             NSString *fullPath = nil;
+            NSData *outputPNG = nil;
             UIImage *preview = nil;
             STEditorImageSampler *sampler = nil;
             BOOL builtin = selection.kind == STFrameBuiltin;
+            BOOL bakedNow = alreadyBaked;
             if (selection) {
                 UIImage *fullInput = fullPathIn.length
                     ? STEditorLoadFullImage(fullPathIn, baseIn)
@@ -3259,24 +3620,40 @@ static const NSInteger kSTEditorUndoLimit = 8;
                        : baseIn);
                 if (!fullInput.CGImage) fullInput = baseIn;
                 UIImage *current = STEditorRenderImage(fullInput, annotations) ?: fullInput;
-                UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+                // 水印已烘进底图（套壳后裁切再套壳）：跳过，避免双叠。
+                UIImage *watermarkImage = (!alreadyBaked && STWatermarkShotEnabled() &&
+                                           STWatermarkFrameEnabled() && STWatermarkReady())
+                    ? STEditorWatermarkImage() : nil;
                 BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
-                if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
-                output = [selection applyOnce:current region:region];
-                if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
+                if (watermarkImage && !watermarkAfter) {
+                    UIImage *marked = STWatermarkApplyToImage(current, watermarkImage);
+                    if (marked) { current = marked; bakedNow = YES; }
+                }
+                output = STEditorApplyFrame(selection, current, region);
+                if (output && watermarkImage && watermarkAfter) {
+                    UIImage *marked = STWatermarkApplyToImage(output, watermarkImage);
+                    if (marked) { output = marked; bakedNow = YES; }
+                }
                 if (output) {
-                    fullPath = STEditorWriteTempPNG(output);
+                    // 只编码一次：临时文件落盘与随后保存/复制共用这份 PNG。
+                    outputPNG = UIImagePNGRepresentation(output);
+                    fullPath = STEditorWriteTempPNGData(outputPNG);
                     preview = fullPath.length ? STEditorPreviewImage(output) : output;
                     sampler = [[STEditorImageSampler alloc] initWithImage:preview];
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 STEditorViewController *strong = weakSelf;
-                if (!strong) return;
+                if (!strong) { STEditorRemoveTempFile(fullPath); return; }
                 strong.framingInFlight = NO;
-                if (strong.finished) { [strong refreshFrameButton]; return; }
+                if (strong.finished) {
+                    STEditorRemoveTempFile(fullPath);
+                    [strong refreshBusyState];
+                    return;
+                }
                 if (!output) {
-                    [strong refreshFrameButton];
+                    STEditorRemoveTempFile(fullPath);
+                    [strong refreshBusyState];
                     [strong showAlertTitle:@"套壳失败" message:@"当前套壳素材无法合成，请重新选择。"];
                     return;
                 }
@@ -3294,10 +3671,13 @@ static const NSInteger kSTEditorUndoLimit = 8;
                 strong.canvas.selectedIndex = -1;
                 strong.imageView.image = preview;
                 strong.framed = YES;
+                strong.watermarkBaked = bakedNow;
+                [strong noteStateChanged];
+                [strong storeRenderedCacheImage:output png:outputPNG
+                                        version:strong.stateVersion];
                 [strong.view setNeedsLayout];
                 [strong.canvas setNeedsDisplay];
-                [strong refreshFrameButton];
-                [strong refreshToolButtons];
+                [strong refreshBusyState];
                 [strong showToast:builtin ? @"已应用内置套壳" : @"已应用自定义套壳"];
             });
         }
@@ -3351,6 +3731,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)cropRatioPressed:(UIButton *)sender {
+    if ([self editorBusy]) return;
     NSInteger index = sender.tag;
     if (index < 0 || index >= (NSInteger)self.cropRatioRatios.count) return;
     self.cropRatioIndex = index;
@@ -3363,7 +3744,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)cropPressed {
-    if (self.cropping || !self.baseImage) return;
+    if ([self editorBusy] || self.cropping || !self.baseImage) return;
     [self haptic:UIImpactFeedbackStyleLight];
     [self resetZoomAnimated:NO];
     [self.view layoutIfNeeded];
@@ -3423,7 +3804,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)cropApplyPressed {
-    if (!self.cropping || !self.cropOverlay) return;
+    if ([self editorBusy] || !self.cropping || !self.cropOverlay) return;
     CGRect norm = [self.cropOverlay normalizedCropRect];
     if (norm.origin.x < 0.002 && norm.origin.y < 0.002 &&
         CGRectGetMaxX(norm) > 0.998 && CGRectGetMaxY(norm) > 0.998) {
@@ -3450,13 +3831,17 @@ static const NSInteger kSTEditorUndoLimit = 8;
     [self pushUndoState];
     [self haptic:UIImpactFeedbackStyleMedium];
     if (!self.framed) self.sourceIsRegion = YES; // 裁切后是区域图，套壳走区域套壳不拉伸
-    NSString *fullPath = STEditorWriteTempPNG(result);
+    // watermarkBaked 保留不清：套壳后裁切再套壳不重复叠水印（撤销快照亦含此标记）。
+    NSData *resultPNG = UIImagePNGRepresentation(result); // 编码一次，落盘与保存/复制共用
+    NSString *fullPath = STEditorWriteTempPNGData(resultPNG);
     self.fullResolutionBaseImagePath = fullPath;
     if (fullPath.length) [self.temporaryImagePaths addObject:fullPath];
     self.baseImage = fullPath.length ? STEditorPreviewImage(result) : result;
     self.baseImageIsSourcePreview = NO;
     self.framed = NO;
     self.preFrameSnapshot = nil;
+    [self noteStateChanged];
+    [self storeRenderedCacheImage:result png:resultPNG version:self.stateVersion];
     self.sampler = [[STEditorImageSampler alloc] initWithImage:self.baseImage];
     self.canvas.sampler = self.sampler;
     self.canvas.baseImage = self.baseImage;
@@ -3484,9 +3869,8 @@ static const NSInteger kSTEditorUndoLimit = 8;
     [self applyPillStyleToButton:self.cropCancelButton title:@"取消" primary:NO];
     [self applyPillStyleToButton:self.cropApplyButton title:@"完成" primary:YES];
     [self layoutCropBar];
-    [self refreshFrameButton];
-    [self refreshToolButtons];
     if (self.stylePanel) [self rebuildStylePanel];
+    [self refreshBusyState]; // 含套壳/工具按钮刷新，忙碌锁不被外观刷新解开
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -3522,55 +3906,102 @@ static const NSInteger kSTEditorUndoLimit = 8;
 #pragma mark - Save
 
 - (void)savePressed {
-    self.saveButton.enabled = NO;
-    UIImage *img = [self renderedImage];
-    NSData *png = img ? UIImagePNGRepresentation(img) : nil;
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"STEdit_%@.png", NSUUID.UUID.UUIDString]];
-    if (!png.length || ![png writeToFile:path atomically:YES]) {
-        self.saveButton.enabled = YES;
-        [self showAlertTitle:@"保存失败" message:@"无法生成图片文件。"];
-        return;
-    }
-    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    if ([self editorBusy] || self.finished) return;
+    // 保存全程（含删原图询问/删除）busy 锁定：期间不能取消/复制/套壳/改标注，
+    // 询问不会丢、原图不会被并发操作误删。成功路径由 promptDeleteOriginal
+    // 收尾 finishEditor，失败路径在此解锁。
+    self.savingInFlight = YES;
+    [self refreshBusyState];
+    NSUInteger version = self.stateVersion;
+    UIImage *cachedImage = [self cachedRenderedImage];
+    NSData *cachedPNG = [self cachedRenderedPNG];
+    NSString *fullPathIn = self.fullResolutionBaseImagePath;
+    NSString *origPathIn = self.originalSourceImagePath;
+    BOOL sourcePreview = self.baseImageIsSourcePreview;
+    BOOL framed = self.framed;
+    UIImage *baseIn = self.baseImage;
+    UIImage *origIn = self.originalSourceImage;
+    NSArray<STEditorAnnotation *> *annotations = STCopyAnnotations(self.canvas.annotations);
     __weak typeof(self) weakSelf = self;
-    void (^performSave)(void) = ^{
-        __block PHObjectPlaceholder *placeholder = nil;
-        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-            PHAssetChangeRequest *request = [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
-            placeholder = request.placeholderForCreatedAsset;
-        } completionHandler:^(BOOL success, NSError *error) {
-            [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
-            NSString *createdIdentifier = placeholder.localIdentifier;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.saveButton.enabled = YES;
-                if (!success) { [weakSelf showAlertTitle:@"保存失败" message:@"写入相册失败，请重试。"]; return; }
-                weakSelf.savedEditedAssetID = createdIdentifier;
-                // 编辑保存记入历史「保存」类（套壳后保存同样走这里）。
-                [STFreezeSelectController recordHistoryImage:img kind:@"save"];
-                [weakSelf promptDeleteOriginal];
-            });
-        }];
+    void (^unlockWithAlert)(NSString *, NSString *) = ^(NSString *title, NSString *message) {
+        STEditorViewController *strong = weakSelf;
+        if (!strong) return;
+        strong.savingInFlight = NO;
+        [strong refreshBusyState];
+        if (!strong.finished) [strong showAlertTitle:title message:message];
+    };
+    void (^renderAndSave)(void) = ^{
+        // 渲染+PNG 编码+写临时文件全部后台；套壳/裁切刚编码过的直接复用缓存。
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                UIImage *img = cachedImage ?: STEditorRenderFromInputs(fullPathIn, origPathIn,
+                                                                       sourcePreview, framed,
+                                                                       baseIn, origIn, annotations);
+                NSData *png = cachedPNG ?: (img ? UIImagePNGRepresentation(img) : nil);
+                if (!img && png.length) img = [UIImage imageWithData:png];
+                NSString *path = STEditorWriteTempPNGData(png);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    STEditorViewController *strong = weakSelf;
+                    if (!strong) { STEditorRemoveTempFile(path); return; }
+                    if (strong.finished) {
+                        STEditorRemoveTempFile(path);
+                        strong.savingInFlight = NO;
+                        return;
+                    }
+                    if (!png.length || !path.length) {
+                        unlockWithAlert(@"保存失败", @"无法生成图片文件。");
+                        return;
+                    }
+                    [strong storeRenderedCacheImage:img png:png version:version];
+                    NSURL *fileURL = [NSURL fileURLWithPath:path];
+                    __block PHObjectPlaceholder *placeholder = nil;
+                    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                        PHAssetChangeRequest *request = [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
+                        placeholder = request.placeholderForCreatedAsset;
+                    } completionHandler:^(BOOL success, NSError *error) {
+                        [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+                        NSString *createdIdentifier = placeholder.localIdentifier;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            STEditorViewController *editor = weakSelf;
+                            if (!editor) return;
+                            if (editor.finished) { editor.savingInFlight = NO; return; }
+                            if (!success) {
+                                unlockWithAlert(@"保存失败", @"写入相册失败，请重试。");
+                                return;
+                            }
+                            editor.savedEditedAssetID = createdIdentifier;
+                            // 编辑保存记入历史「保存」类（套壳后保存同样走这里）。
+                            [STFreezeSelectController recordHistoryImage:img kind:@"save"];
+                            [editor promptDeleteOriginal]; // 保持锁定直至 finishEditor
+                        });
+                    }];
+                });
+            }
+        });
     };
     PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
     if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
-        performSave();
+        renderAndSave();
     } else if (status == PHAuthorizationStatusNotDetermined &&
                [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"] length]) {
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus chosen) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (chosen == PHAuthorizationStatusAuthorized || chosen == PHAuthorizationStatusLimited) performSave();
-                else { weakSelf.saveButton.enabled = YES; [weakSelf showAlertTitle:@"无法保存" message:@"没有照片写入权限。"]; }
+                STEditorViewController *strong = weakSelf;
+                if (!strong) return;
+                if (strong.finished) { strong.savingInFlight = NO; return; }
+                if (chosen == PHAuthorizationStatusAuthorized || chosen == PHAuthorizationStatusLimited) renderAndSave();
+                else unlockWithAlert(@"无法保存", @"没有照片写入权限。");
             });
         }];
     } else {
-        self.saveButton.enabled = YES;
-        [self showAlertTitle:@"无法保存" message:@"没有照片写入权限。"];
+        unlockWithAlert(@"无法保存", @"没有照片写入权限。");
     }
 }
 
 - (void)showAlertTitle:(NSString *)title message:(NSString *)message {
+    if (self.finished) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.finished) return;
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
@@ -3578,6 +4009,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)promptDeleteOriginal {
+    if (self.finished) return;
     if (self.capturedScreen) { [self finishEditor]; return; }   // URL/控制中心抓屏：不是相册截图，不询问也不删除
     __weak typeof(self) weakSelf = self;
     // "套壳后不保留原图" also applies to the editor's top 套壳 button.
@@ -3657,6 +4089,9 @@ static const NSInteger kSTEditorUndoLimit = 8;
 
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
+    self.renderedImageCache = nil;
+    self.renderedPNGCache = nil;
+    STEditorClearShellCache();
     // 内存告警：只保留最近 1 步撤销、丢弃重做栈与套壳前快照，尽快把全尺寸原图还回去。
     while (self.undoStack.count > 1) [self.undoStack removeObjectAtIndex:0];
     [self.redoStack removeAllObjects];
@@ -3664,6 +4099,8 @@ static const NSInteger kSTEditorUndoLimit = 8;
 }
 
 - (void)releaseHeavyState {
+    self.renderedImageCache = nil;
+    self.renderedPNGCache = nil;
     [self.undoStack removeAllObjects];
     [self.redoStack removeAllObjects];
     self.preFrameSnapshot = nil;
@@ -3746,11 +4183,12 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
     if (!image) return;
     // 重入保护：编辑器已打开时忽略新的打开请求，避免重复创建编辑器窗口叠加全尺寸图片。
     if (gEditorWindow && !gEditorWindow.hidden && gEditorVC) return;
+    STEditorPrewarm(); // 后台解码套壳素材/水印，用户点套壳时直接命中缓存
     if (!scene) scene = STEditorScene();
     gEditorPreviousKeyWindow = scene ? scene.keyWindow : nil;
     gEditorWindow = scene ? [[STEditorWindow alloc] initWithWindowScene:scene] : [[STEditorWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     gEditorWindow.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-    gEditorWindow.windowLevel = UIWindowLevelAlert + 9000;
+    gEditorWindow.windowLevel = UIWindowLevelAlert + 13000; // 高于贴图窗12000，贴图不压编辑器
     gEditorWindow.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
     gEditorVC = [[STEditorViewController alloc] initWithImage:image completion:^{
         UIWindow *closing = gEditorWindow;

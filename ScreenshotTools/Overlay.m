@@ -919,10 +919,82 @@ void STShowOverlayToast(NSString *text, BOOL ok) {
     });
 }
 
+// URL 套壳去向与框选套壳一致（STFrameResultDestinationValue 三档：
+// 相册/粘贴板/询问弹窗）。询问模式先抓屏、再弹窗、后台合成并行，
+// 点选早于合成完成记下选择、合成一好立即交付；取消丢弃成品。
+// 以下状态只在主线程读写。
+static NSUInteger gURLFrameGeneration;
+static NSInteger gURLFramePendingChoice = -1;   // -1 未选 0 相册 1 粘贴板 2 取消
+static UIImage *gURLFrameReadyImage;
+static NSData *gURLFrameReadyPNG;
+static BOOL gURLFrameReadyBuiltin;
+static BOOL gURLFrameAskSheetUp;
+
+static void STURLFrameDeliver(UIImage *output, NSData *pngData,
+                              NSInteger choice, BOOL builtin) {
+    gURLFrameReadyImage = nil;
+    gURLFrameReadyPNG = nil;
+    gURLFramePendingChoice = -1;
+    gURLFrameAskSheetUp = NO;
+    if (choice == 1) {
+        if (pngData.length)
+            [UIPasteboard.generalPasteboard setData:pngData
+                                  forPasteboardType:@"public.png"];
+        else
+            UIPasteboard.generalPasteboard.image = output;
+        STShowURLToast(@"URL套壳：已复制到粘贴板", YES);
+        return;
+    }
+    STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }
+            STShowURLToast(builtin ? @"URL套壳：已套壳当前画面（内置）" : @"URL套壳：已套壳当前画面", YES);
+        });
+    });
+}
+
+static void STURLFrameAskChose(NSInteger choice, NSUInteger generation) {
+    if (generation != gURLFrameGeneration) return;
+    gURLFrameAskSheetUp = NO;
+    gURLFramePendingChoice = choice;
+    if (choice == 2) {   // 取消：成品已就绪直接丢弃，未就绪等合成完丢弃
+        gURLFrameReadyImage = nil;
+        gURLFrameReadyPNG = nil;
+        return;
+    }
+    if (gURLFrameReadyImage)
+        STURLFrameDeliver(gURLFrameReadyImage, gURLFrameReadyPNG,
+                          choice, gURLFrameReadyBuiltin);
+    // 未就绪：选择已记下，合成完成回调里直接交付，不再弹窗。
+}
+
 static void STRunURLFrameAction(void) {
     if (controller.active) { STPost(ST_FRAME); return; }   // 截图预览正在显示：直接走正常套壳
+    // 先抓屏再弹窗，免得询问弹窗被抓进画面。
     UIImage *image = STURLCreateScreenImage();
     if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
+    NSInteger dest = STFrameResultDestinationValue();
+    NSUInteger generation = ++gURLFrameGeneration;
+    gURLFramePendingChoice = -1;
+    gURLFrameReadyImage = nil;
+    gURLFrameReadyPNG = nil;
+    gURLFrameAskSheetUp = NO;
+    if (dest == STFrameResultAsk) {
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"套壳完成" message:@"成品去向"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"保存到相册"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *a) { STURLFrameAskChose(0, generation); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"复制到粘贴板"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *a) { STURLFrameAskChose(1, generation); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel
+          handler:^(UIAlertAction *a) { STURLFrameAskChose(2, generation); }]];
+        gURLFrameAskSheetUp = YES;
+        STPresentSystemAlert(sheet);
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             STActiveFrame *selection = [STActiveFrame openWithError:NULL];
@@ -935,23 +1007,39 @@ static void STRunURLFrameAction(void) {
             if (selection.kind == STFrameCustom) output = [selection applyOnce:current];
             else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
             if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
-            if (!output) {
-                dispatch_async(dispatch_get_main_queue(), ^{ STShowURLToast(@"套壳失败：素材不可用", NO); });
-                return;
-            }
             BOOL builtin = selection.kind == STFrameBuiltin;
-            if (STFrameResultDestinationValue() == STFrameResultPasteboard) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    UIPasteboard.generalPasteboard.image = output;
-                    STShowURLToast(@"URL套壳：已复制到粘贴板", YES);
-                });
-                return;
-            }
-            STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }
-                    STShowURLToast(builtin ? @"URL套壳：已套壳当前画面（内置）" : @"URL套壳：已套壳当前画面", YES);
-                });
+            // 询问模式弹窗期间预编码 PNG，点粘贴板直接交付。
+            NSData *png = (output && dest == STFrameResultAsk)
+                ? UIImagePNGRepresentation(output) : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (generation != gURLFrameGeneration) return;
+                if (!output) {
+                    BOOL cancelled = gURLFramePendingChoice == 2;
+                    BOOL sheetUp = gURLFrameAskSheetUp;
+                    gURLFrameAskSheetUp = NO;
+                    gURLFramePendingChoice = -1;
+                    if (cancelled) return;   // 用户已取消，不再打扰
+                    if (sheetUp) STDismissSystemAlert();
+                    STShowURLToast(@"套壳失败：素材不可用", NO);
+                    return;
+                }
+                if (dest == STFrameResultPasteboard) {
+                    STURLFrameDeliver(output, nil, 1, builtin);
+                } else if (dest == STFrameResultAsk) {
+                    NSInteger choice = gURLFramePendingChoice;
+                    if (choice == 0 || choice == 1) {
+                        STURLFrameDeliver(output, png, choice, builtin);
+                    } else if (choice == 2) {
+                        gURLFramePendingChoice = -1;   // 已取消，丢弃
+                    } else {
+                        // 弹窗还在：成品+PNG 就绪，点选即交付。
+                        gURLFrameReadyImage = output;
+                        gURLFrameReadyPNG = png;
+                        gURLFrameReadyBuiltin = builtin;
+                    }
+                } else {
+                    STURLFrameDeliver(output, nil, 0, builtin);
+                }
             });
         }
     });

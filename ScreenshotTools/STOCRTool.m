@@ -1,7 +1,12 @@
-// stocrtool：独立进程 Vision OCR（学 Snapper3 snapper3ocrd）。
+// stocrtool：独立进程 Vision OCR（学 Snapper3 snapper3ocrd /
+// Clippa clippad，两者都是 LaunchDaemon 守护进程）。
 // SpringBoard 内跑 Vision 会在 ANE 模型 dealloc 时信号量崩溃进安全
-// 模式（.ips 实证），故识别全部在本工具进程内完成；本进程崩溃不
-// 影响 SpringBoard。用法：stocrtool <image.png> <lang1,lang2> <result.txt>
+// 模式（.ips 实证）；而从 SpringBoard 直接 posix_spawn 子进程会
+// 继承 SB 沙盒，Vision perform 全部失败（真机退出码 4 实证）。
+// 故主路径是 launchd 拉起的守护进程（mobile 用户、无 SB 沙盒）：
+//   stocrtool --daemon   轮询共享目录 ocr_req_*.req 请求文件，
+//                        识别后写结果文件（失败写 <result>.err）
+//   stocrtool <image.png> <lang1,lang2> <result.txt>   单次模式（兜底）
 // 成功（包括未识别到文字）写 result.txt 并 exit 0；失败 exit 非 0：
 // 2 参数、3 读图、4 Vision perform 全败、5 结果落盘、6 未捕获异常。
 //
@@ -24,6 +29,8 @@
 #import <errno.h>
 #import <time.h>
 #import <sys/stat.h>
+#import <dirent.h>
+#import <notify.h>
 
 static int gSTToolLogFd = -1;
 static char gSTToolStage[64] = "start";
@@ -185,10 +192,11 @@ typedef struct {
     const char *label;
 } STToolAttempt;
 
-int main(int argc, const char *argv[]) {
+// 单次识别：返回退出码（0 成功含无文字）。守护进程与单次模式共用；
+// 守护进程内绝不 _exit，靠返回值写 .err 文件。
+static int STToolRecognize(NSString *imagePath, NSString *languageArg,
+                           NSString *resultPath) {
     @autoreleasepool {
-        // 先开日志（参数不全时落默认共享目录），再装信号/异常处理。
-        STToolOpenLog(argc >= 4 ? [NSString stringWithUTF8String:argv[3]] : nil);
         signal(SIGSEGV, STToolSignalHandler);
         signal(SIGBUS, STToolSignalHandler);
         signal(SIGABRT, STToolSignalHandler);
@@ -203,25 +211,18 @@ int main(int argc, const char *argv[]) {
 #else
         const char *arch = "other";
 #endif
-        STToolLog(@"start argc=%d arch=%s uid=%d gid=%d HOME=%s TMPDIR=%s",
-                  argc, arch, (int)getuid(), (int)getgid(),
-                  getenv("HOME") ?: "(unset)", getenv("TMPDIR") ?: "(unset)");
-        if (argc < 4) {
-            STToolLog(@"bad args, usage: stocrtool <image.png> <langs> <result.txt>");
-            STToolExit(2);
-        }
-        NSString *imagePath = [NSString stringWithUTF8String:argv[1]];
-        NSString *languageArg = [NSString stringWithUTF8String:argv[2]];
-        NSString *resultPath = [NSString stringWithUTF8String:argv[3]];
-        STToolLog(@"args image=%@ langs=%@ result=%@", imagePath, languageArg, resultPath);
-        if (!imagePath.length || !resultPath.length) STToolExit(2);
+        STToolLog(@"recognize image=%@ langs=%@ result=%@ uid=%d",
+                  imagePath, languageArg, resultPath, (int)getuid());
+        if (!imagePath.length || !resultPath.length) return 2;
 
         // Vision/Espresso 要写模型缓存：HOME/TMPDIR 缺失时补共享位置，
         // 避免继承 SpringBoard 环境时落到不可写目录导致 perform 失败。
-        if (!getenv("HOME") || !getenv("HOME")[0])
-            setenv("HOME", "/var/mobile", 1);
+        // launchd 守护进程环境极简、SB spawn 继承的环境也不可靠：
+        // HOME/TMPDIR 一律指向 mobile 可写位置（模型缓存要写盘）。
+        setenv("HOME", "/var/mobile", 1);
+        setenv("CFFIXED_USER_HOME", "/var/mobile", 1);
         NSString *resultDir = resultPath.stringByDeletingLastPathComponent;
-        if (resultDir.length && (!getenv("TMPDIR") || !getenv("TMPDIR")[0]))
+        if (resultDir.length)
             setenv("TMPDIR", resultDir.fileSystemRepresentation, 1);
 
         STToolSetStage("load-image");
@@ -241,10 +242,33 @@ int main(int argc, const char *argv[]) {
         }
         if (!cgImage) {
             STToolLog(@"image decode fail");
-            STToolExit(3);
+            return 3;
         }
         STToolLog(@"image decoded %zux%zu",
                   CGImageGetWidth(cgImage), CGImageGetHeight(cgImage));
+        // 重绘为标准 sRGB 32 位位图：排除 P3 色域/alpha 格式让
+        // Vision perform 直接失败的可能（SB 内同图可识别、工具内
+        // 全败时先把输入格式降到最标准）。
+        {
+            size_t iw = CGImageGetWidth(cgImage);
+            size_t ih = CGImageGetHeight(cgImage);
+            CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGContextRef redraw = CGBitmapContextCreate(
+                NULL, iw, ih, 8, iw * 4, srgb,
+                (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little));
+            if (redraw) {
+                CGContextSetRGBFillColor(redraw, 1, 1, 1, 1);
+                CGContextFillRect(redraw, CGRectMake(0, 0, iw, ih));
+                CGContextDrawImage(redraw, CGRectMake(0, 0, iw, ih), cgImage);
+                CGImageRef standard = CGBitmapContextCreateImage(redraw);
+                if (standard) {
+                    CGImageRelease(cgImage);
+                    cgImage = standard;
+                }
+                CGContextRelease(redraw);
+            }
+            if (srgb) CGColorSpaceRelease(srgb);
+        }
 
         NSArray<NSString *> *wanted = [languageArg componentsSeparatedByString:@","];
         if (!wanted.count || !wanted.firstObject.length)
@@ -259,7 +283,7 @@ int main(int argc, const char *argv[]) {
         // 尝试链：先 Snapper 守护进程同款（CPUOnly+后台，避 ANE），
         // perform 失败再逐步放宽（普通路径 → rev2 → fast），任一
         // 成功即停；崩溃则靠阶段日志定位是哪一档出的问题。
-        STToolAttempt attempts[4];
+        STToolAttempt attempts[6];
         int attemptCount = 0;
         attempts[attemptCount++] = (STToolAttempt){
             preferredRevision, VNRequestTextRecognitionLevelAccurate, YES, YES, "snapper"};
@@ -272,6 +296,10 @@ int main(int argc, const char *argv[]) {
         attempts[attemptCount++] = (STToolAttempt){
             (NSInteger)VNRecognizeTextRequestRevision2,
             VNRequestTextRecognitionLevelFast, NO, NO, "fast"};
+        // 最后一档 revision=-1：完全默认配置（不设 revision/语言/
+        // 校正/私有开关），排除任一参数组合触发 perform 失败。
+        attempts[attemptCount++] = (STToolAttempt){
+            -1, VNRequestTextRecognitionLevelAccurate, NO, NO, "default"};
 
         VNRecognizeTextRequest *request = nil;
         BOOL performed = NO;
@@ -287,12 +315,14 @@ int main(int argc, const char *argv[]) {
             VNRecognizeTextRequest *candidate =
                 [[VNRecognizeTextRequest alloc] init];
             candidate.recognitionLevel = attempt.level;
-            candidate.revision = (NSUInteger)attempt.revision;
-            if ([candidate respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(candidate,
-                    @selector(setAutomaticallyDetectsLanguage:), NO);
-            candidate.recognitionLanguages = primary;
-            candidate.usesLanguageCorrection = YES;
+            if (attempt.revision >= 0) {
+                candidate.revision = (NSUInteger)attempt.revision;
+                if ([candidate respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(candidate,
+                        @selector(setAutomaticallyDetectsLanguage:), NO);
+                candidate.recognitionLanguages = primary;
+                candidate.usesLanguageCorrection = YES;
+            }
             // 最后设置（改 revision/语言可能重置）。
             if ([candidate respondsToSelector:@selector(setPreferBackgroundProcessing:)])
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(candidate,
@@ -320,7 +350,8 @@ int main(int argc, const char *argv[]) {
         }
         if (!performed || !request) {
             STToolLog(@"all attempts failed");
-            STToolExit(4);
+            CGImageRelease(cgImage);
+            return 4;
         }
 
         STToolSetStage("collect");
@@ -373,9 +404,138 @@ int main(int argc, const char *argv[]) {
         }
         STToolSetStage("write-result");
         NSString *resultText = [lines componentsJoinedByString:@"\n"];
-        if (!STToolWriteResult(resultPath, resultText)) STToolExit(5);
+        if (!STToolWriteResult(resultPath, resultText)) {
+            CGImageRelease(cgImage);
+            return 5;
+        }
         STToolLog(@"result written lines=%lu chars=%lu",
                   (unsigned long)lines.count, (unsigned long)resultText.length);
-        STToolExit(0);
+        CGImageRelease(cgImage);
+        return 0;
+    }
+}
+
+// ------------------------------------------------ 守护进程模式
+// launchd 拉起（mobile 用户）：轮询共享目录请求文件。SB 侧写
+// ocr_req_<id>.req（三行：图片路径/语言/结果路径）后发 Darwin
+// 通知唤醒；无通知时 1 秒轮询兜底。每轮更新心跳文件 mtime，
+// SB 侧据此判断守护进程是否活着，死了走 spawn 兜底。
+static NSString *STToolSharedDir(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+}
+
+static void STToolDaemonProcessRequest(NSString *reqPath) {
+    NSString *content = [NSString stringWithContentsOfFile:reqPath
+        encoding:NSUTF8StringEncoding error:nil];
+    // 先删请求再处理：识别中崩溃/被 launchd 重拉也不会重复处理。
+    unlink(reqPath.fileSystemRepresentation);
+    NSArray<NSString *> *parts = [content
+        componentsSeparatedByString:@"\n"];
+    if (parts.count < 3) {
+        STToolLog(@"daemon bad request %@", reqPath);
+        return;
+    }
+    NSString *imagePath = parts[0];
+    NSString *langs = parts[1];
+    NSString *resultPath = parts[2];
+    STToolSetStage("daemon-recognize");
+    int code = 6;
+    @try {
+        code = STToolRecognize(imagePath, langs, resultPath);
+    } @catch (NSException *exception) {
+        STToolLog(@"daemon recognize exception %@ reason=%@",
+                  exception.name ?: @"?", exception.reason ?: @"?");
+        code = 6;
+    }
+    if (code != 0) {
+        NSString *errPath = [resultPath stringByAppendingString:@".err"];
+        STToolWriteResult(errPath,
+            [NSString stringWithFormat:@"%d", code]);
+    }
+    STToolLog(@"daemon request done code=%d", code);
+}
+
+static int STToolDaemonMain(void) {
+    NSString *dir = STToolSharedDir();
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    STToolLog(@"daemon start uid=%d dir=%@", (int)getuid(), dir);
+    // Darwin 通知唤醒（SB 侧写完请求后 post）；轮询兜底防通知丢失。
+    __block BOOL wake = YES;
+    int notifyToken = 0;
+    notify_register_dispatch("com.netskao.screenshottools.ocr.request",
+        &notifyToken, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+        ^(int token) { (void)token; wake = YES; });
+    NSString *heartbeat = [dir stringByAppendingPathComponent:
+        @"ocr_daemon.alive"];
+    while (YES) {
+        @autoreleasepool {
+            // 心跳：SB 侧看 mtime 判断守护进程存活。
+            int hb = open(heartbeat.fileSystemRepresentation,
+                          O_CREAT | O_WRONLY, 0666);
+            if (hb >= 0) {
+                char buf[32];
+                int len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+                if (len > 0) { ssize_t w = write(hb, buf, (size_t)len); (void)w; }
+                close(hb);
+            }
+            BOOL didWork = NO;
+            DIR *d = opendir(dir.fileSystemRepresentation);
+            if (d) {
+                struct dirent *entry;
+                while ((entry = readdir(d)) != NULL) {
+                    NSString *name = [NSString
+                        stringWithUTF8String:entry->d_name];
+                    if ([name hasPrefix:@"ocr_req_"] &&
+                        [name hasSuffix:@".req"]) {
+                        STToolDaemonProcessRequest(
+                            [dir stringByAppendingPathComponent:name]);
+                        didWork = YES;
+                    }
+                }
+                closedir(d);
+            }
+            if (!didWork) {
+                // 有通知唤醒则短睡快响应，否则 1 秒轮询省电。
+                usleep(wake ? 100000 : 1000000);
+                wake = NO;
+            }
+        }
+    }
+    return 0;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        BOOL daemon = argc >= 2 && strcmp(argv[1], "--daemon") == 0;
+        STToolOpenLog(daemon ? nil
+            : (argc >= 4 ? [NSString stringWithUTF8String:argv[3]] : nil));
+        signal(SIGSEGV, STToolSignalHandler);
+        signal(SIGBUS, STToolSignalHandler);
+        signal(SIGABRT, STToolSignalHandler);
+        signal(SIGILL, STToolSignalHandler);
+        signal(SIGFPE, STToolSignalHandler);
+        signal(SIGPIPE, SIG_IGN);
+        if (!daemon)
+            NSSetUncaughtExceptionHandler(STToolExceptionHandler);
+#if defined(__arm64e__)
+        const char *arch = "arm64e";
+#elif defined(__arm64__)
+        const char *arch = "arm64";
+#else
+        const char *arch = "other";
+#endif
+        STToolLog(@"start argc=%d arch=%s uid=%d gid=%d daemon=%d",
+                  argc, arch, (int)getuid(), (int)getgid(), daemon);
+        if (daemon) return STToolDaemonMain();
+        if (argc < 4) {
+            STToolLog(@"bad args, usage: stocrtool <image.png> <langs> <result.txt>");
+            STToolExit(2);
+        }
+        int code = STToolRecognize(
+            [NSString stringWithUTF8String:argv[1]],
+            [NSString stringWithUTF8String:argv[2]],
+            [NSString stringWithUTF8String:argv[3]]);
+        STToolExit(code);
     }
 }

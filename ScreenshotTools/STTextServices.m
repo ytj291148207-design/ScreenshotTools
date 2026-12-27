@@ -16,6 +16,8 @@
 #import <string.h>
 #import <fcntl.h>
 #import <stdlib.h>
+#import <notify.h>
+#include <stdatomic.h>
 
 
 static const NSTimeInterval STTextServiceTimeout = 15.0;
@@ -364,6 +366,77 @@ static BOOL STOCRSpawnOnce(NSString *toolPath, NSString *imagePath,
     return NO;
 }
 
+// 守护进程 OCR（主路径，学 Snapper3 snapper3ocrd / Clippa
+// clippad）：launchd 拉起的 stocrtool --daemon 无 SpringBoard
+// 沙盒继承。从 SB 直接 posix_spawn 的子进程继承 SB 沙盒，
+// Vision perform 全部失败（真机退出码 4），故 spawn 只作兜底。
+// 返回 YES 表示守护进程已处理（text/failure 有效）；NO 表示
+// 守护进程不在（心跳过期）或超时未响应，调用方走 spawn 兜底。
+static BOOL STOCRDaemonRecognize(NSString *imagePath, NSString *languageArg,
+                                 NSString *resultPath,
+                                 NSString **outText, NSString **outFailure) {
+    NSString *dir = STOCRSharedDir();
+    NSString *heartbeat = [dir stringByAppendingPathComponent:
+        @"ocr_daemon.alive"];
+    struct stat hbStat = {0};
+    if (stat(heartbeat.fileSystemRepresentation, &hbStat) != 0 ||
+        time(NULL) - hbStat.st_mtime > 5) {
+        STDiagLog(@"OCR daemon heartbeat stale/missing, fallback spawn");
+        return NO;
+    }
+    NSString *reqName = [NSString stringWithFormat:@"ocr_req_%@.req",
+        NSUUID.UUID.UUIDString];
+    NSString *reqPath = [dir stringByAppendingPathComponent:reqName];
+    NSString *errPath = [resultPath stringByAppendingString:@".err"];
+    [[NSFileManager defaultManager] removeItemAtPath:resultPath error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:errPath error:nil];
+    NSString *reqContent = [NSString stringWithFormat:@"%@\n%@\n%@\n",
+        imagePath, languageArg, resultPath];
+    // 原子写：守护进程不会读到写一半的请求。
+    if (![reqContent writeToFile:reqPath atomically:YES
+            encoding:NSUTF8StringEncoding error:nil]) {
+        STDiagLog(@"OCR daemon request write fail");
+        return NO;
+    }
+    chmod(reqPath.fileSystemRepresentation, 0644);
+    notify_post("com.netskao.screenshottools.ocr.request");
+    // 等结果：结果文件或 .err 出现即完成；15 秒超时放弃走兜底
+    //（请求文件留给守护进程，迟到结果会被下次清理，不串话因为
+    // 结果路径带 UUID）。
+    for (int i = 0; i < 300; i++) {
+        if (access(resultPath.fileSystemRepresentation, F_OK) == 0) {
+            NSString *text = [NSString stringWithContentsOfFile:resultPath
+                encoding:NSUTF8StringEncoding error:nil];
+            text = [text stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            *outText = text;
+            *outFailure = text.length ? nil : @"未识别到文字";
+            STDiagLog([NSString stringWithFormat:
+                @"OCR daemon ok chars=%lu", (unsigned long)text.length]);
+            return YES;
+        }
+        if (access(errPath.fileSystemRepresentation, F_OK) == 0) {
+            NSString *code = [NSString stringWithContentsOfFile:errPath
+                encoding:NSUTF8StringEncoding error:nil];
+            *outText = nil;
+            *outFailure = [NSString stringWithFormat:
+                @"OCR 组件异常退出（退出码 %@）",
+                [code stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"?"];
+            STDiagLog([NSString stringWithFormat:
+                @"OCR daemon err code=%@ tail=%@", code,
+                STOCRToolLogTail() ?: @"(no tool log)"]);
+            [[NSFileManager defaultManager] removeItemAtPath:errPath
+                error:nil];
+            return YES;
+        }
+        usleep(50000);
+    }
+    STDiagLog(@"OCR daemon timeout, fallback spawn");
+    [[NSFileManager defaultManager] removeItemAtPath:reqPath error:nil];
+    return NO;
+}
+
 // 独立进程 OCR（根治安全模式）：SpringBoard 内绝不跑 Vision，
 // 选区图写临时 PNG → posix_spawn stocrtool → 读结果文件。
 // 工具崩溃/超时只 toast 失败，SB 不受影响。翻译复用此链。
@@ -416,6 +489,16 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
 
     NSString *text = nil;
     NSString *failure = nil;
+    // 主路径：守护进程（无 SB 沙盒）。处理成功/确定性失败直接
+    // 返回；守护进程不在才走下面的 spawn 兜底。
+    if (STOCRDaemonRecognize(imagePath, languageArg, resultPath,
+                             &text, &failure)) {
+        [[NSFileManager defaultManager] removeItemAtPath:imagePath error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:resultPath error:nil];
+        if (text.length) return text;
+        if (errorMessage) *errorMessage = failure ?: @"未识别到文字";
+        return nil;
+    }
     NSUInteger maxAttempts = MIN(candidates.count, (NSUInteger)3);
     for (NSUInteger attempt = 0; attempt < maxAttempts; attempt++) {
         NSString *toolPath = candidates[attempt];
@@ -1032,10 +1115,11 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
         STAppleTranslateFallback(text, completion, @"系统翻译框架不可用");
         return;
     }
-    __block BOOL finished = NO;
+    // 原子交换保证只回调一次：超时在主队列、框架回调可能在任意
+    // 队列，非原子 BOOL 竞态会双回调（译文+谷歌回退各来一次）。
+    __block _Atomic BOOL finished = NO;
     void (^finishOnce)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
-        if (finished) return;
-        finished = YES;
+        if (atomic_exchange_explicit(&finished, YES, memory_order_acq_rel)) return;
         if (result.length) STTranslateFinish(completion, result, nil);
         else STAppleTranslateFallback(text, completion,
                                       err ?: @"系统翻译未返回译文");
@@ -1073,14 +1157,18 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
             finishOnce(nil, @"系统翻译初始化失败");
             return;
         }
-        // 同 Vision：translator/request 永不释放，防私有框架对象
-        // dealloc 时 mach port/信号量崩溃带崩 SpringBoard。
+        // 同 Vision：translator/request 不随回调释放，防私有框架对象
+        // dealloc 时 mach port/信号量崩溃带崩 SpringBoard。但设上限
+        // （16 次翻译 = 32 个对象）：超限释放最旧的，此时早已回调/
+        // 超时完毕，不再是飞行中对象，避免无限累积。
         static NSMutableArray *retainedForever;
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{ retainedForever = [NSMutableArray array]; });
         @synchronized (retainedForever) {
             [retainedForever addObject:translator];
             [retainedForever addObject:request];
+            while (retainedForever.count > 32)
+                [retainedForever removeObjectAtIndex:0];
         }
         STDiagLog(@"system translate begin");
         // Clippa 用的入口：translate:useDedicatedTextMachPort:，
@@ -1096,24 +1184,28 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
                     if ([para isKindOfClass:NSString.class]) t = para;
                     else @try { t = [para valueForKey:@"translatedText"]; }
                          @catch (__unused NSException *e) {}
-                    if (t.length) [lines addObject:t];
+                    // 空行保留占位：与原文段落一一对应，不塌行。
+                    [lines addObject:[t isKindOfClass:NSString.class] ? t : @""];
                 }
             }
             if (!lines.count && [result isKindOfClass:NSString.class])
                 [lines addObject:result];
-            finishOnce([lines componentsJoinedByString:@"\n"], nil);
+            NSString *joined = [lines componentsJoinedByString:@"\n"];
+            // 全是空行 = 没译出东西，走回退而不是交付空白译文。
+            BOOL hasContent = [joined stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+            finishOnce(hasContent ? joined : nil,
+                       hasContent ? nil : @"系统翻译未返回译文");
         };
         SEL withCompletion = @selector(translate:useDedicatedTextMachPort:completion:);
-        SEL plain = @selector(translate:useDedicatedTextMachPort:);
         if ([translator respondsToSelector:withCompletion]) {
             ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
                 translator, withCompletion, request, NO, handleResult);
-        } else if ([translator respondsToSelector:plain]) {
-            if ([translator respondsToSelector:@selector(setDelegate:)])
-                [translator setValue:(id)handleResult forKey:@"delegate"];
-            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
-                translator, plain, request, NO);
         } else {
+            // 只有无 completion 的 plain 入口时结果只能经 delegate
+            // 回来，而 delegate 协议未知、把 block 塞给 delegate
+            // 永远等不到回调（旧代码必等满 8 秒超时）。直接快速
+            // 回退谷歌，不假装能等到系统翻译结果。
             finishOnce(nil, @"系统翻译入口不可用");
         }
         // 保活到回调/超时

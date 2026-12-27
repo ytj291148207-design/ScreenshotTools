@@ -24,4 +24,56 @@ for SRC in "${JB}/usr/bin/stocrtool" /var/jb/usr/bin/stocrtool /usr/bin/stocrtoo
     break
   fi
 done
+# OCR 守护进程（学 Snapper3 snapper3ocrd / Clippa clippad）：
+# launchd 拉起、无 SpringBoard 沙盒继承，Vision perform 才不
+# 全败（SB 直接 spawn 子进程继承沙盒，真机退出码 4 实证）。
+# plist 按实际 jbroot 生成（rootless /var/jb、roothide .jbroot），
+# mobile 用户运行（Clippa 同款），KeepAlive 保活。
+TOOL=""
+for SRC in "${JB}/usr/bin/stocrtool" /var/jb/usr/bin/stocrtool /usr/bin/stocrtool; do
+  if [ -f "$SRC" ]; then TOOL="$SRC"; break; fi
+done
+if [ -n "$TOOL" ]; then
+  DAEMON_DIR="${JB}/Library/LaunchDaemons"
+  mkdir -p "$DAEMON_DIR" 2>/dev/null
+  PLIST="$DAEMON_DIR/com.netskao.screenshottools.ocrd.plist"
+  cat > "$PLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.netskao.screenshottools.ocrd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$TOOL</string>
+		<string>--daemon</string>
+	</array>
+	<key>UserName</key>
+	<string>mobile</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/null</string>
+</dict>
+</plist>
+PLISTEOF
+  chmod 644 "$PLIST" 2>/dev/null
+  chown root:wheel "$PLIST" 2>/dev/null
+  # 先卸旧再装新（升级时换新二进制）；launchctl 在 rootless 下
+  # 位于 ${JB}/usr/bin，roothide 同理，找不到再试系统路径。
+  LAUNCHCTL=""
+  for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl launchctl; do
+    if [ -x "$LC" ] || [ "$LC" = "launchctl" ]; then LAUNCHCTL="$LC"; break; fi
+  done
+  if [ -n "$LAUNCHCTL" ]; then
+    "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
+    "$LAUNCHCTL" bootstrap system "$PLIST" 2>/dev/null
+    "$LAUNCHCTL" kickstart -k system/com.netskao.screenshottools.ocrd 2>/dev/null
+  fi
+fi
 exit 0

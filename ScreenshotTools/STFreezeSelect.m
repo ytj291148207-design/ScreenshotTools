@@ -32,6 +32,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <errno.h>
+#import <unistd.h>
+#import <sys/stat.h>
 
 typedef NS_ENUM(NSInteger, STSnapMode) {
     STSnapStandard = 1, STSnapInstant = 2, STSnapFreeze = 3
@@ -213,6 +215,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 // hitTest 直接落到框选层/面板（其子控件优先），不依赖 passthrough 容器判定。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (!CGRectContainsPoint(self.bounds, point)) return nil;
+    // 呈现中的 sheet/alert 优先：否则触摸被面板/框选层劫持，弹窗点不动。
+    if (self.rootViewController.presentedViewController)
+        return [super hitTest:point withEvent:event];
     if (self.panelActive && self.panelView) {
         CGPoint p = [self convertPoint:point toView:self.panelView];
         return [self.panelView hitTest:p withEvent:event] ?: self.panelView;
@@ -260,6 +265,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 - (void)presentAnimated;
 // 历史/OCR 面板打开时隐藏底部常驻条，面板关闭后恢复。
 - (void)setBottomBarHidden:(BOOL)hidden;
+// 后台预生成当前炫光档位各图标 24 相位图进缓存（防重复，主线程只取快照）。
+- (void)prewarmGlowPhases;
 @end
 
 // ------------------------------------------------ 框选层实现
@@ -295,6 +302,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     UIView *_bottomBar;               // 底部常驻功能条（标准/冻结）
     NSUInteger _bottomBarButtonCount; // 实际显示的底部键数（设置开关后 1..6）
     BOOL _bottomBarPanelHidden;
+    BOOL _bottomBarYielded;      // 动作卡片压进底部区域时底部条淡出让位
+    BOOL _glowPrewarmInFlight;   // 炫光相位预生成防重复
     NSTimeInterval _urlLongPressTime; // URL 键长按已触发时刻，吞掉随后的点按
     CADisplayLink *_buttonGlowLink;   // 按键文字炫彩发光流动动画（会话结束停）
     CGFloat _buttonGlowPhase;
@@ -546,14 +555,17 @@ static const char STGlowOriginalImageKey;
     dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
     NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld",
                      (void *)original.CGImage, (long)tier, (long)step];
-    UIImage *hit = cache[key];
-    if (hit) return hit;
-    if (cache.count > 1500) [cache removeAllObjects];
+    // 缓存字典加锁：后台预生成与主线程流动动画可并发读写，渲染本身在锁外。
+    @synchronized (cache) {
+        UIImage *hit = cache[key];
+        if (hit) return hit;
+        if (cache.count > 1500) [cache removeAllObjects];
+    }
     CGSize size = CGSizeMake(26, 26);
     CGFloat basePhase = step / 60.0;
     UIImage *img = STButtonGlowIconImage(original, tier, basePhase, size);
     img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-    if (img) cache[key] = img;
+    if (img) @synchronized (cache) { cache[key] = img; }
     return img ?: original;
 }
 - (void)refreshButtonGlow {
@@ -629,6 +641,46 @@ static const char STGlowOriginalImageKey;
 - (void)stopButtonGlowAnimation {
     [_buttonGlowLink invalidate];
     _buttonGlowLink = nil;
+}
+
+// 炫光预热：主线程只快照当前档位与各按键原图标（去重），后台 utility
+// 队列预生成每图 24 相位（i/24）进 buttonGlowIconImage 的静态缓存，
+// 流动动画命中时免渲染。防重复：进行中直接返回；档位关时无事可做。
+- (void)prewarmGlowPhases {
+    if (!_buttonGlowOn || _buttonGlowTier <= 0 || _glowPrewarmInFlight) return;
+    NSMutableArray<UIImage *> *originals = [NSMutableArray array];
+    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
+    for (UIButton *btn in [self buttonGlowTargets]) {
+        for (UIView *sub in btn.subviews) {
+            if (![sub isKindOfClass:[UIImageView class]]) continue;
+            UIImageView *iv = (UIImageView *)sub;
+            UIImage *original = objc_getAssociatedObject(iv,
+                &STGlowOriginalImageKey) ?: iv.image;
+            if (!original.CGImage) continue;
+            NSValue *ptr = [NSValue valueWithPointer:(void *)original.CGImage];
+            if ([seen containsObject:ptr]) continue;
+            [seen addObject:ptr];
+            [originals addObject:original];
+        }
+    }
+    if (!originals.count) return;
+    _glowPrewarmInFlight = YES;
+    NSInteger tier = _buttonGlowTier;
+    // 强引用 self 直到预生成完：会话快速结束 cropView 被移除时缓存
+    // 照样暖完（block 不存于 self，无循环引用；只渲染不碰 UI）。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            for (UIImage *original in originals) {
+                for (NSInteger i = 0; i < 24; i++) {
+                    [self buttonGlowIconImage:original tier:tier
+                                        phase:(CGFloat)i / 24.0];
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_glowPrewarmInFlight = NO;
+        });
+    });
 }
 
 // 外观：卡片/底部条背景色、选区框色（边框/圆点/辅助线/尺寸文字），
@@ -803,16 +855,53 @@ static const char STGlowOriginalImageKey;
             else if ([sub isKindOfClass:UILabel.class])
                 sub.frame = CGRectMake(0, barH - 20, bw, 15);
         }
-        // 底部按键全部全屏作用：无选区也可用，不置灰。
+        // 底部按键全部全屏作用：无选区也可用，不置灰；让位时整条禁用。
         v.alpha = 1.0;
-        ((UIButton *)v).enabled = YES;
+        ((UIButton *)v).enabled = !_bottomBarYielded;
     }
     _bottomBar.hidden = _bottomBarPanelHidden;
+    _bottomBar.userInteractionEnabled = !_bottomBarYielded;
+    // 注意：不在此重置 _bottomBar.alpha——本方法每帧（layoutSubviews/
+    // updateLayers）都会跑，重置会打断让位淡入淡出动画；alpha 只由
+    // updateBottomBarYieldAnimated: / presentAnimated 管理。
+}
+
+// 底部条让位：动作卡片压进底部条区域时底部条 0.2s 淡出（alpha 0 +
+// 禁用交互）把位置让给卡片；卡片离开/选区消失/拖动隐藏卡片时淡回。
+// 只在状态变化时动 alpha，重复 layout 调用不打断动画。
+- (void)updateBottomBarYieldAnimated:(BOOL)animated {
+    if (!_bottomBar) return;
+    CGRect bb = [self bottomBarFrame];
+    BOOL desired = NO;
+    if (!_instant && _hasSel && !_bar.hidden && !CGRectIsNull(bb)) {
+        CGRect overlap = CGRectIntersection(_bar.frame, bb);
+        desired = !CGRectIsNull(overlap) && overlap.size.height > 2.0;
+    }
+    if (desired == _bottomBarYielded) {
+        [self layoutBottomBar]; // 同步按键 enabled/交互，不碰 alpha
+        return;
+    }
+    _bottomBarYielded = desired;
+    if (desired) [self bringSubviewToFront:_bar]; // 卡片压在让位条之上
+    [self layoutBottomBar];
+    CGFloat target = desired ? 0.0 : 1.0;
+    if (animated) {
+        [UIView animateWithDuration:0.2 delay:0
+            options:UIViewAnimationOptionBeginFromCurrentState |
+                    UIViewAnimationOptionAllowUserInteraction
+            animations:^{ self->_bottomBar.alpha = target; }
+            completion:nil];
+    } else {
+        [_bottomBar.layer removeAllAnimations];
+        _bottomBar.alpha = target;
+    }
 }
 
 - (void)setBottomBarHidden:(BOOL)hidden {
     _bottomBarPanelHidden = hidden;
     [self layoutBottomBar];
+    // 面板关闭恢复时按卡片当前位置重算让位（卡片仍压底部则保持淡出）。
+    if (!hidden) [self updateBottomBarYieldAnimated:YES];
 }
 
 - (void)bottomBarURLLongPressed:(UILongPressGestureRecognizer *)gesture {
@@ -823,6 +912,7 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)bottomBarTapped:(UIButton *)sender {
+    if (_bottomBarYielded) return; // 让位淡出中不响应（交互已禁用，双保险）
     // URL 键长按已触发编辑时，松手的点按不再触发套壳。
     if (sender.tag == STActionURLFrame &&
         CACurrentMediaTime() - _urlLongPressTime < 1.0) return;
@@ -841,7 +931,7 @@ static const char STGlowOriginalImageKey;
     [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
     if (!_instant) {
         [self layoutBottomBar]; // 底部常驻条与动作条一起入场
-        if (_bottomBar && !_bottomBar.hidden) {
+        if (_bottomBar && !_bottomBar.hidden && !_bottomBarYielded) {
             _bottomBar.alpha = 0;
             [UIView animateWithDuration:0.2 animations:^{ self->_bottomBar.alpha = 1; }];
         }
@@ -954,11 +1044,15 @@ static const char STGlowOriginalImageKey;
                        MAX(320.0, MIN((CGFloat)_barButtonCount, 7.0) * STCardButtonW + 16));
     barW = MIN(barW, b.size.width - 16);
     CGRect bb = [self bottomBarFrame];
+    // 卡片可下移进底部条区域（底边与底部条底边齐平），压住底部条时
+    // 由底部条淡出让位（updateBottomBarYieldAnimated:），不再被迫
+    // 跳到选区上方/叠进选区。无底部条时下限为屏底留 8。
     CGFloat bottomLimit = CGRectIsNull(bb) ? b.size.height - 8
-                                           : bb.origin.y - 8;
+                                           : CGRectGetMaxY(bb);
     if (!_hasSel) {
         // 无选区不显示动作卡片（底部常驻条承担关闭/全屏/长截图）。
         _bar.hidden = YES;
+        [self updateBottomBarYieldAnimated:YES]; // 选区消失恢复底部条
         return;
     }
     CGFloat x = MAX(8, MIN(b.size.width - barW - 8, CGRectGetMidX(_sel) - barW / 2));
@@ -1007,25 +1101,26 @@ static const char STGlowOriginalImageKey;
         slot++;
     }
     _barScroll.contentSize = CGSizeMake(startX + contentW + 8, STCardToolsH);
+    [self updateBottomBarYieldAnimated:YES];
 }
 
 - (void)showBar {
     if (_instant || !_hasSel) { [self hideBar]; return; }
-    [self layoutBarAnimated:NO];
-    if (_bar.hidden) {
+    BOOL wasHidden = _bar.hidden;
+    if (wasHidden) {
         [_bar.layer removeAllAnimations];
         _barScroll.contentOffset = CGPointZero;
-        _bar.hidden = NO;
+        _bar.hidden = NO; // 先显示再 layout，让位判定才看得到卡片
         _bar.alpha = 1; // 直接显示，不做 alpha 动画（防重影）
         _branch.hidden = YES; // 卡片式无分支线
-    } else {
-        [self layoutBarAnimated:YES];
     }
+    [self layoutBarAnimated:!wasHidden];
 }
 
 - (void)hideBar {
     _bar.hidden = YES;
     _branch.hidden = YES;
+    [self updateBottomBarYieldAnimated:YES]; // 卡片隐藏（拖动中等）恢复底部条
 }
 
 - (void)actionTapped:(UIButton *)sender {
@@ -1085,7 +1180,7 @@ static const char STGlowOriginalImageKey;
     // 落在动作条/底部常驻条区域的触摸只响应按键（含置灰键），
     // 不触发新框选/双击全屏。
     if ((!_bar.hidden && CGRectContainsPoint(CGRectInset(_bar.frame, -4, -4), p)) ||
-        (_bottomBar && !_bottomBar.hidden &&
+        (_bottomBar && !_bottomBar.hidden && !_bottomBarYielded &&
          CGRectContainsPoint(CGRectInset(_bottomBar.frame, -4, -4), p))) {
         [self cancelPendingTap];
         _ignoreTouch = YES;
@@ -1603,6 +1698,20 @@ static const char STGlowOriginalImageKey;
 - (void)openLastSnap;
 - (void)showHistory;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
+- (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind
+                pngData:(NSData *)pngData;
+// 编辑器保存/复制完成信号（recordHistoryImage 唯一外部调用方是编辑器）：
+// 贴图编辑待定时标记已交付，编辑关闭后移除原贴图而非恢复。
+- (void)noteEditorDeliveredKind:(NSString *)kind;
+- (void)prewarmSessionResources:(STCropView *)crop;
+- (void)refreshFrameOverlayCache;
+- (UIImage *)cachedFrameOverlayForID:(NSString *)identifier quad:(STQuad *)outQuad;
+- (void)storeFrameOverlay:(UIImage *)overlay quad:(STQuad)quad
+               identifier:(NSString *)identifier;
+- (void)editPin:(STSnapPinView *)pin image:(UIImage *)image;
+- (void)finishPinEdit;
+- (void)saveFramedPNGDataToAlbum:(NSData *)pngData
+                      completion:(void (^)(BOOL success))completion;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
 - (void)handleLockScreen;
@@ -1616,6 +1725,82 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     dispatch_async(dispatch_get_main_queue(), ^{
         [[STSnapManager shared] handleDarwinEvent:event];
     });
+}
+
+// 水印/套壳素材加载串行锁：STWatermarkLoadImage 与 STBuiltinFrameShell
+// 内部是无锁静态缓存，预热（后台）与套壳合成（后台）并发调用会竞态；
+// 本文件所有调用都经此锁串行化，合成/编码仍在锁外并行。
+static NSLock *STAssetLoadLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+static UIImage *STLoadWatermarkLocked(void) {
+    [STAssetLoadLock() lock];
+    UIImage *image = STWatermarkLoadImage();
+    [STAssetLoadLock() unlock];
+    return image;
+}
+
+// OCR 工具候选探测（与 STTextServices 同候选集：dylib 向上找
+// usr/bin/stocrtool、/var/jb 与根目录、共享目录）：access/stat 探测
+// 结果静态缓存 5 分钟，预热时先探一遍暖文件系统缓存，真识别时
+// STTextServices 自己的探测直接命中热路径。只探测不 chmod 不 spawn。
+static NSArray<NSString *> *STProbeOCRToolCandidates(void) {
+    static NSArray<NSString *> *cached;
+    static NSTimeInterval cachedAt;
+    @synchronized ([STSnapManager class]) {
+        if (cached && CACurrentMediaTime() - cachedAt < 300) return cached;
+    }
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    Dl_info info;
+    if (dladdr((const void *)STOCRRecognize, &info) && info.dli_fname) {
+        NSString *dir = [NSString stringWithUTF8String:info.dli_fname]
+            .stringByDeletingLastPathComponent;
+        while (dir.length > 1) {
+            [candidates addObject:[dir stringByAppendingPathComponent:
+                @"usr/bin/stocrtool"]];
+            NSString *parent = dir.stringByDeletingLastPathComponent;
+            if ([parent isEqualToString:dir]) break;
+            dir = parent;
+        }
+    }
+    [candidates addObjectsFromArray:@[
+        @"/var/jb/usr/bin/stocrtool", @"/usr/bin/stocrtool",
+        @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/stocrtool"]];
+    NSMutableArray<NSString *> *usable = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *path in candidates) {
+        if ([seen containsObject:path]) continue;
+        [seen addObject:path];
+        const char *fsPath = path.fileSystemRepresentation;
+        struct stat st = {0};
+        if (access(fsPath, X_OK) == 0 && stat(fsPath, &st) == 0 &&
+            st.st_size > 0)
+            [usable addObject:path];
+    }
+    @synchronized ([STSnapManager class]) {
+        cached = [usable copy];
+        cachedAt = CACurrentMediaTime();
+    }
+    return cached;
+}
+
+// 编辑器是否已打开（其窗口/VC 在任一窗口层级中）：贴图编辑前先查，
+// 已有编辑器时 STShowEditor 会静默忽略新请求，此时绝不能隐藏贴图。
+static BOOL STEditorIsOpen(void) {
+    Class editorClass = NSClassFromString(@"STEditorViewController");
+    if (!editorClass) return NO;
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (window.hidden) continue;
+        UIViewController *vc = window.rootViewController;
+        while (vc) {
+            if ([vc isKindOfClass:editorClass]) return YES;
+            vc = vc.presentedViewController;
+        }
+    }
+    return NO;
 }
 
 
@@ -1650,6 +1835,22 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSData *_frameReadyPNG;        // 询问模式预编码 PNG（弹窗期间完成）
     BOOL _frameAskSheetUp;
     BOOL _frameAskPresentFailed;
+    // 贴图长按→编辑：原贴图隐藏待定，取消恢复、保存/复制交付后移除。
+    __weak STSnapPinView *_pinEditPin;
+    BOOL _pinEditDelivered;
+    NSUInteger _pinEditGeneration;
+    // OCR/翻译面板代次：关面板/新请求/新会话作废旧回调，防旧结果重开面板。
+    NSUInteger _ocrGeneration;
+    BOOL _ocrInFlight;        // OCR（+直达翻译）进行中，连点守卫
+    BOOL _translateInFlight;  // 面板内翻译进行中，连点守卫
+    BOOL _scanInFlight;       // 扫码进行中，连点守卫
+    // 会话预热防重复 + 套壳素材缓存（预热填充、applyFrameAndSave 复用，
+    // 免每次读文件/解码壳图；identifier 变化即失效）。
+    BOOL _prewarmInFlight;
+    UIImage *_frameOverlayCache;
+    STQuad _frameOverlayQuad;
+    NSString *_frameOverlayID;
+    NSTimeInterval _frameOverlayTime;
 }
 
 + (instancetype)shared {
@@ -1799,6 +2000,130 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     STExcludeFromSnapshotRecursive(crop); // 抓屏时排除框选层（边框不进图）
     [self refreshWindowVisibility];
     [crop presentAnimated];
+    [self prewarmSessionResources:crop]; // 后台预热，主线程零卡顿
+}
+
+// 会话预热：beginWithImage 后后台并行暖缓存，用户点动作时直接命中。
+// 套壳素材（壳图+quad 进本文件缓存）/水印（其自有缓存）/历史缩略图
+// 前 12/OCR 工具候选探测/炫光 24 相位/编辑器图标符号。防重复：
+// 进行中跳过；各子项本身多为缓存命中，重复会话成本低。主线程只做
+// 缩略图尺寸计算与派发，不读文件不解码。
+- (void)prewarmSessionResources:(STCropView *)crop {
+    if (_prewarmInFlight) return;
+    _prewarmInFlight = YES;
+    // 历史缩略图降采样尺寸与 showHistory 同公式，先定好缓存键才对得上。
+    CGFloat cardW = MIN(_window.bounds.size.width - 32, 430);
+    CGFloat itemW = (cardW - 16 * 2 - 6 * 2) / 3.0;
+    if (itemW > 1)
+        _historyThumbPixelSize = ceil(itemW * UIScreen.mainScreen.scale);
+    [crop prewarmGlowPhases]; // 自带防重复，后台 utility
+    dispatch_group_t group = dispatch_group_create();
+    __weak typeof(self) weakSelf = self;
+    // 套壳素材 + 水印
+    dispatch_group_async(group,
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            if (STWatermarkShotEnabled() && STWatermarkFrameEnabled() &&
+                STWatermarkReady())
+                (void)STLoadWatermarkLocked();
+            STPrewarmActiveFrame(); // STFrame 素材缓存（路径+mtime键）
+            STPrewarmWatermarkImage(); // 水印强制解码缓存
+            STEditorPrewarm();      // 编辑器套壳素材/水印缓存
+            STSnapManager *strong = weakSelf;
+            if (strong) [strong refreshFrameOverlayCache];
+        }
+    });
+    // 历史缩略图前 12（最新在前，与面板顺序一致）
+    dispatch_group_async(group, _historyQueue, ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        NSArray<NSDictionary *> *entries = [strong loadHistoryEntries];
+        NSUInteger take = MIN(entries.count, (NSUInteger)12);
+        for (NSUInteger i = 0; i < take; i++) {
+            NSDictionary *entry = entries[entries.count - 1 - i];
+            // 缩略图异步解码也计入 group，全部落地才清防重复标记。
+            dispatch_group_enter(group);
+            [strong loadHistoryThumbnailForEntry:entry
+                                      completion:^(UIImage *thumb) {
+                dispatch_group_leave(group);
+            }];
+        }
+    });
+    // OCR 候选探测 + 编辑器资源（MingCute 图标表/系统符号缓存；
+    // 编辑器预热在套壳组调 STEditorPrewarm，不预建 VC）
+    dispatch_group_async(group,
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            (void)STProbeOCRToolCandidates();
+            for (NSString *key in @[@"pin", @"copy", @"save", @"share",
+                    @"edit", @"frame", @"ocr", @"qrcode", @"history",
+                    @"close", @"camera", @"longshot", @"link", @"translate"])
+                (void)STMingCuteIcon(key);
+            for (NSString *symbol in @[@"pencil", @"doc.on.doc",
+                    @"square.and.arrow.down", @"square.and.arrow.up",
+                    @"iphone", @"xmark.circle.fill", @"checkmark",
+                    @"text.viewfinder", @"qrcode.viewfinder", @"trash"])
+                (void)[UIImage systemImageNamed:symbol];
+        }
+    });
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (strong) strong->_prewarmInFlight = NO;
+    });
+}
+
+// 读当前套壳素材壳图+quad 进缓存（后台调用；串行锁护素材加载）。
+// 从未选素材（ENOENT）时预热内置壳，apply 时选内置后 identifier
+// 同为 builtin 直接命中；不改用户选择、不写偏好。
+- (void)refreshFrameOverlayCache {
+    [STAssetLoadLock() lock];
+    NSError *error = nil;
+    STActiveFrame *frame = [STActiveFrame openWithError:&error];
+    UIImage *overlay = nil;
+    STQuad quad;
+    NSString *identifier = nil;
+    if (frame) {
+        identifier = frame.identifier;
+        if (![frame readOverlayImage:&overlay quad:&quad]) overlay = nil;
+    } else if (error.code == ENOENT) {
+        identifier = ST_BUILTIN_ID;
+        if (!STBuiltinFrameShell(&overlay, &quad)) overlay = nil;
+    }
+    [STAssetLoadLock() unlock];
+    if (!overlay || !identifier.length) return;
+    @synchronized (self) {
+        _frameOverlayCache = overlay;
+        _frameOverlayQuad = quad;
+        _frameOverlayID = [identifier copy];
+        _frameOverlayTime = CACurrentMediaTime();
+    }
+}
+
+// 取缓存壳图（identifier 须与当前素材一致且未过期）；未命中返回 nil
+// 由调用方走 readOverlayImage/applyOnce 并回填缓存。
+- (UIImage *)cachedFrameOverlayForID:(NSString *)identifier
+                                 quad:(STQuad *)outQuad {
+    if (!identifier.length) return nil;
+    @synchronized (self) {
+        if (_frameOverlayCache &&
+            [_frameOverlayID isEqualToString:identifier] &&
+            CACurrentMediaTime() - _frameOverlayTime < 300) {
+            if (outQuad) *outQuad = _frameOverlayQuad;
+            return _frameOverlayCache;
+        }
+    }
+    return nil;
+}
+
+- (void)storeFrameOverlay:(UIImage *)overlay quad:(STQuad)quad
+                       identifier:(NSString *)identifier {
+    if (!overlay || !identifier.length) return;
+    @synchronized (self) {
+        _frameOverlayCache = overlay;
+        _frameOverlayQuad = quad;
+        _frameOverlayID = [identifier copy];
+        _frameOverlayTime = CACurrentMediaTime();
+    }
 }
 
 - (void)clearSession {
@@ -2201,6 +2526,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)removePin:(STSnapPinView *)pin velocity:(CGPoint)velocity {
     if (!pin || ![_pins containsObject:pin]) return;
+    if (pin == _pinEditPin) { _pinEditPin = nil; _pinEditGeneration++; }
     [_pins removeObject:pin];
     CGPoint target = pin.center;
     if (hypot(velocity.x, velocity.y) > 10) {
@@ -2227,6 +2553,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)closePin:(STSnapPinView *)pin {
     if (!pin || ![_pins containsObject:pin]) return;
+    if (pin == _pinEditPin) { _pinEditPin = nil; _pinEditGeneration++; }
     [_pins removeObject:pin];
     [UIView animateWithDuration:0.22 animations:^{
         pin.alpha = 0;
@@ -2239,6 +2566,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 }
 
 - (void)closeAllPins {
+    _pinEditPin = nil; _pinEditGeneration++; // 编辑中的贴图一并关闭，编辑关闭回调不再恢复
     NSArray<STSnapPinView *> *all = [_pins copy];
     [_pins removeAllObjects];
     for (STSnapPinView *pin in all) {
@@ -2268,7 +2596,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             [self shareImage:image sourceRect:pin.frame];
             break;
         case STActionEdit:
-            STShowEditorInWindowCapturedRegion(image, YES); // 贴图编辑按区域套壳
+            [self editPin:pin image:image];
             break;
         case STActionFrame:
             [self addHistoryImage:image rect:pin.frame kind:@"save"];
@@ -2297,6 +2625,73 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         default:
             break;
     }
+}
+
+// 贴图长按→编辑：进编辑隐藏原贴图（编辑器里看到的就是这张图，
+// 原贴图再浮在下面是双影）；编辑取消恢复显示，保存/复制完成移除
+// 原贴图（新图按编辑器交付逻辑进相册/粘贴板，不再贴回）。
+// 结果判定：编辑器 completion 不带结果，但保存/复制在关闭前必走
+// recordHistoryImage（见 noteEditorDeliveredKind:），取消不走；
+// 关闭信号走 Darwin ST_EDIT_CLOSED（编辑器窗口淡出后发出）。
+- (void)editPin:(STSnapPinView *)pin image:(UIImage *)image {
+    if (_pinEditPin) return; // 已有贴图在编辑，连点守卫
+    if (STEditorIsOpen()) {
+        // 已有编辑器打开时 STShowEditor 静默忽略新请求：不隐藏贴图，
+        // 免得贴图被藏起来却等不到关闭回调。
+        [self showToast:@"编辑器已打开"];
+        return;
+    }
+    _pinEditPin = pin;
+    _pinEditDelivered = NO;
+    NSUInteger generation = ++_pinEditGeneration;
+    pin.hidden = YES;
+    [self refreshWindowVisibility];
+    STShowEditorInWindowCapturedRegion(image, YES); // 贴图编辑按区域套壳
+    [self schedulePinEditWatchdog:generation delay:0.8];
+}
+
+// 看门狗兜底：编辑器没开起来（异常）或关闭通知丢失时，查不到编辑器
+// VC 就按当前交付标记收尾，贴图绝不永久隐藏。正常路径由 Darwin
+// ST_EDIT_CLOSED 立即收尾，看门狗只作保险。
+- (void)schedulePinEditWatchdog:(NSUInteger)generation delay:(NSTimeInterval)delay {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong || generation != strong->_pinEditGeneration ||
+            !strong->_pinEditPin) return;
+        if (STEditorIsOpen()) {
+            [strong schedulePinEditWatchdog:generation delay:1.5];
+            return;
+        }
+        [strong finishPinEdit];
+    });
+}
+
+- (void)noteEditorDeliveredKind:(NSString *)kind {
+    if (!_pinEditPin) return;
+    if ([kind isEqualToString:@"save"] || [kind isEqualToString:@"copy"])
+        _pinEditDelivered = YES;
+}
+
+// 编辑关闭收尾：已交付移除原贴图，未交付（取消）恢复显示。
+- (void)finishPinEdit {
+    STSnapPinView *pin = _pinEditPin;
+    if (!pin) return;
+    BOOL delivered = _pinEditDelivered;
+    _pinEditPin = nil;
+    _pinEditDelivered = NO;
+    _pinEditGeneration++; // 作废看门狗
+    if (![_pins containsObject:pin]) { [self refreshWindowVisibility]; return; }
+    if (delivered) {
+        [_pins removeObject:pin];
+        [pin removeFromSuperview]; // 编辑器淡出后直接移除，不闪原图
+    } else {
+        pin.hidden = NO;
+        if (pin.alpha < 1) pin.alpha = 1;
+    }
+    [self refreshWindowVisibility];
 }
 
 // ---------- 复制/保存/分享/套壳/toast ----------
@@ -2348,38 +2743,154 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 // 交付；点选早于合成完成则记下选择、合成一好立即交付。保存相册
 // 先即时 toast 再后台异步写相册（PNG 编码不在主线程），点完即完成感；
 // 写失败再 toast 覆盖提示。去向三档与水印联动不变。
+// 成品 PNG 数据直写相册（与 STAlbumSaver 同相册「截屏工具」、同
+// tk-n.png 连续命名与计数偏好），省掉 STSaveImageToAlbum 对成品的
+// 二次 PNG 编码；合成时预编码的同一份 NSData 与历史/粘贴板共用。
+// 后台调用：写临时文件 + Photos 写入都在后台，completion 主线程。
+- (void)saveFramedPNGDataToAlbum:(NSData *)pngData
+                      completion:(void (^)(BOOL success))completion {
+    void (^done)(BOOL) = ^(BOOL ok) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{
+            completion(ok);
+        });
+    };
+    if (!pngData.length) { done(NO); return; }
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSString *key = @"STAlbumCounter.tk";
+    NSNumber *stored = CFBridgingRelease(
+        CFPreferencesCopyAppValue((__bridge CFStringRef)key, ST_DOMAIN));
+    NSUInteger next = [stored isKindOfClass:[NSNumber class]]
+        ? (NSUInteger)stored.unsignedIntegerValue + 1 : 1;
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+        (__bridge CFPropertyListRef)@(next), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSString *filename = [NSString stringWithFormat:@"tk-%lu.png",
+                          (unsigned long)next];
+    NSString *tmp = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:filename];
+    if (![pngData writeToFile:tmp atomically:YES]) { done(NO); return; }
+    NSURL *fileURL = [NSURL fileURLWithPath:tmp];
+    void (^performSave)(PHAssetCollection *) = ^(PHAssetCollection *album) {
+        @try {
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                PHAssetCreationRequest *request =
+                    [PHAssetCreationRequest creationRequestForAsset];
+                PHAssetResourceCreationOptions *options =
+                    [PHAssetResourceCreationOptions new];
+                options.originalFilename = filename;
+                [request addResourceWithType:PHAssetResourceTypePhoto
+                                     fileURL:fileURL options:options];
+                PHObjectPlaceholder *placeholder =
+                    request.placeholderForCreatedAsset;
+                if (album && placeholder) {
+                    PHAssetCollectionChangeRequest *albumChange =
+                        [PHAssetCollectionChangeRequest
+                            changeRequestForAssetCollection:album];
+                    [albumChange addAssets:@[placeholder]];
+                }
+            } completionHandler:^(BOOL success, NSError *error) {
+                [[NSFileManager defaultManager] removeItemAtURL:fileURL
+                                                          error:nil];
+                done(success);
+            }];
+        } @catch (__unused NSException *e) {
+            [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+            done(NO);
+        }
+    };
+    PHAssetCollection *album = nil;
+    @try {
+        PHFetchOptions *options = [PHFetchOptions new];
+        options.predicate = [NSPredicate predicateWithFormat:
+            @"title == %@", @"截屏工具"];
+        PHFetchResult<PHAssetCollection *> *result =
+            [PHAssetCollection fetchAssetCollectionsWithType:
+                PHAssetCollectionTypeAlbum
+                subtype:PHAssetCollectionSubtypeAny options:options];
+        for (PHAssetCollection *candidate in result)
+            if (candidate.localIdentifier.length) { album = candidate; break; }
+    } @catch (__unused NSException *e) {}
+    if (album) { performSave(album); return; }
+    @try {
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetCollectionChangeRequest
+                creationRequestForAssetCollectionWithTitle:@"截屏工具"];
+        } completionHandler:^(BOOL success, NSError *error) {
+            PHAssetCollection *created = nil;
+            @try {
+                PHFetchOptions *options = [PHFetchOptions new];
+                options.predicate = [NSPredicate predicateWithFormat:
+                    @"title == %@", @"截屏工具"];
+                PHFetchResult<PHAssetCollection *> *result =
+                    [PHAssetCollection fetchAssetCollectionsWithType:
+                        PHAssetCollectionTypeAlbum
+                        subtype:PHAssetCollectionSubtypeAny options:options];
+                for (PHAssetCollection *candidate in result)
+                    if (candidate.localIdentifier.length) {
+                        created = candidate; break;
+                    }
+            } @catch (__unused NSException *e) {}
+            performSave(created);
+        }];
+    } @catch (__unused NSException *e) {
+        performSave(nil);
+    }
+}
+
 - (void)deliverFramedImage:(UIImage *)out
                     choice:(NSInteger)choice
                    pngData:(NSData *)pngData {
-    // choice: 0 相册 1 粘贴板
+    // choice: 0 相册 1 粘贴板。成品 PNG 只编码一次（合成后台预编码），
+    // 历史/相册/粘贴板共用同一份 NSData；无预编码时后台补编码一次
+    // 再交付，主线程不做编码、粘贴板只赋现成数据。
     _frameReadyImage = nil;
     _frameReadyPNG = nil;
     _framePendingChoice = -1;
+    if (!pngData.length) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *png = UIImagePNGRepresentation(out);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STSnapManager *strong = weakSelf;
+                if (!strong) return;
+                if (png.length) {
+                    [strong deliverFramedImage:out choice:choice pngData:png];
+                } else if (choice == 1) {
+                    UIPasteboard.generalPasteboard.image = out;
+                    [strong addHistoryImage:out
+                        rect:CGRectMake(0, 0, out.size.width, out.size.height)
+                        kind:@"copy"];
+                    [strong showToast:@"已套壳复制到粘贴板"];
+                } else {
+                    [strong addHistoryImage:out
+                        rect:CGRectMake(0, 0, out.size.width, out.size.height)
+                        kind:@"save"];
+                    [strong showToast:@"已套壳保存到相册"];
+                    [strong saveImage:out];
+                }
+            });
+        });
+        return;
+    }
     if (choice == 1) {
-        // 预编码 PNG 直接进粘贴板，省一次图片编码；无预编码退回 image。
-        if (pngData.length)
-            [UIPasteboard.generalPasteboard setData:pngData
-                                  forPasteboardType:@"public.png"];
-        else
-            UIPasteboard.generalPasteboard.image = out;
+        [UIPasteboard.generalPasteboard setData:pngData
+                              forPasteboardType:@"public.png"];
         [self addHistoryImage:out
                          rect:CGRectMake(0, 0, out.size.width, out.size.height)
-                         kind:@"copy"];
+                         kind:@"copy" pngData:pngData];
         [self showToast:@"已套壳复制到粘贴板"];
         return;
     }
     [self addHistoryImage:out
                      rect:CGRectMake(0, 0, out.size.width, out.size.height)
-                     kind:@"save"];
+                     kind:@"save" pngData:pngData];
     [self showToast:@"已套壳保存到相册"]; // 即时反馈，写相册在后台
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
-            if (success) return; // 成功不重复 toast
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf showToast:@"保存失败，请重试"];
-            });
-        });
+        [weakSelf saveFramedPNGDataToAlbum:pngData
+                                completion:^(BOOL success) {
+            if (!success) [weakSelf showToast:@"保存失败，请重试"];
+        }];
     });
 }
 
@@ -2460,21 +2971,49 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             // 壳外模式套壳后再给成品加水印（混合/不透明度/模糊/素材
             // 均由 STWatermarkApplyToImage 按设置处理）。动作卡片套壳、
             // 底部全屏套壳、贴图套壳共用本入口，一并生效。
-            UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+            UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STLoadWatermarkLocked() : nil;
             BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
             UIImage *current = image;
             if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
-            UIImage *out = frame ? [frame applyOnce:current region:region] : nil;
+            // 合成全后台（本块即后台队列）：优先用预热缓存的壳图+quad
+            // 直接合成（免读文件/解码），未命中读一次并回填缓存，
+            // 再不行退回 applyOnce 原路径。合成结果与 applyOnce 等价
+            // （同 STComposite/STCompositeRegion + 同壳图 quad）。
+            UIImage *out = nil;
+            if (frame) {
+                STSnapManager *strong = weakSelf;
+                STQuad quad;
+                UIImage *overlay = [strong cachedFrameOverlayForID:frame.identifier
+                                                              quad:&quad];
+                if (!overlay) {
+                    [STAssetLoadLock() lock];
+                    BOOL read = [frame readOverlayImage:&overlay quad:&quad];
+                    [STAssetLoadLock() unlock];
+                    if (read && overlay)
+                        [strong storeFrameOverlay:overlay quad:quad
+                                       identifier:frame.identifier];
+                    else
+                        overlay = nil;
+                }
+                if (overlay)
+                    out = region ? STCompositeRegion(current, overlay, quad)
+                                 : STComposite(current, overlay, quad);
+                if (!out) {
+                    // 回退路径同样串行素材加载（内置壳静态缓存无锁）。
+                    [STAssetLoadLock() lock];
+                    out = [frame applyOnce:current region:region];
+                    [STAssetLoadLock() unlock];
+                }
+            }
             if (out && watermarkImage && watermarkAfter) out = STWatermarkApplyToImage(out, watermarkImage) ?: out;
             if (!out)
                 NSLog(@"[ScreenshotTools] frame apply failed kind=%ld id=%@ err=%ld img=%.0fx%.0f",
                       (long)frame.kind, frame.identifier, (long)frameError.code,
                       image.size.width, image.size.height);
             BOOL failed = !out || STImageIsMostlyBlack(out);
-            // 询问模式预编码 PNG：弹窗期间完成，点粘贴板直接交付、
-            // 点相册也已预热解码。非询问不预编码，toast 更早。
-            NSData *png = (!failed && dest == STFrameResultAsk)
-                ? UIImagePNGRepresentation(out) : nil;
+            // 成品 PNG 在合成后台只编码一次：询问弹窗期间/直达交付前
+            // 完成，历史/相册/粘贴板共用这份 NSData，不再各编一次。
+            NSData *png = !failed ? UIImagePNGRepresentation(out) : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 STSnapManager *strong = weakSelf;
                 if (!strong || generation != strong->_frameGeneration)
@@ -2495,7 +3034,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 // 套壳结果去向（设置「套壳结果」）：相册/粘贴板/询问，
                 // 不再悬浮贴图；历史仍记录。
                 if (dest == STFrameResultPasteboard) {
-                    [strong deliverFramedImage:out choice:1 pngData:nil];
+                    [strong deliverFramedImage:out choice:1 pngData:png];
                 } else if (dest == STFrameResultAsk) {
                     NSInteger choice = strong->_framePendingChoice;
                     if (choice == 0 || choice == 1) {
@@ -2512,7 +3051,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                         strong->_frameReadyPNG = png;
                     }
                 } else {
-                    [strong deliverFramedImage:out choice:0 pngData:nil];
+                    [strong deliverFramedImage:out choice:0 pngData:png];
                 }
             });
         }
@@ -2618,20 +3157,28 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 }
 
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind {
+    [self addHistoryImage:image rect:rect kind:kind pngData:nil];
+}
+
+// pngData 非空时历史文件直接写这份数据（套壳成品与相册/粘贴板共用
+// 一次编码），不再对同一张图二次编码。指纹计算也移入历史队列，
+// 主线程只派发。
+- (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind
+                pngData:(NSData *)pngData {
     if (!image.CGImage) return;
     if (!kind.length) kind = @"pin";
     NSString *rectString = NSStringFromCGRect(rect);
     NSString *centerString = NSStringFromCGPoint(
         CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)));
-    // 内容指纹（缩略图指纹 + 像素尺寸）作去重键。
-    NSData *print = STSourceFingerprint(image);
-    NSString *hash = print.length
-        ? [NSString stringWithFormat:@"%@-%zux%zu",
-              [print base64EncodedStringWithOptions:0],
-              (size_t)CGImageGetWidth(image.CGImage),
-              (size_t)CGImageGetHeight(image.CGImage)]
-        : nil;
     dispatch_async(_historyQueue, ^{
+        // 内容指纹（缩略图指纹 + 像素尺寸）作去重键（后台算）。
+        NSData *print = STSourceFingerprint(image);
+        NSString *hash = print.length
+            ? [NSString stringWithFormat:@"%@-%zux%zu",
+                  [print base64EncodedStringWithOptions:0],
+                  (size_t)CGImageGetWidth(image.CGImage),
+                  (size_t)CGImageGetHeight(image.CGImage)]
+            : nil;
         NSString *dir = [self historyDirectory];
         if (!dir) return;
         NSMutableArray<NSDictionary *> *entries =
@@ -2668,7 +3215,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 return;
             }
         }
-        NSData *png = UIImagePNGRepresentation(image); // 编码放后台，不卡主线程
+        NSData *png = pngData.length ? pngData
+            : UIImagePNGRepresentation(image); // 编码放后台，不卡主线程
         if (!png.length) return;
         NSString *name = [NSString stringWithFormat:@"snap-%lld-%u.png",
             (long long)(now * 1000),
@@ -2909,6 +3457,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 }
 
 - (void)dismissPanel {
+    // 关面板（或新面板顶替，presentPanel 先走这里）作废进行中的
+    // OCR/翻译回调：旧结果不再重开面板、不再 toast。注意 OCR 结果
+    // 呈现时 presentPanel 也会走到这里，调用方须先清 inFlight 再呈现。
+    _ocrGeneration++;
+    _ocrInFlight = NO;
+    _translateInFlight = NO;
     if (!_panelView) return;
     UIView *panel = _panelView;
     _panelView = nil;
@@ -3400,12 +3954,16 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 
 - (void)runOCR:(UIImage *)image {
     if (!image.CGImage) { [self showToast:@"图片无效，无法 OCR"]; return; }
+    if (_ocrInFlight) return; // 连点守卫：识别中不叠新请求
     STDiagLog(@"runOCR tap");
+    _ocrInFlight = YES;
+    NSUInteger generation = ++_ocrGeneration; // 新请求作废旧回调
     [self showToast:@"识别中…"];
     __weak typeof(self) weakSelf = self;
     STOCRRecognize(image, ^(NSString *text, NSString *message) {
         STSnapManager *strong = weakSelf;
-        if (!strong) return;
+        if (!strong || generation != strong->_ocrGeneration) return;
+        strong->_ocrInFlight = NO; // 先清再呈现（呈现会作废代次）
         if (text.length) [strong showOCRResult:text];
         if (message.length) [strong showToast:message];
     });
@@ -3415,17 +3973,22 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 // toast 提示开启并仍展示 OCR 原文（面板内翻译按钮随服务状态出现）。
 - (void)runTranslate:(UIImage *)image {
     if (!image.CGImage) { [self showToast:@"图片无效，无法翻译"]; return; }
+    if (_ocrInFlight) return; // 连点守卫（与 OCR 共用进行中标记）
     STDiagLog(@"runTranslate tap");
+    _ocrInFlight = YES;
+    NSUInteger generation = ++_ocrGeneration; // 新请求作废旧回调
     [self showToast:@"识别中…"];
     __weak typeof(self) weakSelf = self;
     STOCRRecognize(image, ^(NSString *text, NSString *message) {
         STSnapManager *strong = weakSelf;
-        if (!strong) return;
+        if (!strong || generation != strong->_ocrGeneration) return;
         if (!text.length) {
+            strong->_ocrInFlight = NO;
             if (message.length) [strong showToast:message];
             return;
         }
         if (STTranslateServiceValue() == STTranslateServiceOff) {
+            strong->_ocrInFlight = NO;
             [strong showOCRResult:text];
             [strong showToast:@"翻译服务未开启，请在设置→翻译服务开启"];
             return;
@@ -3433,7 +3996,8 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
         [strong showToast:@"翻译中…"];
         STTranslateText(text, ^(NSString *result, NSString *errorMessage) {
             STSnapManager *strong2 = weakSelf;
-            if (!strong2) return;
+            if (!strong2 || generation != strong2->_ocrGeneration) return;
+            strong2->_ocrInFlight = NO; // 先清再呈现
             [strong2 showOCRResult:text];
             if (result.length && errorMessage.length)
                 [strong2 showToast:errorMessage]; // 系统翻译回退提示
@@ -3444,13 +4008,13 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
             // 复用 OCR 面板：填入原文/译文，翻译按钮切为复制译文。
             UIView *card = strong2->_panelView.subviews.lastObject;
             UITextView *tv = (UITextView *)[card viewWithTag:9101];
-            if ([tv isKindOfClass:UITextView.class]) {
+            if ([tv isKindOfClass:[UITextView class]]) {
                 tv.text = [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
                            text, result];
                 [tv scrollRangeToVisible:NSMakeRange(tv.text.length, 0)];
             }
             UIButton *translate = (UIButton *)[card viewWithTag:9102];
-            if ([translate isKindOfClass:UIButton.class]) {
+            if ([translate isKindOfClass:[UIButton class]]) {
                 objc_setAssociatedObject(translate, &STOCRTranslatedKey, result,
                                          OBJC_ASSOCIATION_COPY_NONATOMIC);
                 [translate setTitle:@"复制译文" forState:UIControlStateNormal];
@@ -3536,16 +4100,23 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
         return;
     }
     NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
-    if (!text.length || !sender.enabled) return;
+    if (!text.length || !sender.enabled || _translateInFlight) return;
+    _translateInFlight = YES; // 连点守卫（按钮禁用之外再加一层）
     sender.enabled = NO;
     [sender setTitle:@"翻译中…" forState:UIControlStateNormal];
     [sender setTitle:@"翻译中…" forState:UIControlStateDisabled];
+    // 代次 + 面板身份双防护：关面板/新请求后旧回调不回填、不 toast。
+    NSUInteger generation = _ocrGeneration;
+    UIView *panel = _panelView;
     __weak typeof(self) weakSelf = self;
     __weak UIButton *weakButton = sender;
     STTranslateText(text, ^(NSString *result, NSString *errorMessage) {
         STSnapManager *strong = weakSelf;
         UIButton *button = weakButton;
-        if (!strong || !button) return;
+        if (!strong || generation != strong->_ocrGeneration ||
+            strong->_panelView != panel) return;
+        strong->_translateInFlight = NO;
+        if (!button) return;
         button.enabled = YES;
         if (result.length && errorMessage.length)
             [strong showToast:errorMessage];
@@ -3558,7 +4129,7 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
                                  OBJC_ASSOCIATION_COPY_NONATOMIC);
         [button setTitle:@"复制译文" forState:UIControlStateNormal];
         UITextView *tv = (UITextView *)[button.superview viewWithTag:9101];
-        if ([tv isKindOfClass:UITextView.class]) {
+        if ([tv isKindOfClass:[UITextView class]]) {
             tv.text = [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
                        text, result];
             [tv scrollRangeToVisible:NSMakeRange(tv.text.length, 0)];
@@ -3567,7 +4138,8 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 }
 
 - (void)runScan:(UIImage *)image {
-    if (!image.CGImage) return;
+    if (!image.CGImage || _scanInFlight) return; // 连点守卫
+    _scanInFlight = YES;
     // 系统 Vision VNDetectBarcodesRequest 识别二维码/条码（非第三方）。
     // 多路兜底：原图 -> 2x 放大 -> 反转（深底码），方向摆正、透明垫白。
     UIImage *img = image;
@@ -3577,6 +4149,7 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
         dispatch_async(dispatch_get_main_queue(), ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;
+            strong->_scanInFlight = NO;
             if (!payloads.count) {
                 [strong showToast:@"未识别到条码/二维码，请框住完整的码再试"];
                 return;
@@ -3633,6 +4206,7 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
             @"com.netskao.screenshottools.snap.closeall",
             @"com.netskao.screenshottools.snap.openlast",
             @"com.netskao.screenshottools.snap.history",
+            @"com.netskao.screenshottools.overlay.editclosed",
         ];
         for (NSString *name in names) {
             CFNotificationCenterAddObserver(
@@ -3670,6 +4244,10 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 - (void)handleDarwinEvent:(NSString *)event {
     if ([event hasPrefix:@"com.apple.springboard.lock"]) {
         [self handleLockScreen];
+        return;
+    }
+    if ([event hasSuffix:@".overlay.editclosed"]) {
+        [self finishPinEdit]; // 贴图编辑关闭：取消恢复/已交付移除
         return;
     }
     if ([event hasSuffix:@".snap.closeall"]) { [self closeAllPins]; return; }
@@ -3755,6 +4333,8 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind {
     if (!image.CGImage) return;
     CGRect rect = CGRectMake(0, 0, image.size.width, image.size.height);
+    // 编辑器保存/复制的完成信号：贴图编辑待定时标记已交付（取消不走此路）。
+    [[STSnapManager shared] noteEditorDeliveredKind:kind];
     [[STSnapManager shared] addHistoryImage:image rect:rect kind:kind];
 }
 

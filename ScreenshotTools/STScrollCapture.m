@@ -6,6 +6,7 @@
 #import "STFreezeSelect.h"
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <string.h>
 
 // 滚动长截图（仅 SpringBoard 进程）
 // 控制中心「长截图」模块 → Darwin 通知 ST_SCROLL_START → STScrollCaptureStart()
@@ -22,6 +23,14 @@ static const NSTimeInterval kSTScrollTickInterval = 1.0 / 60.0;   // 60fps 采�
 static const NSTimeInterval kSTScrollFallbackInterval = 0.12;    // 快速源未就绪时的截图兜底
 static const CGFloat kSTScrollPreviewMaxPixelW = 240.0;
 static const CGFloat kSTScrollPreviewMaxPixelH = 450.0;
+// 预览降频：每 3 帧或高度较上次预览增长 >=240px 才生成预览图，
+// 不再逐帧在拼接队列同步生成拖住下一帧采集（拼接本身仍逐帧）。
+static const NSUInteger kSTScrollPreviewFrameStride = 3;
+static const NSUInteger kSTScrollPreviewHeightDelta = 240;
+// 成图（含排空）/保存单阶段超时：超时回完成态可重试，删除键始终可用。
+static const NSTimeInterval kSTScrollOperationTimeout = 15.0;
+// refreshUI 高度分桶：高度每跨 256px 才全量刷新，精确高度由 sizeLabel 直更。
+static const NSUInteger kSTScrollRefreshHeightBucket = 256;
 
 static dispatch_queue_t STScrollStitchQueue(void) {
     static dispatch_queue_t queue;
@@ -46,6 +55,10 @@ static UIImage *STScrollScreenImage(void) {
     UIImage *image = nil;
     if (createScreenImage) { @try { image = createScreenImage(); } @catch (__unused NSException *e) {} }
     if (!image || !image.CGImage) {
+        // 兜底抓图已移后台（拼接队列）执行：UICreateScreenUIImage 走渲染
+        // 服务器不碰视图层级；snapshotView 兜底必须主线程，后台直接放弃
+        // 本帧，避免后台操作 UIKit 层级崩溃/卡顿主线程。
+        if (![NSThread isMainThread]) return nil;
         UIView *snap = [UIScreen.mainScreen snapshotViewAfterScreenUpdates:NO];
         if (snap) {
             UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
@@ -186,10 +199,26 @@ static CFStringRef STDlsymCFString(void *handle, const char *name) {
     const uint8_t *base = (const uint8_t *)gSTIOSurfaceBase(self.surface);
     size_t rowBytes = gSTIOSurfaceRowBytes(self.surface);
     uint64_t hash = 1469598103934665603ULL;
-    if (base) {
-        for (size_t i = 0; i + 4 <= rowBytes * (size_t)self.height; i += 64) {
-            hash ^= (uint64_t)(base[i] | ((uint64_t)base[i + 1] << 8) | ((uint64_t)base[i + 2] << 16));
+    if (base && self.width > 0 && self.height > 0) {
+        // 密采中部：旧版全屏每 64 字节抽 1 像素，小幅变化（打字/小字
+        // 刷新/局部动画）易落在采样间隙误判稳定。中部 35%-65% 高度
+        // 按 3px x 2 行密采，其余 12px x 4 行；约 23 万采样/帧，
+        // 拼接队列内远低于一帧预算，不拖 60fps。
+        int midTop = self.height * 35 / 100;
+        int midBottom = self.height * 65 / 100;
+        for (int y = 0; y < self.height; y++) {
+            BOOL dense = y >= midTop && y < midBottom;
+            if (dense ? ((y - midTop) % 2 != 0) : (y % 4 != 0)) continue;
+            const uint8_t *row = base + (size_t)y * rowBytes;
+            int stepX = dense ? 3 : 12;
+            hash ^= (uint64_t)(uint32_t)y;
             hash *= 1099511628211ULL;
+            for (int x = 0; x < self.width; x += stepX) {
+                uint32_t pixel = 0;
+                memcpy(&pixel, row + (size_t)x * 4, sizeof(pixel));
+                hash ^= (uint64_t)pixel;
+                hash *= 1099511628211ULL;
+            }
         }
     }
     BOOL changed = !self.hasHash || hash != self.lastHash;
@@ -244,6 +273,14 @@ static CFStringRef STDlsymCFString(void *handle, const char *name) {
 @property(nonatomic) NSUInteger sessionGeneration;
 @property(nonatomic) CGPoint monitorCenter;
 @property(nonatomic) BOOL monitorMoved;
+// 预览降频（主线程计数）：已派发帧数、上次预览对应高度
+@property(nonatomic) NSUInteger dispatchedFrameCount;
+@property(nonatomic) NSUInteger lastPreviewHeight;
+// refreshUI 状态签名：签名不变跳过全量刷新（图标/文案/布局）
+@property(nonatomic) NSUInteger refreshSignature;
+@property(nonatomic) BOOL refreshSignatureValid;
+// 成图/保存操作代次：超时与迟到回调靠它区分新旧尝试
+@property(nonatomic) NSUInteger savingToken;
 - (void)beginSession;
 - (void)endSession;
 @end
@@ -432,7 +469,47 @@ static STScrollCaptureController *gSTScrollController = nil;
     BOOL final = self.scrollFinalized;
     BOOL ready = self.stitcher.ready;
     BOOL saving = self.scrollSaving;
-    // 复制/保存/贴图/删除常驻：有首帧后复制/保存/贴图可用，删除随时可用。
+    // guide 引导文案动态更新（Clippa guide 式）：
+    // 开始滚动 -> 拼接中显示高度 -> 画面稳定提示可能到底可点完成。
+    // 先算文案分桶，refreshUI 只在状态签名变化时全量更新，不再逐帧
+    // 重建暂停图标/重写文案/setNeedsLayout 拖住下一帧采集派发。
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval stableFor = self.stableSinceTime > 0
+        ? now - self.stableSinceTime : 0;
+    BOOL progressing = self.lastProgressTime > 0 &&
+                       now - self.lastProgressTime < 1.5;
+    NSInteger hintBucket;
+    if (self.finishPending) hintBucket = 0;
+    else if (saving) hintBucket = 1;
+    else if (final) hintBucket = 2;
+    else if (self.scrollPaused) hintBucket = 3;
+    else if (self.systemUIObscured) hintBucket = 4;
+    else if (!ready) hintBucket = 5;
+    else if (self.hasStitched && stableFor >= 2.5) hintBucket = 6;
+    else if (self.hasStitched && stableFor >= 1.2) hintBucket = 7;
+    else if (progressing && self.hasStitched) hintBucket = 8;
+    else if (!self.hasStitched && stableFor >= 2.5) hintBucket = 9;
+    else if (!self.hasStitched) hintBucket = 10;
+    else hintBucket = 11;
+    // 签名覆盖全部 UI 输入：状态位 + 文案分桶 + 高度分桶（精确高度
+    // 由 captureTick 直更 sizeLabel，拼接中高度文案随分桶更新）。
+    NSUInteger fields[] = {
+        final ? 1 : 0, ready ? 1 : 0, saving ? 1 : 0,
+        self.scrollPaused ? 1 : 0, self.systemUIObscured ? 1 : 0,
+        self.finishPending ? 1 : 0, self.hasStitched ? 1 : 0,
+        (NSUInteger)hintBucket,
+        self.totalHeight / kSTScrollRefreshHeightBucket,
+    };
+    NSUInteger signature = 1469598103u;
+    for (NSUInteger i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        signature ^= fields[i] + 0x9e3779b9u + (signature << 6) + (signature >> 2);
+    }
+    if (self.refreshSignatureValid && signature == self.refreshSignature)
+        return;
+    self.refreshSignature = signature;
+    self.refreshSignatureValid = YES;
+    // 复制/保存/贴图/删除常驻：有首帧后复制/保存/贴图可用，
+    // 删除始终可用（成图/保存卡住时删除即取消，不被 saving 锁死）。
     self.duplicateButton.hidden = NO;
     self.keepButton.hidden = NO;
     self.pinButton.hidden = NO;
@@ -442,10 +519,11 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.duplicateButton.enabled = actionable;
     self.keepButton.enabled = actionable;
     self.pinButton.enabled = actionable;
-    self.deleteButton.enabled = !saving;
+    self.deleteButton.enabled = YES;
     self.duplicateButton.alpha = self.duplicateButton.enabled ? 1.0 : 0.4;
     self.keepButton.alpha = self.keepButton.enabled ? 1.0 : 0.4;
     self.pinButton.alpha = self.pinButton.enabled ? 1.0 : 0.4;
+    self.deleteButton.alpha = 1.0;
     if (self.scrollPaused) {
         [self.pauseButton setImage:[UIImage systemImageNamed:@"play.fill" withConfiguration:
             [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
@@ -461,39 +539,47 @@ static STScrollCaptureController *gSTScrollController = nil;
     else if (ready) self.titleLabel.text = @"长截图 · 录制中";
     else self.titleLabel.text = @"长截图 · 等待滚动";
     self.sizeLabel.text = [NSString stringWithFormat:@"已截 %lu px", (unsigned long)self.totalHeight];
-    // guide 引导文案动态更新（Clippa guide 式）：
-    // 开始滚动 -> 拼接中显示高度 -> 画面稳定提示可能到底可点完成。
-    CFTimeInterval now = CACurrentMediaTime();
-    CFTimeInterval stableFor = self.stableSinceTime > 0
-        ? now - self.stableSinceTime : 0;
-    BOOL progressing = self.lastProgressTime > 0 &&
-                       now - self.lastProgressTime < 1.5;
-    if (self.finishPending)
-        [self setHintText:@"正在排空待处理帧并生成长图…"];
-    else if (saving) [self setHintText:@"正在生成长图…"];
-    else if (final)
-        [self setHintText:@"点击监控窗选择 复制 / 保存 / 贴图 / 删除"];
-    else if (self.scrollPaused)
-        [self setHintText:@"已暂停 · 点 ▶ 继续 · 点复制/保存/贴图完成"];
-    else if (self.systemUIObscured)
-        [self setHintText:@"系统界面遮挡中 · 已暂停拼接，关闭后继续滑动"];
-    else if (!ready)
-        [self setHintText:@"开始滚动 · 向上滑动页面截取长图"];
-    else if (self.hasStitched && stableFor >= 2.5)
-        [self setHintText:@"画面长时间不变，可能已到底部 · 点 ✓ 完成"];
-    else if (self.hasStitched && stableFor >= 1.2)
-        [self setHintText:@"画面已稳定 · 若已到底点 ✓ 完成，否则继续滑动"];
-    else if (progressing && self.hasStitched)
-        [self setHintText:[NSString stringWithFormat:
+    switch (hintBucket) {
+        case 0: [self setHintText:@"正在排空待处理帧并生成长图…"]; break;
+        case 1: [self setHintText:@"正在生成长图…"]; break;
+        case 2: [self setHintText:@"点击监控窗选择 复制 / 保存 / 贴图 / 删除"]; break;
+        case 3: [self setHintText:@"已暂停 · 点 ▶ 继续 · 点复制/保存/贴图完成"]; break;
+        case 4: [self setHintText:@"系统界面遮挡中 · 已暂停拼接，关闭后继续滑动"]; break;
+        case 5: [self setHintText:@"开始滚动 · 向上滑动页面截取长图"]; break;
+        case 6: [self setHintText:@"画面长时间不变，可能已到底部 · 点 ✓ 完成"]; break;
+        case 7: [self setHintText:@"画面已稳定 · 若已到底点 ✓ 完成，否则继续滑动"]; break;
+        case 8: [self setHintText:[NSString stringWithFormat:
             @"拼接中 · 已截 %lu px · 继续滑动",
-            (unsigned long)self.totalHeight]];
-    else if (!self.hasStitched && stableFor >= 2.5)
-        [self setHintText:@"画面未变化 · 向上滑动开始拼接"];
-    else if (!self.hasStitched)
-        [self setHintText:@"已就绪 · 向上滑动开始拼接"];
-    else
-        [self setHintText:@"继续滑动截取长图 · 点 ✓ 或复制/保存/贴图完成"];
-    [self.view setNeedsLayout];
+            (unsigned long)self.totalHeight]]; break;
+        case 9: [self setHintText:@"画面未变化 · 向上滑动开始拼接"]; break;
+        case 10: [self setHintText:@"已就绪 · 向上滑动开始拼接"]; break;
+        default: [self setHintText:@"继续滑动截取长图 · 点 ✓ 或复制/保存/贴图完成"]; break;
+    }
+    // 布局只与完成态（控制条显隐）有关，尺寸变化由系统触发布局。
+    if (self.controlBar.hidden != final) [self.view setNeedsLayout];
+}
+
+// 成图（含排空）/保存超时看门狗：15 秒未完成回完成态（scrollFinalized
+// 保持、scrollSaving 清除），可重试复制/保存/贴图，删除始终可用。
+// 不作废 token：迟到完成若未被新尝试/删除取代，仍按原动作收尾。
+- (void)scheduleSavingTimeoutWithToken:(NSUInteger)token
+                            generation:(NSUInteger)generation
+                                isSave:(BOOL)isSave {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(kSTScrollOperationTimeout * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        STScrollCaptureController *strong = weakSelf;
+        if (!strong || generation != strong.sessionGeneration ||
+            token != strong.savingToken || !strong.scrollSaving) return;
+        strong.scrollSaving = NO;
+        strong.finishPending = NO;
+        STDiagLog(isSave ? @"scroll: save timeout"
+                         : @"scroll: render timeout");
+        [strong refreshUI];
+        STShowOverlayToast(isSave ? @"保存超时，可重试或删除"
+                                  : @"长图生成超时，可重试或删除", NO);
+    });
 }
 
 - (void)beginSession {
@@ -515,6 +601,10 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.scrollSaving = NO;
     self.frameCapturing = NO;
     self.monitorMoved = NO;
+    self.dispatchedFrameCount = 0;
+    self.lastPreviewHeight = 0;
+    self.refreshSignatureValid = NO;
+    self.savingToken++; // 作废上一会话超时看门狗
     [self refreshUI];
     STDiagLog(@"scroll: begin");
     self.fastSource = nil;
@@ -544,10 +634,17 @@ static STScrollCaptureController *gSTScrollController = nil;
 - (void)startTimer {
     if (self.displayLink) return;
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(captureTick)];
+    // 帧率下限 60（设备支持时）：旧版下限 30，系统负载下可降到
+    // 30fps 拖慢采集；上限仍 60，避免 120Hz 设备空转 tick。
+    NSInteger maxFPS = UIScreen.mainScreen.maximumFramesPerSecond;
     if (@available(iOS 15.0, *)) {
-        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(30.0, 60.0, 60.0);
+        float floorFPS = maxFPS >= 60 ? 60.0f : (float)MAX(1, maxFPS);
+        float ceilingFPS = maxFPS >= 60 ? 60.0f : floorFPS;
+        self.displayLink.preferredFrameRateRange =
+            CAFrameRateRangeMake(floorFPS, ceilingFPS, ceilingFPS);
     } else {
-        self.displayLink.preferredFramesPerSecond = 60;
+        self.displayLink.preferredFramesPerSecond =
+            maxFPS >= 60 ? 60 : (NSInteger)MAX(1, maxFPS);
     }
     [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
@@ -566,9 +663,16 @@ static BOOL STScrollSystemUIObscured(void) {
     static NSArray<NSString *> *markers;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // 键盘（UIRemoteKeyboardWindow 等）/系统截图预览（root VC 类名
+        // 含 Screenshot，同 Overlay 判定）/弹窗（系统 Alert、ActionSheet、
+        // Popover、ContextMenu、分享面板）一并遮挡跳帧，不拼入长图。
+        // 不加 SystemAperture/StatusBar 等常驻窗口，避免永久误判遮挡。
         markers = @[@"ControlCenter", @"CCUI", @"NotificationCenter",
                     @"CoverSheet", @"Siri", @"AppSwitcher",
-                    @"IncomingCall", @"NotificationBanner"];
+                    @"IncomingCall", @"NotificationBanner",
+                    @"Keyboard", @"Screenshot", @"ScreenShot",
+                    @"Alert", @"ActionSheet", @"Popover",
+                    @"ContextMenu", @"ActivityView"];
     });
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         if (w.hidden || w.alpha < 0.01) continue;
@@ -601,13 +705,22 @@ static BOOL STScrollSystemUIObscured(void) {
     }
     if (obscured) return; // 系统 UI 遮挡跳帧，不把控制中心等拼进去
     self.lastCaptureTime = nowTick;
+    // 单帧在途门闩保留：IOSurface 单面复用 + 拼接顺序要求串行；
+    // 靠预览降频/refreshUI 签名门把每帧耗时压回 60fps 预算内。
     self.frameCapturing = YES;
     self.pendingFrameCount++;
+    self.dispatchedFrameCount++;
+    // 预览降频判定（主线程）：每 3 帧、首张预览、或高度较上次预览
+    // 增长 >=240px；到达上限时在拼接队列内强制补一张（见下）。
+    BOOL wantPreview = self.previewView.image == nil ||
+        self.dispatchedFrameCount % kSTScrollPreviewFrameStride == 0 ||
+        (self.totalHeight >= self.lastPreviewHeight &&
+         self.totalHeight - self.lastPreviewHeight >=
+             kSTScrollPreviewHeightDelta);
     NSUInteger generation = self.sessionGeneration;
     __weak typeof(self) weakSelf = self;
     STLongScrollStitcher *stitcher = self.stitcher;
     STFastScreenSource *source = self.fastSource;
-    UIImage *fallback = source ? nil : STScrollScreenImage();
     dispatch_async(STScrollStitchQueue(), ^{
         @autoreleasepool {
             __block BOOL appended = NO;
@@ -621,14 +734,19 @@ static BOOL STScrollSystemUIObscured(void) {
                                           bytesPerRow:bytesPerRow
                                                 width:w height:h];
                 }];
-            } else if (fallback.CGImage) {
-                appended = [stitcher appendImage:fallback];
-                changed = appended; // 兜底源无 hash：以是否拼入近似变化
+            } else {
+                // 快速源未就绪兜底：全屏抓图移后台（拼接队列），
+                // 不再主线程同步抓图卡住 tick/触摸。
+                UIImage *fallback = STScrollScreenImage();
+                if (fallback.CGImage) {
+                    appended = [stitcher appendImage:fallback];
+                    changed = appended; // 兜底源无 hash：以是否拼入近似变化
+                }
             }
             BOOL ready = stitcher.ready;
             NSUInteger height = (NSUInteger)MAX(0, stitcher.totalRows);
             BOOL limit = stitcher.reachedLimit;
-            UIImage *preview = appended
+            UIImage *preview = (appended && (wantPreview || limit))
                 ? [stitcher previewImageWithMaxSize:
                        CGSizeMake(kSTScrollPreviewMaxPixelW * 1.5,
                                   kSTScrollPreviewMaxPixelH * 1.5)]
@@ -639,7 +757,10 @@ static BOOL STScrollSystemUIObscured(void) {
                 strong.frameCapturing = NO;
                 if (strong.pendingFrameCount > 0) strong.pendingFrameCount--;
                 if (!strong.scrollActive) return;
-                if (preview) strong.previewView.image = preview;
+                if (preview) {
+                    strong.previewView.image = preview;
+                    strong.lastPreviewHeight = height;
+                }
                 CFTimeInterval now = CACurrentMediaTime();
                 if (ready && height > 0) {
                     if (strong.firstHeight == 0) strong.firstHeight = height;
@@ -647,7 +768,13 @@ static BOOL STScrollSystemUIObscured(void) {
                         strong.lastProgressTime = now; // 高度真增长才算进展
                     if (height > strong.firstHeight + 16)
                         strong.hasStitched = YES;
-                    strong.totalHeight = height;
+                    if (height != strong.totalHeight) {
+                        strong.totalHeight = height;
+                        // 精确高度直更单个标签，全量 refreshUI 走签名门。
+                        if (strong.isViewLoaded)
+                            strong.sizeLabel.text = [NSString stringWithFormat:
+                                @"已截 %lu px", (unsigned long)height];
+                    }
                 }
                 // 画面稳定计时：变化即清零，连续无变化累计（guide 用）。
                 if (changed) strong.stableSinceTime = 0;
@@ -704,8 +831,12 @@ static BOOL STScrollSystemUIObscured(void) {
             else if (action == 2) [self keepTapped];
             else if (action == 3) [self pinPending];
         } else {
-            // 上次成图失败留在完成态：再点任一动作重试成图。
+            // 上次成图失败/超时留在完成态：再点任一动作重试成图。
             self.scrollSaving = YES;
+            self.savingToken++;
+            [self scheduleSavingTimeoutWithToken:self.savingToken
+                                      generation:self.sessionGeneration
+                                          isSave:NO];
             [self refreshUI];
             [self renderFinalWithAction:action];
         }
@@ -715,6 +846,11 @@ static BOOL STScrollSystemUIObscured(void) {
     self.scrollFinalized = YES;
     self.scrollPaused = NO;
     self.scrollSaving = YES; // 处理中（含排空待处理帧）
+    self.savingToken++;
+    // 15 秒看门狗覆盖排空+成图全程，卡住回完成态可重试/删除。
+    [self scheduleSavingTimeoutWithToken:self.savingToken
+                              generation:self.sessionGeneration
+                                  isSave:NO];
     [self stopTimer];
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
         initWithStyle:UIImpactFeedbackStyleLight];
@@ -734,6 +870,7 @@ static BOOL STScrollSystemUIObscured(void) {
 // 排空后成图（调用时 scrollFinalized/scrollSaving 已置位）。
 - (void)renderFinalWithAction:(NSInteger)action {
     NSUInteger generation = self.sessionGeneration;
+    NSUInteger token = self.savingToken;
     __weak typeof(self) weakSelf = self;
     STLongScrollStitcher *stitcher = self.stitcher;
     dispatch_async(STScrollStitchQueue(), ^{
@@ -749,7 +886,10 @@ static BOOL STScrollSystemUIObscured(void) {
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 STScrollCaptureController *strong = weakSelf;
-                if (!strong || generation != strong.sessionGeneration) return;
+                // 已被重试/删除取代的迟到成图不碰新尝试的 saving 状态；
+                // 仅超时未重试时 token 不变，迟到成图仍正常收尾。
+                if (!strong || generation != strong.sessionGeneration ||
+                    token != strong.savingToken) return;
                 strong.scrollSaving = NO;
                 if (!finalImage.CGImage) {
                     STDiagLog(@"scroll: render failed");
@@ -776,7 +916,9 @@ static BOOL STScrollSystemUIObscured(void) {
     if (sender == self.keepButton) { [self finalizeWithAction:2]; return; }
     if (sender == self.pinButton) { [self finalizeWithAction:3]; return; }
     if (sender == self.deleteButton) {
-        if (!self.scrollSaving) [self endSession];
+        // 删除始终可用：成图/保存卡住时即取消，endSession 作废
+        // generation/token，迟到回调不会复活已删会话。
+        [self endSession];
         return;
     }
 }
@@ -804,12 +946,22 @@ static BOOL STScrollSystemUIObscured(void) {
     if (!self.scrollFinalized || self.scrollSaving ||
         !self.pendingImage.CGImage) return;
     self.scrollSaving = YES;
+    self.savingToken++;
+    NSUInteger token = self.savingToken;
+    NSUInteger generation = self.sessionGeneration;
+    // 保存 15 秒看门狗：超时回完成态可重试/改复制贴图/删除。
+    [self scheduleSavingTimeoutWithToken:token
+                              generation:generation
+                                  isSave:YES];
     [self refreshUI];
     __weak typeof(self) weakSelf = self;
     STSaveImageToAlbum(self.pendingImage, @"cjt", ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             STScrollCaptureController *done = weakSelf;
-            if (!done) return;
+            // 已被重试/删除取代的迟到保存回调不碰当前状态；
+            // 仅超时未重试时 token 不变，迟到结果仍正常收尾。
+            if (!done || generation != done.sessionGeneration ||
+                token != done.savingToken) return;
             if (success) {
                 STDiagLog(@"scroll: saved");
                 [done endSession];
@@ -841,13 +993,17 @@ static BOOL STScrollSystemUIObscured(void) {
 - (void)endSession {
     BOOL wasActive = self.scrollActive;
     self.sessionGeneration++; // 作废在途帧/成图回调
+    self.savingToken++; // 作废超时看门狗/迟到保存回调
     self.scrollActive = NO;
     self.scrollPaused = NO;
     self.scrollFinalized = NO;
     self.scrollSaving = NO;
     self.finishPending = NO;
+    self.finishAction = 0;
+    self.frameCapturing = NO;
     self.pendingFrameCount = 0;
     self.systemUIObscured = NO;
+    self.refreshSignatureValid = NO;
     [self stopTimer];
     self.stitcher = nil;
     self.pendingImage = nil;

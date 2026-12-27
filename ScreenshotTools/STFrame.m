@@ -7,6 +7,8 @@
 
 #import <dlfcn.h>
 #import <errno.h>
+#import <string.h>
+#import <sys/stat.h>
 #import <unistd.h>
 
 // libroot's arm64e slice is unavailable with the Linux lld toolchain, so
@@ -54,9 +56,92 @@ NSString *STSharedSupportFolder(void) {
     return STActivePath().stringByDeletingLastPathComponent;
 }
 
+// ------------------------------------------------ 自定义素材缓存
+// active.stf 同时只有一套素材，缓存只留一条：壳图 + quad。
+// 键 = 路径 + mtime(秒+纳秒) + size，再加 inode/uuid/png+cfg 长度
+// 防同尺寸同 mtime 换素材串话。身份在 open 时对已钉住的 fd fstat
+// 取得：open 后用户换了素材，本次仍用 open 时那套（fd 语义不变），
+// 只是缓存键对不上、走正常读文件。发布走 rename 换 inode，
+// 正常切换必 miss。失败不缓存，下次重试。
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    time_t mtimeSec;
+    long mtimeNsec;
+    uint32_t pngLength;
+    uint32_t cfgLength;
+    char uuid[37];
+} STFrameCacheKey;
+
+static NSString *gSTFrameCachePath;
+static STFrameCacheKey gSTFrameCacheKey;
+static UIImage *gSTFrameCacheShell;
+static STQuad gSTFrameCacheQuad;
+static BOOL gSTFrameCacheValid;
+
+static NSLock *STFrameCacheLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+static BOOL STFrameKeyFromStat(const struct stat *st, const STFrameHeader *header,
+                               STFrameCacheKey *key) {
+    if (!st || !header || !key || header->kind != STFrameCustom) return NO;
+    memset(key, 0, sizeof(*key));
+    key->dev = st->st_dev;
+    key->ino = st->st_ino;
+    key->size = st->st_size;
+    key->mtimeSec = st->st_mtimespec.tv_sec;
+    key->mtimeNsec = st->st_mtimespec.tv_nsec;
+    key->pngLength = header->pngLength;
+    key->cfgLength = header->cfgLength;
+    memcpy(key->uuid, header->uuid, sizeof(key->uuid));
+    return YES;
+}
+static BOOL STFrameKeyEqual(const STFrameCacheKey *a, const STFrameCacheKey *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
+           a->mtimeSec == b->mtimeSec && a->mtimeNsec == b->mtimeNsec &&
+           a->pngLength == b->pngLength && a->cfgLength == b->cfgLength &&
+           !memcmp(a->uuid, b->uuid, sizeof(a->uuid));
+}
+// 以下两个函数调用方须已持 STFrameCacheLock。
+static BOOL STFrameCacheLookup(NSString *path, const STFrameCacheKey *key,
+                               UIImage **outShell, STQuad *outQuad) {
+    if (!gSTFrameCacheValid || !gSTFrameCacheShell ||
+        ![gSTFrameCachePath isEqualToString:path] ||
+        !STFrameKeyEqual(&gSTFrameCacheKey, key)) return NO;
+    if (outShell) *outShell = gSTFrameCacheShell;
+    if (outQuad) *outQuad = gSTFrameCacheQuad;
+    return YES;
+}
+static void STFrameCacheStore(NSString *path, const STFrameCacheKey *key,
+                              UIImage *shell, STQuad quad) {
+    gSTFrameCachePath = [path copy];
+    gSTFrameCacheKey = *key;
+    gSTFrameCacheShell = shell;
+    gSTFrameCacheQuad = quad;
+    gSTFrameCacheValid = shell != nil;
+}
+static void STFrameCacheClear(void) {
+    [STFrameCacheLock() lock];
+    gSTFrameCachePath = nil;
+    gSTFrameCacheShell = nil;
+    gSTFrameCacheValid = NO;
+    [STFrameCacheLock() unlock];
+}
+
+@interface STActiveFrame ()
+- (BOOL)loadShell:(UIImage **)outShell quad:(STQuad *)outQuad
+           reason:(NSString **)outReason;
+@end
+
 @implementation STActiveFrame {
     int _fd;
     STFrameHeader _header;
+    STFrameCacheKey _key;
+    BOOL _keyValid;
 }
 - (instancetype)init {
     if ((self=[super init])) _fd=-1;
@@ -70,6 +155,9 @@ NSString *STSharedSupportFolder(void) {
         if (error) *error=[NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
         return nil;
     }
+    struct stat st;
+    if (!fstat(selection->_fd,&st))
+        selection->_keyValid=STFrameKeyFromStat(&st,&selection->_header,&selection->_key);
     return selection;
 }
 - (void)dealloc { if (_fd>=0) close(_fd); }
@@ -79,23 +167,52 @@ NSString *STSharedSupportFolder(void) {
     return self.kind==STFrameCustom?[NSString stringWithUTF8String:_header.uuid]:nil;
 }
 - (UIImage *)applyOnce:(UIImage *)shot { return [self applyOnce:shot region:NO]; }
+// 取壳图+quad：命中缓存直接用（不读文件/不验 CRC/不解析 CFG/
+// 不新建 CGImage）；未命中才读 fd 并填缓存。锁内完成加载 =
+// 并发调用单飞，只解码一次，后到者等锁后命中。无论成败都消费
+// 并关闭 fd，保持 applyOnce 只用一次的原语义。
+- (BOOL)loadShell:(UIImage **)outShell quad:(STQuad *)outQuad
+           reason:(NSString **)outReason {
+    if (_fd<0 || self.kind!=STFrameCustom) return NO;
+    NSString *path=STActivePath();
+    NSLock *lock=STFrameCacheLock();
+    [lock lock];
+    UIImage *shell=nil;
+    STQuad quad;
+    BOOL ok=_keyValid && STFrameCacheLookup(path,&_key,&shell,&quad);
+    if (!ok) {
+        NSMutableData *png=[NSMutableData dataWithLength:_header.pngLength];
+        NSMutableData *cfg=[NSMutableData dataWithLength:_header.cfgLength];
+        int result=STReadFrameBytes(_fd,&_header,png.mutableBytes,cfg.mutableBytes);
+        if (result) {
+            NSLog(@"[ScreenshotTools] frame read bytes failed %d",result);
+        } else {
+            shell=STReadPNG(png,0);
+            NSString *reason=nil;
+            if (shell && STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,&reason)) {
+                ok=YES;
+                if (_keyValid) STFrameCacheStore(path,&_key,shell,quad);
+            } else {
+                NSLog(@"[ScreenshotTools] frame cfg decode failed shell=%@ reason=%@",shell,reason);
+                if (outReason) *outReason=reason;
+                shell=nil;
+            }
+        }
+    }
+    close(_fd); _fd=-1;
+    [lock unlock];
+    if (!ok) return NO;
+    if (outShell) *outShell=shell;
+    if (outQuad) *outQuad=quad;
+    return YES;
+}
 - (UIImage *)applyOnce:(UIImage *)shot region:(BOOL)region {
     if (self.kind==STFrameBuiltin)
         return region ? STApplyBuiltinDeviceFrameRegion(shot)
                       : STApplyBuiltinDeviceFrame(shot);
-    if (_fd<0 || self.kind!=STFrameCustom) return nil;
-    NSMutableData *png=[NSMutableData dataWithLength:_header.pngLength];
-    NSMutableData *cfg=[NSMutableData dataWithLength:_header.cfgLength];
-    int result=STReadFrameBytes(_fd,&_header,png.mutableBytes,cfg.mutableBytes);
-    close(_fd); _fd=-1;
-    if (result) { NSLog(@"[ScreenshotTools] frame read bytes failed %d",result); return nil; }
-    UIImage *shell=STReadPNG(png,0);
+    UIImage *shell=nil;
     STQuad quad;
-    NSString *reason=nil;
-    if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,&reason)) {
-        NSLog(@"[ScreenshotTools] frame cfg decode failed shell=%@ reason=%@",shell,reason);
-        return nil;
-    }
+    if (![self loadShell:&shell quad:&quad reason:NULL]) return nil;
     UIImage *out=region ? STCompositeRegion(shot,shell,quad)
                         : STComposite(shot,shell,quad);
     if (!out) NSLog(@"[ScreenshotTools] frame composite failed shot=%.0fx%.0f shell=%.0fx%.0f",
@@ -107,17 +224,7 @@ NSString *STSharedSupportFolder(void) {
     if (self.kind!=STFrameCustom) return NO;
     STActiveFrame *fresh=[STActiveFrame openWithError:NULL];
     if (!fresh || fresh.kind!=STFrameCustom) return NO;
-    NSMutableData *png=[NSMutableData dataWithLength:fresh->_header.pngLength];
-    NSMutableData *cfg=[NSMutableData dataWithLength:fresh->_header.cfgLength];
-    int result=STReadFrameBytes(fresh->_fd,&fresh->_header,png.mutableBytes,cfg.mutableBytes);
-    close(fresh->_fd); fresh->_fd=-1;
-    if (result) return NO;
-    UIImage *shell=STReadPNG(png,0);
-    STQuad quad;
-    if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL)) return NO;
-    if (outImage) *outImage=shell;
-    if (outQuad) *outQuad=quad;
-    return YES;
+    return [fresh loadShell:outImage quad:outQuad reason:NULL];
 }
 @end
 
@@ -177,14 +284,15 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
     BOOL builtin=[identifier isEqualToString:ST_BUILTIN_ID];
     NSData *png=nil, *cfg=nil;
     NSString *uuid=nil;
+    UIImage *shell=nil;
+    STQuad quad;
     if (!builtin) {
         uuid=identifier?[[NSUUID alloc] initWithUUIDString:identifier].UUIDString:nil;
         if (!uuid) return STSelectError(error,1,@"请选择一套有效素材。");
         NSURL *folder=STFrameFolder(uuid);
         if (!folder || !STReadFrameFolder(folder,&png,&cfg))
             return STSelectError(error,2,@"这套素材文件夹里缺少 PNG 或 CFG，未切换。");
-        UIImage *shell=STReadPNG(png,0);
-        STQuad quad;
+        shell=STReadPNG(png,0);
         if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL))
             return STSelectError(error,2,@"这套 PNG 或 CFG 不完整或不匹配，未切换。请重新导入。");
     }
@@ -196,6 +304,25 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
     }
     if (![STSelectedFrame() isEqualToString:identifier])
         return STSelectError(error,3,@"无法确认已选素材，请重新点选。");
+    // 校验时已解码好的壳图直接进缓存，选完第一次套壳即命中；
+    // 切回内置则清掉自定义缓存释放壳图。
+    if (builtin) {
+        STFrameCacheClear();
+    } else if (shell) {
+        struct stat st;
+        STFrameHeader header={0};
+        header.kind=STFrameCustom;
+        header.pngLength=(uint32_t)png.length;
+        header.cfgLength=(uint32_t)cfg.length;
+        strncpy(header.uuid,uuid.UTF8String,sizeof(header.uuid)-1);
+        STFrameCacheKey key;
+        if (!stat(STActivePath().fileSystemRepresentation,&st) &&
+            STFrameKeyFromStat(&st,&header,&key)) {
+            [STFrameCacheLock() lock];
+            STFrameCacheStore(STActivePath(),&key,shell,quad);
+            [STFrameCacheLock() unlock];
+        }
+    }
     return YES;
 }
 
@@ -350,6 +477,9 @@ static BOOL gSTBuiltinReady = NO;
 static BOOL gSTBuiltinTried = NO;
 
 BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad) {
+    // 锁内单飞：并发首调只解码一次（原无锁版会重复解码/竞态写全局）。
+    NSLock *lock = STFrameCacheLock();
+    [lock lock];
     if (!gSTBuiltinTried) {
         gSTBuiltinTried = YES;
         NSData *png = STBuiltinFramePNGData();
@@ -362,10 +492,27 @@ BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad) {
             gSTBuiltinReady = YES;
         }
     }
-    if (!gSTBuiltinReady) return NO;
-    if (outImage) *outImage = gSTBuiltinShell;
-    if (outQuad) *outQuad = gSTBuiltinQuad;
-    return YES;
+    BOOL ready = gSTBuiltinReady;
+    if (ready) {
+        if (outImage) *outImage = gSTBuiltinShell;
+        if (outQuad) *outQuad = gSTBuiltinQuad;
+    }
+    [lock unlock];
+    return ready;
+}
+
+void STPrewarmActiveFrame(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
+            if (!frame) return;
+            if (frame.kind == STFrameBuiltin) {
+                STBuiltinFrameShell(NULL, NULL);
+            } else if (frame.kind == STFrameCustom) {
+                [frame loadShell:NULL quad:NULL reason:NULL];
+            }
+        }
+    });
 }
 
 UIImage *STApplyBuiltinDeviceFrame(UIImage *image) {

@@ -9,6 +9,10 @@ NS_ASSUME_NONNULL_BEGIN
 // device frame first and overlay the watermark over the entire output image.
 FOUNDATION_EXPORT BOOL STWatermarkReady(void);
 FOUNDATION_EXPORT UIImage * _Nullable STWatermarkLoadImage(void);
+// 预热水印图：后台读文件并强制解码填缓存（键=路径+mtime+size），
+// 会话开始时调用，之后 STWatermarkLoadImage 直接命中缓存。
+// 任意线程可调、重复调用无副作用；无素材时静默跳过。
+FOUNDATION_EXPORT void STPrewarmWatermarkImage(void);
 // Draw the watermark over a UIImage (position/scale/opacity/blend from preferences).
 FOUNDATION_EXPORT UIImage * _Nullable STWatermarkApplyToImage(UIImage *base, UIImage *watermark);
 // CoreImage overlay image fitted to `extent` (origin-relative), with optional

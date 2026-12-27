@@ -30,6 +30,10 @@ FOUNDATION_EXPORT UIImage *STCompositeRegion(UIImage *shot, UIImage *overlay, ST
 FOUNDATION_EXPORT BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad);
 FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrame(UIImage *image);
 FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrameRegion(UIImage *image);
+// 预热当前选中素材：后台读文件/验 CRC/解析 CFG/解码壳图并填缓存，
+// 会话开始时调用，之后 applyOnce/readOverlayImage 直接命中缓存。
+// 任意线程可调、重复调用无副作用（素材未变时只做一次 stat 比对）。
+FOUNDATION_EXPORT void STPrewarmActiveFrame(void);
 
 @interface STActiveFrame : NSObject
 @property(nonatomic,readonly) STFrameKind kind;

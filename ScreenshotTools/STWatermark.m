@@ -1,12 +1,22 @@
 #import "STWatermark.h"
 #import "STShared.h"
 #import <Accelerate/Accelerate.h>
+#import <ImageIO/ImageIO.h>
 
 #pragma mark - 素材加载
 
+// 缓存键 = 路径 + mtime + size；锁内单飞加载，并发首调只解码一次。
 static UIImage *gSTWatermarkCachedImage = nil;
 static NSString *gSTWatermarkCachedPath = nil;
 static NSDate *gSTWatermarkCachedDate = nil;
+static unsigned long long gSTWatermarkCachedSize = 0;
+
+static NSLock *STWatermarkCacheLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
 
 static NSString *STWatermarkResolvedPath(void) {
     NSString *primary = STWatermarkPath();
@@ -28,23 +38,60 @@ UIImage *STWatermarkLoadImage(void) {
     NSString *path = STWatermarkResolvedPath();
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
     NSDate *modified = attrs[NSFileModificationDate];
+    unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+    NSLock *lock = STWatermarkCacheLock();
+    [lock lock];
     if (gSTWatermarkCachedImage && [gSTWatermarkCachedPath isEqualToString:path] &&
+        gSTWatermarkCachedSize == size &&
         ((modified == nil && gSTWatermarkCachedDate == nil) || [modified isEqualToDate:gSTWatermarkCachedDate])) {
-        return gSTWatermarkCachedImage;
+        UIImage *cached = gSTWatermarkCachedImage;
+        [lock unlock];
+        return cached;
     }
-    UIImage *image = [UIImage imageWithContentsOfFile:path];
-    if (!image || !image.CGImage) {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        if (data.length) image = [UIImage imageWithData:data];
+    // ImageIO + ShouldCacheImmediately 强制当场解码：imageWithContentsOfFile
+    // 是懒解码，缓存住的只是未解码图，第一次绘制照样卡。失败退回旧路径。
+    UIImage *image = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (data.length) {
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src) {
+            NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES};
+            CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            if (cg) {
+                image = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+                CGImageRelease(cg);
+            }
+            CFRelease(src);
+        }
+        if (!image) image = [UIImage imageWithData:data];
     }
-    if (!image || !image.CGImage) return nil;
+    if (!image || !image.CGImage) image = [UIImage imageWithContentsOfFile:path];
     // 统一成 CGImage 直出、无方向信息，避免 drawInRect 受方向/缩放影响。
-    UIImage *normalized = [UIImage imageWithCGImage:image.CGImage scale:1.0 orientation:UIImageOrientationUp];
-    if (!normalized) return nil;
+    UIImage *normalized = (image && image.CGImage)
+        ? [UIImage imageWithCGImage:image.CGImage scale:1.0 orientation:UIImageOrientationUp] : nil;
+    if (!normalized) {
+        // 素材已删/损坏：清掉旧缓存，别让旧图在 mtime 凑巧对上时复活。
+        gSTWatermarkCachedImage = nil;
+        gSTWatermarkCachedPath = nil;
+        gSTWatermarkCachedDate = nil;
+        gSTWatermarkCachedSize = 0;
+        [lock unlock];
+        return nil;
+    }
     gSTWatermarkCachedImage = normalized;
-    gSTWatermarkCachedPath = path;
+    gSTWatermarkCachedPath = [path copy];
     gSTWatermarkCachedDate = modified;
+    gSTWatermarkCachedSize = size;
+    [lock unlock];
     return normalized;
+}
+
+void STPrewarmWatermarkImage(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            if (STWatermarkReady()) STWatermarkLoadImage();
+        }
+    });
 }
 
 #pragma mark - 高斯模糊（vImage 三次盒式模糊近似）
