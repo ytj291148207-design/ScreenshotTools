@@ -4,18 +4,16 @@
 <dict>
 	<key>Label</key>
 	<string>com.netskao.screenshottools.ocrd</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>/usr/bin/stocrtool</string>
-	</array>
+	<key>Program</key>
+	<string>/var/jb/usr/bin/stocrtool</string>
 	<key>UserName</key>
 	<string>mobile</string>
-	<key>Disabled</key>
-	<true/>
 	<key>RunAtLoad</key>
-	<false/>
+	<true/>
 	<key>KeepAlive</key>
-	<false/>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
 	<key>StandardErrorPath</key>

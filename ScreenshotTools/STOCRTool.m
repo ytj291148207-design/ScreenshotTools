@@ -1,8 +1,9 @@
-// 【已退役·仅留档】stocrtool 守护进程真机多轮拉起失败（组件缺失/
-// 异常退出/退出码 4），OCR/扫码/系统翻译已改 SpringBoard 内直跑
-// （Vision usesCPUOnly=YES 绕 ANE + _LTTranslator dlopen，见
-// STTextServices.m）。本文件不再被 Makefile 编译、不随包发布，
-// 保留作参数对照（Clippa clippad 实查记录在下方原注释）。
+// 【已恢复】SB 内直跑真机 .ips 实证：perform 中
+// CRTextSequenceRecognizerModelEspresso dealloc → ANE semaphore
+// dispose 崩 SpringBoard，usesCPUOnly=YES 未能阻止。故 OCR/扫码/
+// 系统翻译回本守护进程，SB 侧零 Vision/LT（见 STTextServices.m
+// 守护客户端），安装拉起由 postinst 探测 jbroot 后写 plist 并
+// bootout/bootstrap/kickstart 全试、失败写共享目录日志。
 //
 // stocrtool：OCR/扫码/系统翻译守护进程（对齐 Clippa 1.3.1 clippad
 // 实查：LaunchDaemon mobile 用户、RunAtLoad+KeepAlive，SB 内零
@@ -36,6 +37,15 @@
 #import <signal.h>
 #import <dirent.h>
 #import <notify.h>
+
+// 子进程内强引用 Vision/翻译对象直到 _exit：ARC 局部变量在函数
+// 返回时释放会走 dealloc（正是 ANE 崩溃点），挂到静态数组上永不
+// 释放，进程退出由内核回收。
+static void STToolKeepAlive(id object) {
+    static NSMutableArray *kept = nil;
+    if (!kept) kept = [NSMutableArray array];
+    if (object) [kept addObject:object];
+}
 
 static NSString *STToolSharedDir(void) {
     return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
@@ -166,6 +176,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     NSString *lang = STToolSupportedLanguage(
         language.length ? language : @"zh-Hans", revision);
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    STToolKeepAlive(request);
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     request.revision = revision;
     // 单语言：多语言列表会让英文模型抢走中文（拉丁乱码）。
@@ -201,6 +212,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:cgImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
+    STToolKeepAlive(handler);
     NSError *error = nil;
     BOOL performed = NO;
     @try {
@@ -276,12 +288,14 @@ static void STToolOCR(NSString *imagePath, NSString *language,
 
 static NSArray<NSString *> *STToolScanOnce(CGImageRef cgImage) {
     VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
+    STToolKeepAlive(request);
     if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
             @selector(setUsesCPUOnly:), YES);
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:cgImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
+    STToolKeepAlive(handler);
     NSError *error = nil;
     BOOL performed = NO;
     @try {
@@ -429,10 +443,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
                 RTLD_LAZY))
         dlopen("/System/Library/Frameworks/Translation.framework/Translation",
                RTLD_LAZY);
-    Class translatorClass = NSClassFromString(@"_LTTranslator")
-        ?: NSClassFromString(@"LTTranslator");
-    Class requestClass = NSClassFromString(@"_LTParagraphTranslationRequest")
-        ?: NSClassFromString(@"LTParagraphTranslationRequest");
+    // Clippa 类名带下划线，只认下划线版。
+    Class translatorClass = NSClassFromString(@"_LTTranslator");
+    Class requestClass = NSClassFromString(@"_LTParagraphTranslationRequest");
     if (!translatorClass || !requestClass) {
         STToolFail(resultPath, @"系统翻译框架不可用");
         return;
@@ -456,6 +469,8 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         request = ((id (*)(id, SEL, id, id))objc_msgSend)(
             [requestClass alloc], reqInit, source, target);
         translator = [[translatorClass alloc] init];
+        STToolKeepAlive(request);
+        STToolKeepAlive(translator);
         if (!request || !translator) {
             STToolFail(resultPath, @"系统翻译入口不可用");
             return;
@@ -559,18 +574,18 @@ static void STToolProcessRequest(NSString *reqPath) {
         setenv("HOME", "/var/mobile", 1);
         setenv("CFFIXED_USER_HOME", "/var/mobile", 1);
         setenv("TMPDIR", STToolSharedDir().fileSystemRepresentation, 1);
-        @autoreleasepool {
-            if ([type isEqualToString:@"ocr"])
-                STToolOCR(payloadPath, arg, resultPath);
-            else if ([type isEqualToString:@"scan"])
-                STToolScan(payloadPath, resultPath);
-            else if ([type isEqualToString:@"translate"])
-                STToolTranslate(payloadPath, arg, resultPath);
-            else
-                STToolFail(resultPath, @"未知请求类型");
-        }
+        // 不套 autoreleasepool：pool drain 会释放 Vision/ANE 对象
+        // 走 dealloc（崩溃点）；对象全挂 STToolKeepAlive，处理完
+        // 直接 _exit，内核回收。
+        if ([type isEqualToString:@"ocr"])
+            STToolOCR(payloadPath, arg, resultPath);
+        else if ([type isEqualToString:@"scan"])
+            STToolScan(payloadPath, resultPath);
+        else if ([type isEqualToString:@"translate"])
+            STToolTranslate(payloadPath, arg, resultPath);
+        else
+            STToolFail(resultPath, @"未知请求类型");
         fflush(NULL);
-        // 直接 _exit：不走 Vision/ANE 对象 dealloc（崩溃点）。
         _exit(0);
     }
     if (pid < 0) {

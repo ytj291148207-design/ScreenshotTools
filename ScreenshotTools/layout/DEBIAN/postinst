@@ -1,34 +1,164 @@
 #!/bin/sh
+# ScreenshotTools 安装后：清旧 CC 模块、建历史目录，并扎实拉起
+# stocrtool 守护进程（OCR/扫码/系统翻译，Clippa clippad 模式）。
+# SB 内跑 Vision 真机实证 ANE dealloc 崩溃，故守护必须拉起来：
+# 探测实际 jbroot（dpkg 架构区分 rootless/roothide、/var/jb、
+# roothide .jbroot-* 搜索），plist 写实际 LaunchDaemons 目录且
+# Program 指实际 stocrtool 路径，launchctl bootout/bootstrap/
+# kickstart 全试，每步结果写共享目录日志，失败不阻断安装。
+SHARED="/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"
+mkdir -p "$SHARED" 2>/dev/null
+chown mobile:mobile "$SHARED" 2>/dev/null
+chmod 755 "$SHARED" 2>/dev/null
+LOG="$SHARED/postinst-ocrd.log"
+log() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] $*" >> "$LOG" 2>/dev/null
+  chmod 666 "$LOG" 2>/dev/null
+}
+: > "$LOG" 2>/dev/null
+log "postinst start arg=$1 uid=$(id -u 2>/dev/null)"
+
+ARCH="$(dpkg --print-architecture 2>/dev/null)"
+log "dpkg architecture=$ARCH"
+# iphoneos-arm64 = rootless (/var/jb)；iphoneos-arm64e = roothide
+# (随机 .jbroot-* 目录)。未知架构两边都探，以 stocrtool 实际
+# 存在为准。
+JB=""
+probe() {
+  # $1 = 候选 jbroot；含 usr/bin/stocrtool 才算数
+  if [ -z "$JB" ] && [ -n "$1" ] && [ -f "$1/usr/bin/stocrtool" ]; then
+    JB="$1"
+    log "jbroot probe hit: $JB"
+  fi
+}
+probe "$JBROOT"
+# dpkg 维护脚本路径反推：$0 形如 <jbroot>/Library/dpkg/info/*.postinst
+case "$0" in
+  */Library/dpkg/info/*) probe "${0%%/Library/dpkg/info/*}" ;;
+esac
+search_jbroot_dirs() {
+  for D in /var/containers/Bundle/Application/.jbroot-* \
+           /private/var/containers/Bundle/Application/.jbroot-* \
+           /var/.jbroot-* /.jbroot-*; do
+    [ -d "$D" ] && probe "$D"
+  done
+}
+if [ "$ARCH" = "iphoneos-arm64e" ]; then
+  search_jbroot_dirs
+  probe /var/jb
+else
+  probe /var/jb
+  search_jbroot_dirs
+fi
+if [ -z "$JB" ]; then
+  FOUND="$(command -v stocrtool 2>/dev/null)"
+  case "$FOUND" in
+    */usr/bin/stocrtool) probe "${FOUND%/usr/bin/stocrtool}" ;;
+  esac
+fi
+if [ -z "$JB" ]; then
+  # 兜底：按架构给默认根，plist 照写、拉起失败进日志，SB 侧只
+  # toast 不崩；重启/重装后 postinst 会再试。
+  if [ "$ARCH" = "iphoneos-arm64e" ]; then JB=""; else JB=/var/jb; fi
+  log "jbroot probe FAILED, fallback JB='$JB'"
+fi
+log "jbroot=$JB"
+
 # 旧版「截图拼图」控制中心模块已移除，升级时清掉旧的 ScreenshotToolsCC.bundle
-JB="${JBROOT:-}"
-if [ -z "$JB" ] && [ -d /var/jb ]; then JB=/var/jb; fi
 rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
 # 历史记录目录（SpringBoard 以 mobile 运行，必须可写）
 mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
 chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null
 chmod 755 "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
-# OCR/扫码/系统翻译已改 SpringBoard 内直跑（Vision CPU-only +
-# _LTTranslator dlopen），stocrtool 守护进程退役：不再 bootstrap，
-# 只 bootout 旧守护进程并清其 plist/心跳/残留请求，防旧进程残留
-# 运行或 SB 误判。包内 LaunchDaemon plist 保留文件但 Disabled，
-# 装到设备后在此删掉，launchd 无从拉起。
-SHARED="/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"
-mkdir -p "$SHARED" 2>/dev/null
-chown mobile:mobile "$SHARED" 2>/dev/null
-chmod 755 "$SHARED" 2>/dev/null
-rm -f "$SHARED/ocr_daemon.alive" "$SHARED"/ocr_req_*.req "$SHARED/stocrtool" 2>/dev/null
-LAUNCHCTL="$(command -v launchctl 2>/dev/null)"
-if [ -z "$LAUNCHCTL" ]; then
-  for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
-    if [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
-  done
+
+TOOL="${JB}/usr/bin/stocrtool"
+PLIST_DIR="${JB}/Library/LaunchDaemons"
+PLIST="$PLIST_DIR/com.netskao.screenshottools.ocrd.plist"
+LABEL="com.netskao.screenshottools.ocrd"
+log "tool=$TOOL plist=$PLIST"
+if [ -f "$TOOL" ]; then
+  chmod 755 "$TOOL" 2>/dev/null
+else
+  log "ERROR stocrtool binary missing at $TOOL"
 fi
-if [ -n "$LAUNCHCTL" ]; then
-  "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
-fi
-for P in "${JB}/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist" \
-         /var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist \
-         /Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist; do
-  rm -f "$P" 2>/dev/null
+
+# 清残留请求与旧心跳：拉起后心跳新鲜才算真的活了。
+rm -f "$SHARED/ocr_daemon.alive" "$SHARED"/ocr_req_*.req \
+      "$SHARED"/ocr_payload_* "$SHARED"/ocr_result_* 2>/dev/null
+
+# plist 写实际目录、Program 指实际路径（包内占位路径不算数）。
+mkdir -p "$PLIST_DIR" 2>/dev/null
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$LABEL</string>
+	<key>Program</key>
+	<string>$TOOL</string>
+	<key>UserName</key>
+	<string>mobile</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/null</string>
+</dict>
+</plist>
+EOF
+PLIST_RC=$?
+chmod 644 "$PLIST" 2>/dev/null
+chown root:wheel "$PLIST" 2>/dev/null
+log "plist written rc=$PLIST_RC size=$(wc -c < "$PLIST" 2>/dev/null)"
+
+LAUNCHCTL=""
+for LC in "${JB}/usr/bin/launchctl" "$(command -v launchctl 2>/dev/null)" \
+          /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
+  if [ -n "$LC" ] && [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
 done
+log "launchctl=$LAUNCHCTL"
+if [ -z "$LAUNCHCTL" ]; then
+  log "ERROR launchctl not found, daemon will start at next boot via RunAtLoad"
+  exit 0
+fi
+
+run_lc() {
+  OUT="$("$LAUNCHCTL" "$@" 2>&1)"
+  RC=$?
+  log "launchctl $* rc=$RC $OUT"
+  return $RC
+}
+# 全试：先 bootout 旧实例（升级换新二进制），enable 解禁用，
+# bootstrap 拉起，kickstart 兜底（-k 强杀重拉），旧式 load 最后。
+run_lc bootout "system/$LABEL"
+run_lc enable "system/$LABEL"
+if ! run_lc bootstrap system "$PLIST"; then
+  run_lc kickstart "system/$LABEL" || run_lc kickstart -k "system/$LABEL"
+fi
+sleep 1
+if [ -f "$SHARED/ocr_daemon.alive" ]; then
+  log "daemon alive heartbeat pid=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+else
+  log "no heartbeat after bootstrap, trying kickstart/load"
+  run_lc kickstart "system/$LABEL" || run_lc kickstart -k "system/$LABEL"
+  sleep 1
+  if [ ! -f "$SHARED/ocr_daemon.alive" ]; then
+    run_lc load -w "$PLIST"
+    sleep 1
+  fi
+  if [ -f "$SHARED/ocr_daemon.alive" ]; then
+    log "daemon alive heartbeat pid=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+  else
+    log "ERROR daemon not alive after bootout/bootstrap/kickstart/load"
+    run_lc print "system/$LABEL"
+  fi
+fi
+chown mobile:mobile "$SHARED/ocr_daemon.alive" "$LOG" 2>/dev/null
+log "postinst done"
 exit 0

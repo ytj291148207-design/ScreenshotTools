@@ -14,7 +14,7 @@
 //       三击保存并关闭/长按菜单/甩到极限边缘出关闭图标。
 // 套壳成品保存成功后另以适配尺寸（宽≤62%、高≤55%）弹簧弹出悬浮贴图；
 // 长图结果可经监控窗「贴图」以适配尺寸贴出并带「长」角标。
-// 另含历史（上限 50）、OCR 与扫码（SB 内 Vision CPU-only）、Darwin 通知入口。
+// 另含历史（上限 50）、OCR 与扫码（stocrtool 守护进程）、Darwin 通知入口。
 
 #import "STFreezeSelect.h"
 #import "STShared.h"
@@ -1991,8 +1991,8 @@ static BOOL STEditorIsOpen(void) {
         }
     });
     // 编辑器资源预热（MingCute 图标表/系统符号缓存；编辑器预热在
-    // 套壳组调 STEditorPrewarm，不预建 VC）。OCR/扫码已改 SB 内
-    // Vision CPU-only 直跑，无守护进程工具需探测。
+    // 套壳组调 STEditorPrewarm，不预建 VC）。OCR/扫码走 stocrtool
+    // 守护进程，SB 侧只发请求文件，无需在此探测。
     dispatch_group_async(group,
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
@@ -3815,7 +3815,7 @@ static BOOL STEditorIsOpen(void) {
     if (![self presentViewController:sheet]) [self showToast:@"无法打开菜单"];
 }
 
-// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（SB 内 Vision CPU-only） ----------
+// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（stocrtool 守护进程） ----------
 
 - (void)runOCR:(UIImage *)image {
     if (!image.CGImage) { [self showToast:@"图片无效，无法 OCR"]; return; }
@@ -4005,8 +4005,8 @@ static BOOL STEditorIsOpen(void) {
 - (void)runScan:(UIImage *)image {
     if (!image.CGImage || _scanInFlight) return; // 连点守卫
     _scanInFlight = YES;
-    // 扫码 SB 内 Vision 直跑（usesCPUOnly=YES 绕 ANE，串行队列+
-    // 单飞，原图 + 反色兜底在 STTextServices 内）。
+    // 扫码走 stocrtool 守护进程（串行队列+单飞，反色兜底在守护
+    // 子进程内，守护不在只 toast）。
     __weak typeof(self) weakSelf = self;
     STScanBarcodes(image, ^(NSArray<NSString *> *payloads, NSString *message) {
         STSnapManager *strong = weakSelf;

@@ -18,7 +18,8 @@ PREFS="$PAYLOAD/Library/PreferenceBundles/ScreenshotToolsSettings.bundle/Screens
 CCF="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle/ScreenshotToolsCCFrame"
 CCE="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle/ScreenshotToolsCCEdit"
 CCL="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle/ScreenshotToolsCCLong"
-[ -f "$DYLIB" ] && [ -f "$PREFS" ] && [ -f "$CCF" ] && [ -f "$CCE" ] && [ -f "$CCL" ] || { echo "missing tweak/settings/Control Center"; exit 1; }
+OCRTOOL="$PAYLOAD/usr/bin/stocrtool"
+[ -f "$DYLIB" ] && [ -f "$PREFS" ] && [ -f "$CCF" ] && [ -f "$CCE" ] && [ -f "$CCL" ] && [ -f "$OCRTOOL" ] || { echo "missing tweak/settings/Control Center/OCR tool binary"; exit 1; }
 rewrite_deps() {
   local bin="$1" dep
   while IFS= read -r dep; do
@@ -31,7 +32,18 @@ rewrite_deps() {
     esac
   done < <(otool -L "$bin" | tail -n +2 | awk '{print $1}')
 }
-rewrite_deps "$DYLIB"; rewrite_deps "$PREFS"; rewrite_deps "$CCF"; rewrite_deps "$CCE"; rewrite_deps "$CCL"
+rewrite_deps "$DYLIB"; rewrite_deps "$PREFS"; rewrite_deps "$CCF"; rewrite_deps "$CCE"; rewrite_deps "$CCL"; rewrite_deps "$OCRTOOL"
+chmod 0755 "$OCRTOOL"
+# roothide 包内 LaunchDaemon plist 的 Program 去掉 rootless 的
+# /var/jb 前缀占位（postinst 探测实际 .jbroot-* 后重写实际路径）。
+DAEMON_PLIST="$PAYLOAD/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist"
+[ -f "$DAEMON_PLIST" ] || { echo "missing ocrd LaunchDaemon plist"; exit 1; }
+python3 - "$DAEMON_PLIST" <<'PY'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]); s=p.read_text()
+s=s.replace('/var/jb/usr/bin/stocrtool','/usr/bin/stocrtool')
+p.write_text(s)
+PY
 DYLIB_ID="$(otool -D "$DYLIB" | tail -n +2 | head -n 1 || true)"
 if [ -n "$DYLIB_ID" ]; then install_name_tool -id '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib' "$DYLIB"; fi
 PREFS_ID="$(otool -D "$PREFS" | tail -n +2 | head -n 1 || true)"
@@ -42,7 +54,7 @@ CCE_ID="$(otool -D "$CCE" | tail -n +2 | head -n 1 || true)"
 if [ -n "$CCE_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle/ScreenshotToolsCCEdit' "$CCE"; fi
 CCL_ID="$(otool -D "$CCL" | tail -n +2 | head -n 1 || true)"
 if [ -n "$CCL_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle/ScreenshotToolsCCLong' "$CCL"; fi
-"$LDID" -S "$DYLIB"; "$LDID" -S "$PREFS"; "$LDID" -S "$CCF"; "$LDID" -S "$CCE"; "$LDID" -S "$CCL";
+"$LDID" -S "$DYLIB"; "$LDID" -S "$PREFS"; "$LDID" -S "$CCF"; "$LDID" -S "$CCE"; "$LDID" -S "$CCL"; "$LDID" -S"$ROOT/stocrtool-entitlements.plist" "$OCRTOOL"
 python3 - "$PAYLOAD/DEBIAN/control" <<'PY'
 import pathlib,re,sys
 p=pathlib.Path(sys.argv[1]); s=p.read_text()

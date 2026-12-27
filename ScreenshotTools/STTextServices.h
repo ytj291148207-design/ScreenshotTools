@@ -18,9 +18,9 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
-// 扫码（条码/二维码）：SpringBoard 内 Vision 直跑（usesCPUOnly=YES
-// 绕 ANE，串行队列+单飞）。payloads 为全部识别结果；为空时
-// message 为需 toast 的原因。
+// 扫码（条码/二维码）：走 stocrtool 守护进程（SB 内零本地识别
+// 框架，串行队列+单飞，守护不在只 toast）。payloads 为全部识别
+// 结果；为空时 message 为需 toast 的原因。
 // completion 在主线程回调。
 typedef void (^STScanCompletion)(NSArray<NSString *> *payloads,
                                  NSString * _Nullable message);

@@ -209,7 +209,7 @@ static inline UIColor *STSelectionFrameColor(void) {
                              blue:0x5B / 255.0 alpha:1.0]),
         ST_SELECTION_ALPHA_KEY);
 }
-// 按键图标炫光九档：0 关闭，1 珍珠白 2 绿 3 蓝 4 紫 5 红 6 金
+// 按键图标炫光九档：0 关闭，1 冰白 2 翠绿 3 冰蓝 4 紫 5 焰红 6 金
 // 7 双色（粉青）8 彩色（虹彩）9 亮彩（虹彩外散+闪点）。只作用于
 // 按键图标，文字保持普通颜色。旧开关偏好迁移：开→8 彩色。
 static inline NSInteger STButtonGlowTier(void) {
@@ -229,10 +229,10 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
     static const CGFloat anchors[10][9] = {
         {0,0,0,0,0,0,0,0,0},
         {0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60},
-        {0.36,0.40,0.33,0.44,0.36,0.40,0.33,0.44,0.36},
-        {0.60,0.64,0.57,0.67,0.60,0.64,0.57,0.67,0.60},
+        {0.42,0.45,0.39,0.47,0.42,0.45,0.39,0.47,0.42},
+        {0.54,0.57,0.52,0.59,0.54,0.57,0.52,0.59,0.54},
         {0.78,0.82,0.74,0.85,0.78,0.82,0.74,0.85,0.78},
-        {0.98,0.02,0.96,0.05,0.98,0.02,0.96,0.05,0.98},
+        {0.03,0.06,0.01,0.08,0.03,0.06,0.01,0.08,0.03},
         {0.12,0.15,0.09,0.17,0.12,0.15,0.09,0.17,0.12},
         {0.92,0.50,0.92,0.50,0.92,0.50,0.92,0.50,0.92},
         {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
@@ -250,15 +250,32 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
     if (dh < -0.5) dh += 1.0;
     CGFloat hue = fmod(anchors[tier][i0] + dh * frac + 1.0, 1.0);
     // 流光环绕：亮度/饱和度随相位正弦起伏，渐变各停靠点相位不同，
-    // 形成绕 logo 笔画持续流动的明暗波（不是闪一下）。珍珠白档：
-    // 图标本体珍珠白（暖白微光泽，以 0.96/0.95/0.92 为中心随波
-    // 起伏），银白流光带扫过（高光带在 STButtonGlowIconImage 内
-    // 按银灰白绘制），不可反过来。
+    // 形成绕 logo 笔画持续流动的明暗波（不是闪一下）。冰白档：
+    // 图标本体冷白带蓝调（以 0.93/0.96/0.99 为中心随波起伏，
+    // 蓝通道最高、红通道最低），冰蓝白流光带扫过（高光带在
+    // STButtonGlowIconImage 内按冰蓝白绘制），不可反过来。
+    // 冰蓝档：本体冰蓝冷调（以 0.45/0.76/0.98 为中心随波
+    // 起伏），流光为更亮的冰蓝白。
     CGFloat wave = 0.5 + 0.5 * sin((t * 2.0 - 0.25) * 2.0 * M_PI);
     if (tier == 1) {
-        return [UIColor colorWithRed:0.935 + 0.05 * wave
-                               green:0.925 + 0.05 * wave
-                                blue:0.89 + 0.06 * wave alpha:1.0];
+        return [UIColor colorWithRed:0.905 + 0.05 * wave
+                               green:0.935 + 0.05 * wave
+                                blue:0.97 + 0.03 * wave alpha:1.0];
+    }
+    if (tier == 2) {
+        return [UIColor colorWithRed:0.05 + 0.20 * wave
+                               green:0.72 + 0.24 * wave
+                                blue:0.42 + 0.22 * wave alpha:1.0];
+    }
+    if (tier == 5) {
+        return [UIColor colorWithRed:0.92 + 0.08 * wave
+                               green:0.18 + 0.30 * wave
+                                blue:0.04 + 0.10 * wave alpha:1.0];
+    }
+    if (tier == 3) {
+        return [UIColor colorWithRed:0.32 + 0.26 * wave
+                               green:0.66 + 0.20 * wave
+                                blue:0.96 + 0.04 * wave alpha:1.0];
     }
     CGFloat sat = tier == 9 ? 1.0 : 0.88 + 0.12 * wave;
     CGFloat bri = 0.82 + 0.18 * wave;
@@ -314,12 +331,16 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
             CGFloat bandW = band == 0 ? size.width * 0.34
                                       : size.width * 0.14;
             CGFloat alpha = band == 0 ? 0.55 : 0.35;
-            // 珍珠白档：本体珍珠白、银白流光带（银灰白）扫过，
-            // 与暖白本体拉开冷暖明暗差；其余档同白高光带。
+            // 冰白档：本体冷白、冰蓝白流光带扫过（比本体更蓝更
+            // 深一档，否则白上白看不见）；冰蓝档：本体冰蓝、
+            // 流光更亮冰蓝白；其余档同白高光带。
             UIColor *bandColor = tier == 1
-                ? [UIColor colorWithRed:0.78 green:0.80 blue:0.84
+                ? [UIColor colorWithRed:0.70 green:0.86 blue:1.0
                                   alpha:1.0]
-                : UIColor.whiteColor;
+                : (tier == 3
+                    ? [UIColor colorWithRed:0.86 green:0.96 blue:1.0
+                                      alpha:1.0]
+                    : UIColor.whiteColor);
             CGColorSpaceRef bSpace = CGColorSpaceCreateDeviceRGB();
             NSArray *bColors = @[
                 (id)[bandColor colorWithAlphaComponent:0].CGColor,
@@ -359,7 +380,7 @@ static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
     return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
 }
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
-    return @[@"关闭", @"珍珠白", @"绿", @"蓝", @"紫", @"红", @"金",
+    return @[@"关闭", @"冰白", @"翠绿", @"冰蓝", @"紫", @"焰红", @"金",
              @"双色", @"彩色", @"亮彩"];
 }
 // 选区框发光开关，默认开（辉光跟随框色）。

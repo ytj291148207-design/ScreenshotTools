@@ -1,15 +1,29 @@
 #!/bin/sh
-# 卸载/升级前 bootout 旧 OCR 守护进程（已退役，SB 内直跑），
-# 避免旧版残留进程继续运行。
-JB="${JBROOT:-}"
-if [ -z "$JB" ] && [ -d /var/jb ]; then JB=/var/jb; fi
-LAUNCHCTL="$(command -v launchctl 2>/dev/null)"
-if [ -z "$LAUNCHCTL" ]; then
-  for LC in "${JB}/usr/bin/launchctl" /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
-    if [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
-  done
-fi
+# 卸载/升级前 bootout stocrtool 守护进程（升级时 postinst 会按
+# 实际 jbroot 重写 plist 并重新 bootstrap/kickstart 拉起）。
+SHARED="/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"
+LOG="$SHARED/postinst-ocrd.log"
+LABEL="com.netskao.screenshottools.ocrd"
+ARCH="$(dpkg --print-architecture 2>/dev/null)"
+JB=""
+for D in "$JBROOT" /var/jb \
+         /var/containers/Bundle/Application/.jbroot-* \
+         /private/var/containers/Bundle/Application/.jbroot-*; do
+  if [ -z "$JB" ] && [ -n "$D" ] && [ -x "$D/usr/bin/launchctl" ]; then
+    JB="$D"
+  fi
+done
+LAUNCHCTL=""
+for LC in "${JB}/usr/bin/launchctl" "$(command -v launchctl 2>/dev/null)" \
+          /var/jb/usr/bin/launchctl /usr/bin/launchctl; do
+  if [ -n "$LC" ] && [ -x "$LC" ]; then LAUNCHCTL="$LC"; break; fi
+done
+echo "[prerm] arch=$ARCH jbroot=$JB launchctl=$LAUNCHCTL" >> "$LOG" 2>/dev/null
 if [ -n "$LAUNCHCTL" ]; then
-  "$LAUNCHCTL" bootout system/com.netskao.screenshottools.ocrd 2>/dev/null
+  OUT="$("$LAUNCHCTL" bootout "system/$LABEL" 2>&1)"
+  echo "[prerm] bootout rc=$? $OUT" >> "$LOG" 2>/dev/null
+fi
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  rm -f "$SHARED/ocr_daemon.alive" "$SHARED"/ocr_req_*.req 2>/dev/null
 fi
 exit 0

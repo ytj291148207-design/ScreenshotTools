@@ -1,17 +1,20 @@
-// OCR / 翻译服务实现。Vision（OCR/扫码，usesCPUOnly=YES 绕 ANE）
-// 与系统翻译（_LTTranslator dlopen）在 SpringBoard 内直跑，串行
-// 队列 + 单飞 + 看门狗超时，守护进程 stocrtool 已退役。网络请求
-// 异步、超时 15 秒；在线 OCR 未填密钥或失败时回退系统 Vision 并
+// OCR / 翻译服务实现。本地识别（OCR/扫码）与系统翻译全部走
+// stocrtool 守护进程（Clippa clippad 模式）：SpringBoard 内零
+// 本地识别框架——真机 .ips 实证 SB 内 perform 中模型 dealloc 会
+// 崩进安全模式，CPU-only 也未阻止。SB 侧只写请求文件 + Darwin
+// 通知 + 等结果文件，守护不在/超时只 toast 不崩。网络请求异步、
+// 超时 15 秒；在线 OCR 未填密钥或失败时回退本地守护进程识别并
 // 把原因交给调用方 toast。CommonCrypto 在 libSystem 中，无需额外
 // 链接库（HMAC/SHA256/MD5 均可用）。
 #import "STTextServices.h"
 #import "STShared.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
-#import <Vision/Vision.h>
-#import <objc/message.h>
-#import <dlfcn.h>
+#import <notify.h>
 #import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 
 static const NSTimeInterval STTextServiceTimeout = 15.0;
@@ -122,16 +125,20 @@ static NSString *STImageBase64(UIImage *image) {
     return [jpeg base64EncodedStringWithOptions:0];
 }
 
-// ------------------------------------------------ SB 内本地识别
-// Vision（OCR/扫码）与系统翻译（_LTTranslator）改在 SpringBoard 内
-// 直跑，守护进程 stocrtool 已退役（真机多轮组件缺失/异常退出/退出
-// 码 4，launchd 拉起在 rootless/roothide 下不可靠）。SB 内跑 Vision
-// 曾因 ANE 模型 dealloc 崩 SpringBoard（.ips: _ANEProgramForEvaluation
-// dealloc），绕法照 Clippa clippad 普通 OCR：usesCPUOnly=YES 完全
-// 不碰 ANE（反汇编实查 setUsesCPUOnly: 传 !blocks，普通 OCR=YES、
-// blocks=NO；扫码 Clippa 未设，我们同样 CPU-only 求稳）。全部本地
-// 任务走一条串行队列 + 单飞守卫（连点不叠加、Vision 请求对象不
-// 并发），同步 perform 配看门狗超时 cancel，失败原因带进 toast。
+// ------------------------------------------------ 守护进程客户端
+// 本地 OCR/扫码/系统翻译走 stocrtool 守护进程（对齐 Clippa
+// clippad：LaunchDaemon mobile 用户、RunAtLoad+KeepAlive，SB 内
+// 零本地识别框架）。协议与 STOCRTool.m 约定：共享目录写
+// ocr_req_<id>.req（四行：类型 ocr|scan|translate / 参数 / 载荷
+// 路径 / 结果路径），Darwin 通知唤醒；守护每请求 fork 子进程
+// 处理后 _exit，结果落 <result>、失败落 <result>.err（内容为可
+// toast 的原因）；心跳 ocr_daemon.alive 每秒更新 mtime。守护不
+// 在（心跳缺失/过期）只返回失败原因给调用方 toast，绝不在 SB
+// 内兜底直跑识别。全部请求走一条串行队列 + 单飞守卫。
+
+static NSString *STDaemonSharedDir(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
+}
 
 static dispatch_queue_t STLocalQueue(void) {
     static dispatch_queue_t queue;
@@ -140,7 +147,7 @@ static dispatch_queue_t STLocalQueue(void) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         queue = dispatch_queue_create(
-            "com.netskao.screenshottools.localvision", attr);
+            "com.netskao.screenshottools.daemonclient", attr);
     });
     return queue;
 }
@@ -159,14 +166,14 @@ static BOOL STLocalRunSingleFlight(NSString *kind,
                                    NSString **errorMessage,
                                    void (^work)(void)) {
     if (![STLocalFlightLock() tryLock]) {
-        STDiagLog([NSString stringWithFormat:@"local %@ busy", kind]);
+        STDiagLog([NSString stringWithFormat:@"daemon %@ busy", kind]);
         if (errorMessage) *errorMessage = @"识别中，请稍候再试";
         return NO;
     }
     @try {
         work();
     } @catch (NSException *exception) {
-        STDiagLog([NSString stringWithFormat:@"local %@ exception %@ %@",
+        STDiagLog([NSString stringWithFormat:@"daemon %@ exception %@ %@",
                    kind, exception.name ?: @"?",
                    exception.reason ?: @"?"]);
         if (errorMessage && !*errorMessage)
@@ -178,37 +185,116 @@ static BOOL STLocalRunSingleFlight(NSString *kind,
     return YES;
 }
 
-// 看门狗：performRequests 同步阻塞串行队列，超 deadline 从全局
-// 队列调 [request cancel]（VNRequest cancel 可跨线程调）让它带
-// 错误返回；cancel 也不回时队列被占、后续请求走单飞「识别中」
-// 降级，SB 主线程不受影响。返回的 token 块在 perform 返回后调用
-// 解除看门狗。deadline 须短于用户耐心、长于 CPU 识别正常耗时。
-static void (^STVisionWatchdog(id request, NSString *kind,
-                               NSTimeInterval deadline))(void) {
-    __block BOOL done = NO;
-    NSLock *doneLock = [NSLock new];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(deadline * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [doneLock lock];
-        BOOL finished = done;
-        [doneLock unlock];
-        if (finished) return;
-        STDiagLog([NSString stringWithFormat:
-            @"local %@ watchdog cancel after %.0fs", kind, deadline]);
-        if ([request respondsToSelector:@selector(cancel)])
-            ((void (*)(id, SEL))objc_msgSend)(request, @selector(cancel));
-    });
-    return ^{
-        [doneLock lock];
-        done = YES;
-        [doneLock unlock];
-    };
+// 守护存活：心跳 mtime 在 6 秒内（守护每秒更新、子进程处理期间
+// 父进程也持续更新）。
+static BOOL STDaemonAlive(void) {
+    NSString *heartbeat = [STDaemonSharedDir()
+        stringByAppendingPathComponent:@"ocr_daemon.alive"];
+    struct stat st = {0};
+    if (stat(heartbeat.fileSystemRepresentation, &st) != 0) return NO;
+    return (time(NULL) - st.st_mtime) <= 6;
 }
 
-// 单语言识别：多语言列表（如 zh-Hans+en-US）会让英文模型抢走中文
-// 变拉丁乱码，中文必须只给 zh-Hans（中英混排 Vision 本身可处理）。
-static NSString *STVisionLanguage(STOCRLanguage language) {
+// 原子落盘：临时文件 → rename，守护读到的永远是完整文件。
+static BOOL STDaemonWriteFile(NSString *path, NSData *data) {
+    NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp%d",
+                         path, (int)getpid()];
+    if (![data writeToFile:tmpPath atomically:NO]) return NO;
+    chmod(tmpPath.fileSystemRepresentation, 0666);
+    if (rename(tmpPath.fileSystemRepresentation,
+               path.fileSystemRepresentation) != 0) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    chmod(path.fileSystemRepresentation, 0666);
+    return YES;
+}
+
+// 同步发一个守护请求（串行队列上、单飞内调用）。成功返回结果
+// 文本（可为空串，调用方判空）；失败返回 nil + 可 toast 原因。
+// 守护不在时先等 2 秒（刚装完/刚开机守护可能还在拉起），仍不
+// 在直接失败，不写请求、不在 SB 内兜底。
+static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
+                                     NSData *payload, NSString *payloadExt,
+                                     NSTimeInterval timeout,
+                                     NSString **errorMessage) {
+    if (!STDaemonAlive()) {
+        NSDate *grace = [NSDate dateWithTimeIntervalSinceNow:2.0];
+        while (!STDaemonAlive() && grace.timeIntervalSinceNow > 0)
+            [NSThread sleepForTimeInterval:0.1];
+    }
+    if (!STDaemonAlive()) {
+        STDiagLog([NSString stringWithFormat:
+            @"daemon %@ unavailable (no heartbeat)", type]);
+        if (errorMessage)
+            *errorMessage = @"识别组件未运行，请重启设备或重新安装插件";
+        return nil;
+    }
+    NSString *dir = STDaemonSharedDir();
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *reqId = [NSString stringWithFormat:@"%d-%lld-%@",
+        (int)getpid(), (long long)(NSDate.date.timeIntervalSince1970 * 1000),
+        NSUUID.UUID.UUIDString];
+    NSString *payloadPath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ocr_payload_%@.%@", reqId, payloadExt]];
+    NSString *resultPath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ocr_result_%@.txt", reqId]];
+    NSString *errPath = [resultPath stringByAppendingString:@".err"];
+    NSString *reqPath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ocr_req_%@.req", reqId]];
+    NSString *result = nil;
+    NSString *failure = nil;
+    if (!STDaemonWriteFile(payloadPath, payload)) {
+        failure = @"图片编码失败";
+    } else {
+        NSString *request = [NSString stringWithFormat:@"%@\n%@\n%@\n%@",
+                             type, arg ?: @"", payloadPath, resultPath];
+        NSData *requestData = [request
+            dataUsingEncoding:NSUTF8StringEncoding];
+        if (!STDaemonWriteFile(reqPath, requestData)) {
+            failure = @"识别请求写入失败，请重试";
+        } else {
+            notify_post("com.netskao.screenshottools.ocr.request");
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+            while (deadline.timeIntervalSinceNow > 0) {
+                if ([[NSFileManager defaultManager]
+                        fileExistsAtPath:resultPath]) {
+                    result = [NSString stringWithContentsOfFile:resultPath
+                        encoding:NSUTF8StringEncoding error:nil] ?: @"";
+                    break;
+                }
+                if ([[NSFileManager defaultManager]
+                        fileExistsAtPath:errPath]) {
+                    failure = [NSString stringWithContentsOfFile:errPath
+                        encoding:NSUTF8StringEncoding error:nil];
+                    if (!failure.length) failure = @"识别失败，请重试";
+                    break;
+                }
+                [NSThread sleepForTimeInterval:0.1];
+            }
+            if (!result && !failure) {
+                STDiagLog([NSString stringWithFormat:
+                    @"daemon %@ timeout %.0fs alive=%d", type, timeout,
+                    (int)STDaemonAlive()]);
+                failure = STDaemonAlive() ? @"识别超时，请重试"
+                    : @"识别组件未运行，请重启设备或重新安装插件";
+            }
+        }
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:payloadPath error:nil];
+    [fm removeItemAtPath:resultPath error:nil];
+    [fm removeItemAtPath:errPath error:nil];
+    [fm removeItemAtPath:reqPath error:nil];
+    if (!result && errorMessage) *errorMessage = failure;
+    return result;
+}
+
+// 单语言识别：多语言列表会让英文模型抢走中文变拉丁乱码，默认
+// 只给 zh-Hans（中英混排守护侧单模型可处理），设置里选了其他
+// 语言时也只传那一种。
+static NSString *STDaemonLanguage(STOCRLanguage language) {
     switch (language) {
         case STOCRLanguageZhHant: return @"zh-Hant";
         case STOCRLanguageEnglish: return @"en-US";
@@ -221,8 +307,9 @@ static NSString *STVisionLanguage(STOCRLanguage language) {
 }
 
 // 图片归一化：方向摆正、透明底垫白、不透明重绘（脱离 IOSurface
-// 背衬），长边压到 2048、小图放大到 1024（小字识别率）。
-static UIImage *STVisionNormalizedImage(UIImage *image) {
+// 背衬），长边压到 2048、小图放大到 1024（小字识别率）。守护侧
+// 再转标准 sRGB 位图。
+static UIImage *STDaemonNormalizedImage(UIImage *image) {
     if (!image.CGImage) return nil;
     CGFloat pixelLong = MAX(image.size.width * image.scale,
                             image.size.height * image.scale);
@@ -245,175 +332,37 @@ static UIImage *STVisionNormalizedImage(UIImage *image) {
     }];
 }
 
-// 归一化图 → 标准 sRGB 不透明位图（排除 P3/alpha 格式干扰
-// Vision，原守护进程同款）；invert 时反色（深底码扫码兜底）。
-// 返回 +1 引用，调用方 CFRelease。
-static CGImageRef STVisionSRGBImage(UIImage *image, BOOL invert) {
-    UIImage *normalized = STVisionNormalizedImage(image);
-    CGImageRef source = normalized.CGImage;
-    if (!source) return NULL;
-    size_t w = CGImageGetWidth(source);
-    size_t h = CGImageGetHeight(source);
-    if (!w || !h) return NULL;
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(
-        NULL, w, h, 8, w * 4, srgb,
-        (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little));
-    if (srgb) CGColorSpaceRelease(srgb);
-    if (!ctx) return CGImageRetain(source);
-    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-    CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), source);
-    if (invert) {
-        CGContextSetBlendMode(ctx, kCGBlendModeDifference);
-        CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-        CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
-    }
-    CGImageRef result = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return result;
+static NSData *STDaemonImagePayload(UIImage *image) {
+    UIImage *normalized = STDaemonNormalizedImage(image);
+    if (!normalized) return nil;
+    return UIImagePNGRepresentation(normalized);
 }
 
-// 同步 OCR（串行队列上、单飞内调用）。参数逐项照 Clippa clippad
-// CLPTextRecognizer 实查：recognitionLevel=Accurate（Clippa 由
-// options 传入、默认精确）、recognitionLanguages 单语言且先用
-// supportedRecognitionLanguagesAndReturnError: 校验、revision 不设
-// （Clippa 无 setRevision:，走系统默认最新版，iOS 16+ 即 rev3、
-// iOS 15 即 rev2）、usesLanguageCorrection 不设即默认开（我们显式
-// YES 同义）、automaticallyDetectsLanguage 不设即默认关（显式 NO
-// 同义，防默认漂移）、usesCPUOnly=YES（普通 OCR）、topCandidates:1
-// 且不设信心门槛（小字中文 confidence 可低于 0.1）。与 Clippa
-// 差异：它 initWithCompletionHandler: + initWithData:options:（PNG），
-// 我们 plain init + performRequests:error: + CGImage 同步跑，结果
-// 取 request.results，语义等价。
-static NSString *STVisionRecognizeSync(UIImage *image,
-                                       NSString **errorMessage) {
-    CGImageRef cgImage = STVisionSRGBImage(image, NO);
-    if (!cgImage) {
-        if (errorMessage) *errorMessage = @"图片编码失败";
-        return nil;
-    }
-    NSString *lang = STVisionLanguage(STOCRLanguageValue());
-    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.recognitionLanguages = @[lang];
-    request.usesLanguageCorrection = YES;
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-    if ([request respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setAutomaticallyDetectsLanguage:), NO);
-    // 支持表校验（Clippa 同款）：想要的语言不在表内时换表内同语系
-    // 首个，传表外字符串 perform 必败。
-    if ([request respondsToSelector:
-            @selector(supportedRecognitionLanguagesAndReturnError:)]) {
-        NSArray<NSString *> *supported = [request
-            supportedRecognitionLanguagesAndReturnError:nil];
-        STDiagLog([NSString stringWithFormat:
-            @"vision ocr config level=accurate lang=%@ cpuOnly=1 supported=%lu contains=%d",
-            lang, (unsigned long)supported.count,
-            (int)[supported containsObject:lang]]);
-        if (supported.count && ![supported containsObject:lang]) {
-            NSString *prefix = [lang componentsSeparatedByString:@"-"].firstObject;
-            for (NSString *candidate in supported) {
-                if ([candidate hasPrefix:prefix] ||
-                    [candidate hasPrefix:@"en"]) { lang = candidate; break; }
-            }
-            request.recognitionLanguages = @[lang];
-        }
-    }
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:cgImage
-            orientation:kCGImagePropertyOrientationUp options:@{}];
-    void (^disarm)(void) = STVisionWatchdog(request, @"ocr", 20.0);
-    NSError *error = nil;
-    BOOL performed = [handler performRequests:@[request] error:&error];
-    disarm();
-    CGImageRelease(cgImage);
-    if (!performed) {
-        STDiagLog([NSString stringWithFormat:
-            @"vision ocr fail lang=%@ error=%@ code=%ld %@",
-            lang, error.domain ?: @"-", (long)error.code,
-            error.localizedDescription ?: @""]);
-        if (errorMessage)
-            *errorMessage = error.localizedDescription.length
-                ? [NSString stringWithFormat:@"系统 Vision 识别失败：%@",
-                   error.localizedDescription]
-                : @"系统 Vision 识别失败，请重试";
-        return nil;
-    }
-    NSMutableArray<VNRecognizedTextObservation *> *obsList =
-        [NSMutableArray array];
-    for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        if (top.string.length) [obsList addObject:obs];
-    }
-    // 按行排序：同行（纵向重叠过半）左→右，否则上→下
-    //（Vision 坐标原点左下，maxY 大者在上）。
-    [obsList sortUsingComparator:^NSComparisonResult(
-        VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
-        CGRect ba = a.boundingBox, bb = b.boundingBox;
-        CGFloat overlap = MIN(CGRectGetMaxY(ba), CGRectGetMaxY(bb)) -
-                          MAX(CGRectGetMinY(ba), CGRectGetMinY(bb));
-        CGFloat minH = MIN(ba.size.height, bb.size.height);
-        if (minH > 0 && overlap > minH * 0.5)
-            return ba.origin.x < bb.origin.x ? NSOrderedAscending
-                                             : NSOrderedDescending;
-        return CGRectGetMaxY(ba) > CGRectGetMaxY(bb)
-            ? NSOrderedAscending : NSOrderedDescending;
-    }];
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    CGRect lineBox = CGRectNull;
-    for (VNRecognizedTextObservation *obs in obsList) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        CGRect box = obs.boundingBox;
-        BOOL sameLine = !CGRectIsNull(lineBox) &&
-            (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
-             MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box))) >
-                MIN(lineBox.size.height, box.size.height) * 0.5;
-        if (sameLine && lines.count) {
-            NSString *prev = lines.lastObject;
-            BOOL needSpace = prev.length && top.string.length &&
-                ![prev hasSuffix:@" "] &&
-                [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[prev characterAtIndex:prev.length - 1]] &&
-                [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[top.string characterAtIndex:0]];
-            lines[lines.count - 1] = [prev stringByAppendingFormat:
-                @"%@%@", needSpace ? @" " : @"", top.string];
-            lineBox = CGRectUnion(lineBox, box);
-        } else {
-            [lines addObject:top.string];
-            lineBox = box;
-        }
-    }
-    NSString *text = [[lines componentsJoinedByString:@"\n"]
-        stringByTrimmingCharactersInSet:
-            NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    STDiagLog([NSString stringWithFormat:
-        @"vision ocr ok lang=%@ lines=%lu chars=%lu", lang,
-        (unsigned long)lines.count, (unsigned long)text.length]);
-    if (!text.length && errorMessage && !*errorMessage)
-        *errorMessage = @"未识别到文字";
-    return text.length ? text : nil;
-}
-
-static void STVisionFallback(UIImage *image, NSString *reason, STOCRCompletion completion) {
+// 本地 OCR（守护进程）：在线服务失败/未填密钥的回退与默认服务
+// 都走这里。reason 为需带进 toast 的回退原因，无则 nil。
+static void STDaemonFallback(UIImage *image, NSString *reason, STOCRCompletion completion) {
     dispatch_async(STLocalQueue(), ^{
         __block NSString *text = nil;
-        __block NSString *visionError = nil;
-        STLocalRunSingleFlight(@"ocr", &visionError, ^{
-            text = STVisionRecognizeSync(image, &visionError);
+        __block NSString *daemonError = nil;
+        STLocalRunSingleFlight(@"ocr", &daemonError, ^{
+            NSData *payload = STDaemonImagePayload(image);
+            if (!payload.length) { daemonError = @"图片编码失败"; return; }
+            NSString *raw = STDaemonRequestSync(@"ocr",
+                STDaemonLanguage(STOCRLanguageValue()), payload, @"png",
+                25.0, &daemonError);
+            text = [raw stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (raw && !text.length && !daemonError)
+                daemonError = @"未识别到文字";
         });
         dispatch_async(dispatch_get_main_queue(), ^{
             if (text.length) {
                 completion(text, reason.length
                     ? [NSString stringWithFormat:@"%@，已用系统 Vision 识别", reason] : nil);
-            } else if (visionError.length) {
+            } else if (daemonError.length) {
                 completion(nil, reason.length
-                    ? [NSString stringWithFormat:@"%@；%@", reason, visionError]
-                    : visionError);
+                    ? [NSString stringWithFormat:@"%@；%@", reason, daemonError]
+                    : daemonError);
             } else {
                 completion(nil, reason.length
                     ? [NSString stringWithFormat:@"%@；系统 Vision 也未识别到文字", reason]
@@ -423,49 +372,8 @@ static void STVisionFallback(UIImage *image, NSString *reason, STOCRCompletion c
     });
 }
 
-// ------------------------------------------------ 扫码（SB 内）
-// Clippa CLPDecodeQRHandler 只设 symbologies=@[QR]、未设
-// usesCPUOnly；我们保留条码+二维码（symbologies 默认全集）且
-// CPU-only，payloadStringValue 为主、payloadData 兜底，无结果
-// 时反色重试（深底码）。
-static NSArray<NSString *> *STScanOnceSync(CGImageRef cgImage,
-                                           NSString **errorMessage) {
-    VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-        initWithCGImage:cgImage
-            orientation:kCGImagePropertyOrientationUp options:@{}];
-    void (^disarm)(void) = STVisionWatchdog(request, @"scan", 15.0);
-    NSError *error = nil;
-    BOOL performed = [handler performRequests:@[request] error:&error];
-    disarm();
-    if (!performed) {
-        STDiagLog([NSString stringWithFormat:
-            @"vision scan fail error=%@ code=%ld %@",
-            error.domain ?: @"-", (long)error.code,
-            error.localizedDescription ?: @""]);
-        if (errorMessage && error.localizedDescription.length)
-            *errorMessage = [NSString stringWithFormat:@"扫码失败：%@",
-                error.localizedDescription];
-        return @[];
-    }
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    for (VNBarcodeObservation *obs in request.results ?: @[]) {
-        NSString *payload = obs.payloadStringValue;
-        if (!payload.length && [obs respondsToSelector:@selector(payloadData)]) {
-            NSData *raw = [obs valueForKey:@"payloadData"];
-            if (raw.length)
-                payload = [[NSString alloc] initWithData:raw
-                    encoding:NSUTF8StringEncoding];
-        }
-        if (payload.length && ![out containsObject:payload])
-            [out addObject:payload];
-    }
-    return out;
-}
-
+// ------------------------------------------------ 扫码（守护进程）
+// 条码+二维码、反色兜底都在守护子进程内，SB 只发请求等结果。
 void STScanBarcodes(UIImage *image, STScanCompletion completion) {
     if (!completion) return;
     if (!image.CGImage) {
@@ -478,21 +386,21 @@ void STScanBarcodes(UIImage *image, STScanCompletion completion) {
         __block NSArray<NSString *> *payloads = @[];
         __block NSString *err = nil;
         STLocalRunSingleFlight(@"scan", &err, ^{
-            CGImageRef cgImage = STVisionSRGBImage(image, NO);
-            if (!cgImage) { err = @"图片编码失败"; return; }
-            payloads = STScanOnceSync(cgImage, &err);
-            CGImageRelease(cgImage);
-            if (!payloads.count) {
-                CGImageRef inverted = STVisionSRGBImage(image, YES);
-                if (inverted) {
-                    NSString *invertError = nil;
-                    payloads = STScanOnceSync(inverted, &invertError);
-                    CGImageRelease(inverted);
-                    if (!payloads.count && invertError.length) err = invertError;
-                }
+            NSData *payload = STDaemonImagePayload(image);
+            if (!payload.length) { err = @"图片编码失败"; return; }
+            NSString *raw = STDaemonRequestSync(@"scan", @"", payload,
+                                                @"png", 25.0, &err);
+            if (!raw) return;
+            NSMutableArray<NSString *> *out = [NSMutableArray array];
+            for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
+                NSString *item = [line stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (item.length && ![out containsObject:item])
+                    [out addObject:item];
             }
+            payloads = out;
             STDiagLog([NSString stringWithFormat:
-                @"vision scan ok payloads=%lu",
+                @"daemon scan ok payloads=%lu",
                 (unsigned long)payloads.count]);
         });
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -571,17 +479,17 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
     NSString *apiKey = STPrefString(ST_OCR_BAIDU_API_KEY);
     NSString *secretKey = STPrefString(ST_OCR_BAIDU_SECRET_KEY);
     if (!apiKey.length || !secretKey.length) {
-        STVisionFallback(image, @"百度 OCR 未填密钥，请在设置→OCR 服务填写", completion);
+        STDaemonFallback(image, @"百度 OCR 未填密钥，请在设置→OCR 服务填写", completion);
         return;
     }
     NSString *base64 = STImageBase64(image);
     if (!base64.length) {
-        STVisionFallback(image, @"图片编码失败", completion);
+        STDaemonFallback(image, @"图片编码失败", completion);
         return;
     }
     STBaiduOCRToken(apiKey, secretKey, ^(NSString *token, NSString *tokenError) {
         if (!token.length) {
-            STVisionFallback(image, tokenError ?: @"百度 OCR 令牌获取失败", completion);
+            STDaemonFallback(image, tokenError ?: @"百度 OCR 令牌获取失败", completion);
             return;
         }
         NSString *urlString = [NSString stringWithFormat:
@@ -597,12 +505,12 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
         }) dataUsingEncoding:NSUTF8StringEncoding];
         STHTTPPerform(request, ^(NSData *data, NSInteger status, NSString *errorMessage) {
             if (errorMessage) {
-                STVisionFallback(image, [NSString stringWithFormat:@"百度 OCR 请求失败：%@", errorMessage], completion);
+                STDaemonFallback(image, [NSString stringWithFormat:@"百度 OCR 请求失败：%@", errorMessage], completion);
                 return;
             }
             NSDictionary *json = STJSONParse(data);
             if (![json isKindOfClass:NSDictionary.class]) {
-                STVisionFallback(image, [NSString stringWithFormat:@"百度 OCR 响应异常（HTTP %ld）", (long)status], completion);
+                STDaemonFallback(image, [NSString stringWithFormat:@"百度 OCR 响应异常（HTTP %ld）", (long)status], completion);
                 return;
             }
             if (json[@"error_code"]) {
@@ -616,7 +524,7 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
                     }
                 }
                 NSString *msg = STJSONStringValue(json[@"error_msg"]) ?: @"未知错误";
-                STVisionFallback(image, [NSString stringWithFormat:@"百度 OCR 失败：%@", msg], completion);
+                STDaemonFallback(image, [NSString stringWithFormat:@"百度 OCR 失败：%@", msg], completion);
                 return;
             }
             NSMutableArray<NSString *> *lines = [NSMutableArray array];
@@ -632,7 +540,7 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
             if (text.length) {
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(text, nil); });
             } else {
-                STVisionFallback(image, @"百度 OCR 未识别到文字", completion);
+                STDaemonFallback(image, @"百度 OCR 未识别到文字", completion);
             }
         });
     });
@@ -656,12 +564,12 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     NSString *secretId = STPrefString(ST_OCR_TENCENT_SECRET_ID_KEY);
     NSString *secretKey = STPrefString(ST_OCR_TENCENT_SECRET_KEY_KEY);
     if (!secretId.length || !secretKey.length) {
-        STVisionFallback(image, @"腾讯 OCR 未填密钥，请在设置→OCR 服务填写", completion);
+        STDaemonFallback(image, @"腾讯 OCR 未填密钥，请在设置→OCR 服务填写", completion);
         return;
     }
     NSString *base64 = STImageBase64(image);
     if (!base64.length) {
-        STVisionFallback(image, @"图片编码失败", completion);
+        STDaemonFallback(image, @"图片编码失败", completion);
         return;
     }
     NSDictionary *payloadDict = @{
@@ -670,7 +578,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     };
     NSData *payload = [NSJSONSerialization dataWithJSONObject:payloadDict options:0 error:nil];
     if (!payload.length) {
-        STVisionFallback(image, @"图片编码失败", completion);
+        STDaemonFallback(image, @"图片编码失败", completion);
         return;
     }
     NSString *payloadString = [[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding] ?: @"{}";
@@ -712,14 +620,14 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     request.HTTPBody = payload;
     STHTTPPerform(request, ^(NSData *data, NSInteger status, NSString *errorMessage) {
         if (errorMessage) {
-            STVisionFallback(image, [NSString stringWithFormat:@"腾讯 OCR 请求失败：%@", errorMessage], completion);
+            STDaemonFallback(image, [NSString stringWithFormat:@"腾讯 OCR 请求失败：%@", errorMessage], completion);
             return;
         }
         NSDictionary *json = STJSONParse(data);
         NSDictionary *response = [json isKindOfClass:NSDictionary.class]
             && [json[@"Response"] isKindOfClass:NSDictionary.class] ? json[@"Response"] : nil;
         if (!response) {
-            STVisionFallback(image, [NSString stringWithFormat:@"腾讯 OCR 响应异常（HTTP %ld）", (long)status], completion);
+            STDaemonFallback(image, [NSString stringWithFormat:@"腾讯 OCR 响应异常（HTTP %ld）", (long)status], completion);
             return;
         }
         NSDictionary *error = [response[@"Error"] isKindOfClass:NSDictionary.class]
@@ -727,7 +635,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
         if (error) {
             NSString *msg = STJSONStringValue(error[@"Message"])
                 ?: STJSONStringValue(error[@"Code"]) ?: @"未知错误";
-            STVisionFallback(image, [NSString stringWithFormat:@"腾讯 OCR 失败：%@", msg], completion);
+            STDaemonFallback(image, [NSString stringWithFormat:@"腾讯 OCR 失败：%@", msg], completion);
             return;
         }
         NSMutableArray<NSString *> *lines = [NSMutableArray array];
@@ -743,7 +651,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
         if (text.length) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(text, nil); });
         } else {
-            STVisionFallback(image, @"腾讯 OCR 未识别到文字", completion);
+            STDaemonFallback(image, @"腾讯 OCR 未识别到文字", completion);
         }
     });
 }
@@ -760,7 +668,7 @@ void STOCRRecognize(UIImage *image, STOCRCompletion completion) {
             case STOCRServiceBaidu: STBaiduOCRRecognize(image, completion); break;
             case STOCRServiceTencent: STTencentOCRRecognize(image, completion); break;
             case STOCRServiceVision:
-            default: STVisionFallback(image, nil, completion); break;
+            default: STDaemonFallback(image, nil, completion); break;
         }
     } @catch (NSException *exception) {
         STDiagLog([NSString stringWithFormat:@"OCR trigger exception %@",
@@ -956,22 +864,10 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
 }
 
 
-// 系统翻译（Clippa CLPAppleTranslation 做法，改 SB 内直跑）：
-// dlopen Translation.framework（iOS 18 前在 PrivateFrameworks，
-// 之后在 Frameworks，两路都试；本包 iOS 15-17.3.1 走前者）；类名
-// 带下划线 _LTTranslator / _LTParagraphTranslationRequest；
-// request = [[_LTParagraphTranslationRequest alloc]
-//   initWithSourceLocale:targetLocale:]，[request setText:]，
-// [request setCompletionHandler:^(result, error)]，
-// translator = [_LTTranslator new]，
-// [translator translate:request useDedicatedTextMachPort:YES]
-//（无此 selector 时退 [translator translate:request]）；结果取
-// firstObject.formattedString；清理先 [request
-// setCompletionHandler:nil] 再 [translator cleanup]。源语言用
-// NLLanguageRecognizer dominantLanguageForString: 检测并映射
-// locale，源=目标直接返回原文。跑在本地串行队列 + 单飞内，泵
-// 本线程 runloop 等回调（回调落主队列时主线程空闲可达，落本
-// 线程时被泵到），8 秒超时/失败回退谷歌并 toast 原因。
+// 系统翻译走守护进程（Clippa clippad 同款私有框架调用只在守护
+// 子进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
+// locale，载荷为原文），守护判源语言/源=目标返回原文/超时失败
+// 写 .err；失败回退谷歌并 toast 原因。
 static NSString *STAppleTargetLocaleId(void) {
     switch (STTranslateTargetValue()) {
         case STTranslateTargetEnglish: return @"en-US";
@@ -983,207 +879,19 @@ static NSString *STAppleTargetLocaleId(void) {
     }
 }
 
-static NSString *STAppleSourceLocaleId(NSString *text, NSString *targetLocaleId) {
-    dlopen("/System/Library/Frameworks/NaturalLanguage.framework/NaturalLanguage",
-           RTLD_LAZY);
-    Class recognizerClass = NSClassFromString(@"NLLanguageRecognizer");
-    NSString *dominant = nil;
-    if ([recognizerClass respondsToSelector:
-            @selector(dominantLanguageForString:)]) {
-        dominant = ((id (*)(id, SEL, id))objc_msgSend)(recognizerClass,
-            @selector(dominantLanguageForString:), text);
-    }
-    NSDictionary<NSString *, NSString *> *map = @{
-        @"zh-Hans": @"zh-CN", @"zh-Hant": @"zh-TW",
-        @"en": @"en-US", @"ja": @"ja-JP", @"ko": @"ko-KR",
-        @"fr": @"fr-FR", @"de": @"de-DE", @"es": @"es-ES",
-        @"it": @"it-IT", @"pt": @"pt-BR", @"ru": @"ru-RU",
-        @"ar": @"ar-AE", @"hi": @"hi-IN", @"id": @"id-ID",
-        @"nl": @"nl-NL", @"pl": @"pl-PL", @"th": @"th-TH",
-        @"tr": @"tr-TR", @"uk": @"uk-UA", @"vi": @"vi-VN",
-    };
-    NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
-    if (!source.length) {
-        // Clippa englishContext 兜底：检测不到且含拉丁字母按英文，
-        // 含汉字按简体中文，其余放弃（回退谷歌）。
-        BOOL hasLatin = [text rangeOfCharacterFromSet:
-            [NSCharacterSet characterSetWithCharactersInString:
-                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"]
-            ].location != NSNotFound;
-        BOOL hasCJK = NO;
-        for (NSUInteger i = 0; i < text.length; i++) {
-            unichar c = [text characterAtIndex:i];
-            if (c >= 0x4E00 && c <= 0x9FFF) { hasCJK = YES; break; }
-        }
-        if (hasCJK && ![targetLocaleId hasPrefix:@"zh"])
-            source = @"zh-CN";
-        else if (hasLatin && ![targetLocaleId hasPrefix:@"en"])
-            source = @"en-US";
-    }
-    return source;
-}
-
-static NSString *STAppleExtractTranslation(id result) {
-    if ([result isKindOfClass:NSString.class]) return result;
-    if ([result isKindOfClass:NSArray.class]) {
-        for (id item in (NSArray *)result) {
-            NSString *t = STAppleExtractTranslation(item);
-            if (t.length) return t;
-        }
-        return nil;
-    }
-    if (result) {
-        for (NSString *key in @[@"formattedString", @"translatedText",
-                                @"text", @"string"]) {
-            id value = nil;
-            @try { value = [result valueForKey:key]; }
-            @catch (__unused NSException *e) {}
-            if ([value isKindOfClass:NSString.class] &&
-                [(NSString *)value length])
-                return value;
-        }
-    }
-    return nil;
-}
-
-// 同步系统翻译（串行队列上、单飞内调用），失败返回 nil + 原因。
-static NSString *STAppleTranslateSync(NSString *text,
-                                      NSString **errorMessage) {
-    NSString *targetId = STAppleTargetLocaleId();
-    NSString *sourceId = STAppleSourceLocaleId(text, targetId);
-    if (!sourceId.length) {
-        if (errorMessage) *errorMessage = @"系统翻译无法判断源语言";
-        return nil;
-    }
-    if ([sourceId isEqualToString:targetId]) return text; // 源=目标返回原文
-    if (!dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
-                RTLD_LAZY))
-        dlopen("/System/Library/Frameworks/Translation.framework/Translation",
-               RTLD_LAZY);
-    Class translatorClass = NSClassFromString(@"_LTTranslator")
-        ?: NSClassFromString(@"LTTranslator");
-    Class requestClass = NSClassFromString(@"_LTParagraphTranslationRequest")
-        ?: NSClassFromString(@"LTParagraphTranslationRequest");
-    if (!translatorClass || !requestClass) {
-        STDiagLog(@"apple translate framework unavailable");
-        if (errorMessage) *errorMessage = @"系统翻译框架不可用";
-        return nil;
-    }
-    SEL reqInit = @selector(initWithSourceLocale:targetLocale:);
-    if (![requestClass instancesRespondToSelector:reqInit] ||
-        ![requestClass instancesRespondToSelector:@selector(setText:)] ||
-        ![requestClass instancesRespondToSelector:
-            @selector(setCompletionHandler:)]) {
-        STDiagLog(@"apple translate entry unavailable");
-        if (errorMessage) *errorMessage = @"系统翻译入口不可用";
-        return nil;
-    }
-    NSLocale *source = [NSLocale localeWithLocaleIdentifier:sourceId];
-    NSLocale *target = [NSLocale localeWithLocaleIdentifier:targetId];
-    id request = ((id (*)(id, SEL, id, id))objc_msgSend)(
-        [requestClass alloc], reqInit, source, target);
-    id translator = [[translatorClass alloc] init];
-    if (!request || !translator) {
-        if (errorMessage) *errorMessage = @"系统翻译入口不可用";
-        return nil;
-    }
-    // settled 守卫：超时后迟到回调直接丢弃，不写已返回的出参。
-    NSLock *stateLock = [NSLock new];
-    __block NSString *translated = nil;
-    __block NSString *failure = nil;
-    __block BOOL settled = NO;
-    ((void (*)(id, SEL, id))objc_msgSend)(request,
-        @selector(setText:), text);
-    void (^handler)(id, NSError *) = ^(id result, NSError *error) {
-        NSString *value = nil;
-        NSString *problem = nil;
-        if (error) {
-            problem = error.localizedDescription ?: @"系统翻译失败";
-        } else {
-            NSString *t = STAppleExtractTranslation(result);
-            NSString *trimmed = [t stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (trimmed.length) value = t;
-            else problem = @"系统翻译未返回译文";
-        }
-        [stateLock lock];
-        if (!settled) {
-            settled = YES;
-            translated = value;
-            failure = problem;
-        }
-        [stateLock unlock];
-    };
-    ((void (*)(id, SEL, id))objc_msgSend)(request,
-        @selector(setCompletionHandler:), handler);
-    SEL dedicated = @selector(translate:useDedicatedTextMachPort:);
-    SEL plain = @selector(translate:);
-    if ([translator respondsToSelector:dedicated]) {
-        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
-            translator, dedicated, request, YES);
-    } else if ([translator respondsToSelector:plain]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(
-            translator, plain, request);
-    } else {
-        STDiagLog(@"apple translate selector unavailable");
-        ((void (*)(id, SEL, id))objc_msgSend)(request,
-            @selector(setCompletionHandler:), nil);
-        if (errorMessage) *errorMessage = @"系统翻译入口不可用";
-        return nil;
-    }
-    // 首次可能要下载语言包，最多等 8 秒，超时回退谷歌。
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
-    while (deadline.timeIntervalSinceNow > 0) {
-        [stateLock lock];
-        BOOL done = settled;
-        [stateLock unlock];
-        if (done) break;
-        [[NSRunLoop currentRunLoop]
-            runMode:NSDefaultRunLoopMode
-            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        // 串行队列线程 runloop 无源时 runMode 立即返回，小睡防忙转。
-        [NSThread sleepForTimeInterval:0.02];
-    }
-    [stateLock lock];
-    if (!settled) {
-        settled = YES;
-        failure = @"系统翻译超时";
-    }
-    NSString *result = translated;
-    NSString *problem = failure;
-    [stateLock unlock];
-    // Clippa clearRequest：先摘 completion 再 cleanup translator；
-    // request/translator 强引用活到此处才释放。
-    @try {
-        if ([request respondsToSelector:@selector(setCompletionHandler:)])
-            ((void (*)(id, SEL, id))objc_msgSend)(request,
-                @selector(setCompletionHandler:), nil);
-        if ([translator respondsToSelector:@selector(cleanup)])
-            ((void (*)(id, SEL))objc_msgSend)(translator,
-                @selector(cleanup));
-    } @catch (__unused NSException *e) {}
-    if (result.length) {
-        STDiagLog([NSString stringWithFormat:
-            @"apple translate ok %@->%@ chars=%lu", sourceId, targetId,
-            (unsigned long)result.length]);
-        return result;
-    }
-    STDiagLog([NSString stringWithFormat:
-        @"apple translate fail %@->%@ %@", sourceId, targetId,
-        problem ?: @"timeout"]);
-    if (errorMessage) *errorMessage = problem ?: @"系统翻译超时";
-    return nil;
-}
-
 static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
     dispatch_async(STLocalQueue(), ^{
         __block NSString *result = nil;
         __block NSString *err = nil;
         STLocalRunSingleFlight(@"translate", &err, ^{
-            result = STAppleTranslateSync(text, &err);
+            NSData *payload = [text dataUsingEncoding:NSUTF8StringEncoding];
+            NSString *raw = STDaemonRequestSync(@"translate",
+                STAppleTargetLocaleId(), payload, @"txt", 12.0, &err);
+            result = [raw stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (raw && !result.length && !err)
+                err = @"系统翻译未返回译文";
         });
-        result = [result stringByTrimmingCharactersInSet:
-            NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (result.length) {
             STTranslateFinish(completion, result, nil);
             return;
