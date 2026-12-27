@@ -45,6 +45,7 @@
 #import <dirent.h>
 #import <notify.h>
 #import <stdint.h>
+#import <mach/mach.h>
 
 // 只保留最近一份 handler/request（翻译为 request/translator 一对）：
 // ARC 局部变量返回时释放会走 dealloc（ANE 崩溃点在 SB 实证，守护
@@ -59,13 +60,15 @@ static void STToolKeepAlive(id object) {
     while (kept.count > 2) [kept removeObjectAtIndex:0];
 }
 
-// 可用内存（phys_footprint 余量）日志用；os_proc_available_memory
-// iOS 13+，弱声明守卫，链接不到时返回 -1。
-extern size_t os_proc_available_memory(void)
-    __attribute__((weak_import));
-static long STToolAvailableMB(void) {
-    if (!os_proc_available_memory) return -1;
-    return (long)(os_proc_available_memory() / (1024 * 1024));
+// phys_footprint（MB）日志用；os_proc_available_memory 对非 app
+// 进程恒返回 0 会误导，改 task_info TASK_VM_INFO 直读，取不到 -1。
+static long long STToolFootprintMB(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
+        (task_info_t)&info, &count);
+    if (kr != KERN_SUCCESS) return -1;
+    return (long long)(info.phys_footprint / (1024 * 1024));
 }
 
 static NSString *STToolSharedDir(void) {
@@ -151,10 +154,71 @@ static NSString *STToolRaiseMemlimit(void) {
     if (probe) CVPixelBufferRelease(probe);
     return [NSString stringWithFormat:
         @"memlimit before active=%d inactive=%d set_rc=%d errno=%d "
-        @"after active=%d inactive=%d uid=%d probe_status=%d availMB=%ld",
+        @"after active=%d inactive=%d uid=%d probe_status=%d footprintMB=%lld",
         beforeActive, beforeInactive, setRc, setErrno,
         afterActive, afterInactive, (int)getuid(),
-        (int)probeStatus, STToolAvailableMB()];
+        (int)probeStatus, STToolFootprintMB()];
+}
+
+// ------------------------------------------------ 启动探针（只打日志）
+// 验证 exception entitlement 是否生效：IOSurfaceRootUserClient 能否
+// IOServiceOpen（缺 iokit exception 时 -6662 的源头）、translationd
+// 能否 bootstrap_look_up（缺 mach-lookup exception 时 code=11 源头）。
+// IOKit 符号 dlsym 动态取，避免新增链接框架；取不到 kr=-9999，
+// 匹配不到 service kr=-9998。打开/查到立即关闭释放，不留句柄。
+typedef CFMutableDictionaryRef (*STIOServiceMatchingFn)(const char *);
+typedef mach_port_t (*STIOServiceGetMatchingServiceFn)(mach_port_t,
+                                                       CFDictionaryRef);
+typedef kern_return_t (*STIOServiceOpenFn)(mach_port_t, mach_port_t,
+                                           uint32_t, mach_port_t *);
+typedef kern_return_t (*STIOServiceCloseFn)(mach_port_t);
+typedef kern_return_t (*STIOObjectReleaseFn)(mach_port_t);
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *name,
+                                       mach_port_t *port);
+
+static void STToolStartupProbe(void) {
+    int iosurfaceKr = -9999;
+    void *iokit = dlopen(
+        "/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    STIOServiceMatchingFn matchingFn = iokit
+        ? (STIOServiceMatchingFn)dlsym(iokit, "IOServiceMatching") : NULL;
+    STIOServiceGetMatchingServiceFn getServiceFn = iokit
+        ? (STIOServiceGetMatchingServiceFn)dlsym(
+              iokit, "IOServiceGetMatchingService") : NULL;
+    STIOServiceOpenFn openFn = iokit
+        ? (STIOServiceOpenFn)dlsym(iokit, "IOServiceOpen") : NULL;
+    STIOServiceCloseFn closeFn = iokit
+        ? (STIOServiceCloseFn)dlsym(iokit, "IOServiceClose") : NULL;
+    STIOObjectReleaseFn releaseFn = iokit
+        ? (STIOObjectReleaseFn)dlsym(iokit, "IOObjectRelease") : NULL;
+    if (matchingFn && getServiceFn && openFn) {
+        // service 名 IOSurfaceRoot，open 出的 user client 即
+        // IOSurfaceRootUserClient（exception 列表里那一项）。
+        CFMutableDictionaryRef matching = matchingFn("IOSurfaceRoot");
+        mach_port_t service = matching
+            ? getServiceFn(0, matching) : 0;
+        if (!service) {
+            iosurfaceKr = -9998;
+        } else {
+            mach_port_t connect = 0;
+            iosurfaceKr = (int)openFn(service, mach_task_self(), 0,
+                                      &connect);
+            if (iosurfaceKr == KERN_SUCCESS && connect && closeFn)
+                closeFn(connect);
+            if (releaseFn) releaseFn(service);
+        }
+    }
+    mach_port_t translationPort = 0;
+    int translationKr = (int)bootstrap_look_up(
+        bootstrap_port, "com.apple.translationd", &translationPort);
+    if (translationKr == KERN_SUCCESS && translationPort)
+        mach_port_deallocate(mach_task_self(), translationPort);
+    const char *home = getenv("HOME");
+    STToolLog(@"probe iosurface_open_kr=%d translationd_lookup_kr=%d "
+              @"footprintMB=%lld uid=%d home=%s",
+              iosurfaceKr, translationKr, STToolFootprintMB(),
+              (int)getuid(), home ? home : "-");
 }
 
 // 结果落盘：临时文件 → fsync → rename，SB 侧读到的永远是完整文件。
@@ -262,11 +326,11 @@ static BOOL STToolPerform(NSString *label,
         STToolLog(@"perform %@ exception %@ reason=%@", label,
                   exception.name ?: @"?", exception.reason ?: @"?");
     }
-    STToolLog(@"perform %@ performed=%d obs=%lu error=%@ code=%ld %@ availMB=%ld",
+    STToolLog(@"perform %@ performed=%d obs=%lu error=%@ code=%ld %@ footprintMB=%lld",
               label, (int)performed,
               (unsigned long)(request.results ?: @[]).count,
               error.domain ?: @"-", (long)error.code,
-              error.localizedDescription ?: @"", STToolAvailableMB());
+              error.localizedDescription ?: @"", STToolFootprintMB());
     return performed;
 }
 
@@ -360,8 +424,8 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     BOOL performed = STToolPerform(@"ocr", STToolHandler(cgImage),
                                    request);
     if (!performed) {
-        STToolLog(@"ocr perform failed rev=%lu lang=%@ availMB=%ld",
-                  (unsigned long)revision, lang, STToolAvailableMB());
+        STToolLog(@"ocr perform failed rev=%lu lang=%@ footprintMB=%lld",
+                  (unsigned long)revision, lang, STToolFootprintMB());
         CGImageRelease(cgImage);
         STToolFail(resultPath, @"系统 Vision 识别失败，请重试");
         return;
@@ -984,6 +1048,7 @@ int main(int argc, const char *argv[]) {
         setenv("TMPDIR", dir.fileSystemRepresentation, 1);
         STToolLog(@"daemon start uid=%d (in-process, no fork)", (int)getuid());
         STToolLog(@"%@", memlimitLog);
+        STToolStartupProbe();
         pthread_t heartbeatThread;
         if (pthread_create(&heartbeatThread, NULL,
                            STToolHeartbeatThread, NULL) == 0)

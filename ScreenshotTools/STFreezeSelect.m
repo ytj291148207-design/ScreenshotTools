@@ -1779,6 +1779,7 @@ static BOOL STEditorIsOpen(void) {
     // 贴图长按→编辑：原贴图隐藏待定，取消恢复、保存/复制交付后移除。
     __weak STSnapPinView *_pinEditPin;
     BOOL _pinEditDelivered;
+    BOOL _pinEditSawEditor; // 看门狗见过编辑器打开才允许收尾恢复
     NSUInteger _pinEditGeneration;
     // OCR/翻译面板代次：关面板/新请求/新会话作废旧回调，防旧结果重开面板。
     NSUInteger _ocrGeneration;
@@ -2584,10 +2585,26 @@ static BOOL STEditorIsOpen(void) {
     }
     _pinEditPin = pin;
     _pinEditDelivered = NO;
+    _pinEditSawEditor = NO;
     NSUInteger generation = ++_pinEditGeneration;
+    // 长按菜单是 UIContextMenuInteraction：系统在预览/消散动画中
+    // 接管源视图 hidden，handler 里设的 hidden=YES 会被消散流程
+    // 恢复（历史贴图实证：进编辑器后贴图又露出来）。alpha=0 双保险，
+    // 消散后若仍在编辑中再断言一次隐藏，系统无从恢复。
     pin.hidden = YES;
+    pin.alpha = 0;
     [self refreshWindowVisibility];
     STShowEditorInWindowCapturedRegion(image, YES); // 贴图编辑按区域套壳
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong || generation != strong->_pinEditGeneration ||
+            strong->_pinEditPin != pin) return;
+        pin.hidden = YES;
+        pin.alpha = 0;
+    });
     [self schedulePinEditWatchdog:generation delay:0.8];
 }
 
@@ -2603,7 +2620,14 @@ static BOOL STEditorIsOpen(void) {
         if (!strong || generation != strong->_pinEditGeneration ||
             !strong->_pinEditPin) return;
         if (STEditorIsOpen()) {
+            strong->_pinEditSawEditor = YES;
             [strong schedulePinEditWatchdog:generation delay:1.5];
+            return;
+        }
+        // 还没见过编辑器打开（大图加载慢/窗口未上屏）时不收尾，
+        // 免得把贴图提前恢复到编辑器下面；最多等约 6 秒防永久隐藏。
+        if (!strong->_pinEditSawEditor && delay < 3.0) {
+            [strong schedulePinEditWatchdog:generation delay:delay + 0.7];
             return;
         }
         [strong finishPinEdit];

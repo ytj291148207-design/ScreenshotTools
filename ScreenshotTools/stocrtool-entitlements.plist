@@ -20,11 +20,68 @@
 	<true/>
 	<key>com.apple.private.memorystatus</key>
 	<true/>
+	<key>com.apple.security.iokit-user-client-class</key>
+	<array>
+		<string>IOSurfaceRootUserClient</string>
+		<string>IOSurfaceAcceleratorClient</string>
+		<string>AGXDeviceUserClient</string>
+		<string>AGXSharedUserClient</string>
+		<string>AGXCommandQueue</string>
+		<string>AGXDevice</string>
+		<string>IOGPUDeviceUserClient</string>
+		<string>IOAccelContext</string>
+		<string>IOAccelContext2</string>
+		<string>IOAccelDevice</string>
+		<string>IOAccelDevice2</string>
+		<string>IOAccelSharedUserClient</string>
+		<string>IOAccelSharedUserClient2</string>
+		<string>IOAccelSubmitter2</string>
+		<string>H11ANEInDirectPathClient</string>
+		<string>ANEClientHintsUserClient</string>
+		<string>AppleJPEGDriverUserClient</string>
+		<string>IOMobileFramebufferUserClient</string>
+	</array>
+	<key>com.apple.security.exception.iokit-user-client-class</key>
+	<array>
+		<string>IOSurfaceRootUserClient</string>
+		<string>IOSurfaceAcceleratorClient</string>
+		<string>AGXDeviceUserClient</string>
+		<string>AGXSharedUserClient</string>
+		<string>AGXCommandQueue</string>
+		<string>AGXDevice</string>
+		<string>IOGPUDeviceUserClient</string>
+		<string>IOAccelContext</string>
+		<string>IOAccelContext2</string>
+		<string>IOAccelDevice</string>
+		<string>IOAccelDevice2</string>
+		<string>IOAccelSharedUserClient</string>
+		<string>IOAccelSharedUserClient2</string>
+		<string>IOAccelSubmitter2</string>
+		<string>H11ANEInDirectPathClient</string>
+		<string>ANEClientHintsUserClient</string>
+		<string>AppleJPEGDriverUserClient</string>
+		<string>IOMobileFramebufferUserClient</string>
+	</array>
+	<key>com.apple.security.exception.mach-lookup.global-name</key>
+	<array>
+		<string>com.apple.translationd</string>
+		<string>com.apple.appleneuralengine</string>
+		<string>com.apple.ANECompilerService</string>
+		<string>com.apple.modelcatalog.catalog</string>
+	</array>
+	<key>com.apple.aned.private.allow</key>
+	<true/>
+	<key>com.apple.aned.private.ANEAccess.allow</key>
+	<true/>
 	<!-- memorystatus: 守护 main 用 memorystatus_control 把 jetsam
-	     内存上限抬到 256MB（Clippa clippad 同款）。-6662 真因是
-	     launchd 默认小上限下 CVPixelBuffer/IOSurface 分配失败、
-	     模型加载被 jetsam 杀，不是 IOSurface 权限面；故不加
-	     未经实证的 com.apple.iosurface.* 私有键，未知键可能被
-	     amfi/launchd 拒载导致守护起不来。 -->
+	     内存上限抬到 256MB（Clippa clippad 同款）。
+	     exception 两组键是 -6662 / code=11 真因修复：
+	     platform-application+no-sandbox 不等于有 sandbox
+	     exception，缺 iokit-user-client-class exception 时
+	     IOSurfaceRootUserClient 打不开，CVPixelBuffer/IOSurface
+	     创建 -6662；缺 mach-lookup exception 时 translationd
+	     查不到，_LTTranslator 统一回 code=11。键名取值对齐
+	     iOS 16 系统二进制 AXMediaUtilitiesService 实证；
+	     aned 两键放行 ANE 访问。 -->
 </dict>
 </plist>
