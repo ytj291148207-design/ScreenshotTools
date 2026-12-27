@@ -51,3 +51,6 @@ ScreenshotToolsCCLong_INSTALL = 1
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/bundle.mk
+
+before-package::
+	chmod 0755 $(THEOS_STAGING_DIR)/DEBIAN/postinst 2>/dev/null || true
