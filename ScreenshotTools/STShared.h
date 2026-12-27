@@ -209,7 +209,7 @@ static inline UIColor *STSelectionFrameColor(void) {
                              blue:0x5B / 255.0 alpha:1.0]),
         ST_SELECTION_ALPHA_KEY);
 }
-// 按键图标炫光九档：0 关闭，1 冰白 2 翠绿 3 冰蓝 4 紫 5 焰红 6 金
+// 按键图标炫光九档：0 关闭，1 冰白 2 翠绿 3 冰蓝 4 紫 5 焰红 6 纯金
 // 7 双色（粉青）8 彩色（虹彩）9 亮彩（虹彩外散+闪点）。只作用于
 // 按键图标，文字保持普通颜色。旧开关偏好迁移：开→8 彩色。
 static inline NSInteger STButtonGlowTier(void) {
@@ -380,7 +380,7 @@ static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
     return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
 }
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
-    return @[@"关闭", @"冰白", @"翠绿", @"冰蓝", @"紫", @"焰红", @"金",
+    return @[@"关闭", @"冰白", @"翠绿", @"冰蓝", @"紫", @"焰红", @"纯金",
              @"双色", @"彩色", @"亮彩"];
 }
 // 选区框发光开关，默认开（辉光跟随框色）。
