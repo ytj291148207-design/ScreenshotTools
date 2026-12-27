@@ -132,10 +132,10 @@ static inline NSArray<NSNumber *> *STActionBarOrder(void) {
 static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭。
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑（新键补末尾，旧顺序兼容）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
-#define ST_BOTTOM_BAR_COUNT 6
+#define ST_BOTTOM_BAR_COUNT 7
 static inline NSUInteger STBottomBarHiddenMask(void) {
     return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);
 }
@@ -151,6 +151,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 #define ST_CARD_BG_ALPHA_KEY CFSTR("STActionCardBackgroundAlpha")
 #define ST_SELECTION_ALPHA_KEY CFSTR("STSelectionFrameAlpha")
 #define ST_SELECTION_GLOW_KEY CFSTR("STSelectionFrameGlow")
+#define ST_BUTTON_GLOW_KEY CFSTR("STButtonTextGlow")
 // 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
 // 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
@@ -202,6 +203,12 @@ static inline UIColor *STSelectionFrameColor(void) {
             [UIColor colorWithRed:0xF6 / 255.0 green:0x5A / 255.0
                              blue:0x5B / 255.0 alpha:1.0]),
         ST_SELECTION_ALPHA_KEY);
+}
+// 按键文字炫彩发光开关，默认关（外观页开关）。
+static inline BOOL STButtonTextGlowEnabled(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_GLOW_KEY, ST_DOMAIN));
+    return [stored isKindOfClass:NSNumber.class] ? [stored boolValue] : NO;
 }
 // 选区框发光开关，默认开（辉光跟随框色）。
 static inline BOOL STSelectionFrameGlowEnabled(void) {

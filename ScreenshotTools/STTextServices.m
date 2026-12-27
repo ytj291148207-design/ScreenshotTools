@@ -7,6 +7,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
+#import <objc/message.h>
 
 static const NSTimeInterval STTextServiceTimeout = 15.0;
 
@@ -179,7 +180,8 @@ static UIImage *STVisionEnhancedImage(UIImage *image) {
 
 static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     VNRequestTextRecognitionLevel level, NSInteger revision,
-    NSArray<NSString *> *languages, NSString **errorMessage, double *outScore);
+    NSArray<NSString *> *languages, NSString **errorMessage, double *outScore,
+    BOOL preferCJK);
 // 同步执行，调用方放后台队列。image 须已归一化（方向 Up）。
 static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
                                        VNRequestTextRecognitionLevel level,
@@ -187,14 +189,15 @@ static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
                                        NSArray<NSString *> *languages,
                                        NSString **errorMessage) {
     return STVisionRecognizeScored(image, correction, level, revision,
-                                   languages, errorMessage, NULL);
+                                   languages, errorMessage, NULL, NO);
 }
 static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
                                        VNRequestTextRecognitionLevel level,
                                        NSInteger revision,
                                        NSArray<NSString *> *languages,
                                        NSString **errorMessage,
-                                       double *outScore) {
+                                       double *outScore,
+                                       BOOL preferCJK) {
     if (!image.CGImage) {
         if (errorMessage) *errorMessage = @"图片无效";
         return nil;
@@ -207,9 +210,21 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     // 否则 unrecognized selector 崩溃。iOS 15 靠 2x 放大兜底小字。
     if ([request respondsToSelector:@selector(setMinimumTextHeight:)])
         request.minimumTextHeight = 0.0f;
+    // iOS 16+ 自动检测语言会忽略 recognitionLanguages（中文被按英文
+    // 模型识别成拉丁乱码的头号嫌疑），必须显式关掉；语言最后设置，
+    // 避免改 revision/level 时被重置。zh-Hans 必须排第一。
+    if ([request respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setAutomaticallyDetectsLanguage:), NO);
     if (languages.count) request.recognitionLanguages = languages;
     // 中文不支持语言校正，开启会让整请求报错/为空；调用方按语言决定。
     request.usesLanguageCorrection = correction;
+    NSLog(@"[ScreenshotTools OCR] revision=%ld level=%ld correction=%d "
+          @"languages=%@ image=%dx%d",
+          (long)revision, (long)level, correction,
+          [request.recognitionLanguages componentsJoinedByString:@","],
+          (int)CGImageGetWidth(image.CGImage),
+          (int)CGImageGetHeight(image.CGImage));
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:image.CGImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
@@ -246,7 +261,19 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     double score = 0;
     for (VNRecognizedTextObservation *obs in obsList) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        score += (double)top.string.length * (0.5 + top.confidence);
+        double lineScore = (double)top.string.length * (0.5 + top.confidence);
+        if (preferCJK) {
+            // 中文优先择优：CJK 字符加权、纯拉丁乱码降权，防止放大版
+            // 英文模型乱码靠字数赢过正确中文（真机中文全错即此类）。
+            NSUInteger cjk = 0;
+            for (NSUInteger ci = 0; ci < top.string.length; ci++) {
+                unichar ch = [top.string characterAtIndex:ci];
+                if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
+            }
+            lineScore += (double)cjk * 2.0;
+            if (cjk == 0) lineScore *= 0.35;
+        }
+        score += lineScore;
         CGRect box = obs.boundingBox;
         BOOL sameLine = !CGRectIsNull(lineBox) &&
             (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
@@ -295,10 +322,28 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
             revision:(NSUInteger)primaryRevision error:&supportedError];
     NSMutableArray<NSString *> *languages = [NSMutableArray array];
     if (supported.count) {
-        for (NSString *lang in wanted)
-            if ([supported containsObject:lang]) [languages addObject:lang];
+        // 前缀匹配：支持表写法与期望不一致（如带地区后缀）时旧版精确
+        // 匹配会把 zh-Hans 过滤掉、只剩 en-US，中文必变拉丁乱码。
+        for (NSString *lang in wanted) {
+            for (NSString *sup in supported) {
+                if ([sup isEqualToString:lang] ||
+                    [sup hasPrefix:[lang stringByAppendingString:@"-"]] ||
+                    [lang hasPrefix:[sup stringByAppendingString:@"-"]]) {
+                    if (![languages containsObject:lang])
+                        [languages addObject:lang];
+                    break;
+                }
+            }
+        }
     }
-    if (!languages.count) languages = [wanted mutableCopy];
+    // 期望语言绝不丢：交集缺了中文也把期望列表整体用上（Vision 对
+    // 不支持的语言至多忽略该项，不会把中文降级成英文模型）。
+    if (![languages containsObject:wanted.firstObject])
+        languages = [wanted mutableCopy];
+    NSLog(@"[ScreenshotTools OCR] wanted=%@ supported=%@ using=%@",
+          [wanted componentsJoinedByString:@","],
+          supported.count ? [supported componentsJoinedByString:@","] : @"(nil)",
+          [languages componentsJoinedByString:@","]);
     BOOL chinese = NO;
     for (NSString *lang in languages)
         if ([lang hasPrefix:@"zh"]) chinese = YES;
@@ -310,15 +355,29 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     // 准确优先：原图与 2x 放大都试，按字数×置信度择优（旧版任一
     // 出字即返回，小字误认/漏行也直接交差，与原文对不上）。
     double bestScore = 0;
+    // 中文选区先跑纯中文语言（zh-Hans 单语言，模型不被 en-US 稀释），
+    // 再跑完整语言列表，按 CJK 加权分择优。
+    NSArray<NSString *> *primaryLanguages = languages;
+    if (chinese && languages.count > 1)
+        primaryLanguages = @[languages.firstObject];
     text = STVisionRecognizeScored(base, !chinese,
-        VNRequestTextRecognitionLevelAccurate, primaryRevision, languages,
-        &lastError, &bestScore);
+        VNRequestTextRecognitionLevelAccurate, primaryRevision,
+        primaryLanguages, &lastError, &bestScore, chinese);
+    if (chinese && languages.count > 1) {
+        double fullScore = 0;
+        NSString *fullText = STVisionRecognizeScored(base, NO,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages,
+            &lastError, &fullScore, YES);
+        if (fullText.length && fullScore > bestScore * 1.05) {
+            text = fullText; bestScore = fullScore;
+        }
+    }
     UIImage *big = STVisionNormalizedImage(image, 2.0);
     if (big.CGImage) {
         double bigScore = 0;
         NSString *bigText = STVisionRecognizeScored(big, !chinese,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages,
-            &lastError, &bigScore);
+            VNRequestTextRecognitionLevelAccurate, primaryRevision,
+            primaryLanguages, &lastError, &bigScore, chinese);
         if (bigText.length && bigScore > bestScore * 1.05) {
             text = bigText; bestScore = bigScore;
         }
@@ -364,10 +423,11 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     if (errorMessage) {
         *errorMessage = lastError.length ? lastError :
             [NSString stringWithFormat:
-             @"未识别到文字（图 %dx%d，语言 %@，已试放大/增强/反转）",
+             @"未识别到文字（图 %dx%d，语言 %@，revision %ld，已试放大/增强/反转）",
              (int)CGImageGetWidth(base.CGImage),
              (int)CGImageGetHeight(base.CGImage),
-             [languages componentsJoinedByString:@"/"]];
+             [languages componentsJoinedByString:@"/"],
+             (long)primaryRevision];
     }
     return nil;
 }

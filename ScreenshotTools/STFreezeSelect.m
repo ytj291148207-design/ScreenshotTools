@@ -289,6 +289,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     NSUInteger _bottomBarButtonCount; // 实际显示的底部键数（设置开关后 1..6）
     BOOL _bottomBarPanelHidden;
     NSTimeInterval _urlLongPressTime; // URL 键长按已触发时刻，吞掉随后的点按
+    CADisplayLink *_buttonGlowLink;   // 按键文字炫彩发光流动动画（会话结束停）
+    CGFloat _buttonGlowPhase;
+    BOOL _buttonGlowOn;
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -357,9 +360,9 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [self.layer addSublayer:_border];
 
         _handles = [CAShapeLayer layer];
-        _handles.fillColor = UIColor.whiteColor.CGColor; // 白心圆点 + 框色描边（参考样式）
-        _handles.strokeColor = UIColor.clearColor.CGColor; // 框色由 applyAppearance 设置
-        _handles.lineWidth = 2.0;
+        _handles.fillColor = UIColor.clearColor.CGColor; // 实体框色小圆点，applyAppearance 设置
+        _handles.strokeColor = UIColor.clearColor.CGColor;
+        _handles.lineWidth = 0;
         [self.layer addSublayer:_handles];
 
         _branch = [CAShapeLayer layer];
@@ -503,6 +506,99 @@ static const CGFloat STCardButtonW = 54.0;
     [self addSubview:_bar];
 }
 
+
+// 按键文字炫彩发光（外观开关，默认关）：动作卡片+底部条按键文字呈
+// 流动渐变图案色 + 同色辉光，图标同步色相辉光。DisplayLink 轻微
+// 流动（约 8 秒一圈），会话结束（removeFromSuperview）即停。
+- (NSArray<UIButton *> *)buttonGlowTargets {
+    NSMutableArray<UIButton *> *targets = [NSMutableArray array];
+    if (_cardHistoryButton) [targets addObject:_cardHistoryButton];
+    for (UIView *v in _barScroll.subviews)
+        if ([v isKindOfClass:UIButton.class]) [targets addObject:(UIButton *)v];
+    for (UIView *v in _bottomBar.subviews)
+        if ([v isKindOfClass:UIButton.class]) [targets addObject:(UIButton *)v];
+    return targets;
+}
+- (UIColor *)buttonGlowPatternColor:(CGFloat)phase {
+    // 24 档相位缓存渐变图案，避免每帧重绘。
+    static NSMutableArray<UIColor *> *cache = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableArray array];
+        for (int step = 0; step < 24; step++) {
+            CGFloat offset = step / 24.0;
+            UIGraphicsImageRendererFormat *fmt =
+                [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = 2.0; fmt.opaque = NO;
+            UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(72, 16) format:fmt];
+            UIImage *img = [renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                for (int x = 0; x < 72; x++) {
+                    CGFloat hue = fmod(offset + x / 72.0, 1.0);
+                    [[UIColor colorWithHue:hue saturation:0.85
+                                brightness:0.95 alpha:1.0] setFill];
+                    CGContextFillRect(ctx.CGContext, CGRectMake(x, 0, 1, 16));
+                }
+            }];
+            [cache addObject:[UIColor colorWithPatternImage:img]];
+        }
+    });
+    NSInteger idx = (NSInteger)floor(fmod(phase, 1.0) * 24.0);
+    return cache[(NSUInteger)MAX(0, MIN(23, idx))];
+}
+- (void)refreshButtonGlow {
+    NSArray<UIButton *> *targets = [self buttonGlowTargets];
+    for (NSUInteger i = 0; i < targets.count; i++) {
+        CGFloat phase = _buttonGlowPhase + (CGFloat)i * 0.07;
+        UIColor *hueColor = [UIColor colorWithHue:fmod(phase, 1.0)
+                                       saturation:0.85 brightness:0.95 alpha:1.0];
+        for (UIView *sub in targets[i].subviews) {
+            if ([sub isKindOfClass:UILabel.class]) {
+                ((UILabel *)sub).textColor =
+                    [self buttonGlowPatternColor:phase];
+                sub.layer.shadowColor = hueColor.CGColor;
+                sub.layer.shadowRadius = 6.0;
+                sub.layer.shadowOpacity = 0.9;
+                sub.layer.shadowOffset = CGSizeZero;
+            } else if ([sub isKindOfClass:UIImageView.class]) {
+                ((UIImageView *)sub).tintColor = hueColor;
+                sub.layer.shadowColor = hueColor.CGColor;
+                sub.layer.shadowRadius = 6.0;
+                sub.layer.shadowOpacity = 0.9;
+                sub.layer.shadowOffset = CGSizeZero;
+            }
+        }
+    }
+}
+- (void)clearButtonGlowShadows {
+    for (UIButton *btn in [self buttonGlowTargets])
+        for (UIView *sub in btn.subviews) {
+            sub.layer.shadowOpacity = 0;
+            sub.layer.shadowRadius = 0;
+            sub.layer.shadowColor = UIColor.clearColor.CGColor;
+        }
+}
+- (void)buttonGlowTick:(CADisplayLink *)link {
+    _buttonGlowPhase = fmod(_buttonGlowPhase + link.duration / 8.0, 1.0);
+    [self refreshButtonGlow];
+}
+- (void)startButtonGlowAnimation {
+    if (!_buttonGlowOn || _buttonGlowLink) return;
+    _buttonGlowLink = [CADisplayLink displayLinkWithTarget:self
+                                                  selector:@selector(buttonGlowTick:)];
+    if ([_buttonGlowLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+        // iOS 15+ 限 30fps 轻微流动，省电不卡。
+        _buttonGlowLink.preferredFrameRateRange = CAFrameRateRangeMake(15, 30, 30);
+    }
+    [_buttonGlowLink addToRunLoop:NSRunLoop.mainRunLoop
+                          forMode:NSRunLoopCommonModes];
+}
+- (void)stopButtonGlowAnimation {
+    [_buttonGlowLink invalidate];
+    _buttonGlowLink = nil;
+}
+
 // 外观：卡片/底部条背景色、选区框色（边框/圆点/辅助线/尺寸文字），
 // 图标与文字随背景明暗自动黑白。每次触发 presentAnimated 时刷新，
 // 设置「外观」改色后下次触发即生效。
@@ -511,7 +607,7 @@ static const CGFloat STCardButtonW = 54.0;
     UIColor *frame = STSelectionFrameColor();
     UIColor *fg = STContrastingForegroundColor(cardBG);
     _border.strokeColor = frame.CGColor;
-    _handles.strokeColor = frame.CGColor;
+    _handles.fillColor = frame.CGColor; // 实体填充跟随框色，不再白心描边
     // 发光：辉光层描边+阴影同框色；关则整层隐藏（updateLayers 同步 path）。
     BOOL glow = STSelectionFrameGlowEnabled();
     _borderGlow.hidden = _handlesGlow.hidden = !glow;
@@ -563,6 +659,16 @@ static const CGFloat STCardButtonW = 54.0;
                 ((UILabel *)sub).textColor = fg;
         }
     }
+    // 按键文字炫彩发光：开则覆盖文字/图标色并起流动动画；
+    // 关则清辉光、停动画（上方已恢复普通前景色）。
+    _buttonGlowOn = STButtonTextGlowEnabled();
+    if (_buttonGlowOn) {
+        [self refreshButtonGlow];
+        if (self.window) [self startButtonGlowAnimation];
+    } else {
+        [self stopButtonGlowAnimation];
+        [self clearButtonGlowShadows];
+    }
 }
 
 // 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / URL / 关闭，
@@ -578,15 +684,15 @@ static const CGFloat STCardButtonW = 54.0;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close"];
-    NSInteger tags[6] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
-                         STActionOCR, STActionURLFrame, STActionCloseCrop};
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit"];
+    NSInteger tags[7] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
+                         STActionOCR, STActionURLFrame, STActionCloseCrop, STActionEdit};
     NSUInteger hidden = STBottomBarHiddenMask();
     NSMutableArray<NSNumber *> *visible = [NSMutableArray array];
     for (NSNumber *num in STBottomBarOrder())
         if (!(hidden & (1u << (NSUInteger)num.integerValue))) [visible addObject:num];
-    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @5] mutableCopy]; // 全关回退全显（mask 层已兜底）
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @5, @6] mutableCopy]; // 全关回退全显（mask 层已兜底）
     _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < visible.count; i++) {
@@ -689,14 +795,17 @@ static const CGFloat STCardButtonW = 54.0;
     }
     if (!_hasSel && sender.tag == STActionOCR)
         return;
-    // 底部套壳无选区：整屏套壳（rect=全屏，取图走 obtainCrop 全屏路径，
-    // 标准模式隐藏窗口重抓、冻结/即时裁定格图，均不带框选 UI）。
-    CGRect rect = (!_hasSel && sender.tag == STActionFrame) ? self.bounds : _sel;
+    // 底部套壳/编辑无选区：整屏（rect=全屏，取图走 obtainCrop 全屏路径，
+    // 标准模式隐藏窗口重抓、冻结/即时裁定格图，均不带框选 UI）；
+    // 编辑未拉框=全图编辑，已拉框=选区编辑。
+    CGRect rect = (!_hasSel && (sender.tag == STActionFrame ||
+                                 sender.tag == STActionEdit)) ? self.bounds : _sel;
     if (self.onAction) self.onAction(sender.tag, rect);
 }
 
 - (void)presentAnimated {
     [self applyAppearance]; // 设置「外观」改色后下次触发即生效
+    [self startButtonGlowAnimation]; // 炫彩发光开时流动（关时内部直接返回）
     _dim.opacity = 0;
     [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
     if (!_instant) {
@@ -756,9 +865,9 @@ static const CGFloat STCardButtonW = 54.0;
     _borderGlow.shadowPath = borderStroke;
     CGPathRelease(borderStroke);
 
-    // 四角 + 四边中点手柄（白心圆点 + 框色描边）
+    // 四角 + 四边中点手柄（实体框色小圆点；触摸热区由拖动判定保持不变）
     UIBezierPath *h = [UIBezierPath bezierPath];
-    CGFloat hs = 10;
+    CGFloat hs = 7;
     CGPoint pts[8] = {
         {_sel.origin.x, _sel.origin.y}, {CGRectGetMidX(_sel), _sel.origin.y},
         {CGRectGetMaxX(_sel), _sel.origin.y}, {CGRectGetMaxX(_sel), CGRectGetMidY(_sel)},
@@ -1118,6 +1227,7 @@ static const CGFloat STCardButtonW = 54.0;
 }
 
 - (void)removeFromSuperview {
+    [self stopButtonGlowAnimation]; // 会话结束停流动动画，不耗电
     [self cancelPendingTap];
     [super removeFromSuperview];
 }

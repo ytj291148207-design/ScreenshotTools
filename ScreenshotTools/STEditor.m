@@ -1156,7 +1156,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGFloat hRatio = (p.y - center.y) / MAX(8.0, orig.size.height / 2.0);
             CGFloat factor = MAX(0.12, MAX(wRatio, hRatio));
             CGFloat origFont = MAX(10.0, _editOriginalLineWidth * minSide);
-            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 4.0; // 与滑杆上限 4.0 一致
+            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0; // 与滑杆上限 10.0 一致
             CGFloat newFont = MAX(10.0, MIN(maxFont, origFont * factor));
             annotation.lineWidth = newFont / minSide;
             annotation.thicknessScale = newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
@@ -1366,11 +1366,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)drawHandleAtPoint:(CGPoint)p radius:(CGFloat)radius {
     CGRect rect = CGRectMake(p.x - radius, p.y - radius, radius * 2.0, radius * 2.0);
     UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:rect];
-    [[UIColor colorWithWhite:1 alpha:0.96] setFill];
+    // 实体红小圆点（不再白心+红描边）；触摸热区在 handleAtPoint 保持 20pt。
+    [STEditorAccentColor() setFill];
     [path fill];
-    [[STEditorAccentColor() colorWithAlphaComponent:0.95] setStroke];
-    path.lineWidth = 2.0;
-    [path stroke];
 }
 
 - (void)drawRect:(CGRect)rect {
@@ -1416,7 +1414,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
         STEditorAnnotation *selected = annotations[(NSUInteger)self.selectedIndex];
         NSArray<NSValue *> *handles = [self handlesForAnnotation:selected];
-        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:6.5];
+        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:4.5];
     }
 }
 
@@ -2402,7 +2400,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (self.pinchTextAnnotation) {
             CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
                                            self.canvas.bounds.size.height));
-            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 4.0;
+            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0;
             CGFloat newFont = MAX(10.0, MIN(maxFont, self.pinchStartFont * gesture.scale));
             self.pinchTextAnnotation.lineWidth = newFont / minSide;
             self.pinchTextAnnotation.thicknessScale =
@@ -2548,11 +2546,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (self.currentTool == STToolArrow || self.currentTool == STToolDoodle || self.currentTool == STToolRectangle) {
         keys = @[@"thickness"];
         titles = @[@"粗细"];
-        mins = @[@0.5]; maxs = @[@2.0]; vals = @[@(_thicknessValues[toolIndex])];
+        // 方框粗细上限 6 倍，箭头/涂鸦保持 2 倍。
+        mins = @[@0.5];
+        maxs = @[@(self.currentTool == STToolRectangle ? 6.0 : 2.0)];
+        vals = @[@(_thicknessValues[toolIndex])];
     } else if (self.currentTool == STToolText) {
         keys = @[@"font"];
         titles = @[@"字号"];
-        mins = @[@0.5]; maxs = @[@4.0]; vals = @[@(_thicknessValues[STToolText])];
+        mins = @[@0.5]; maxs = @[@10.0]; vals = @[@(_thicknessValues[STToolText])];
     } else if (self.currentTool == STToolHighlight) {
         keys = @[@"hlDepth", @"hlRadius"];
         titles = @[@"深浅", @"圆角"];
@@ -2872,7 +2873,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     } else if (annotation.kind == STAnnotationKindRectangle) {
         target = STToolRectangle;
         CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolRectangle));
-        _thicknessValues[STToolRectangle] = MAX(0.5, MIN(2.0, value));
+        _thicknessValues[STToolRectangle] = MAX(0.5, MIN(6.0, value));
     } else if (annotation.kind == STAnnotationKindHighlight) {
         target = STToolHighlight;
         self.highlightStrength = MAX(0.15, MIN(0.85, annotation.strength > 0 ? annotation.strength : 0.55));
@@ -2889,7 +2890,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     } else if (annotation.kind == STAnnotationKindText) {
         target = STToolText;
         CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
-        _thicknessValues[STToolText] = MAX(0.5, MIN(4.0, value));
+        _thicknessValues[STToolText] = MAX(0.5, MIN(10.0, value));
         if (annotation.color) self.toolColors[STToolText] = annotation.color;
     } else {
         return;
@@ -2948,7 +2949,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     CGFloat minSide = MAX(1.0, MIN(canvas.bounds.size.width, canvas.bounds.size.height));
     if (annotation.kind == STAnnotationKindText) {
         CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
-        _thicknessValues[STToolText] = MAX(0.5, MIN(4.0, value));
+        _thicknessValues[STToolText] = MAX(0.5, MIN(10.0, value));
     } else if (annotation.kind == STAnnotationKindMagnifier) {
         self.magnifierSize = MAX(40.0, MIN(220.0,
             annotation.rect.size.width * canvas.bounds.size.width));

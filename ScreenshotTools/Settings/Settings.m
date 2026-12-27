@@ -333,7 +333,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_ORDER_KEY,
             ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_ORDER_KEY,
             ST_CARD_BG_COLOR_KEY, ST_SELECTION_COLOR_KEY,
-            ST_CARD_BG_ALPHA_KEY, ST_SELECTION_ALPHA_KEY, ST_SELECTION_GLOW_KEY,
+            ST_CARD_BG_ALPHA_KEY, ST_SELECTION_ALPHA_KEY, ST_SELECTION_GLOW_KEY, ST_BUTTON_GLOW_KEY,
             ST_OCR_SERVICE_KEY, ST_OCR_LANGUAGE_KEY,
             ST_OCR_BAIDU_API_KEY, ST_OCR_BAIDU_SECRET_KEY,
             ST_OCR_TENCENT_SECRET_ID_KEY, ST_OCR_TENCENT_SECRET_KEY_KEY,
@@ -2170,7 +2170,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @implementation STBottomBarSettingsController
 - (NSString *)barTitle { return @"底部按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭"];
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑"];
 }
 - (NSInteger)buttonCount { return ST_BOTTOM_BAR_COUNT; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
@@ -2178,7 +2178,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSNumber *> *)savedOrder { return STBottomBarOrder(); }
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STBottomBarSaveOrder(order); }
 - (NSString *)footerText {
-    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接呼出别的插件。";
+    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接呼出别的插件。编辑按键未拉框时整屏图进编辑器，已拉框时编辑选区。";
 }
 @end
 
@@ -2191,8 +2191,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 每组只留一个自定义颜色行（取色器含透明度）；选区框组另加发光开关。
-    return section == 1 ? 2 : 1;
+    // 每组一个自定义颜色行（取色器含透明度）；背景组另加按键炫彩发光开关，
+    // 选区框组另加选区框发光开关。
+    return 2;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片背景颜色";
@@ -2200,7 +2201,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。点按自定义颜色，透明度在取色器里调。";
+    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。点按自定义颜色，透明度在取色器里调。按键文字炫彩发光开启后，动作卡片与底部条按键文字/图标呈流动渐变色带辉光。";
     if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。发光开启后边框与圆点带框色辉光。";
     return @"改色后下次触发框选即生效。";
 }
@@ -2262,6 +2263,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
     [self.tableView reloadData];
 }
+- (void)buttonGlowSwitchChanged:(UISwitch *)toggle {
+    CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
 - (void)glowSwitchChanged:(UISwitch *)toggle {
     CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY,
         (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
@@ -2297,14 +2304,19 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         return cell;
     }
     if (path.row == 1) {
-        // 选区框发光开关（仅选区框组）。
+        // 背景组：按键文字炫彩发光；选区框组：选区框发光。
+        BOOL buttonGlow = path.section == 0;
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"选区框发光";
-        content.secondaryText = @"边框与圆点带框色辉光";
+        content.text = buttonGlow ? @"按键文字炫彩发光" : @"选区框发光";
+        content.secondaryText = buttonGlow ? @"动作卡片与底部条按键渐变色辉光"
+                                           : @"边框与圆点带框色辉光";
         cell.contentConfiguration = content;
         UISwitch *toggle = [UISwitch new];
-        toggle.on = STSelectionFrameGlowEnabled();
-        [toggle addTarget:self action:@selector(glowSwitchChanged:)
+        toggle.on = buttonGlow ? STButtonTextGlowEnabled()
+                               : STSelectionFrameGlowEnabled();
+        [toggle addTarget:self
+                   action:buttonGlow ? @selector(buttonGlowSwitchChanged:)
+                                     : @selector(glowSwitchChanged:)
          forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2320,6 +2332,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         CFPreferencesSetAppValue(ST_CARD_BG_ALPHA_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_ALPHA_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];
