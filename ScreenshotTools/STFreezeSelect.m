@@ -3268,7 +3268,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *full = [weakSelf historyImageForEntry:entry];
-        if (full) full = [full prepareForDisplay] ?: full;
+        if (full && [full respondsToSelector:@selector(prepareForDisplay)]) full = [full performSelector:@selector(prepareForDisplay)] ?: full;
         dispatch_async(dispatch_get_main_queue(), ^{
             STSnapManager *strong = weakSelf;
             if (!strong || !full) return;
