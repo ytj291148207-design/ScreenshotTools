@@ -84,14 +84,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @property(nonatomic,strong) NSTimer *refreshTimer;
 @end
 
-@interface STAskSettingsController : UITableViewController
-@property(nonatomic, strong) UISwitch *askBGMSwitch;
-@property(nonatomic, strong) UISwitch *askFrameDeleteSwitch;
-@property(nonatomic, strong) UISwitch *askPairDeleteSwitch;
-@property(nonatomic, strong) UISwitch *askLongDeleteSwitch;
-@property(nonatomic, strong) UISwitch *askEditDeleteSwitch;
-@end
-
 @interface STKeepOriginalSettingsController : UITableViewController
 @property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
 @property(nonatomic, strong) UISwitch *pairNoKeepSwitch;
@@ -102,6 +94,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 
 @interface STFrameSettingsController : UITableViewController <UIDocumentPickerDelegate>
 @property(nonatomic, strong) UISwitch *recSwitch;
+@property(nonatomic, strong) UISwitch *askBGMSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
 @property(nonatomic, strong) UISwitch *urlSwitch;
 @property(nonatomic, strong) UISwitch *urlEditSwitch;
@@ -273,7 +266,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 13;
+    if (section == 1) return 12;
     if (section == 2) return 1;
     return 1;
 }
@@ -290,17 +283,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UIViewController *next = nil;
         if (path.row == 0) next = [[STFrameSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 1) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 2) next = [[STAskSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 3) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 4) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 5) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 6) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 7) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 8) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 9) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 10) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 11) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 12) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 2) next = [[STKeepOriginalSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 3) next = [[STCCGlyphSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 4) next = [[STKeyboardDiagnosticsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 5) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 6) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 7) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 8) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 9) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 10) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 11) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
     } else if (path.section == 2 && path.row == 0) {
         [self showAbout];
@@ -351,23 +343,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         @"【快捷按键】截图预览旁悬浮按键（横排）：套壳、编辑、长截图；可调整排序、位置、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
         @"【套壳】内置极窄边框；支持自定义套壳（PNG 四点定位、JSON CFG、ZIP 素材包导入）；可按需保留或删除原图。\n\n"
         @"【水印】支持套壳 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
-        @"【图片编辑（冻结模式）】点「编辑」立即冻结当前画面并显示编辑工具条：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳；保存后可询问是否删除原图。\n\n"
+        @"【图片编辑（冻结模式）】点「编辑」立即冻结当前画面并显示编辑工具条：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳。\n\n"
         @"【长截图】自动识别重叠区域，拼接为一张长图；控制中心「长截图」模块可开始滚动长截图：边滑边拼，左侧监控窗实时预览，停止滑动自动完成，可继续 / 保留 / 删除。\n\n"
         @"【录屏套壳】GPU 加速合成，支持导入 BGM（可保留原声或替换），显示紧凑液态流光进度提示。\n\n"
-        @"【其他】「保留原图功能选项」可自动删除原图；「询问功能」可设置保存后是否询问。\n\n"
+        @"【其他】「保留原图功能选项」可自动删除原图。\n\n"
         @"在 设置 → 截图工具 中可自由开关功能与调整外观。\n"
         @"作者 Ntonia 很懒，有问题反馈，有空再修复。", version];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
-}
-- (NSString *)askFeatureSummary {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    if (STRawEnabled(ST_REC_ASK_KEY)) [parts addObject:@"询问 BGM"];
-    if (STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY) ||
-        STAskDeleteOption(ST_ASK_DELETE_LONG_KEY) || STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) [parts addObject:@"询问删除原图"];
-    return parts.count ? [parts componentsJoinedByString:@" · "] : @"全部关闭";
 }
 - (NSString *)frameFeatureSummary {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -421,31 +405,27 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.image = STSettingIconNamed(@"watermark", 26.0);
             content.imageProperties.tintColor = UIColor.systemPinkColor;
         } else if (path.row == 2) {
-            content.text = @"询问功能";
-            content.image = STSettingIconNamed(@"question", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-        } else if (path.row == 3) {
             content.text = @"保留原图功能选项";
             content.image = STSettingIconNamed(@"danger", 26.0);
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
-        } else if (path.row == 4) {
+        } else if (path.row == 3) {
             content.text = @"控制中心图标";
             content.image = STSettingIconNamed(@"editorFrame", 26.0);
             content.imageProperties.tintColor = UIColor.systemPurpleColor;
             content.secondaryText = @"套壳 / 编辑模块图标大小";
-        } else if (path.row == 5) {
+        } else if (path.row == 4) {
             content.text = @"调试与诊断";
             content.image = STSettingIconNamed(@"chart", 26.0);
             content.imageProperties.tintColor = UIColor.systemTealColor;
             content.secondaryText = @"查看 / 复制添加文字键盘诊断日志";
-        } else if (path.row == 6) {
+        } else if (path.row == 5) {
             content.text = @"触发模式";
             content.image = STSettingIconNamed(@"magic", 26.0) ?: [UIImage systemImageNamed:@"wand.and.stars"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
             NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
             NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
             content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
-        } else if (path.row == 7) {
+        } else if (path.row == 6) {
             content.text = @"动作条按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.3.group"];
             content.imageProperties.tintColor = UIColor.systemIndigoColor;
@@ -456,7 +436,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
                  (unsigned long)shown, ST_ACTION_BAR_COUNT];
-        } else if (path.row == 8) {
+        } else if (path.row == 7) {
             content.text = @"底部按键选择";
             content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.bottomthird.inset.filled"];
             content.imageProperties.tintColor = UIColor.systemTealColor;
@@ -467,14 +447,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.secondaryText =
                 [NSString stringWithFormat:@"已显示 %lu / 7 个按键 · 关闭固定最后",
                  (unsigned long)shown];
-        } else if (path.row == 9) {
+        } else if (path.row == 8) {
             content.text = @"OCR 服务";
             content.image = [UIImage systemImageNamed:@"text.viewfinder"];
             content.imageProperties.tintColor = UIColor.systemBlueColor;
             content.secondaryText = [NSString stringWithFormat:@"%@ · %@",
                 STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()],
                 STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()]];
-        } else if (path.row == 10) {
+        } else if (path.row == 9) {
             content.text = @"翻译服务";
             content.image = [UIImage systemImageNamed:@"character.bubble"];
             content.imageProperties.tintColor = UIColor.systemGreenColor;
@@ -484,7 +464,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 : [NSString stringWithFormat:@"%@ · 译为%@",
                    STTranslateServiceTitles()[(NSUInteger)service],
                    STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
-        } else if (path.row == 11) {
+        } else if (path.row == 10) {
             content.text = @"URL 按键";
             content.image = [UIImage systemImageNamed:@"link"];
             content.imageProperties.tintColor = UIColor.systemOrangeColor;
@@ -674,77 +654,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
-@implementation STAskSettingsController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"询问功能";
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 52;
-    self.askBGMSwitch = [self makeSwitch:@"套壳时询问 BGM"];
-    self.askFrameDeleteSwitch = [self makeSwitch:@"套壳询问删除原图"];
-    self.askLongDeleteSwitch = [self makeSwitch:@"长截图询问删除原图"];
-    self.askEditDeleteSwitch = [self makeSwitch:@"图片编辑询问删除原图"];
-    [self refreshSwitches];
-}
-- (UISwitch *)makeSwitch:(NSString *)label {
-    UISwitch *toggle = [UISwitch new];
-    toggle.accessibilityLabel = label;
-    [toggle addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
-    return toggle;
-}
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self refreshSwitches];
-    [self.tableView reloadData];
-}
-- (void)refreshSwitches {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    self.askBGMSwitch.on = STRawEnabled(ST_REC_ASK_KEY);
-    self.askFrameDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY);
-    self.askLongDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
-    self.askEditDeleteSwitch.on = STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY);
-}
-- (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = ST_REC_ASK_KEY;
-    if (sender == self.askFrameDeleteSwitch) key = ST_ASK_DELETE_FRAME_KEY;
-    else if (sender == self.askLongDeleteSwitch) key = ST_ASK_DELETE_LONG_KEY;
-    else if (sender == self.askEditDeleteSwitch) key = ST_ASK_DELETE_EDIT_KEY;
-    CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.row == 0) {
-        content.text = @"套壳时询问 BGM";
-        content.image = STSettingIconNamed(@"music", 26.0);
-        content.imageProperties.tintColor = UIColor.systemGreenColor;
-        cell.accessoryView = self.askBGMSwitch;
-    } else if (path.row == 1) {
-        content.text = @"套壳询问删除原图";
-        content.image = STSettingIconNamed(@"frame", 26.0);
-        content.imageProperties.tintColor = UIColor.systemOrangeColor;
-        cell.accessoryView = self.askFrameDeleteSwitch;
-    } else if (path.row == 2) {
-        content.text = @"长截图询问删除原图";
-        content.image = STSettingIconNamed(@"long", 26.0);
-        content.imageProperties.tintColor = UIColor.systemIndigoColor;
-        cell.accessoryView = self.askLongDeleteSwitch;
-    } else {
-        content.text = @"图片编辑询问删除原图";
-        content.image = STSettingIconNamed(@"edit", 26.0);
-        content.imageProperties.tintColor = UIColor.systemTealColor;
-        cell.accessoryView = self.askEditDeleteSwitch;
-    }
-    cell.contentConfiguration = content;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    return cell;
-}
-@end
 
 
 @implementation STKeepOriginalSettingsController
@@ -816,6 +725,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.recSwitch = [self makeSwitch:@"启用录屏套壳"];
+    self.askBGMSwitch = [self makeSwitch:@"套壳时询问 BGM"];
     self.bgmMuteSwitch = [self makeSwitch:@"导入 BGM 不保留原视频音频"];
     self.urlSwitch = [self makeSwitch:@"URL套壳"];
     self.urlEditSwitch = [self makeSwitch:@"URL编辑"];
@@ -835,13 +745,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.recSwitch.on = STRawEnabled(ST_REC_KEY);
+    self.askBGMSwitch.on = STRawEnabled(ST_REC_ASK_KEY);
     self.bgmMuteSwitch.on = STFlag(ST_REC_BGM_MUTE_KEY, NO);
     self.urlSwitch.on = STFlag(ST_URL_FRAME_KEY, NO);
     self.urlEditSwitch.on = STFlag(ST_URL_EDIT_KEY, NO);
 }
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_REC_BGM_MUTE_KEY;
-    if (sender == self.recSwitch) key = ST_REC_KEY;
+    if (sender == self.askBGMSwitch) key = ST_REC_ASK_KEY;
+    else if (sender == self.recSwitch) key = ST_REC_KEY;
     else if (sender == self.urlSwitch) key = ST_URL_FRAME_KEY;
     else if (sender == self.urlEditSwitch) key = ST_URL_EDIT_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
@@ -851,7 +763,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"result", @"bgm"];
+    if (section == 0) return @[@"frame", @"result", @"bgm", @"askBGM"];
     NSMutableArray<NSString *> *modes = [NSMutableArray array];
     [modes addObject:@"url"];
     if (STFlag(ST_URL_FRAME_KEY, NO)) [modes addObject:@"urlLink"];
@@ -898,6 +810,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         NSArray<NSURL *> *bgms = STBGMURLs();
         content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
         cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"askBGM"]) {
+        content.text = @"套壳时询问 BGM";
+        content.image = STSettingIconNamed(@"music", 26.0);
+        content.imageProperties.tintColor = UIColor.systemGreenColor;
+        cell.accessoryView = self.askBGMSwitch;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([mode isEqualToString:@"url"]) {
         content.text = @"URL套壳";
         content.image = STSettingIconNamed(@"url", 26.0);

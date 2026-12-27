@@ -1243,13 +1243,9 @@ static inline NSString *STWatermarkPositionTitle(NSInteger pos) {
 #define ST_ASK_DELETE_LONG_KEY CFSTR("STAskDeleteLongOriginal")
 #define ST_ASK_DELETE_EDIT_KEY CFSTR("STAskDeleteEditOriginal")
 static inline BOOL STAskDeleteOption(CFStringRef key) {
-    BOOL found = NO;
-    BOOL value = STPreferenceBool(key, &found);
-    if (found) return value;
-    BOOL legacyFound = NO;
-    BOOL legacy = STPreferenceBool(ST_ASK_DELETE_ORIGINAL_KEY, &legacyFound);
-    if (legacyFound) return legacy;
-    return YES;
+    // 「询问功能」已删除：保存后不再询问是否删除原图（旧偏好一律忽略）。
+    (void)key;
+    return NO;
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);

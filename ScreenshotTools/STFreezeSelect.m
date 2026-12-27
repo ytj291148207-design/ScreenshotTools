@@ -24,6 +24,7 @@
 #import "STMingCuteIcons.h"
 #import "STScrollCapture.h"
 #import "STTextServices.h"
+#import "STWatermark.h"
 #import <Vision/Vision.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -2388,7 +2389,17 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 STSetSelectedFrame(ST_BUILTIN_ID, NULL);
                 frame = [STActiveFrame openWithError:&frameError];
             }
-            UIImage *out = frame ? [frame applyOnce:image region:region] : nil;
+            // 与编辑套壳/URL 套壳一致的水印互动：截图水印+套壳水印
+            // 开关都开且素材就绪才叠加；壳内模式先给源图加水印再套壳，
+            // 壳外模式套壳后再给成品加水印（混合/不透明度/模糊/素材
+            // 均由 STWatermarkApplyToImage 按设置处理）。动作卡片套壳、
+            // 底部全屏套壳、贴图套壳共用本入口，一并生效。
+            UIImage *watermarkImage = (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
+            BOOL watermarkAfter = STWatermarkModeValue() == STWatermarkModeAfterFrame;
+            UIImage *current = image;
+            if (watermarkImage && !watermarkAfter) current = STWatermarkApplyToImage(current, watermarkImage) ?: current;
+            UIImage *out = frame ? [frame applyOnce:current region:region] : nil;
+            if (out && watermarkImage && watermarkAfter) out = STWatermarkApplyToImage(out, watermarkImage) ?: out;
             if (!out)
                 NSLog(@"[ScreenshotTools] frame apply failed kind=%ld id=%@ err=%ld img=%.0fx%.0f",
                       (long)frame.kind, frame.identifier, (long)frameError.code,
