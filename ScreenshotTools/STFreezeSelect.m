@@ -275,7 +275,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     CGPoint _lastTapPoint;
     dispatch_block_t _pendingTap;
     UIImageView *_bg;
-    CAShapeLayer *_dim, *_borderDark, *_border, *_handles, *_guides, *_branch;
+    CAShapeLayer *_dim, *_borderDark, *_border, *_handles, *_handlesCore, *_guides, *_branch;
     CAShapeLayer *_borderGlow, *_handlesGlow; // 发光辉光层（框色，设置开关）
     UIView *_bar;                     // 动作卡片（顶行尺寸/历史/关闭 + 工具行）
     UIView *_cardClip;                // 卡片内裁剪层（圆角裁剪，_bar 本身留阴影）
@@ -364,6 +364,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _handles.strokeColor = UIColor.clearColor.CGColor;
         _handles.lineWidth = 0;
         [self.layer addSublayer:_handles];
+
+        _handlesCore = [CAShapeLayer layer]; // 圆点中心小白点
+        _handlesCore.fillColor = UIColor.whiteColor.CGColor;
+        _handlesCore.strokeColor = UIColor.clearColor.CGColor;
+        _handlesCore.lineWidth = 0;
+        [self.layer addSublayer:_handlesCore];
 
         _branch = [CAShapeLayer layer];
         _branch.fillColor = UIColor.clearColor.CGColor; // 卡片式不再画分支线，保留图层兼容旧路径
@@ -520,67 +526,100 @@ static const CGFloat STCardButtonW = 54.0;
     return targets;
 }
 - (UIColor *)buttonGlowPatternColor:(CGFloat)phase {
-    // 24 档相位缓存渐变图案，避免每帧重绘。
+    // 品质流光：48 档相位缓存九档霓虹配色渐变（粉→紫→蓝→青→绿→
+    // 黄→橙循环）+ 移动白色高光带 + 闪点，避免每帧重绘。
     static NSMutableArray<UIColor *> *cache = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [NSMutableArray array];
-        for (int step = 0; step < 24; step++) {
-            CGFloat offset = step / 24.0;
+        // 九档配色锚点（hue）：玫红/粉/紫/靛/蓝/青/绿/黄/橙
+        static const CGFloat anchors[9] =
+            {0.96, 0.90, 0.78, 0.70, 0.60, 0.50, 0.36, 0.15, 0.07};
+        for (int step = 0; step < 48; step++) {
+            CGFloat offset = step / 48.0;
             UIGraphicsImageRendererFormat *fmt =
                 [UIGraphicsImageRendererFormat defaultFormat];
             fmt.scale = 2.0; fmt.opaque = NO;
             UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
-                initWithSize:CGSizeMake(72, 16) format:fmt];
+                initWithSize:CGSizeMake(96, 20) format:fmt];
             UIImage *img = [renderer imageWithActions:
                 ^(UIGraphicsImageRendererContext *ctx) {
-                for (int x = 0; x < 72; x++) {
-                    CGFloat hue = fmod(offset + x / 72.0, 1.0);
-                    [[UIColor colorWithHue:hue saturation:0.85
-                                brightness:0.95 alpha:1.0] setFill];
-                    CGContextFillRect(ctx.CGContext, CGRectMake(x, 0, 1, 16));
+                for (int x = 0; x < 96; x++) {
+                    CGFloat t = fmod(offset + x / 96.0, 1.0);
+                    CGFloat pos = t * 9.0;
+                    NSInteger i0 = (NSInteger)floor(pos) % 9;
+                    NSInteger i1 = (i0 + 1) % 9;
+                    CGFloat frac = pos - floor(pos);
+                    CGFloat h0 = anchors[i0], h1 = anchors[i1];
+                    CGFloat dh = h1 - h0;
+                    if (dh > 0.5) dh -= 1.0;
+                    if (dh < -0.5) dh += 1.0;
+                    CGFloat hue = fmod(h0 + dh * frac + 1.0, 1.0);
+                    // 白色高光带随相位扫过，带内提亮降饱和出闪光感
+                    CGFloat band = fabs(t - 0.5);
+                    CGFloat shine = MAX(0.0, 1.0 - band * 6.0);
+                    [[UIColor colorWithHue:hue
+                                saturation:1.0 - shine * 0.55
+                                brightness:1.0 alpha:1.0] setFill];
+                    CGContextFillRect(ctx.CGContext, CGRectMake(x, 0, 1, 20));
+                }
+                // 闪点：伪随机小白点，随相位错位
+                [[UIColor colorWithWhite:1 alpha:0.95] setFill];
+                for (int k = 0; k < 7; k++) {
+                    CGFloat sx = fmod((k * 37 + step * 5) % 96 + 96, 96);
+                    CGFloat sy = (k * 11 + step * 3) % 18 + 1;
+                    CGContextFillEllipseInRect(ctx.CGContext,
+                        CGRectMake(sx, sy, 1.6, 1.6));
                 }
             }];
             [cache addObject:[UIColor colorWithPatternImage:img]];
         }
     });
-    NSInteger idx = (NSInteger)floor(fmod(phase, 1.0) * 24.0);
-    return cache[(NSUInteger)MAX(0, MIN(23, idx))];
+    NSInteger idx = (NSInteger)floor(fmod(phase, 1.0) * 48.0);
+    return cache[(NSUInteger)MAX(0, MIN(47, idx))];
 }
 - (void)refreshButtonGlow {
     NSArray<UIButton *> *targets = [self buttonGlowTargets];
     for (NSUInteger i = 0; i < targets.count; i++) {
         CGFloat phase = _buttonGlowPhase + (CGFloat)i * 0.07;
         UIColor *hueColor = [UIColor colorWithHue:fmod(phase, 1.0)
-                                       saturation:0.85 brightness:0.95 alpha:1.0];
+                                       saturation:1.0 brightness:1.0 alpha:1.0];
+        targets[i].layer.shadowColor = hueColor.CGColor;
+        targets[i].layer.shadowRadius = 12.0;
+        targets[i].layer.shadowOpacity = 0.55;
+        targets[i].layer.shadowOffset = CGSizeZero;
         for (UIView *sub in targets[i].subviews) {
             if ([sub isKindOfClass:UILabel.class]) {
                 ((UILabel *)sub).textColor =
                     [self buttonGlowPatternColor:phase];
                 sub.layer.shadowColor = hueColor.CGColor;
-                sub.layer.shadowRadius = 6.0;
-                sub.layer.shadowOpacity = 0.9;
+                sub.layer.shadowRadius = 9.0;
+                sub.layer.shadowOpacity = 1.0;
                 sub.layer.shadowOffset = CGSizeZero;
             } else if ([sub isKindOfClass:UIImageView.class]) {
                 ((UIImageView *)sub).tintColor = hueColor;
                 sub.layer.shadowColor = hueColor.CGColor;
-                sub.layer.shadowRadius = 6.0;
-                sub.layer.shadowOpacity = 0.9;
+                sub.layer.shadowRadius = 9.0;
+                sub.layer.shadowOpacity = 1.0;
                 sub.layer.shadowOffset = CGSizeZero;
             }
         }
     }
 }
 - (void)clearButtonGlowShadows {
-    for (UIButton *btn in [self buttonGlowTargets])
+    for (UIButton *btn in [self buttonGlowTargets]) {
+        btn.layer.shadowOpacity = 0;
+        btn.layer.shadowRadius = 0;
+        btn.layer.shadowColor = UIColor.clearColor.CGColor;
         for (UIView *sub in btn.subviews) {
             sub.layer.shadowOpacity = 0;
             sub.layer.shadowRadius = 0;
             sub.layer.shadowColor = UIColor.clearColor.CGColor;
         }
+    }
 }
 - (void)buttonGlowTick:(CADisplayLink *)link {
-    _buttonGlowPhase = fmod(_buttonGlowPhase + link.duration / 8.0, 1.0);
+    _buttonGlowPhase = fmod(_buttonGlowPhase + link.duration / 5.0, 1.0);
     [self refreshButtonGlow];
 }
 - (void)startButtonGlowAnimation {
@@ -847,7 +886,7 @@ static const CGFloat STCardButtonW = 54.0;
     _dim.path = dimPath.CGPath;
     _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
     _dim.hidden = NO;
-    _border.hidden = _borderDark.hidden = _handles.hidden = !_hasSel;
+    _border.hidden = _borderDark.hidden = _handles.hidden = _handlesCore.hidden = !_hasSel;
     if (!_hasSel) _borderGlow.hidden = _handlesGlow.hidden = YES;
     else if (STSelectionFrameGlowEnabled())
         _borderGlow.hidden = _handlesGlow.hidden = NO;
@@ -867,7 +906,8 @@ static const CGFloat STCardButtonW = 54.0;
 
     // 四角 + 四边中点手柄（实体框色小圆点；触摸热区由拖动判定保持不变）
     UIBezierPath *h = [UIBezierPath bezierPath];
-    CGFloat hs = 7;
+    UIBezierPath *core = [UIBezierPath bezierPath];
+    CGFloat hs = 5.5;
     CGPoint pts[8] = {
         {_sel.origin.x, _sel.origin.y}, {CGRectGetMidX(_sel), _sel.origin.y},
         {CGRectGetMaxX(_sel), _sel.origin.y}, {CGRectGetMaxX(_sel), CGRectGetMidY(_sel)},
@@ -880,8 +920,12 @@ static const CGFloat STCardButtonW = 54.0;
         CGFloat hy = MAX(hs / 2, MIN(b.size.height - hs / 2, pts[i].y));
         [h appendPath:[UIBezierPath bezierPathWithOvalInRect:
             CGRectMake(hx - hs / 2, hy - hs / 2, hs, hs)]];
+        CGFloat cs = 2.2;
+        [core appendPath:[UIBezierPath bezierPathWithOvalInRect:
+            CGRectMake(hx - cs / 2, hy - cs / 2, cs, cs)]];
     }
     _handles.path = h.CGPath;
+    _handlesCore.path = core.CGPath;
     _handlesGlow.path = h.CGPath;
     CGPathRef handlesStroke = CGPathCreateCopyByStrokingPath(h.CGPath,
         NULL, 4.0, kCGLineCapRound, kCGLineJoinRound, 10.0);

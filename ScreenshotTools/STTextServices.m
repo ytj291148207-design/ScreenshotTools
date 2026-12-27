@@ -182,6 +182,10 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     VNRequestTextRecognitionLevel level, NSInteger revision,
     NSArray<NSString *> *languages, NSString **errorMessage, double *outScore,
     BOOL preferCJK);
+static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
+    VNRequestTextRecognitionLevel level, NSInteger revision,
+    NSString *language, NSString **errorMessage, double *outScore,
+    BOOL preferCJK);
 // 同步执行，调用方放后台队列。image 须已归一化（方向 Up）。
 static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
                                        VNRequestTextRecognitionLevel level,
@@ -205,6 +209,11 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
     request.recognitionLevel = level;
     if (revision > 0) request.revision = (NSUInteger)revision;
+    // Snapper3 默认 usesCPUOnly=YES（SpringBoard 内跑 Vision 踩坑后的
+    // 默认值），照此设置，避免 ANE/GPU 路径异常。
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
     // minimumTextHeight 为 iOS 16+ 属性（默认 1/32 会吞掉截图正文
     // 小字，设 0 不设下限）；iOS 15 无此 setter，必须运行时守卫，
     // 否则 unrecognized selector 崩溃。iOS 15 靠 2x 放大兜底小字。
@@ -300,6 +309,98 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     return text.length ? text : nil;
 }
 
+// Snapper3 等价配置（反编译行为移植）：原始 CGImage 直喂无 orientation
+// 参数、单语言、usesLanguageCorrection=YES（中文也开）、usesCPUOnly=YES、
+// 不设 minimumTextHeight / automaticallyDetectsLanguage。中文乱码时
+// 这组已验证组合优先，其余增强链随后按 CJK 加权分择优。
+static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
+    VNRequestTextRecognitionLevel level, NSInteger revision,
+    NSString *language, NSString **errorMessage, double *outScore,
+    BOOL preferCJK) {
+    if (!image.CGImage || !language.length) return nil;
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    request.recognitionLevel = level;
+    request.usesLanguageCorrection = YES;
+    request.recognitionLanguages = @[language];
+    if (revision > 0) request.revision = (NSUInteger)revision;
+    // 改 revision 会重置语言，之后再设一次保证单语言生效。
+    request.recognitionLanguages = @[language];
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
+    NSLog(@"[ScreenshotTools OCR] snapper-style level=%ld revision=%ld "
+          @"language=%@ image=%dx%d", (long)level, (long)revision, language,
+          (int)CGImageGetWidth(image.CGImage),
+          (int)CGImageGetHeight(image.CGImage));
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
+        initWithCGImage:image.CGImage options:@{}];
+    NSError *performError = nil;
+    if (![handler performRequests:@[request] error:&performError]) {
+        if (errorMessage)
+            *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
+                             performError.localizedDescription ?: @"未知错误"];
+        return nil;
+    }
+    NSMutableArray<VNRecognizedTextObservation *> *obsList =
+        [NSMutableArray array];
+    for (VNRecognizedTextObservation *obs in request.results ?: @[])
+        if ([obs topCandidates:1].firstObject.string.length)
+            [obsList addObject:obs];
+    [obsList sortUsingComparator:^NSComparisonResult(
+        VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
+        CGRect ba = a.boundingBox, bb = b.boundingBox;
+        CGFloat overlap = MIN(CGRectGetMaxY(ba), CGRectGetMaxY(bb)) -
+                          MAX(CGRectGetMinY(ba), CGRectGetMinY(bb));
+        CGFloat minH = MIN(ba.size.height, bb.size.height);
+        if (minH > 0 && overlap > minH * 0.5)
+            return ba.origin.x < bb.origin.x ? NSOrderedAscending
+                                             : NSOrderedDescending;
+        return CGRectGetMaxY(ba) > CGRectGetMaxY(bb) ? NSOrderedAscending
+                                                      : NSOrderedDescending;
+    }];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    CGRect lineBox = CGRectNull;
+    double score = 0;
+    for (VNRecognizedTextObservation *obs in obsList) {
+        VNRecognizedText *top = [obs topCandidates:1].firstObject;
+        double lineScore = (double)top.string.length * (0.5 + top.confidence);
+        if (preferCJK) {
+            NSUInteger cjk = 0;
+            for (NSUInteger ci = 0; ci < top.string.length; ci++) {
+                unichar ch = [top.string characterAtIndex:ci];
+                if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
+            }
+            lineScore += (double)cjk * 2.0;
+            if (cjk == 0) lineScore *= 0.35;
+        }
+        score += lineScore;
+        CGRect box = obs.boundingBox;
+        BOOL sameLine = !CGRectIsNull(lineBox) &&
+            (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
+             MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box))) >
+                MIN(lineBox.size.height, box.size.height) * 0.5;
+        if (sameLine && lines.count) {
+            lines[lines.count - 1] = [lines.lastObject
+                stringByAppendingString:top.string];
+            lineBox = CGRectUnion(lineBox, box);
+        } else {
+            [lines addObject:top.string];
+            lineBox = box;
+        }
+    }
+    if (outScore) *outScore = score;
+    NSString *text = [lines componentsJoinedByString:@"\n"];
+    return text.length ? text : nil;
+}
+
+static BOOL STTextContainsCJK(NSString *text) {
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar ch = [text characterAtIndex:i];
+        if (ch >= 0x4E00 && ch <= 0x9FFF) return YES;
+    }
+    return NO;
+}
+
 static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     UIImage *base = STVisionNormalizedImage(image, 1.0);
     if (!base.CGImage) {
@@ -350,6 +451,15 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
 
     NSString *lastError = nil;
     NSString *text = nil;
+    // Snapper 等价单语言：取支持表原样字符串（不自拼），查不到用期望值。
+    NSString *singleLanguage = wanted.firstObject;
+    for (NSString *sup in supported ?: @[]) {
+        if ([sup isEqualToString:wanted.firstObject] ||
+            [sup hasPrefix:[wanted.firstObject stringByAppendingString:@"-"]]) {
+            singleLanguage = sup;
+            break;
+        }
+    }
     // 兜底链：原图精确（中文关校正）→ 原图开校正 → 2x 放大 →
     // 灰度增强 → 快速级别 → 旧 revision。任一出字即返回。
     // 准确优先：原图与 2x 放大都试，按字数×置信度择优（旧版任一
@@ -360,9 +470,40 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     NSArray<NSString *> *primaryLanguages = languages;
     if (chinese && languages.count > 1)
         primaryLanguages = @[languages.firstObject];
-    text = STVisionRecognizeScored(base, !chinese,
-        VNRequestTextRecognitionLevelAccurate, primaryRevision,
-        primaryLanguages, &lastError, &bestScore, chinese);
+    // 1) Snapper 等价组：原始图直喂（方向已正时）、Fast、校正开、单语言。
+    UIImage *raw = image.imageOrientation == UIImageOrientationUp ? image : base;
+    text = STVisionRecognizeSnapperStyle(raw,
+        VNRequestTextRecognitionLevelFast, primaryRevision,
+        singleLanguage, &lastError, &bestScore, chinese);
+    // 2) Snapper 参数 + Accurate 对照。
+    {
+        double accScore = 0;
+        NSString *accText = STVisionRecognizeSnapperStyle(raw,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision,
+            singleLanguage, &lastError, &accScore, chinese);
+        if (accText.length && accScore > bestScore * 1.05) {
+            text = accText; bestScore = accScore;
+        }
+    }
+    // 期望中文却无 CJK（拉丁乱码）时不提前返回，继续跑完整增强链择优。
+    if (text.length && (!chinese || STTextContainsCJK(text))) {
+        // 仍与下方归一化 Accurate 组比一次分，防漏行。
+        double normScore = 0;
+        NSString *normText = STVisionRecognizeScored(base, YES,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision,
+            primaryLanguages, &lastError, &normScore, chinese);
+        if (normText.length && normScore > bestScore * 1.15) return normText;
+        return text;
+    }
+    {
+        double normScore = 0;
+        NSString *normText = STVisionRecognizeScored(base, YES,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision,
+            primaryLanguages, &lastError, &normScore, chinese);
+        if (normText.length && normScore > bestScore) {
+            text = normText; bestScore = normScore;
+        }
+    }
     if (chinese && languages.count > 1) {
         double fullScore = 0;
         NSString *fullText = STVisionRecognizeScored(base, NO,
@@ -375,7 +516,7 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     UIImage *big = STVisionNormalizedImage(image, 2.0);
     if (big.CGImage) {
         double bigScore = 0;
-        NSString *bigText = STVisionRecognizeScored(big, !chinese,
+        NSString *bigText = STVisionRecognizeScored(big, YES,
             VNRequestTextRecognitionLevelAccurate, primaryRevision,
             primaryLanguages, &lastError, &bigScore, chinese);
         if (bigText.length && bigScore > bestScore * 1.05) {

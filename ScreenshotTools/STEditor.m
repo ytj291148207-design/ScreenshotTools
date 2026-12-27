@@ -536,7 +536,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         if (rect.size.width > 0 && rect.size.height > 0) {
             CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
             CGContextSetLineWidth(ctx, w);
-            CGContextStrokeRect(ctx, rect);
+            CGFloat minSide = MIN(size.width, size.height);
+            CGFloat radius = MIN(MAX(0.0, annotation.cornerRadius * minSide),
+                                 MIN(rect.size.width, rect.size.height) / 2.0);
+            UIBezierPath *path = radius > 0.5
+                ? [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius]
+                : [UIBezierPath bezierPathWithRect:rect];
+            CGContextAddPath(ctx, path.CGPath);
+            CGContextStrokePath(ctx);
         }
         CGContextRestoreGState(ctx);
         return;
@@ -700,6 +707,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic) CGFloat highlightAlpha;
 @property(nonatomic) CGFloat highlightCornerRadius;
+@property(nonatomic) CGFloat rectCornerRadius;
 @property(nonatomic) CGFloat mosaicCellSize;
 @property(nonatomic) CGFloat magnifierRadius;
 @property(nonatomic) CGFloat magnifierZoom;
@@ -740,6 +748,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         _thicknessScale = 1.0;
         _highlightAlpha = 0.55;
         _highlightCornerRadius = 12.0;
+        _rectCornerRadius = 10.0;
         _mosaicCellSize = 16.0;
         _magnifierRadius = 52.0;
         _magnifierZoom = 2.2;
@@ -984,6 +993,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     } else if (self.tool == STToolHighlight) {
         annotation.strength = MAX(0.15, MIN(0.85, self.highlightAlpha));
         annotation.cornerRadius = MAX(0.0, self.highlightCornerRadius) / minSide;
+    } else if (self.tool == STToolRectangle) {
+        annotation.cornerRadius = MAX(0.0, self.rectCornerRadius) / minSide;
     } else if (self.tool == STToolMagnifier) {
         annotation.radius = MAX(40.0, self.magnifierRadius); // A 区宽度 pt
         annotation.strength = MAX(1.2, MIN(4.0, self.magnifierZoom));
@@ -1366,9 +1377,13 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)drawHandleAtPoint:(CGPoint)p radius:(CGFloat)radius {
     CGRect rect = CGRectMake(p.x - radius, p.y - radius, radius * 2.0, radius * 2.0);
     UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:rect];
-    // 实体红小圆点（不再白心+红描边）；触摸热区在 handleAtPoint 保持 20pt。
+    // 实体红外圈 + 中心小白点；触摸热区在 handleAtPoint 保持 20pt。
     [STEditorAccentColor() setFill];
     [path fill];
+    CGFloat core = radius * 0.42;
+    [[UIColor whiteColor] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:
+        CGRectMake(p.x - core, p.y - core, core * 2.0, core * 2.0)] fill];
 }
 
 - (void)drawRect:(CGRect)rect {
@@ -1414,7 +1429,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
         STEditorAnnotation *selected = annotations[(NSUInteger)self.selectedIndex];
         NSArray<NSValue *> *handles = [self handlesForAnnotation:selected];
-        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:4.5];
+        for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:3.5];
     }
 }
 
@@ -1850,6 +1865,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CGSize lastImageSize;
 @property(nonatomic) CGFloat highlightStrength;
 @property(nonatomic) CGFloat highlightCornerRadius;
+@property(nonatomic) CGFloat rectCornerRadius;
 @property(nonatomic) CGFloat mosaicStrength;
 @property(nonatomic) CGFloat magnifierSize;
 @property(nonatomic) CGFloat magnifierZoom;
@@ -1924,6 +1940,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         _pinchStartScale = 1.0;
         _highlightStrength = 0.55;
         _highlightCornerRadius = 12.0;
+        _rectCornerRadius = 10.0;
         _mosaicStrength = 16.0;
         _magnifierSize = 90.0; // A 区宽度 pt
         _magnifierZoom = 2.0;
@@ -2023,6 +2040,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.canvas.arrowNumberingEnabled = self.arrowNumberingEnabled;
     self.canvas.highlightAlpha = self.highlightStrength;
     self.canvas.highlightCornerRadius = self.highlightCornerRadius;
+    self.canvas.rectCornerRadius = self.rectCornerRadius;
     self.canvas.mosaicCellSize = self.mosaicStrength;
     self.canvas.magnifierRadius = self.magnifierSize;
     self.canvas.magnifierZoom = self.magnifierZoom;
@@ -2033,11 +2051,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
     style.title = title;
     UIImage *pillIcon = STIconNamedSized(primary ? @"mkSave" : @"mkCancel", 15.0);
     if (pillIcon) { style.image = pillIcon; style.imagePadding = 4; }
-    style.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
+    style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
+    style.imagePlacement = NSDirectionalRectEdgeLeading;
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.baseForegroundColor = primary ? UIColor.whiteColor : UIColor.labelColor;
     style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor colorWithWhite:1 alpha:0.72];
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.16 alpha:0.92] : [UIColor colorWithWhite:1 alpha:0.94];
     }];
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
@@ -2045,6 +2064,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         return d;
     };
     button.configuration = style;
+    button.titleLabel.numberOfLines = 1;
+    button.titleLabel.lineBreakMode = NSLineBreakByClipping;
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = 0.8;
 }
 - (UIButton *)pillButton:(NSString *)title primary:(BOOL)primary {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -2234,15 +2257,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.cropBar addSubview:self.cropSizeLabel];
     [self.view addSubview:self.cropBar];
 
-    if (self.freezeMode) {
-        // 冻结模式工具条：去掉外层磨砂卡片背景，只留图标 + 文字（按钮自身的选中/白色小背景保留）。
-        self.toolBar.backgroundColor = UIColor.clearColor;
-        self.toolBarBlur.hidden = YES;
-        self.toolBar.layer.cornerRadius = 0;
-        self.toolBar.layer.borderWidth = 0;
-        self.toolBar.layer.shadowOpacity = 0;
-        self.toolBar.clipsToBounds = NO;
-    }
+    // 全图/冻结编辑同样保留磨砂卡片背景，工具按键在任意画面上都清晰。
 
     [self applyCanvasStyle];
     [self rebuildStylePanel];
@@ -2258,9 +2273,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
     CGFloat topY = safeTop + 2;
     CGFloat topH = 36;
-    self.cancelButton.frame = CGRectMake(10, topY, 64, topH);
-    self.saveButton.frame = CGRectMake(bounds.size.width - 10 - 64, topY, 64, topH);
-    CGFloat frameW = 86;
+    self.cancelButton.frame = CGRectMake(10, topY, 78, topH);
+    self.saveButton.frame = CGRectMake(bounds.size.width - 10 - 78, topY, 78, topH);
+    CGFloat frameW = 92;
     self.frameButton.frame = CGRectMake((bounds.size.width - frameW) / 2.0, topY, frameW, topH);
 
     CGFloat toolH = 86;
@@ -2284,13 +2299,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 
     BOOL freeze = self.freezeMode;
-    CGFloat imageTop = freeze ? 0.0 : topY + topH + 6;
-    CGFloat imageBottom = freeze ? bounds.size.height : CGRectGetMinY(self.toolBar.frame) - 8;
+    // 全图编辑也避让顶部按键与底部工具栏，图片不压住按键。
+    CGFloat imageTop = topY + topH + 6;
+    CGFloat imageBottom = CGRectGetMinY(self.toolBar.frame) - 8;
     CGFloat clipH = MAX(0.0, imageBottom - imageTop);
     self.stageClip.frame = CGRectMake(0, imageTop, bounds.size.width, clipH);
     if (self.backdropImageView.image != self.baseImage) self.backdropImageView.image = self.baseImage;
-    CGFloat availW = freeze ? bounds.size.width : bounds.size.width - 12;
-    CGFloat availH = freeze ? bounds.size.height : clipH;
+    CGFloat availW = bounds.size.width - 12;
+    CGFloat availH = clipH;
     CGSize img = self.baseImage.size;
     if (img.width > 0 && img.height > 0 && availW > 0 && availH > 0) {
         if (!CGSizeEqualToSize(self.lastImageSize, img)) {
@@ -2316,6 +2332,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [self applyZoomTransform];
     }
 
+    [self.view bringSubviewToFront:self.toolBar];
+    [self.view bringSubviewToFront:self.cancelButton];
+    [self.view bringSubviewToFront:self.frameButton];
+    [self.view bringSubviewToFront:self.saveButton];
     // 裁切条与普通工具栏同位；裁切中保持选择框位置。
     self.cropBar.frame = self.toolBar.frame;
     [self layoutCropBar];
@@ -2456,7 +2476,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         else if (code == STToolRedo) enabled = self.redoStack.count > 0;
         UIImage *icon = STIconNamedSized(items[i][1], 19.0) ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
-            toolButton.lightForeground = self.freezeMode;
+            toolButton.lightForeground = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
             [toolButton setIcon:icon title:items[i][0] selected:selected enabled:enabled];
         } else {
             UIButtonConfiguration *style = [UIButtonConfiguration plainButtonConfiguration];
@@ -2497,7 +2517,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat labelWidth = ceil([label sizeWithAttributes:@{NSFontAttributeName: labelFont}].width);
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(x, 8, labelWidth, 20)];
     title.font = labelFont;
-    title.textColor = self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.88] : UIColor.secondaryLabelColor;
+    title.textColor = UIColor.secondaryLabelColor;
     title.text = label;
     title.userInteractionEnabled = NO;
     [self.stylePanel addSubview:title];
@@ -2507,7 +2527,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     slider.maximumValue = max;
     slider.value = value;
     slider.minimumTrackTintColor = UIColor.systemBlueColor;
-    slider.maximumTrackTintColor = self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.32] : [UIColor.labelColor colorWithAlphaComponent:0.16];
+    slider.maximumTrackTintColor = [UIColor.labelColor colorWithAlphaComponent:0.16];
     slider.accessibilityIdentifier = key;
     slider.accessibilityLabel = label;
     [slider addTarget:self action:@selector(styleSliderChanged:) forControlEvents:UIControlEventValueChanged];
@@ -2516,7 +2536,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     x += sliderWidth + 2.0;
     UILabel *valueLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, 8, 30, 20)];
     valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightBold];
-    valueLabel.textColor = self.freezeMode ? UIColor.whiteColor : UIColor.labelColor;
+    valueLabel.textColor = UIColor.labelColor;
     valueLabel.textAlignment = NSTextAlignmentLeft;
     valueLabel.userInteractionEnabled = NO;
     [self.stylePanel addSubview:valueLabel];
@@ -2543,12 +2563,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
     NSArray<NSString *> *keys = @[];
     NSArray<NSString *> *titles = @[];
     NSArray<NSNumber *> *mins = @[@0], *maxs = @[@1], *vals = @[@1];
-    if (self.currentTool == STToolArrow || self.currentTool == STToolDoodle || self.currentTool == STToolRectangle) {
+    if (self.currentTool == STToolRectangle) {
+        keys = @[@"thickness", @"rectRadius"];
+        titles = @[@"粗细", @"圆角"];
+        mins = @[@0.5, @0.0];
+        maxs = @[@6.0, @36.0];
+        vals = @[@(_thicknessValues[toolIndex]), @(self.rectCornerRadius)];
+    } else if (self.currentTool == STToolArrow || self.currentTool == STToolDoodle) {
         keys = @[@"thickness"];
         titles = @[@"粗细"];
-        // 方框粗细上限 6 倍，箭头/涂鸦保持 2 倍。
+        // 箭头粗细上限 3 倍，涂鸦保持 2 倍。
         mins = @[@0.5];
-        maxs = @[@(self.currentTool == STToolRectangle ? 6.0 : 2.0)];
+        maxs = @[@(self.currentTool == STToolArrow ? 3.0 : 2.0)];
         vals = @[@(_thicknessValues[toolIndex])];
     } else if (self.currentTool == STToolText) {
         keys = @[@"font"];
@@ -2591,10 +2617,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         colorButton.frame = CGRectMake(x, centerY - 13.0, 26.0, 26.0);
         colorButton.layer.cornerRadius = 13.0;
         colorButton.layer.borderWidth = 2.0;
-        colorButton.layer.borderColor = (self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.45] : [UIColor.labelColor colorWithAlphaComponent:0.20]).CGColor;
+        colorButton.layer.borderColor = [UIColor.labelColor colorWithAlphaComponent:0.20].CGColor;
         UIColor *current = [self currentStrokeColor];
         if (CGColorGetAlpha(current.CGColor) < 0.02) {
-            colorButton.backgroundColor = self.freezeMode ? [UIColor.whiteColor colorWithAlphaComponent:0.18] : [UIColor.labelColor colorWithAlphaComponent:0.08];
+            colorButton.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.08];
         } else {
             colorButton.backgroundColor = current;
         }
@@ -2615,7 +2641,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         sequence.frame = CGRectMake(x, centerY - 14.0, 28.0, 28.0);
         sequence.layer.cornerRadius = 8.0;
         [sequence setTitle:@"#" forState:UIControlStateNormal];
-        [sequence setTitleColor:(self.freezeMode ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
+        [sequence setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
         sequence.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
         sequence.accessibilityLabel = @"箭头编号";
         [sequence addTarget:self action:@selector(sequenceButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
@@ -2642,6 +2668,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
         label.text = [NSString stringWithFormat:@"%ld%%", (long)llround(self.highlightStrength * 100.0)];
     } else if ([key isEqualToString:@"hlRadius"]) {
         label.text = [NSString stringWithFormat:@"%ld", (long)llround(self.highlightCornerRadius)];
+    } else if ([key isEqualToString:@"rectRadius"]) {
+        label.text = [NSString stringWithFormat:@"%ld", (long)llround(self.rectCornerRadius)];
     } else if ([key isEqualToString:@"mosaic"]) {
         label.text = [NSString stringWithFormat:@"%ld", (long)llround(self.mosaicStrength)];
     } else if ([key isEqualToString:@"magSize"]) {
@@ -2658,6 +2686,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         else if ([key isEqualToString:@"font"]) slider.value = _thicknessValues[STToolText];
         else if ([key isEqualToString:@"hlDepth"]) slider.value = self.highlightStrength;
         else if ([key isEqualToString:@"hlRadius"]) slider.value = self.highlightCornerRadius;
+        else if ([key isEqualToString:@"rectRadius"]) slider.value = self.rectCornerRadius;
         else if ([key isEqualToString:@"mosaic"]) slider.value = self.mosaicStrength;
         else if ([key isEqualToString:@"magSize"]) slider.value = self.magnifierSize;
         else if ([key isEqualToString:@"magZoom"]) slider.value = self.magnifierZoom;
@@ -2717,6 +2746,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
     } else if ([key isEqualToString:@"hlRadius"]) {
         self.highlightCornerRadius = slider.value;
         if (selected && selected.kind == STAnnotationKindHighlight) {
+            selected.cornerRadius = slider.value / minSide;
+            redraw = YES;
+        }
+    } else if ([key isEqualToString:@"rectRadius"]) {
+        self.rectCornerRadius = slider.value;
+        self.canvas.rectCornerRadius = slider.value;
+        if (selected && selected.kind == STAnnotationKindRectangle) {
             selected.cornerRadius = slider.value / minSide;
             redraw = YES;
         }
@@ -2869,11 +2905,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (annotation.kind == STAnnotationKindArrow) {
         target = STToolArrow;
         CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolArrow));
-        _thicknessValues[STToolArrow] = MAX(0.5, MIN(2.0, value));
+        _thicknessValues[STToolArrow] = MAX(0.5, MIN(3.0, value));
     } else if (annotation.kind == STAnnotationKindRectangle) {
         target = STToolRectangle;
         CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolRectangle));
         _thicknessValues[STToolRectangle] = MAX(0.5, MIN(6.0, value));
+        self.rectCornerRadius = MAX(0.0, MIN(36.0, annotation.cornerRadius * minSide));
     } else if (annotation.kind == STAnnotationKindHighlight) {
         target = STToolHighlight;
         self.highlightStrength = MAX(0.15, MIN(0.85, annotation.strength > 0 ? annotation.strength : 0.55));
@@ -3368,16 +3405,9 @@ static const NSInteger kSTEditorUndoLimit = 8;
 - (void)applyEditorAppearance {
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     self.tintOverlay.backgroundColor = dark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
-    self.toolBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
+    self.toolBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.78] : [UIColor colorWithWhite:1 alpha:0.82];
     self.toolBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
-    if (self.freezeMode) {
-        self.toolBar.backgroundColor = UIColor.clearColor;
-        self.toolBarBlur.hidden = YES;
-        self.toolBar.layer.cornerRadius = 0;
-        self.toolBar.layer.borderWidth = 0;
-        self.toolBar.layer.shadowOpacity = 0;
-        self.toolBar.clipsToBounds = NO;
-    }
+    self.toolBarBlur.hidden = NO;
     self.cropBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
     self.cropBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
     [self applyPillStyleToButton:self.cancelButton title:@"取消" primary:NO];
