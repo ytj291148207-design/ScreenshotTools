@@ -120,6 +120,29 @@ static NSString *STImageBase64(UIImage *image) {
 
 // ------------------------------------------------ 系统 Vision（本地）
 
+// Vision 请求/处理器永不释放池：崩溃 .ips 实证为 ANE 模型 dealloc 时
+// _dispatch_semaphore_dispose「Semaphore object deallocated while in
+// use」（iOS 16.3.1 SpringBoard 内）。Snapper3 把 OCR 放独立守护进程
+// snapper3ocrd 避开此坑；进程内最稳妥的等价手段是请求/处理器用完
+// 不 dealloc（OCR 低频，每次多留一份模型引用，换绝不安全模式）。
+static void STVisionRetainForever(id object) {
+    if (!object) return;
+    static NSMutableArray *pool;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pool = [NSMutableArray array]; });
+    @synchronized (pool) { [pool addObject:object]; }
+}
+// Snapper 守护进程同款参数：preferBackgroundProcessing + usesCPUOnly，
+// 两者都在全部配置完成后最后设置（改 revision/语言可能重置）。
+static void STVisionApplySafeConfig(VNRecognizeTextRequest *request) {
+    if ([request respondsToSelector:@selector(setPreferBackgroundProcessing:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setPreferBackgroundProcessing:), YES);
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
+}
+
 static NSArray<NSString *> *STVisionLanguages(STOCRLanguage language) {
     switch (language) {
         case STOCRLanguageZhHant: return @[@"zh-Hant", @"en-US"];
@@ -213,8 +236,8 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     // minimumTextHeight 为 iOS 16+ 属性（默认 1/32 会吞掉截图正文
     // 小字，设 0 不设下限）；iOS 15 无此 setter，必须运行时守卫，
     // 否则 unrecognized selector 崩溃。iOS 15 靠 2x 放大兜底小字。
-    if ([request respondsToSelector:@selector(setMinimumTextHeight:)])
-        request.minimumTextHeight = 0.0f;
+    // 不设 minimumTextHeight（Snapper 守护进程亦不设；0 会让检测器
+    // 走全图小字路径，模型负载与崩溃面都更大）。小字靠放大钳制。
     // iOS 16+ 自动检测语言会忽略 recognitionLanguages（中文被按英文
     // 模型识别成拉丁乱码的头号嫌疑），必须显式关掉；语言最后设置，
     // 避免改 revision/level 时被重置。zh-Hans 必须排第一。
@@ -224,12 +247,7 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     if (languages.count) request.recognitionLanguages = languages;
     // 中文不支持语言校正，开启会让整请求报错/为空；调用方按语言决定。
     request.usesLanguageCorrection = correction;
-    // usesCPUOnly 最后设置并强制 YES：改 revision/level/语言都可能
-    // 重置内部配置，ANE 路径在 iOS 16.3.1 SpringBoard 内 dealloc
-    // 信号量崩溃（安全模式），只走 CPU。
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
+    STVisionApplySafeConfig(request);
     NSLog(@"[ScreenshotTools OCR] revision=%ld level=%ld correction=%d "
           @"languages=%@ image=%dx%d",
           (long)revision, (long)level, correction,
@@ -239,6 +257,9 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:image.CGImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
+    STVisionRetainForever(request);
+    STVisionRetainForever(handler);
+    STDiagLog(@"OCR perform begin");
     NSError *performError = nil;
     BOOL performed = NO;
     // iOS 16.3.1 Vision/ANE 已知崩溃（.ips：VNCRImageReaderDetector
@@ -342,15 +363,15 @@ static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
     if (revision > 0) request.revision = (NSUInteger)revision;
     // 改 revision 会重置语言，之后再设一次保证单语言生效。
     request.recognitionLanguages = @[language];
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
+    STVisionApplySafeConfig(request);
     NSLog(@"[ScreenshotTools OCR] snapper-style level=%ld revision=%ld "
           @"language=%@ image=%dx%d", (long)level, (long)revision, language,
           (int)CGImageGetWidth(image.CGImage),
           (int)CGImageGetHeight(image.CGImage));
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:image.CGImage options:@{}];
+    STVisionRetainForever(request);
+    STVisionRetainForever(handler);
     NSError *performError = nil;
     BOOL performed = NO;
     // iOS 16.3.1 Vision/ANE 已知崩溃（.ips：VNCRImageReaderDetector
@@ -439,10 +460,10 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
         if (errorMessage) *errorMessage = @"图片无效（无像素数据）";
         return nil;
     }
-    BOOL ios16 = [NSProcessInfo.processInfo
-        isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
-    NSInteger primaryRevision = ios16 ? (NSInteger)VNRecognizeTextRequestRevision3
-                                      : (NSInteger)VNRecognizeTextRequestRevision2;
+    // Revision2 + Fast（Snapper/Clippa 同款低负载组合）：Revision3
+    // Accurate 在 iOS 16.3.1 SB 内走 ANE 大模型，dealloc 信号量崩溃
+    // 反复实证；Rev2/Fast 模型小、CPU 路径稳，中文识别足够。
+    NSInteger primaryRevision = (NSInteger)VNRecognizeTextRequestRevision2;
     // 语言：与当前 revision 支持表取交集；查不到表时直接用期望语言，
     // 绝不因查询失败把语言清空（旧版清空后默认英文，中文必空）。
     NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
@@ -451,7 +472,7 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
     if ([VNRecognizeTextRequest respondsToSelector:
             @selector(supportedRecognitionLanguagesForTextRecognitionLevel:revision:error:)])
         supported = [VNRecognizeTextRequest
-            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
+            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelFast
             revision:(NSUInteger)primaryRevision error:&supportedError];
     NSMutableArray<NSString *> *languages = [NSMutableArray array];
     if (supported.count) {
@@ -512,9 +533,17 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
     if (chinese && languages.count > 1)
         primaryLanguages = @[singleLanguage];
     double score = 0;
-    text = STVisionRecognizeScored(sized, YES,
-        VNRequestTextRecognitionLevelAccurate, primaryRevision,
+    STDiagLog([NSString stringWithFormat:
+        @"OCR begin lang=%@ rev=%ld fast=1 img=%dx%d",
+        [primaryLanguages componentsJoinedByString:@","],
+        (long)primaryRevision,
+        (int)CGImageGetWidth(sized.CGImage),
+        (int)CGImageGetHeight(sized.CGImage)]);
+    // 中文关语言校正（校正模型额外负载，中文亦不受益）。
+    text = STVisionRecognizeScored(sized, !chinese,
+        VNRequestTextRecognitionLevelFast, primaryRevision,
         primaryLanguages, &lastError, &score, chinese);
+    STDiagLog(text.length ? @"OCR end ok" : @"OCR end empty/fail");
     if (text.length) return text;
     if (errorMessage) {
         *errorMessage = lastError.length ? lastError :
@@ -837,11 +866,20 @@ void STOCRRecognize(UIImage *image, STOCRCompletion completion) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"图片无效，无法 OCR"); });
         return;
     }
-    switch (STOCRServiceValue()) {
-        case STOCRServiceBaidu: STBaiduOCRRecognize(image, completion); break;
-        case STOCRServiceTencent: STTencentOCRRecognize(image, completion); break;
-        case STOCRServiceVision:
-        default: STVisionFallback(image, nil, completion); break;
+    STDiagLog(@"OCR trigger");
+    @try {
+        switch (STOCRServiceValue()) {
+            case STOCRServiceBaidu: STBaiduOCRRecognize(image, completion); break;
+            case STOCRServiceTencent: STTencentOCRRecognize(image, completion); break;
+            case STOCRServiceVision:
+            default: STVisionFallback(image, nil, completion); break;
+        }
+    } @catch (NSException *exception) {
+        STDiagLog([NSString stringWithFormat:@"OCR trigger exception %@",
+                   exception.reason ?: exception.name]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, @"OCR 失败，请重试");
+        });
     }
 }
 
@@ -1106,6 +1144,11 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
             finishOnce(nil, @"系统翻译初始化失败");
             return;
         }
+        // 同 Vision：translator/request 永不释放，防私有框架对象
+        // dealloc 时 mach port/信号量崩溃带崩 SpringBoard。
+        STVisionRetainForever(translator);
+        STVisionRetainForever(request);
+        STDiagLog(@"system translate begin");
         // Clippa 用的入口：translate:useDedicatedTextMachPort:，
         // 结果经 delegate/completion 回调；多签名探测。
         void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {

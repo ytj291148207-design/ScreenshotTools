@@ -2225,33 +2225,30 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CADisplayLink *_glowLink;
     CGFloat _glowPhase;
 }
-// 高级感九档：深色底 3x3 网格，每格流光发光框 + 图标样本 + 档位名，
-// 选中高亮（描边加粗 + 勾）。关闭档单独一行在网格上方。
+// 九档选择器（系统风格）：系统底色 + 中性卡片 3x3 网格，只有图标
+// 样本本身炫彩流动，卡片/背景不发光、不带饱和色底；选中系统蓝描边
+// + 勾。关闭档单独一行在网格上方。
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"按键图标炫光";
-    self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1.0];
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     _tierButtons = [NSMutableArray array];
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
     hint.tag = 7001;
     hint.text = @"只亮按键图标，文字保持普通颜色";
     hint.font = [UIFont systemFontOfSize:13];
-    hint.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    hint.textColor = UIColor.secondaryLabelColor;
     hint.textAlignment = NSTextAlignmentCenter;
     [self.view addSubview:hint];
     for (NSInteger tier = 0; tier < 10; tier++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = tier;
-        btn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
-        btn.layer.cornerRadius = 18;
+        btn.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        btn.layer.cornerRadius = 12;
         btn.layer.cornerCurve = kCACornerCurveContinuous;
-        btn.layer.masksToBounds = NO;
-        // 流光发光框：渐变描边层（tag 8001）+ 同色辉光阴影
-        CAGradientLayer *border = [CAGradientLayer layer];
-        border.name = @"glowBorder";
-        border.cornerRadius = 18;
-        border.borderWidth = 1.5;
-        [btn.layer insertSublayer:border atIndex:0];
+        btn.layer.masksToBounds = YES;
+        btn.layer.borderWidth = 1.0;
+        btn.layer.borderColor = UIColor.separatorColor.CGColor;
         UIImageView *iv = [[UIImageView alloc] initWithImage:
             [[UIImage systemImageNamed:@"camera.viewfinder"]
                 imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
@@ -2263,7 +2260,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         name.tag = 8003;
         name.text = STButtonGlowTierNames()[(NSUInteger)tier];
         name.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-        name.textColor = UIColor.whiteColor;
+        name.textColor = UIColor.labelColor;
         name.textAlignment = NSTextAlignmentCenter;
         name.userInteractionEnabled = NO;
         [btn addSubview:name];
@@ -2271,7 +2268,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         check.tag = 8004;
         check.text = @"✓";
         check.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-        check.textColor = UIColor.whiteColor;
+        check.textColor = UIColor.systemBlueColor;
         check.textAlignment = NSTextAlignmentCenter;
         check.userInteractionEnabled = NO;
         [btn addSubview:check];
@@ -2321,9 +2318,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         _tierButtons[(NSUInteger)tier].frame = CGRectMake(x, y, cellW, cellH);
     }
     for (UIButton *btn in _tierButtons) {
-        for (CALayer *layer in btn.layer.sublayers)
-            if ([layer.name isEqualToString:@"glowBorder"])
-                layer.frame = btn.bounds;
         UIImageView *iv = [btn viewWithTag:8002];
         UILabel *name = [btn viewWithTag:8003];
         UILabel *check = [btn viewWithTag:8004];
@@ -2346,45 +2340,21 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     for (UIButton *btn in _tierButtons) {
         NSInteger tier = btn.tag;
         BOOL isSel = tier == selected;
+        // 只图标样本炫彩流动；卡片中性、背景不发光（无 shadow/渐变底）。
         UIColor *solid = STButtonGlowTierColor(tier, _glowPhase);
-        CAGradientLayer *border = nil;
-        for (CALayer *layer in btn.layer.sublayers)
-            if ([layer.name isEqualToString:@"glowBorder"])
-                border = (CAGradientLayer *)layer;
-        if (tier == 0) {
-            border.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.18].CGColor,
-                              (id)[UIColor colorWithWhite:1 alpha:0.18].CGColor];
-            border.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
-            btn.layer.shadowOpacity = 0;
-        } else {
-            NSMutableArray *colors = [NSMutableArray array];
-            for (int i = 0; i <= 9; i++)
-                [colors addObject:(id)STButtonGlowTierColor(tier,
-                    _glowPhase + i / 9.0).CGColor];
-            border.colors = colors;
-            border.startPoint = CGPointMake(0, 0);
-            border.endPoint = CGPointMake(1, 1);
-            // 渐变层作描边：用 borderColor 实色 + 渐变底光晕模拟流光框
-            border.borderColor = solid.CGColor;
-            border.opacity = isSel ? 0.28 : 0.14;
-            btn.layer.shadowColor = solid.CGColor;
-            btn.layer.shadowRadius = tier == 9 ? 18 : 12;
-            btn.layer.shadowOpacity = isSel ? 0.95 : 0.55;
-            btn.layer.shadowOffset = CGSizeZero;
-        }
-        border.borderWidth = isSel ? 2.5 : 1.5;
+        btn.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        btn.layer.shadowOpacity = 0;
+        btn.layer.shadowRadius = 0;
+        btn.layer.borderWidth = isSel ? 2.0 : 1.0;
+        btn.layer.borderColor = isSel ? UIColor.systemBlueColor.CGColor
+                                      : UIColor.separatorColor.CGColor;
         UIImageView *iv = [btn viewWithTag:8002];
-        iv.tintColor = tier == 0 ? [UIColor colorWithWhite:1 alpha:0.5] : solid;
-        iv.layer.shadowColor = solid.CGColor;
-        iv.layer.shadowRadius = tier == 9 ? 13 : 9;
-        iv.layer.shadowOpacity = tier == 0 ? 0 : 1.0;
-        iv.layer.shadowOffset = CGSizeZero;
-        iv.layer.masksToBounds = NO;
+        iv.tintColor = tier == 0 ? UIColor.secondaryLabelColor : solid;
+        iv.layer.shadowOpacity = 0;
+        iv.layer.shadowRadius = 0;
         UILabel *check = [btn viewWithTag:8004];
         check.hidden = !isSel;
-        check.textColor = tier == 0 ? UIColor.whiteColor : solid;
-        btn.backgroundColor = [UIColor colorWithWhite:1
-                                                alpha:isSel ? 0.13 : 0.06];
+        check.textColor = UIColor.systemBlueColor;
     }
 }
 - (void)tierTapped:(UIButton *)sender {

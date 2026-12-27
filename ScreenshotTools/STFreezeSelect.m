@@ -604,21 +604,20 @@ static const char STGlowOriginalImageKey;
                                                 tier:_buttonGlowTier
                                                phase:phase];
                 iv.tintColor = nil;
-                sub.layer.shadowColor = solid.CGColor;
-                sub.layer.shadowRadius = bright ? 13.0 : 9.0;
-                sub.layer.shadowOpacity = 1.0;
-                sub.layer.shadowOffset = CGSizeZero;
-                sub.layer.masksToBounds = NO;
+                // 炫光只在图标 logo 本身（渐变渲染成图），不加 shadow
+                // 辉光：背景/卡片/按键底不发光、无光晕溢出。
+                sub.layer.shadowOpacity = 0;
+                sub.layer.shadowRadius = 0;
+                sub.layer.shadowColor = UIColor.clearColor.CGColor;
             } else if ([sub isKindOfClass:UILabel.class]) {
                 sub.layer.shadowOpacity = 0;
                 sub.layer.shadowRadius = 0;
             }
         }
-        targets[i].layer.shadowColor = solid.CGColor;
-        targets[i].layer.shadowRadius = bright ? 16.0 : 10.0;
-        targets[i].layer.shadowOpacity = bright ? 0.6 : 0.35;
-        targets[i].layer.shadowOffset = CGSizeZero;
-        targets[i].layer.masksToBounds = NO;
+        targets[i].layer.shadowOpacity = 0;
+        targets[i].layer.shadowRadius = 0;
+        targets[i].layer.shadowColor = UIColor.clearColor.CGColor;
+        (void)solid; (void)bright;
     }
 }
 - (void)clearButtonGlowShadows {
@@ -1644,6 +1643,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     UIView *_panelView;          // 历史 / OCR 面板容器（全屏压暗层）
     UICollectionView *_historyGrid;
     NSArray<NSDictionary *> *_historyShown;
+    UIView *_historyViewer;          // 历史查看页（点图查看，非贴图）
+    NSDictionary *_viewerEntry;
+    UIImage *_viewerImage;
     UILabel *_toastLabel;
     NSUInteger _toastToken;
     NSUInteger _sessionGeneration;
@@ -2736,7 +2738,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
        shouldReceiveTouch:(UITouch *)touch {
-    // 点卡片外压暗区关闭，点卡片内不关闭
+    // 点卡片外压暗区关闭，点卡片/历史查看页内不关闭
+    if (_historyViewer && [touch.view isDescendantOfView:_historyViewer])
+        return NO;
     UIView *card = [_panelView viewWithTag:9001];
     return ![touch.view isDescendantOfView:card];
 }
@@ -2751,6 +2755,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     _panelView = nil;
     _historyGrid = nil;
     _historyShown = nil;
+    _historyViewer = nil;
+    _viewerEntry = nil;
+    _viewerImage = nil;
     [UIView animateWithDuration:0.2 animations:^{
         panel.alpha = 0;
     } completion:^(BOOL finished) {
@@ -2782,10 +2789,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         return;
     }
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
-    CGFloat itemW = (cardBounds.size.width - 16 * 2 - 10 * 2) / 3.0;
-    layout.itemSize = CGSizeMake(itemW, itemW * 0.85 + 36); // 图 + 下方复制/保存按键行
-    layout.minimumInteritemSpacing = 10;
-    layout.minimumLineSpacing = 10;
+    CGFloat itemW = (cardBounds.size.width - 16 * 2 - 6 * 2) / 3.0;
+    layout.itemSize = CGSizeMake(itemW, itemW); // 干净方形网格（系统相册感），点图查看
+    layout.minimumInteritemSpacing = 6;
+    layout.minimumLineSpacing = 6;
     layout.sectionInset = UIEdgeInsetsMake(6, 16, 16, 16);
     UICollectionView *grid = [[UICollectionView alloc]
         initWithFrame:CGRectMake(0, 52, cardBounds.size.width,
@@ -2820,49 +2827,13 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         iv.tag = 1;
         iv.contentMode = UIViewContentModeScaleAspectFill;
         iv.clipsToBounds = YES;
-        iv.layer.cornerRadius = 10;
+        iv.layer.cornerRadius = 6;
         iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
         iv.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [cell.contentView addSubview:iv];
     }
-    // 每图下方左「复制」右「保存」按键，点按直接执行；无来源角标。
-    UIButton *copyBtn = [cell.contentView viewWithTag:2];
-    UIButton *saveBtn = [cell.contentView viewWithTag:3];
-    if (!copyBtn) {
-        copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        copyBtn.tag = 2;
-        [copyBtn setTitle:@"复制" forState:UIControlStateNormal];
-        copyBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        [copyBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        copyBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
-        copyBtn.layer.cornerRadius = 8;
-        copyBtn.layer.cornerCurve = kCACornerCurveContinuous;
-        [copyBtn addTarget:self action:@selector(historyCopyTapped:)
-          forControlEvents:UIControlEventTouchUpInside];
-        [cell.contentView addSubview:copyBtn];
-    }
-    if (!saveBtn) {
-        saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        saveBtn.tag = 3;
-        [saveBtn setTitle:@"保存" forState:UIControlStateNormal];
-        saveBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        [saveBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        saveBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
-        saveBtn.layer.cornerRadius = 8;
-        saveBtn.layer.cornerCurve = kCACornerCurveContinuous;
-        [saveBtn addTarget:self action:@selector(historySaveTapped:)
-          forControlEvents:UIControlEventTouchUpInside];
-        [cell.contentView addSubview:saveBtn];
-    }
-    CGFloat cw = cell.contentView.bounds.size.width;
-    CGFloat ch = cell.contentView.bounds.size.height;
-    iv.frame = CGRectMake(0, 0, cw, ch - 36);
-    CGFloat btnW = (cw - 6) / 2.0;
-    copyBtn.frame = CGRectMake(0, ch - 32, btnW, 32);
-    saveBtn.frame = CGRectMake(btnW + 6, ch - 32, btnW, 32);
-    copyBtn.accessibilityLabel = @"复制";
-    saveBtn.accessibilityLabel = @"保存";
+    iv.frame = cell.contentView.bounds;
     iv.image = nil;
     if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count) {
         NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
@@ -2871,27 +2842,171 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     return cell;
 }
 
-- (NSDictionary *)historyEntryForButton:(UIButton *)sender {
-    UIView *v = sender;
-    while (v && ![v isKindOfClass:UICollectionViewCell.class]) v = v.superview;
-    if (!v || !_historyGrid) return nil;
-    NSIndexPath *path = [_historyGrid indexPathForCell:(UICollectionViewCell *)v];
-    if (!path || path.item < 0 ||
-        (NSUInteger)path.item >= _historyShown.count) return nil;
-    return _historyShown[(NSUInteger)path.item];
+// 历史查看页：点图查看（系统相册感）——深色底、图片居中可缩放、
+// 顶部关闭、底部系统样式按键（复制/保存/贴图/删除）。不再点图即贴。
+- (void)showHistoryViewerForEntry:(NSDictionary *)entry image:(UIImage *)image {
+    if (!_panelView || !image) return;
+    [_historyViewer removeFromSuperview];
+    _viewerEntry = entry;
+    _viewerImage = image;
+    CGRect bounds = _panelView.bounds;
+    UIView *viewer = [[UIView alloc] initWithFrame:bounds];
+    viewer.backgroundColor = UIColor.blackColor;
+    viewer.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:bounds];
+    scroll.minimumZoomScale = 1.0;
+    scroll.maximumZoomScale = 4.0;
+    scroll.showsHorizontalScrollIndicator = NO;
+    scroll.showsVerticalScrollIndicator = NO;
+    scroll.delegate = (id<UIScrollViewDelegate>)self;
+    scroll.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    scroll.tag = 9201;
+    UIImageView *iv = [[UIImageView alloc] initWithImage:image];
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.tag = 9202;
+    CGFloat scale = MIN(bounds.size.width / MAX(image.size.width, 1),
+                        bounds.size.height / MAX(image.size.height, 1));
+    scale = MIN(scale, 1.0);
+    iv.frame = CGRectMake(0, 0, image.size.width * scale,
+                          image.size.height * scale);
+    iv.center = CGPointMake(bounds.size.width / 2, bounds.size.height / 2);
+    [scroll addSubview:iv];
+    scroll.contentSize = bounds.size;
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(historyViewerDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [scroll addGestureRecognizer:doubleTap];
+    [viewer addSubview:scroll];
+
+    // 顶部：关闭（回历史网格）
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(16, 54, 36, 36);
+    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"]
+           forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:1 alpha:0.85];
+    close.accessibilityLabel = @"关闭";
+    [close addTarget:self action:@selector(historyViewerClose)
+        forControlEvents:UIControlEventTouchUpInside];
+    [viewer addSubview:close];
+
+    // 底部：系统材质工具条，复制/保存/贴图/删除
+    CGFloat barH = 76;
+    UIVisualEffectView *bar = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+    bar.frame = CGRectMake(0, bounds.size.height - barH,
+                           bounds.size.width, barH);
+    bar.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                           UIViewAutoresizingFlexibleTopMargin;
+    [viewer addSubview:bar];
+    NSArray<NSArray<NSString *> *> *items = @[
+        @[@"doc.on.doc", @"复制"],
+        @[@"square.and.arrow.down", @"保存"],
+        @[@"pin", @"贴图"],
+        @[@"trash", @"删除"],
+    ];
+    CGFloat itemW = bounds.size.width / items.count;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.frame = CGRectMake(itemW * i, 6, itemW, barH - 18);
+        btn.tag = (NSInteger)i;
+        BOOL destructive = i == items.count - 1;
+        btn.tintColor = destructive ? UIColor.systemRedColor
+                                    : UIColor.whiteColor;
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:items[i][0]]];
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        icon.tintColor = btn.tintColor;
+        icon.frame = CGRectMake((itemW - 24) / 2, 4, 24, 24);
+        icon.userInteractionEnabled = NO;
+        [btn addSubview:icon];
+        UILabel *label = [[UILabel alloc]
+            initWithFrame:CGRectMake(0, 32, itemW, 18)];
+        label.text = items[i][1];
+        label.font = [UIFont systemFontOfSize:12];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.textColor = btn.tintColor;
+        label.userInteractionEnabled = NO;
+        [btn addSubview:label];
+        btn.accessibilityLabel = items[i][1];
+        [btn addTarget:self action:@selector(historyViewerAction:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [bar.contentView addSubview:btn];
+    }
+    _historyViewer = viewer;
+    [_panelView addSubview:viewer];
+    viewer.alpha = 0;
+    [UIView animateWithDuration:0.2 animations:^{ viewer.alpha = 1; }];
 }
-- (void)historyCopyTapped:(UIButton *)sender {
-    NSDictionary *entry = [self historyEntryForButton:sender];
-    UIImage *image = entry ? [self historyImageForEntry:entry] : nil;
-    if (!image) { [self showToast:@"图片已不存在"]; return; }
-    UIPasteboard.generalPasteboard.image = image;
-    [self showToast:@"已复制"];
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    return [scrollView viewWithTag:9202];
 }
-- (void)historySaveTapped:(UIButton *)sender {
-    NSDictionary *entry = [self historyEntryForButton:sender];
-    UIImage *image = entry ? [self historyImageForEntry:entry] : nil;
+- (void)historyViewerDoubleTap:(UITapGestureRecognizer *)g {
+    UIScrollView *scroll = (UIScrollView *)g.view;
+    if (![scroll isKindOfClass:UIScrollView.class]) return;
+    [scroll setZoomScale:scroll.zoomScale > 1.01 ? 1.0 : 2.5 animated:YES];
+}
+- (void)historyViewerClose {
+    UIView *viewer = _historyViewer;
+    _historyViewer = nil;
+    _viewerEntry = nil;
+    _viewerImage = nil;
+    [UIView animateWithDuration:0.2 animations:^{ viewer.alpha = 0; }
+        completion:^(BOOL finished) { [viewer removeFromSuperview]; }];
+}
+- (void)historyViewerAction:(UIButton *)sender {
+    UIImage *image = _viewerImage;
+    NSDictionary *entry = _viewerEntry;
     if (!image) { [self showToast:@"图片已不存在"]; return; }
-    [self saveImage:image]; // 保存成功/失败 toast 在 saveImage 内
+    switch (sender.tag) {
+        case 0:
+            UIPasteboard.generalPasteboard.image = image;
+            [self showToast:@"已复制"];
+            break;
+        case 1:
+            [self saveImage:image];
+            break;
+        case 2: {
+            CGRect rect = [self historyRectForEntry:entry image:image];
+            [self dismissPanel];
+            [self addPinImage:image frame:rect animated:YES];
+            break;
+        }
+        case 3: {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:nil message:nil
+                preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            [sheet addAction:[UIAlertAction actionWithTitle:@"删除"
+                style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *a) {
+                    STSnapManager *strong = weakSelf;
+                    if (!strong) return;
+                    [strong deleteHistoryEntry:entry];
+                    NSMutableArray *shown =
+                        [strong->_historyShown mutableCopy];
+                    [shown removeObject:entry];
+                    strong->_historyShown = shown;
+                    [strong historyViewerClose];
+                    [strong->_historyGrid reloadData];
+                    [strong showToast:@"已删除"];
+                    if (strong->_historyShown.count == 0)
+                        [strong showHistory];
+                }]];
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            if (sheet.popoverPresentationController) {
+                sheet.popoverPresentationController.sourceView = sender;
+                sheet.popoverPresentationController.sourceRect = sender.bounds;
+            }
+            if (![self presentViewController:sheet])
+                [self showToast:@"无法打开菜单"];
+            break;
+        }
+        default: break;
+    }
 }
 
 - (void)collectionView:(UICollectionView *)cv
@@ -2899,13 +3014,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (indexPath.item < 0 || (NSUInteger)indexPath.item >= _historyShown.count) return;
     NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
     UIImage *image = [self historyImageForEntry:entry];
-    [self dismissPanel];
     if (!image) {
         [self showToast:@"图片已不存在"];
         return;
     }
-    [self addPinImage:image frame:[self historyRectForEntry:entry image:image]
-             animated:YES];
+    [self showHistoryViewerForEntry:entry image:image]; // 点图查看，不贴图
 }
 
 - (void)historyLongPress:(UILongPressGestureRecognizer *)g {
@@ -2917,7 +3030,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSDictionary *entry = _historyShown[(NSUInteger)path.item];
     UIImage *image = [self historyImageForEntry:entry];
     if (!image) { [self showToast:@"图片已不存在"]; return; }
-    // 长按只删除（复制/保存走图下按键，点图贴图）。
+    // 长按只删除（点图查看，复制/保存/贴图在查看页底部）。
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:nil message:nil
         preferredStyle:UIAlertControllerStyleActionSheet];
@@ -2981,9 +3094,20 @@ static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:normalized.CGImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
+    if ([request respondsToSelector:@selector(setPreferBackgroundProcessing:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setPreferBackgroundProcessing:), YES);
     if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
             @selector(setUsesCPUOnly:), YES);
+    // 同 OCR：请求/处理器永不释放，避 ANE 模型 dealloc 信号量崩溃。
+    static NSMutableArray *scanPool;
+    static dispatch_once_t scanOnce;
+    dispatch_once(&scanOnce, ^{ scanPool = [NSMutableArray array]; });
+    @synchronized (scanPool) {
+        [scanPool addObject:request];
+        [scanPool addObject:handler];
+    }
     NSError *error = nil;
     BOOL performed = NO;
     @try {
@@ -3017,7 +3141,8 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 
 
 - (void)runOCR:(UIImage *)image {
-    if (!image.CGImage) return;
+    if (!image.CGImage) { [self showToast:@"图片无效，无法 OCR"]; return; }
+    STDiagLog(@"runOCR tap");
     [self showToast:@"识别中…"];
     __weak typeof(self) weakSelf = self;
     STOCRRecognize(image, ^(NSString *text, NSString *message) {
@@ -3031,7 +3156,8 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 // 动作条翻译键：选区 OCR 后直接翻译并展示原文/译文；翻译服务关闭时
 // toast 提示开启并仍展示 OCR 原文（面板内翻译按钮随服务状态出现）。
 - (void)runTranslate:(UIImage *)image {
-    if (!image.CGImage) return;
+    if (!image.CGImage) { [self showToast:@"图片无效，无法翻译"]; return; }
+    STDiagLog(@"runTranslate tap");
     [self showToast:@"识别中…"];
     __weak typeof(self) weakSelf = self;
     STOCRRecognize(image, ^(NSString *text, NSString *message) {
