@@ -63,9 +63,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @interface STURLButtonSettingsController : UITableViewController
 @end
 @interface STAppearanceSettingsController : UITableViewController <UIColorPickerViewControllerDelegate>
-@interface STButtonGlowTierController : UITableViewController
-@end
 @property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框
+@end
+@interface STButtonGlowTierController : UITableViewController
 @end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : UITableViewController
