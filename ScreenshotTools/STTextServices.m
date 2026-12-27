@@ -138,9 +138,9 @@ static NSString *STImageBase64(UIImage *image) {
 // clippad：LaunchDaemon mobile 用户、RunAtLoad+KeepAlive，SB 内
 // 零本地识别框架）。协议与 STOCRTool.m 约定：共享目录写
 // ocr_req_<id>.req（四行：类型 ocr|scan|translate / 参数 / 载荷
-// 路径 / 结果路径），Darwin 通知唤醒；守护每请求 fork 子进程
-// 处理后 _exit，结果落 <result>、失败落 <result>.err（内容为可
-// toast 的原因）；心跳 ocr_daemon.alive 每秒更新 mtime。守护不
+// 路径 / 结果路径），Darwin 通知唤醒；守护主进程内串行处理，
+// 结果落 <result>、失败落 <result>.err（内容为可 toast 的原因）；
+// 心跳 ocr_daemon.alive 每秒更新 mtime 且内容为守护 pid。守护不
 // 在（心跳缺失/过期）只返回失败原因给调用方 toast，绝不在 SB
 // 内兜底直跑识别。全部请求走一条串行队列 + 单飞守卫。
 
@@ -193,14 +193,23 @@ static BOOL STLocalRunSingleFlight(NSString *kind,
     return YES;
 }
 
-// 守护存活：心跳 mtime 在 6 秒内（守护每秒更新、子进程处理期间
-// 父进程也持续更新）。
+// 守护存活：心跳 mtime 在 6 秒内（守护心跳线程每秒更新，串行
+// 处理请求期间也不断）。
 static BOOL STDaemonAlive(void) {
     NSString *heartbeat = [STDaemonSharedDir()
         stringByAppendingPathComponent:@"ocr_daemon.alive"];
     struct stat st = {0};
     if (stat(heartbeat.fileSystemRepresentation, &st) != 0) return NO;
     return (time(NULL) - st.st_mtime) <= 6;
+}
+
+// 心跳文件里的守护 pid（读不到/解析失败返回 0）。
+static int STDaemonHeartbeatPid(void) {
+    NSString *heartbeat = [STDaemonSharedDir()
+        stringByAppendingPathComponent:@"ocr_daemon.alive"];
+    NSString *text = [NSString stringWithContentsOfFile:heartbeat
+        encoding:NSUTF8StringEncoding error:nil];
+    return text.length ? text.intValue : 0;
 }
 
 // 原子落盘：临时文件 → rename，守护读到的永远是完整文件。
@@ -263,6 +272,10 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
         if (!STDaemonWriteFile(reqPath, requestData)) {
             failure = @"识别请求写入失败，请重试";
         } else {
+            // 发请求前记守护 pid：轮询中 pid 变化（守护崩溃被
+            // KeepAlive 拉起）或心跳超 3 秒未更新，立即失败，
+            // 不让用户等满超时。
+            int daemonPid = STDaemonHeartbeatPid();
             notify_post("com.netskao.screenshottools.ocr.request");
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
             while (deadline.timeIntervalSinceNow > 0) {
@@ -277,6 +290,21 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
                     failure = [NSString stringWithContentsOfFile:errPath
                         encoding:NSUTF8StringEncoding error:nil];
                     if (!failure.length) failure = @"识别失败，请重试";
+                    break;
+                }
+                int currentPid = STDaemonHeartbeatPid();
+                NSString *heartbeat = [STDaemonSharedDir()
+                    stringByAppendingPathComponent:@"ocr_daemon.alive"];
+                struct stat hbStat = {0};
+                BOOL heartbeatStale =
+                    stat(heartbeat.fileSystemRepresentation, &hbStat) != 0 ||
+                    (time(NULL) - hbStat.st_mtime) > 3;
+                if ((daemonPid > 0 && currentPid > 0 &&
+                     currentPid != daemonPid) || heartbeatStale) {
+                    STDiagLog([NSString stringWithFormat:
+                        @"daemon %@ restarted pid %d->%d stale=%d",
+                        type, daemonPid, currentPid, (int)heartbeatStale]);
+                    failure = @"识别组件重启，请重试";
                     break;
                 }
                 [NSThread sleepForTimeInterval:0.1];
@@ -357,7 +385,7 @@ static void STDaemonFallback(UIImage *image, NSString *reason, STOCRCompletion c
             if (!payload.length) { daemonError = @"图片编码失败"; return; }
             NSString *raw = STDaemonRequestSync(@"ocr",
                 STDaemonLanguage(STOCRLanguageValue()), payload, @"png",
-                25.0, &daemonError);
+                15.0, &daemonError);
             text = [raw stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if (raw && !text.length && !daemonError)
@@ -381,7 +409,7 @@ static void STDaemonFallback(UIImage *image, NSString *reason, STOCRCompletion c
 }
 
 // ------------------------------------------------ 扫码（守护进程）
-// 条码+二维码、反色兜底都在守护子进程内，SB 只发请求等结果。
+// 条码+二维码、反色兜底都在守护进程内，SB 只发请求等结果。
 void STScanBarcodes(UIImage *image, STScanCompletion completion) {
     if (!completion) return;
     if (!image.CGImage) {
@@ -397,7 +425,7 @@ void STScanBarcodes(UIImage *image, STScanCompletion completion) {
             NSData *payload = STDaemonImagePayload(image);
             if (!payload.length) { err = @"图片编码失败"; return; }
             NSString *raw = STDaemonRequestSync(@"scan", @"", payload,
-                                                @"png", 25.0, &err);
+                                                @"png", 15.0, &err);
             if (!raw) return;
             NSMutableArray<NSString *> *out = [NSMutableArray array];
             for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
