@@ -1012,14 +1012,27 @@ BOOL STPerformSystemScreenshotWithPreview(void) {
     if (gSTScreenshotBypassArmed && now <= gSTScreenshotBypassExpiry)
         return NO; // 上一次还没被消费，防连点重入
     id springBoard = UIApplication.sharedApplication;
-    SEL editSel = NSSelectorFromString(@"_takeScreenshotAndEdit:");
-    SEL plainSel = NSSelectorFromString(@"takeScreenshot");
-    BOOL useEdit = [springBoard respondsToSelector:editSel] &&
-                   STMethodSignatureMatches(
-                       class_getInstanceMethod([springBoard class], editSel), YES);
-    BOOL usePlain = !useEdit && [springBoard respondsToSelector:plainSel] &&
-                    STMethodSignatureMatches(
-                        class_getInstanceMethod([springBoard class], plainSel), NO);
+    // iOS 15/16/17 入口名多候选：带 BOOL 的优先（NO=预览不进编辑），
+    // 无参次之；签名不符一律跳过，找不到返回 NO 不崩。
+    SEL editSel = NULL, plainSel = NULL;
+    for (NSString *name in @[@"_takeScreenshotAndEdit:", @"takeScreenshotAndEdit:"]) {
+        SEL sel = NSSelectorFromString(name);
+        if ([springBoard respondsToSelector:sel] &&
+            STMethodSignatureMatches(class_getInstanceMethod([springBoard class], sel), YES)) {
+            editSel = sel; break;
+        }
+    }
+    if (!editSel) {
+        for (NSString *name in @[@"takeScreenshot", @"_takeScreenshot"]) {
+            SEL sel = NSSelectorFromString(name);
+            if ([springBoard respondsToSelector:sel] &&
+                STMethodSignatureMatches(class_getInstanceMethod([springBoard class], sel), NO)) {
+                plainSel = sel; break;
+            }
+        }
+    }
+    BOOL useEdit = editSel != NULL;
+    BOOL usePlain = plainSel != NULL;
     if (!useEdit && !usePlain) return NO;
     gSTScreenshotBypassArmed = YES;
     gSTScreenshotBypassExpiry = now + 2.0; // 超时未消费自动清除（见上）
@@ -1101,23 +1114,32 @@ static void STInstallScreenshotInterceptHooks(void) {
         NSLog(@"[ScreenshotTools] screenshot intercept: SpringBoard class not found, native screenshot unchanged");
         return;
     }
-    SEL plainSel = NSSelectorFromString(@"takeScreenshot");
-    SEL editSel = NSSelectorFromString(@"_takeScreenshotAndEdit:");
-    Method plain = class_getInstanceMethod(springBoard, plainSel);
-    Method edit = class_getInstanceMethod(springBoard, editSel);
-    BOOL plainOK = STMethodSignatureMatches(plain, NO);
-    BOOL editOK = STMethodSignatureMatches(edit, YES);
-    if (plainOK) {
-        MSHookMessageEx(springBoard, plainSel, (IMP)STHookTakeScreenshot,
-                        (IMP *)&STOrigTakeScreenshot);
+    // iOS 15/16/17 多候选入口：逐个签名校验后才 hook，找不到/不符
+    // 只跳过并 NSLog，绝不崩；同类入口只装第一个命中的，避免原
+    // 实现指针互相覆盖。0.8s 去重处理外层调内层的双命中。
+    BOOL plainOK = NO, editOK = NO;
+    for (NSString *name in @[@"takeScreenshot", @"_takeScreenshot"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (STMethodSignatureMatches(class_getInstanceMethod(springBoard, sel), NO)) {
+            MSHookMessageEx(springBoard, sel, (IMP)STHookTakeScreenshot,
+                            (IMP *)&STOrigTakeScreenshot);
+            plainOK = YES;
+            NSLog(@"[ScreenshotTools] screenshot intercept hook installed: %@", name);
+            break;
+        }
     }
-    if (editOK) {
-        MSHookMessageEx(springBoard, editSel, (IMP)STHookTakeScreenshotAndEdit,
-                        (IMP *)&STOrigTakeScreenshotAndEdit);
+    for (NSString *name in @[@"_takeScreenshotAndEdit:", @"takeScreenshotAndEdit:"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (STMethodSignatureMatches(class_getInstanceMethod(springBoard, sel), YES)) {
+            MSHookMessageEx(springBoard, sel, (IMP)STHookTakeScreenshotAndEdit,
+                            (IMP *)&STOrigTakeScreenshotAndEdit);
+            editOK = YES;
+            NSLog(@"[ScreenshotTools] screenshot intercept hook installed: %@", name);
+            break;
+        }
     }
-    NSLog(@"[ScreenshotTools] screenshot intercept hooks: takeScreenshot=%@ _takeScreenshotAndEdit:= %@",
-          plainOK ? @"installed" : @"skipped(signature)",
-          editOK ? @"installed" : @"skipped(signature)");
+    if (!plainOK && !editOK)
+        NSLog(@"[ScreenshotTools] screenshot intercept: no entry matched on this iOS, native screenshot unchanged");
 }
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {

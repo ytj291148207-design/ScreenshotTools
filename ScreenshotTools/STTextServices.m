@@ -202,8 +202,11 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
     request.recognitionLevel = level;
     if (revision > 0) request.revision = (NSUInteger)revision;
-    // minimumTextHeight 默认 1/32 会吞掉截图正文小字，设 0 不设下限。
-    request.minimumTextHeight = 0.0f;
+    // minimumTextHeight 为 iOS 16+ 属性（默认 1/32 会吞掉截图正文
+    // 小字，设 0 不设下限）；iOS 15 无此 setter，必须运行时守卫，
+    // 否则 unrecognized selector 崩溃。iOS 15 靠 2x 放大兜底小字。
+    if ([request respondsToSelector:@selector(setMinimumTextHeight:)])
+        request.minimumTextHeight = 0.0f;
     if (languages.count) request.recognitionLanguages = languages;
     // 中文不支持语言校正，开启会让整请求报错/为空；调用方按语言决定。
     request.usesLanguageCorrection = correction;
@@ -284,9 +287,12 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     // 绝不因查询失败把语言清空（旧版清空后默认英文，中文必空）。
     NSArray<NSString *> *wanted = STVisionLanguages(STOCRLanguageValue());
     NSError *supportedError = nil;
-    NSArray<NSString *> *supported = [VNRecognizeTextRequest
-        supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
-        revision:(NSUInteger)primaryRevision error:&supportedError];
+    NSArray<NSString *> *supported = nil;
+    if ([VNRecognizeTextRequest respondsToSelector:
+            @selector(supportedRecognitionLanguagesForTextRecognitionLevel:revision:error:)])
+        supported = [VNRecognizeTextRequest
+            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
+            revision:(NSUInteger)primaryRevision error:&supportedError];
     NSMutableArray<NSString *> *languages = [NSMutableArray array];
     if (supported.count) {
         for (NSString *lang in wanted)

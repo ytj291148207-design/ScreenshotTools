@@ -1348,8 +1348,11 @@ static const CGFloat STCardButtonW = 54.0;
     __weak typeof(self) weakSelf = self;
     UIAction * (^make)(NSString *, NSString *, NSInteger, BOOL) =
         ^UIAction *(NSString *title, NSString *symbol, NSInteger action, BOOL destructive) {
+            // "shadow" 等新 SF Symbol 在 iOS 15 返回 nil，回退旧图标。
+            UIImage *menuIcon = [UIImage systemImageNamed:symbol]
+                ?: [UIImage systemImageNamed:@"circle.lefthalf.filled"];
             UIAction *a = [UIAction actionWithTitle:title
-                                              image:[UIImage systemImageNamed:symbol]
+                                              image:menuIcon
                                          identifier:nil
                                             handler:^(__kindof UIAction *act) {
                 STSnapPinView *strong = weakSelf;
