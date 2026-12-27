@@ -55,7 +55,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @interface STURLButtonSettingsController : UITableViewController
 @end
 @interface STAppearanceSettingsController : UITableViewController <UIColorPickerViewControllerDelegate>
-@property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框
+@property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框, 2 = 图标颜色
 @end
 @interface STButtonGlowTierController : UIViewController
 @end
@@ -2012,9 +2012,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 每组一个自定义颜色行（取色器含透明度）；背景组另加按键炫彩发光开关，
-    // 选区框组另加选区框发光开关。
-    return 2;
+    // 背景组：背景颜色 + 按键图标炫光 + 动作/底部图标颜色；
+    // 选区框组：框颜色 + 选区框发光。
+    return section == 0 ? 3 : 2;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片背景颜色";
@@ -2023,9 +2023,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (CFStringRef)keyForSection:(NSInteger)section {
+    if (section == 2) return ST_BUTTON_ICON_COLOR_KEY;
     return section == 0 ? ST_CARD_BG_COLOR_KEY : ST_SELECTION_COLOR_KEY;
 }
 - (UIColor *)colorForSection:(NSInteger)section {
+    if (section == 2)
+        return STButtonIconCustomColor() ?: UIColor.systemBlueColor;
     return section == 0 ? STActionCardBackgroundColor() : STSelectionFrameColor();
 }
 - (CFStringRef)alphaKeyForSection:(NSInteger)section {
@@ -2070,7 +2073,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     b = MAX(0, MIN(1, b)); a = MAX(0, MIN(1, a));
     // 旧版不透明度滑杆值并入颜色 alpha 后清除，避免双重相乘；
     // 取色器初始色已含滑杆 alpha，故此处不再乘，只清键。
-    CFPreferencesSetAppValue([self alphaKeyForSection:section], NULL, ST_DOMAIN);
+    if (section != 2)
+        CFPreferencesSetAppValue([self alphaKeyForSection:section], NULL, ST_DOMAIN);
     NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X%02X",
         (int)round(r * 255), (int)round(g * 255),
         (int)round(b * 255), (int)round(a * 255)];
@@ -2139,6 +2143,26 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
+    if (path.section == 0 && path.row == 2) {
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"动作/底部图标颜色";
+        UIColor *custom = STButtonIconCustomColor();
+        content.image = STSettingIconNamedTinted(@"palette", 26.0,
+            custom ?: UIColor.systemGrayColor);
+        cell.contentConfiguration = content;
+        if (custom) {
+            UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
+            swatch.backgroundColor = custom;
+            swatch.layer.cornerRadius = 17;
+            swatch.layer.borderWidth = 0.5;
+            swatch.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.15].CGColor;
+            swatch.userInteractionEnabled = NO;
+            cell.accessoryView = swatch;
+        } else {
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -2151,6 +2175,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];
@@ -2160,6 +2185,44 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         STButtonGlowTierController *next =
             [[STButtonGlowTierController alloc] init];
         [self.navigationController pushViewController:next animated:YES];
+        return;
+    }
+    if (path.section == 0 && path.row == 2) {
+        if (!STButtonIconCustomColor()) {
+            self.colorTarget = 2;
+            UIColorPickerViewController *picker = [UIColorPickerViewController new];
+            picker.selectedColor = [self colorForSection:2];
+            picker.supportsAlpha = YES;
+            picker.delegate = self;
+            [self presentViewController:picker animated:YES completion:nil];
+            return;
+        }
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"动作/底部图标颜色"
+            message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        __weak typeof(self) weakSelf = self;
+        [sheet addAction:[UIAlertAction actionWithTitle:@"自定义颜色"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            weakSelf.colorTarget = 2;
+            UIColorPickerViewController *picker = [UIColorPickerViewController new];
+            picker.selectedColor = [weakSelf colorForSection:2];
+            picker.supportsAlpha = YES;
+            picker.delegate = weakSelf;
+            [weakSelf presentViewController:picker animated:YES completion:nil];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"跟随炫光"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            STPost(ST_CHANGED);
+            [weakSelf.tableView reloadData];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+        sheet.popoverPresentationController.sourceView = cell ?: table;
+        sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : table.bounds;
+        [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
     if (path.row != 0) return;

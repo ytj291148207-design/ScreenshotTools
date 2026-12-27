@@ -157,6 +157,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 #define ST_SELECTION_GLOW_KEY CFSTR("STSelectionFrameGlow")
 #define ST_BUTTON_GLOW_KEY CFSTR("STButtonTextGlow")
 #define ST_BUTTON_GLOW_TIER_KEY CFSTR("STButtonGlowTier")
+#define ST_BUTTON_ICON_COLOR_KEY CFSTR("STButtonIconCustomColor")
 // 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
 // 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
@@ -223,6 +224,11 @@ static inline NSInteger STButtonGlowTier(void) {
 static inline BOOL STButtonTextGlowEnabled(void) {
     return STButtonGlowTier() > 0;
 }
+// 动作/底部图标自定义颜色：未设置返回 nil = 跟随炫光档位；
+// 设置后图标主体染该色（双调次层半透明保留），流光带照常扫过。
+static inline UIColor *STButtonIconCustomColor(void) {
+    return STHexColorValue(ST_BUTTON_ICON_COLOR_KEY, nil);
+}
 // 九档炫光实色（相位流动）：辉光阴影/选择器描边用实色，图标本体用
 // 渐变蒙版渲染。图案色作 template tint 在真机只渲染成近白色，禁用。
 static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
@@ -258,9 +264,9 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
     // 起伏），流光为更亮的冰蓝白。
     CGFloat wave = 0.5 + 0.5 * sin((t * 2.0 - 0.25) * 2.0 * M_PI);
     if (tier == 1) {
-        return [UIColor colorWithRed:0.945 + 0.05 * wave
-                               green:0.955 + 0.05 * wave
-                                blue:0.98 + 0.02 * wave alpha:1.0];
+        return [UIColor colorWithRed:0.975 + 0.025 * wave
+                               green:0.98 + 0.02 * wave
+                                blue:0.99 + 0.01 * wave alpha:1.0];
     }
     if (tier == 2) {
         return [UIColor colorWithRed:0.05 + 0.20 * wave
@@ -321,6 +327,8 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
         CGRect rect = CGRectMake((size.width - iw * fit) / 2,
                                  (size.height - ih * fit) / 2,
                                  iw * fit, ih * fit);
+        // 素材次层 alpha 已在 STMingCuteIcons.h 提到约 0.85，
+        // 不再多画饱和（叠三遍次层到 0.997，双调层次全失）。
         [plain drawInRect:rect];
         // SourceIn：渐变只落在 logo 笔画像素上，其余透明
         NSMutableArray *colors = [NSMutableArray array];
@@ -342,14 +350,15 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
         for (int band = 0; band < 2; band++) {
             CGFloat bt = fmod(t + band * 0.5, 1.0);
             CGFloat bandX = size.width * (-0.4 + 1.8 * bt);
-            CGFloat bandW = band == 0 ? size.width * 0.34
-                                      : size.width * 0.14;
-            CGFloat alpha = band == 0 ? 0.55 : 0.35;
+            CGFloat bandW = band == 0 ? size.width * (tier == 1 ? 0.58 : 0.34)
+                                      : size.width * (tier == 1 ? 0.28 : 0.14);
+            CGFloat alpha = tier == 1 ? (band == 0 ? 0.92 : 0.68)
+                                      : (band == 0 ? 0.55 : 0.35);
             // 雪白档：本体纯净白微冷、银白流光带扫过（比本体深
             // 深一档，否则白上白看不见）；冰蓝档：本体冰蓝、
             // 流光更亮冰蓝白；其余档同白高光带。
             UIColor *bandColor = tier == 1
-                ? [UIColor colorWithRed:0.82 green:0.85 blue:0.90
+                ? [UIColor colorWithRed:0.68 green:0.74 blue:0.86
                                   alpha:1.0]
                 : (tier == 3
                     ? [UIColor colorWithRed:0.86 green:0.96 blue:1.0
@@ -366,6 +375,63 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
                 (id)[bandColor colorWithAlphaComponent:0].CGColor,
                 (id)[bandColor colorWithAlphaComponent:alpha].CGColor,
                 (id)[bandColor colorWithAlphaComponent:0].CGColor];
+            CGGradientRef bGrad = CGGradientCreateWithColors(bSpace,
+                (__bridge CFArrayRef)bColors, NULL);
+            CGContextSaveGState(cg);
+            CGContextTranslateCTM(cg, bandX, size.height / 2.0);
+            CGContextRotateCTM(cg, -0.6);
+            CGContextDrawLinearGradient(cg, bGrad,
+                CGPointMake(-bandW / 2.0, 0),
+                CGPointMake(bandW / 2.0, 0), 0);
+            CGContextRestoreGState(cg);
+            CGGradientRelease(bGrad);
+            CGColorSpaceRelease(bSpace);
+        }
+        CGContextSetBlendMode(cg, kCGBlendModeNormal);
+    }];
+    return img ? [img imageWithRenderingMode:
+        UIImageRenderingModeAlwaysOriginal] : original;
+}
+// 自定义颜色图标：主体染指定色（SourceIn，次层半透明保留），
+// 白色流光带随相位扫过，与炫光档位同流动感。
+static inline UIImage *STButtonCustomIconImage(UIImage *original,
+                                               UIColor *color,
+                                               CGFloat phase, CGSize size) {
+    if (!original || !color || size.width < 1 || size.height < 1)
+        return original;
+    UIGraphicsImageRendererFormat *fmt =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 3.0;
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+    UIImage *plain = [original
+        imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    UIImage *img = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        CGFloat iw = MAX(plain.size.width, 1), ih = MAX(plain.size.height, 1);
+        CGFloat fit = MIN(size.width / iw, size.height / ih);
+        CGRect rect = CGRectMake((size.width - iw * fit) / 2,
+                                 (size.height - ih * fit) / 2,
+                                 iw * fit, ih * fit);
+        [plain drawInRect:rect];
+        CGContextSetBlendMode(cg, kCGBlendModeSourceIn);
+        [color setFill];
+        CGContextFillRect(cg, CGRectMake(0, 0, size.width, size.height));
+        CGFloat t = fmod(fmod(phase, 1.0) + 1.0, 1.0);
+        CGContextSetBlendMode(cg, kCGBlendModeSourceAtop);
+        for (int band = 0; band < 2; band++) {
+            CGFloat bt = fmod(t + band * 0.5, 1.0);
+            CGFloat bandX = size.width * (-0.4 + 1.8 * bt);
+            CGFloat bandW = band == 0 ? size.width * 0.34
+                                      : size.width * 0.14;
+            CGFloat alpha = band == 0 ? 0.45 : 0.28;
+            CGColorSpaceRef bSpace = CGColorSpaceCreateDeviceRGB();
+            NSArray *bColors = @[
+                (id)[UIColor.whiteColor colorWithAlphaComponent:0].CGColor,
+                (id)[UIColor.whiteColor colorWithAlphaComponent:alpha].CGColor,
+                (id)[UIColor.whiteColor colorWithAlphaComponent:0].CGColor];
             CGGradientRef bGrad = CGGradientCreateWithColors(bSpace,
                 (__bridge CFArrayRef)bColors, NULL);
             CGContextSaveGState(cg);

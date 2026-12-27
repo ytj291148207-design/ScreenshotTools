@@ -296,6 +296,7 @@ static void STStoreSelection(CGRect rect) {
     CGFloat _buttonGlowPhase;
     BOOL _buttonGlowOn;
     NSInteger _buttonGlowTier; // 九档炫光（0 关，见 STShared）
+    UIColor *_buttonIconCustomColor; // 自定义图标色（nil 跟随炫光）
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -540,8 +541,10 @@ static const char STGlowOriginalImageKey;
     static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
-    NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld",
-                     (void *)original.CGImage, (long)tier, (long)step];
+    UIColor *custom = _buttonIconCustomColor;
+    NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld-%@",
+                     (void *)original.CGImage, (long)tier, (long)step,
+                     custom ? custom.description : @"-"];
     // 缓存字典加锁：后台预生成与主线程流动动画可并发读写，渲染本身在锁外。
     @synchronized (cache) {
         UIImage *hit = cache[key];
@@ -550,7 +553,9 @@ static const char STGlowOriginalImageKey;
     }
     CGSize size = CGSizeMake(26, 26);
     CGFloat basePhase = step / 60.0;
-    UIImage *img = STButtonGlowIconImage(original, tier, basePhase, size);
+    UIImage *img = custom
+        ? STButtonCustomIconImage(original, custom, basePhase, size)
+        : STButtonGlowIconImage(original, tier, basePhase, size);
     img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     if (img) @synchronized (cache) { cache[key] = img; }
     return img ?: original;
@@ -634,7 +639,7 @@ static const char STGlowOriginalImageKey;
 // 队列预生成每图 24 相位（i/24）进 buttonGlowIconImage 的静态缓存，
 // 流动动画命中时免渲染。防重复：进行中直接返回；档位关时无事可做。
 - (void)prewarmGlowPhases {
-    if (!_buttonGlowOn || _buttonGlowTier <= 0 || _glowPrewarmInFlight) return;
+    if (!_buttonGlowOn || _glowPrewarmInFlight) return;
     NSMutableArray<UIImage *> *originals = [NSMutableArray array];
     NSMutableSet<NSValue *> *seen = [NSMutableSet set];
     for (UIButton *btn in [self buttonGlowTargets]) {
@@ -733,7 +738,8 @@ static const char STGlowOriginalImageKey;
     // 按键文字炫彩发光：开则覆盖文字/图标色并起流动动画；
     // 关则清辉光、停动画（上方已恢复普通前景色）。
     _buttonGlowTier = STButtonGlowTier();
-    _buttonGlowOn = _buttonGlowTier > 0;
+    _buttonIconCustomColor = STButtonIconCustomColor();
+    _buttonGlowOn = _buttonGlowTier > 0 || _buttonIconCustomColor != nil;
     if (_buttonGlowOn) {
         [self refreshButtonGlow];
         if (self.window) [self startButtonGlowAnimation];
