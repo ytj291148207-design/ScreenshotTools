@@ -2414,7 +2414,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
-        case 0:
+        case 0: {
             NSArray<NSString *> *icons = @[@"ocr", @"cloud", @"cloud"];
             NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
                                            UIColor.systemOrangeColor,
@@ -2423,6 +2423,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
                                        path.row == STOCRServiceValue(),
                                        icons[(NSUInteger)path.row],
                                        colors[(NSUInteger)path.row]);
+        }
         case 1:
             return STServiceChoiceCell(STOCRLanguageTitles()[(NSUInteger)path.row],
                                        path.row == STOCRLanguageValue(),
@@ -2525,7 +2526,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
-        case 0:
+        case 0: {
             NSArray<NSString *> *icons = @[@"close", @"translate", @"book",
                                            @"cloud", @"translate"];
             NSArray<UIColor *> *colors = @[UIColor.systemRedColor,
@@ -2537,6 +2538,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
                                        path.row == STTranslateServiceValue(),
                                        icons[(NSUInteger)path.row],
                                        colors[(NSUInteger)path.row]);
+        }
         case 1:
             return STServiceChoiceCell(STTranslateTargetTitles()[(NSUInteger)path.row],
                                        path.row == STTranslateTargetValue(),
