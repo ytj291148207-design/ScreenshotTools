@@ -1,6 +1,6 @@
 #import "STScrollCapture.h"
 #import "STShared.h"
-#import "STLongStitch.h"
+#import "STLongScrollStitcher.h"
 #import "STWatermark.h"
 #import "STAlbumSaver.h"
 #import <QuartzCore/QuartzCore.h>
@@ -8,15 +8,14 @@
 
 // 滚动长截图（仅 SpringBoard 进程）
 // 控制中心「长截图」模块 → Darwin 通知 ST_SCROLL_START → STScrollCaptureStart()
-// 定时（0.28s）调用 UICreateScreenUIImage 抓取当前画面 → 后台队列用 STScrollStitcher 按滚动偏移增量拼接
-// → 左下方小监控窗实时显示已拼接的长图预览（STExcludeFromSnapshotRecursive 从抓屏中排除）
-// 停止滑动约 2 秒（或点 ✓）→ 完成，监控窗显示「继续 / 保留 / 删除」
-// 保留 → 渲染整张长图（按需加水印）→ 保存到相册 cjt-n.png → toast「长截图已另存到照片」
-// 删除 → 丢弃；取消 ✕ → 丢弃并退出。
+// 逻辑对齐滚动长截图 1.1.3：60fps 快速采集源直通像素进拼接器
+// （STLongScrollStitcher：ZNCC+profile 回退、反向滚动补图、首帧可成图），
+// DisplayLink 30-60fps，控制中心可见时跳帧不拼入；监控窗复制/保存/删除
+// 从开始常驻，录制中点复制/保存 = 结束拼接后立即执行；保存走相册
+// cjt-n.png（按需水印），失败留在完成态可重试；删除随时丢弃退出。
 
 static const NSTimeInterval kSTScrollTickInterval = 1.0 / 60.0;   // 60fps 采集+预览
 static const NSTimeInterval kSTScrollFallbackInterval = 0.12;    // 快速源未就绪时的截图兜底
-static const NSTimeInterval kSTScrollAutoFinishIdle = 2.0;
 static const CGFloat kSTScrollPreviewMaxPixelW = 240.0;
 static const CGFloat kSTScrollPreviewMaxPixelH = 450.0;
 
@@ -200,30 +199,12 @@ static CFStringRef STDlsymCFString(void *handle, const char *name) {
 }
 @end
 
-// BGRA 像素 → UIImage（拷贝一份，IOSurface 锁释放后仍可用）。
-static UIImage *STImageFromBGRAPixels(const uint8_t *pixels, size_t bytesPerRow, int width, int height) {
-    if (!pixels || width < 8 || height < 8) return nil;
-    NSData *data = [NSData dataWithBytes:pixels length:bytesPerRow * (size_t)height];
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
-    if (!provider) return nil;
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGImageRef cg = CGImageCreate((size_t)width, (size_t)height, 8, 32, bytesPerRow, space,
-        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
-        provider, NULL, false, kCGRenderingIntentDefault);
-    CGColorSpaceRelease(space);
-    CGDataProviderRelease(provider);
-    if (!cg) return nil;
-    UIImage *image = [UIImage imageWithCGImage:cg scale:1 orientation:UIImageOrientationUp];
-    CGImageRelease(cg);
-    return image;
-}
-
 @interface STScrollCaptureController : UIViewController
 @property(nonatomic, strong) UIView *monitorPanel;
 @property(nonatomic, strong) UIImageView *previewView;
 @property(nonatomic, strong) UILabel *titleLabel;
 @property(nonatomic, strong) UILabel *sizeLabel;
-@property(nonatomic, strong) UIButton *resumeButton;
+
 @property(nonatomic, strong) UIButton *keepButton;
 @property(nonatomic, strong) UIButton *deleteButton;
 @property(nonatomic, strong) UIView *controlBar;
@@ -231,7 +212,9 @@ static UIImage *STImageFromBGRAPixels(const uint8_t *pixels, size_t bytesPerRow,
 @property(nonatomic, strong) UIButton *finishButton;
 @property(nonatomic, strong) UIButton *cancelButton;
 @property(nonatomic, strong) UILabel *hintLabel;
-@property(nonatomic, strong) STScrollStitcher *stitcher;
+@property(nonatomic, strong) STLongScrollStitcher *stitcher;
+@property(nonatomic, strong) UIImage *pendingImage;
+@property(nonatomic, strong) UIButton *copyButton;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) CADisplayLink *displayLink;
 @property(nonatomic, strong) STFastScreenSource *fastSource;
@@ -307,10 +290,10 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.sizeLabel.textAlignment = NSTextAlignmentCenter;
     [self.monitorPanel addSubview:self.sizeLabel];
 
-    self.resumeButton = [self smallButtonWithTitle:@"继续" tintColor:UIColor.systemBlueColor];
-    self.keepButton = [self smallButtonWithTitle:@"保留" tintColor:UIColor.systemGreenColor];
+    self.copyButton = [self smallButtonWithTitle:@"复制" tintColor:UIColor.systemBlueColor];
+    self.keepButton = [self smallButtonWithTitle:@"保存" tintColor:UIColor.systemGreenColor];
     self.deleteButton = [self smallButtonWithTitle:@"删除" tintColor:UIColor.systemRedColor];
-    [self.monitorPanel addSubview:self.resumeButton];
+    [self.monitorPanel addSubview:self.copyButton];
     [self.monitorPanel addSubview:self.keepButton];
     [self.monitorPanel addSubview:self.deleteButton];
 
@@ -389,9 +372,9 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.cancelButton.frame = CGRectMake(119.0, btnY, btnSide, btnSide);
 
     // 监控窗
-    CGFloat panelW = 104.0;
-    CGFloat previewH = 150.0;
-    CGFloat panelH = final ? 232.0 : 196.0;
+    CGFloat panelW = 140.0;
+    CGFloat previewH = 240.0;
+    CGFloat panelH = 24.0 + previewH + 3.0 + 12.0 + 5.0 + 30.0 + 8.0;
     CGPoint center;
     CGFloat minX = panelW / 2.0 + 2.0, maxX = MAX(minX, CGRectGetWidth(bounds) - panelW / 2.0 - 2.0);
     CGFloat minY = safe.top + panelH / 2.0 + 2.0, maxY = MAX(minY, CGRectGetHeight(bounds) - safe.bottom - panelH / 2.0 - 2.0);
@@ -409,13 +392,13 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.titleLabel.frame = CGRectMake(6.0, 6.0, panelW - 12.0, 14.0);
     self.previewView.frame = CGRectMake(10.0, 24.0, panelW - 20.0, previewH);
     self.sizeLabel.frame = CGRectMake(6.0, 24.0 + previewH + 3.0, panelW - 12.0, 12.0);
-    if (final) {
+    {
         CGFloat by = 24.0 + previewH + 3.0 + 12.0 + 5.0;
-        CGFloat gap = 3.0;
+        CGFloat gap = 4.0;
         CGFloat bw = (panelW - 12.0 - gap * 2.0) / 3.0;
-        self.resumeButton.frame = CGRectMake(6.0, by, bw, 26.0);
-        self.keepButton.frame = CGRectMake(6.0 + bw + gap, by, bw, 26.0);
-        self.deleteButton.frame = CGRectMake(6.0 + (bw + gap) * 2.0, by, bw, 26.0);
+        self.copyButton.frame = CGRectMake(6.0, by, bw, 30.0);
+        self.keepButton.frame = CGRectMake(6.0 + bw + gap, by, bw, 30.0);
+        self.deleteButton.frame = CGRectMake(6.0 + (bw + gap) * 2.0, by, bw, 30.0);
     }
 }
 
@@ -424,12 +407,15 @@ static STScrollCaptureController *gSTScrollController = nil;
     BOOL final = self.scrollFinalized;
     BOOL ready = self.stitcher.ready;
     BOOL saving = self.scrollSaving;
-    self.resumeButton.hidden = !final;
-    self.keepButton.hidden = !final;
-    self.deleteButton.hidden = !final;
-    self.resumeButton.enabled = final && !saving;
-    self.keepButton.enabled = final && !saving;
-    self.deleteButton.enabled = final && !saving;
+    // 复制/保存/删除常驻：有首帧后复制/保存可用，删除随时可用。
+    self.copyButton.hidden = NO;
+    self.keepButton.hidden = NO;
+    self.deleteButton.hidden = NO;
+    self.copyButton.enabled = ready && !saving;
+    self.keepButton.enabled = ready && !saving;
+    self.deleteButton.enabled = !saving;
+    self.copyButton.alpha = self.copyButton.enabled ? 1.0 : 0.4;
+    self.keepButton.alpha = self.keepButton.enabled ? 1.0 : 0.4;
     if (self.scrollPaused) {
         [self.pauseButton setImage:[UIImage systemImageNamed:@"play.fill" withConfiguration:
             [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
@@ -442,19 +428,20 @@ static STScrollCaptureController *gSTScrollController = nil;
     if (saving) self.titleLabel.text = @"长截图 · 保存中";
     else if (final) self.titleLabel.text = @"长截图 · 已完成";
     else if (self.scrollPaused) self.titleLabel.text = @"长截图 · 已暂停";
-    else if (ready) self.titleLabel.text = @"长截图 · 滚动中";
+    else if (ready) self.titleLabel.text = @"长截图 · 录制中";
     else self.titleLabel.text = @"长截图 · 等待滚动";
     self.sizeLabel.text = [NSString stringWithFormat:@"已截 %lu px", (unsigned long)self.totalHeight];
     if (saving) self.hintLabel.text = @"正在生成并保存…";
-    else if (final) self.hintLabel.text = @"点击监控窗选择 继续 / 保留 / 删除";
-    else if (self.scrollPaused) self.hintLabel.text = @"已暂停 · 点 ▶ 继续 · 点 ✓ 完成";
-    else if (ready) self.hintLabel.text = @"滑动页面截取长图 · 停止 2 秒自动完成";
+    else if (final) self.hintLabel.text = @"点击监控窗选择 复制 / 保存 / 删除";
+    else if (self.scrollPaused) self.hintLabel.text = @"已暂停 · 点 ▶ 继续 · 点复制/保存完成";
+    else if (ready) self.hintLabel.text = @"滑动页面截取长图 · 点复制/保存完成";
     else self.hintLabel.text = @"向上滑动页面开始截取";
     [self.view setNeedsLayout];
 }
 
 - (void)beginSession {
-    self.stitcher = [STScrollStitcher new];
+    self.stitcher = [STLongScrollStitcher new];
+    self.pendingImage = nil;
     self.totalHeight = 0;
     self.lastProgressTime = 0;
     self.scrollActive = YES;
@@ -486,12 +473,7 @@ static STScrollCaptureController *gSTScrollController = nil;
             });
         });
     }
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        STScrollCaptureController *strong = weakSelf;
-        if (!strong || !strong.scrollActive) return;
-        [strong startTimer];
-    });
+    [self startTimer]; // 立即启动，控制中心可见时 tick 跳帧，不丢开头
 }
 
 - (void)startTimer {
@@ -512,53 +494,58 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.timer = nil;
 }
 
-- (void)captureTick {
-    if (!self.scrollActive || self.scrollPaused || self.scrollFinalized || self.scrollSaving || self.frameCapturing) return;
-    if (self.stitcher.ready && self.lastProgressTime > 0 &&
-        CACurrentMediaTime() - self.lastProgressTime >= kSTScrollAutoFinishIdle) {
-        [self finalizeSession];
-        return;
+static BOOL STScrollControlCenterVisible(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        NSString *windowClass = NSStringFromClass([w class]);
+        NSString *controllerClass = w.rootViewController
+            ? NSStringFromClass([w.rootViewController class]) : @"";
+        if ([windowClass containsString:@"ControlCenter"] ||
+            [windowClass containsString:@"CCUI"] ||
+            [controllerClass containsString:@"ControlCenter"] ||
+            [controllerClass containsString:@"CCUI"])
+            return YES;
     }
+    return NO;
+}
+
+- (void)captureTick {
+    if (!self.scrollActive || self.scrollPaused || self.scrollFinalized ||
+        self.scrollSaving || self.frameCapturing) return;
     CFTimeInterval nowTick = CACurrentMediaTime();
-    NSTimeInterval interval = self.fastSource ? kSTScrollTickInterval : kSTScrollFallbackInterval;
+    NSTimeInterval interval = self.fastSource ? kSTScrollTickInterval
+                                              : kSTScrollFallbackInterval;
     if (nowTick - self.lastCaptureTime < interval) return;
     self.lastCaptureTime = nowTick;
+    if (STScrollControlCenterVisible()) return; // 不把控制中心拼进去
     self.frameCapturing = YES;
     __weak typeof(self) weakSelf = self;
-    STScrollStitcher *stitcher = self.stitcher;
+    STLongScrollStitcher *stitcher = self.stitcher;
     STFastScreenSource *source = self.fastSource;
+    UIImage *fallback = source ? nil : STScrollScreenImage();
     dispatch_async(STScrollStitchQueue(), ^{
         @autoreleasepool {
-            __block UIImage *frame = nil;
+            __block BOOL appended = NO;
             if (source) {
-                [source captureChangedWithHandler:^(const uint8_t *pixels, size_t bytesPerRow, int w, int h) {
-                    frame = STImageFromBGRAPixels(pixels, bytesPerRow, w, h);
+                // 直通像素：IOSurface 锁内直接进拼接器，不绕 UIImage。
+                [source captureChangedWithHandler:^(const uint8_t *pixels,
+                                                    size_t bytesPerRow,
+                                                    int w, int h) {
+                    appended = [stitcher appendPixels:pixels
+                                          bytesPerRow:bytesPerRow
+                                                width:w height:h];
                 }];
-                if (!frame) {
-                    // 画面没变化：不拼帧，只复位门闩。
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        STScrollCaptureController *strong = weakSelf;
-                        if (strong) strong.frameCapturing = NO;
-                    });
-                    return;
-                }
-            } else {
-                __block UIImage *fallback = nil;
-                dispatch_sync(dispatch_get_main_queue(), ^{ fallback = STScrollScreenImage(); });
-                frame = fallback;
-                if (!frame || !frame.CGImage) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        STScrollCaptureController *strong = weakSelf;
-                        if (strong) strong.frameCapturing = NO;
-                    });
-                    return;
-                }
+            } else if (fallback.CGImage) {
+                appended = [stitcher appendImage:fallback];
             }
-            BOOL appended = [stitcher appendFrame:frame];
             BOOL ready = stitcher.ready;
-            NSUInteger height = stitcher.pixelHeight;
+            NSUInteger height = (NSUInteger)MAX(0, stitcher.totalRows);
             BOOL limit = stitcher.reachedLimit;
-            UIImage *preview = [stitcher previewImageFittingSize:CGSizeMake(kSTScrollPreviewMaxPixelW, kSTScrollPreviewMaxPixelH)];
+            UIImage *preview = appended
+                ? [stitcher previewImageWithMaxSize:
+                       CGSizeMake(kSTScrollPreviewMaxPixelW * 1.5,
+                                  kSTScrollPreviewMaxPixelH * 1.5)]
+                : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 STScrollCaptureController *strong = weakSelf;
                 if (!strong) return;
@@ -568,7 +555,6 @@ static STScrollCaptureController *gSTScrollController = nil;
                 if (ready) {
                     strong.totalHeight = height;
                     if (appended) strong.lastProgressTime = CACurrentMediaTime();
-                    STDiagLog([NSString stringWithFormat:@"scroll: frame appended=%d height=%lu", appended, (unsigned long)height]);
                 }
                 [strong refreshUI];
                 if (limit) [strong finalizeSession];
@@ -593,40 +579,33 @@ static STScrollCaptureController *gSTScrollController = nil;
 }
 
 - (void)finalizeSession {
-    if (!self.scrollActive || self.scrollFinalized) return;
+    [self finalizeWithAction:0];
+}
+
+// action: 0 仅完成 1 完成后复制 2 完成后保存（录制中点复制/保存直达）
+- (void)finalizeWithAction:(NSInteger)action {
+    if (!self.scrollActive || self.scrollSaving) return;
+    if (self.scrollFinalized) {
+        if (action == 1) [self copyPending];
+        else if (action == 2) [self keepTapped];
+        return;
+    }
     if (!self.stitcher.ready) return;
     self.scrollFinalized = YES;
     self.scrollPaused = NO;
+    self.scrollSaving = YES; // 处理中
     [self stopTimer];
-    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
-    STDiagLog([NSString stringWithFormat:@"scroll: finalize height=%lu", (unsigned long)self.stitcher.pixelHeight]);
-    [self refreshUI];
-}
-
-- (void)choiceTapped:(UIButton *)sender {
-    if (sender == self.resumeButton) {
-        if (!self.scrollFinalized || self.scrollSaving) return;
-        self.scrollFinalized = NO;
-        self.lastProgressTime = CACurrentMediaTime();
-        [self startTimer];
-        [self refreshUI];
-        return;
-    }
-    if (sender == self.keepButton) { [self keepTapped]; return; }
-    if (sender == self.deleteButton) { [self endSession]; return; }
-}
-
-- (void)keepTapped {
-    if (!self.scrollFinalized || self.scrollSaving) return;
-    self.scrollSaving = YES;
     [self refreshUI];
     __weak typeof(self) weakSelf = self;
-    STScrollStitcher *stitcher = self.stitcher;
+    STLongScrollStitcher *stitcher = self.stitcher;
     dispatch_async(STScrollStitchQueue(), ^{
         @autoreleasepool {
             UIImage *finalImage = [stitcher renderedImage];
-            if (finalImage.CGImage && STWatermarkShotEnabled() && STWatermarkLongEnabled() && STWatermarkReady()) {
+            if (finalImage.CGImage && STWatermarkShotEnabled() &&
+                STWatermarkLongEnabled() && STWatermarkReady()) {
                 UIImage *wm = STWatermarkLoadImage();
                 if (wm) {
                     UIImage *marked = STWatermarkApplyToImage(finalImage, wm);
@@ -636,31 +615,64 @@ static STScrollCaptureController *gSTScrollController = nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 STScrollCaptureController *strong = weakSelf;
                 if (!strong) return;
-                if (!finalImage || !finalImage.CGImage) {
-                    strong.scrollSaving = NO;
+                strong.scrollSaving = NO;
+                if (!finalImage.CGImage) {
                     STDiagLog(@"scroll: render failed");
                     [strong refreshUI];
                     STShowOverlayToast(@"长截图生成失败，请重试", NO);
                     return;
                 }
-                STSaveImageToAlbum(finalImage, @"cjt", ^(BOOL success, NSError *error) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        STScrollCaptureController *done = weakSelf;
-                        if (!done) return;
-                        if (success) {
-                            STDiagLog(@"scroll: saved");
-                            [done endSession];
-                            STShowOverlayToast(@"长截图已另存到照片", YES);
-                        } else {
-                            done.scrollSaving = NO;
-                            STDiagLog(@"scroll: save failed");
-                            [done refreshUI];
-                            STShowOverlayToast(@"保存失败，请重试", NO);
-                        }
-                    });
-                });
+                strong.pendingImage = finalImage;
+                strong.totalHeight = (NSUInteger)MAX(0, stitcher.totalRows);
+                STDiagLog([NSString stringWithFormat:
+                    @"scroll: finalize height=%lu",
+                    (unsigned long)strong.totalHeight]);
+                [strong refreshUI];
+                if (action == 1) [strong copyPending];
+                else if (action == 2) [strong keepTapped];
             });
         }
+    });
+}
+
+- (void)choiceTapped:(UIButton *)sender {
+    if (sender == self.copyButton) { [self finalizeWithAction:1]; return; }
+    if (sender == self.keepButton) { [self finalizeWithAction:2]; return; }
+    if (sender == self.deleteButton) {
+        if (!self.scrollSaving) [self endSession];
+        return;
+    }
+}
+
+- (void)copyPending {
+    if (!self.pendingImage.CGImage || self.scrollSaving) return;
+    UIPasteboard.generalPasteboard.image = self.pendingImage;
+    STDiagLog(@"scroll: copied");
+    [self endSession];
+    STShowOverlayToast(@"已复制到剪贴板", YES);
+}
+
+- (void)keepTapped {
+    if (!self.scrollFinalized || self.scrollSaving ||
+        !self.pendingImage.CGImage) return;
+    self.scrollSaving = YES;
+    [self refreshUI];
+    __weak typeof(self) weakSelf = self;
+    STSaveImageToAlbum(self.pendingImage, @"cjt", ^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STScrollCaptureController *done = weakSelf;
+            if (!done) return;
+            if (success) {
+                STDiagLog(@"scroll: saved");
+                [done endSession];
+                STShowOverlayToast(@"长截图已另存到照片", YES);
+            } else {
+                done.scrollSaving = NO; // 留在完成态可重试保存/改复制
+                STDiagLog(@"scroll: save failed");
+                [done refreshUI];
+                STShowOverlayToast(@"保存失败，请重试", NO);
+            }
+        });
     });
 }
 
@@ -686,6 +698,7 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.scrollSaving = NO;
     [self stopTimer];
     self.stitcher = nil;
+    self.pendingImage = nil;
     self.previewView.image = nil;
     if (wasActive) STDiagLog(@"scroll: end");
     STScrollCaptureWindow *window = gSTScrollWindow;
@@ -703,6 +716,8 @@ void STScrollCaptureStart(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ STScrollCaptureStart(); });
         return;
     }
+    if (![NSProcessInfo.processInfo.processName
+            isEqualToString:@"SpringBoard"]) return;
     CFPreferencesAppSynchronize(ST_DOMAIN);
     if (!STMasterEnabled()) return;
     if (gSTScrollWindow) return;   // 已在滚动长截图会话中

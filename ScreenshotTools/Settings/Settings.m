@@ -1981,7 +1981,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSString *)barTitle { return @"动作条按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译"];
 }
 - (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
@@ -1989,7 +1989,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSNumber *> *)savedOrder { return STActionBarOrder(); }
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STActionBarSaveOrder(order); }
 - (NSString *)footerText {
-    return @"选择框选动作条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。关闭「关闭」按键后，仍可点选区外取消框选。";
+    return @"选择框选动作条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。含 URL（点按套壳/长按编辑，自定义链接优先）与翻译按键；关闭「关闭」按键后，仍可点底部条关闭键取消框选。";
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -2181,7 +2181,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"iOS 原生截图：使用系统截图（音量上 + 电源键），截图后出现悬浮按键。\n\n标准模式：在实时画面上拖动框选（画面不冻结），点框内贴图、点关闭按键取消（点框外不取消），双击全屏；动作条跟随选区，可贴图/复制/保存/分享/编辑/套壳/OCR/扫码/历史。\n\n即时模式：每次触发都要自己拖动拉框，松手立即贴图。\n\n冻结模式：先定格当前画面，再拖动框选，点关闭按键取消，其余操作与标准模式相同。\n\n贴图可拖动、捏合缩放、双击关闭、三击保存并关闭、长按打开菜单、甩出屏幕关闭；多张贴图共存且不挡下面 App 的触摸。";
+    return @"全面屏机型：音量增+电源键；Home 键机型：Home+电源键。\n原生：使用系统截图。\n标准模式：在实时画面上拖动框选（画面不冻结），点框内贴图、双击全屏。即时模式：拖动拉框，松手立即贴图。冻结模式：先定格当前画面，再拖动框选，其余操作与标准模式相同。说明：贴图可拖动、捏合缩放、双击关闭、三击保存并关闭、长按打开菜单、甩出屏幕极限边缘贴图显示关闭按键图标；多张贴图共存且不挡下面 App 的触摸。";
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];

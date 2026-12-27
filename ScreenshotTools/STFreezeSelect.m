@@ -27,6 +27,7 @@
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <errno.h>
 
 typedef NS_ENUM(NSInteger, STSnapMode) {
     STSnapStandard = 1, STSnapInstant = 2, STSnapFreeze = 3
@@ -34,7 +35,7 @@ typedef NS_ENUM(NSInteger, STSnapMode) {
 typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionPin = 0, STActionCopy, STActionSave, STActionShare,
     STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
-    STActionCloseCrop,
+    STActionCloseCrop, STActionURL, STActionTranslate,
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
@@ -385,9 +386,11 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [_bar.contentView addSubview:_barScroll];
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-                                    @"套壳", @"OCR", @"扫码", @"历史", @"关闭"];
+                                    @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
+                                    @"URL", @"翻译"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
-                                   @"frame", @"ocr", @"qrcode", @"history", @"close"];
+                                   @"frame", @"ocr", @"qrcode", @"history", @"close",
+                                   @"link", @"translate"];
     // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建
     // （全关时 STActionBarHiddenMask 回退全显；顺序数据损坏时 STActionBarOrder 补齐）。
     NSUInteger hiddenMask = STActionBarHiddenMask();
@@ -415,6 +418,12 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(actionTapped:)
       forControlEvents:UIControlEventTouchUpInside];
+        if (i == STActionURL) { // 长按 URL = URL 编辑（同底部条）
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self action:@selector(bottomBarURLLongPressed:)];
+            lp.minimumPressDuration = 0.45;
+            [btn addGestureRecognizer:lp];
+        }
         [_barScroll addSubview:btn];
     }
     _barButtonCount = slot;
@@ -720,6 +729,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 }
 
 - (void)actionTapped:(UIButton *)sender {
+    if (sender.tag == STActionURL &&
+        CACurrentMediaTime() - _urlLongPressTime < 1.0) return;
     if (!_hasSel && sender.tag != STActionCloseCrop &&
         sender.tag != STActionHistory) return;
     if (self.onAction) self.onAction(sender.tag, _sel);
@@ -964,6 +975,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 
 @implementation STSnapPinView {
     UIImageView *_imageView;
+    UIButton *_edgeCloseButton;
     CGPoint _panStartCenter;
     CGSize _pinchStartSize;
 }
@@ -987,6 +999,29 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _imageView.userInteractionEnabled = NO;
         [self addSubview:_imageView];
+        // 极限边缘关闭键：贴图拖/甩到屏幕极限边缘时显示，点它关闭；
+        // 离开边缘自动隐藏（见 updateEdgeCloseButton）。
+        _edgeCloseButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _edgeCloseButton.frame = CGRectMake(0, 0, 32, 32);
+        _edgeCloseButton.backgroundColor = [UIColor colorWithRed:1.0
+                                                           green:0.23
+                                                            blue:0.19
+                                                           alpha:0.95];
+        _edgeCloseButton.layer.cornerRadius = 16;
+        _edgeCloseButton.layer.borderWidth = 1.5;
+        _edgeCloseButton.layer.borderColor = UIColor.whiteColor.CGColor;
+        _edgeCloseButton.layer.shadowColor = UIColor.blackColor.CGColor;
+        _edgeCloseButton.layer.shadowOpacity = 0.35;
+        _edgeCloseButton.layer.shadowRadius = 4;
+        _edgeCloseButton.layer.shadowOffset = CGSizeMake(0, 1);
+        [_edgeCloseButton setImage:STMingCuteIcon(@"close")
+                          forState:UIControlStateNormal];
+        _edgeCloseButton.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        _edgeCloseButton.imageEdgeInsets = UIEdgeInsetsMake(7, 7, 7, 7);
+        _edgeCloseButton.hidden = YES;
+        [_edgeCloseButton addTarget:self action:@selector(edgeCloseTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_edgeCloseButton];
         [self applyShadow];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
@@ -1031,11 +1066,52 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     [super layoutSubviews];
     _imageView.frame = self.bounds;
     if (_shadowOn || self.layer.shadowOpacity > 0) [self applyShadow];
+    [self updateEdgeCloseButton];
+}
+
+- (void)edgeCloseTapped {
+    if (self.onAction) self.onAction(STActionClosePin, self);
+}
+
+// 极限边缘判定：贴图任一侧只剩 <=48pt 在屏内（拖/甩到极限）时显示
+// 关闭图标，定位在可见区域内侧；离开边缘（可见更多）立即隐藏。
+- (void)updateEdgeCloseButton {
+    UIView *parent = self.superview;
+    if (!parent || !_edgeCloseButton) return;
+    CGRect b = parent.bounds;
+    CGRect f = self.frame;
+    CGRect visible = CGRectIntersection(f, b);
+    if (CGRectIsEmpty(visible)) { _edgeCloseButton.hidden = YES; return; }
+    BOOL atLimit = visible.size.width <= 48.0 || visible.size.height <= 48.0 ||
+                   f.origin.x < -f.size.width + 48.0 ||
+                   f.origin.y < -f.size.height + 48.0 ||
+                   CGRectGetMaxX(f) > b.size.width + f.size.width - 48.0 ||
+                   CGRectGetMaxY(f) > b.size.height + f.size.height - 48.0;
+    // 贴图本身小于 48 时以是否出屏为准，避免小图常驻图标。
+    if (f.size.width <= 48.0 && f.size.height <= 48.0)
+        atLimit = !CGRectContainsRect(b, f);
+    _edgeCloseButton.hidden = !atLimit;
+    if (!atLimit) return;
+    CGFloat side = 32.0;
+    CGFloat cx = MIN(MAX(CGRectGetMidX(visible), f.origin.x + side / 2 + 4),
+                     CGRectGetMaxX(f) - side / 2 - 4);
+    CGFloat cy = MIN(MAX(CGRectGetMidY(visible), f.origin.y + side / 2 + 4),
+                     CGRectGetMaxY(f) - side / 2 - 4);
+    _edgeCloseButton.center = CGPointMake(cx - f.origin.x, cy - f.origin.y);
+    [self bringSubviewToFront:_edgeCloseButton];
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [self.superview bringSubviewToFront:self]; // 点中置顶（不等拖动）
     [super touchesBegan:touches withEvent:event];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+       shouldReceiveTouch:(UITouch *)touch {
+    if (_edgeCloseButton && !_edgeCloseButton.hidden &&
+        [touch.view isDescendantOfView:_edgeCloseButton])
+        return NO; // 关闭图标点按不被拖动/缩放手势抢走
+    return YES;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
@@ -1055,27 +1131,33 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [g translationInView:parent];
         self.center = CGPointMake(_panStartCenter.x + t.x, _panStartCenter.y + t.y);
+        [self updateEdgeCloseButton]; // 拖到极限边缘即出关闭图标，拖回即消失
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled) {
         CGPoint v = [g velocityInView:parent];
         CGRect b = parent.bounds;
-        BOOL centerOut = !CGRectContainsPoint(b, self.center);
-        // 甩出：速度足够且投影中心会出屏，避免快速挪动误关。
-        CGPoint projected = CGPointMake(self.center.x + v.x * 0.25,
-                                        self.center.y + v.y * 0.25);
-        BOOL flung = hypot(v.x, v.y) > 1500 &&
-                     !CGRectContainsPoint(CGRectInset(b, -20, -20), projected);
-        if (centerOut || flung) {
-            if (self.onFling) self.onFling(self, v);
-            return;
+        // 甩出不再直接飞走消失：按速度投影后钳到极限边缘停住，
+        // 显示关闭按键图标，点它才关闭；拖回屏内图标消失。
+        CGPoint target = self.center;
+        if (hypot(v.x, v.y) > 900) {
+            target.x += v.x * 0.22;
+            target.y += v.y * 0.22;
         }
-        // 至少留 40pt 在屏内，方便再抓回来
         CGFloat hw = self.bounds.size.width / 2, hh = self.bounds.size.height / 2;
-        CGPoint c = self.center;
-        c.x = MAX(-hw + 40, MIN(b.size.width + hw - 40, c.x));
-        c.y = MAX(-hh + 40, MIN(b.size.height + hh - 40, c.y));
-        if (!CGPointEqualToPoint(c, self.center))
-            [UIView animateWithDuration:0.25 animations:^{ self.center = c; }];
+        CGFloat keep = 44.0; // 极限边缘至少留 44pt 可见（含关闭图标）
+        target.x = MAX(-hw + keep, MIN(b.size.width + hw - keep, target.x));
+        target.y = MAX(-hh + keep, MIN(b.size.height + hh - keep, target.y));
+        if (!CGPointEqualToPoint(target, self.center)) {
+            [UIView animateWithDuration:0.28
+                                  delay:0
+                                options:UIViewAnimationOptionCurveEaseOut
+                             animations:^{ self.center = target; }
+                             completion:^(BOOL finished) {
+                                 [self updateEdgeCloseButton];
+                             }];
+        } else {
+            [self updateEdgeCloseButton];
+        }
     }
 }
 
@@ -1439,11 +1521,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         [self cancelCropNotifying:YES]; // 关闭按键取消，贴图保留
         return;
     }
-    if (action == STActionURLFrame || action == STActionURLEdit) {
+    if (action == STActionURLFrame || action == STActionURLEdit ||
+        action == STActionURL) {
         // 底部条 URL 键：点按套壳 / 长按编辑。发 Darwin 通知复用 Overlay.m
         // 监听（与外部打开 ntonia://tk、ntonia://bj 完全同一路径，含总开关
         // 与 URL 开关判断）；自定义链接只影响外部打开方式，按钮直达动作。
-        BOOL isFrame = action == STActionURLFrame;
+        BOOL isFrame = action != STActionURLEdit; // 动作条 URL 点按=套壳
         CFPreferencesAppSynchronize(ST_DOMAIN);
         // 自定义链接优先：填了就打开该 URL 呼出别的插件，不走套壳/编辑，
         // 也不受 URL套壳/URL编辑开关限制。空链接保持原行为。
@@ -1591,6 +1674,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             case STActionScan:
                 [strong exitCropAnimated:NO];
                 [strong runScan:crop];
+                break;
+            case STActionTranslate:
+                [strong exitCropAnimated:NO];
+                [strong runTranslate:crop];
                 break;
             default:
                 [strong exitCropAnimated:NO];
@@ -1795,18 +1882,26 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 // 选区套壳（Clippa 式）：取选区裁图 -> 套壳渲染 -> 保存相册 -> toast，
 // 退出框选在动作分发处已完成；渲染放后台队列不卡界面，素材不可用
-// 回退内置套壳（与 URL 套壳一致），成品黑图不保存。
+// toast 报错（与 URL 套壳一致，不静默换内置），成品黑图不保存。
 - (void)applyFrameAndSave:(UIImage *)image {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
-            if (!frame) {
+            // 全屏/选区/贴图套壳共用同一 cfg 素材：仅从未选过素材
+            // (ENOENT) 才默认内置；custom 打开/合成失败绝不静默换内置，
+            // 更不能覆盖用户已选素材（旧逻辑会把 active.stf 抹成内置，
+            // 全屏图大更易合成失败，于是只有全屏看起来没用 cfg）。
+            NSError *frameError = nil;
+            STActiveFrame *frame = [STActiveFrame openWithError:&frameError];
+            if (!frame && frameError.code == ENOENT) {
                 STSetSelectedFrame(ST_BUILTIN_ID, NULL);
-                frame = [STActiveFrame openWithError:NULL];
+                frame = [STActiveFrame openWithError:&frameError];
             }
             UIImage *out = frame ? [frame applyOnce:image] : nil;
-            if (!out) out = STApplyBuiltinDeviceFrame(image);
+            if (!out)
+                NSLog(@"[ScreenshotTools] frame apply failed kind=%ld id=%@ err=%ld img=%.0fx%.0f",
+                      (long)frame.kind, frame.identifier, (long)frameError.code,
+                      image.size.width, image.size.height);
             if (!out || STImageIsMostlyBlack(out)) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [weakSelf showToast:@"套壳失败：素材不可用"];
@@ -1870,12 +1965,32 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 // ---------- 历史 ----------
 
 - (NSString *)historyDirectory {
-    NSString *base = STSharedSupportFolder();
-    if (!base.length) return nil;
-    NSString *dir = [base stringByAppendingPathComponent:@"snap-history"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                              withIntermediateDirectories:YES
-                                               attributes:nil error:nil];
+    // 历史目录迁到必可写的素材根下：旧目录在 <jb前缀>/Library/Application
+    // Support/ScreenshotTools/snap-history，打包后常为 root 0755，
+    // SpringBoard(mobile) 建不了目录写不了文件且失败全静默 -> 历史永远空。
+    NSString *dir = [STAssetRootFolder()
+        stringByAppendingPathComponent:@"历史记录"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                        attributes:nil error:&error])
+        NSLog(@"[ScreenshotTools] history dir create failed %@: %@",
+              dir, error.localizedDescription);
+    // 一次性迁移旧目录已有记录（若旧目录恰好可写存过图）。
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *oldBase = STSharedSupportFolder();
+        if (!oldBase.length) return;
+        NSString *oldDir = [oldBase stringByAppendingPathComponent:@"snap-history"];
+        NSString *oldIndex = [oldDir stringByAppendingPathComponent:@"index.plist"];
+        NSString *newIndex = [dir stringByAppendingPathComponent:@"index.plist"];
+        if (![fm fileExistsAtPath:oldIndex] || [fm fileExistsAtPath:newIndex])
+            return;
+        for (NSString *name in [fm contentsOfDirectoryAtPath:oldDir error:nil])
+            [fm copyItemAtPath:[oldDir stringByAppendingPathComponent:name]
+                        toPath:[dir stringByAppendingPathComponent:name]
+                         error:nil];
+    });
     return dir;
 }
 
@@ -1886,10 +2001,17 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSArray *raw = [NSArray arrayWithContentsOfFile:index];
     if (![raw isKindOfClass:NSArray.class]) return @[];
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
-    for (id item in raw)
-        if ([item isKindOfClass:NSDictionary.class] &&
-            [item[@"file"] isKindOfClass:NSString.class])
-            [entries addObject:item];
+    for (id item in raw) {
+        if (![item isKindOfClass:NSDictionary.class] ||
+            ![item[@"file"] isKindOfClass:NSString.class]) continue;
+        NSString *file = item[@"file"];
+        if (![file isEqualToString:file.lastPathComponent]) continue;
+        // 过滤图片文件已丢失的条目，避免面板空白格。
+        if (![[NSFileManager defaultManager]
+                fileExistsAtPath:[dir stringByAppendingPathComponent:file]])
+            continue;
+        [entries addObject:item];
+    }
     return entries;
 }
 
@@ -1921,6 +2043,15 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 if (![entry[@"hash"] isEqualToString:hash]) continue;
                 NSTimeInterval t = [entry[@"time"] doubleValue];
                 if (now - t > 600) break;
+                // 去重命中但图片文件已丢失：落到正常写图路径重写，
+                // 否则条目永久指向不存在的文件、面板空白。
+                NSString *oldFile = entry[@"file"];
+                if (![oldFile isKindOfClass:NSString.class] ||
+                    ![[NSFileManager defaultManager] fileExistsAtPath:
+                        [dir stringByAppendingPathComponent:oldFile]]) {
+                    [entries removeObjectAtIndex:(NSUInteger)i];
+                    break;
+                }
                 NSMutableDictionary *updated = [entry mutableCopy];
                 updated[@"kind"] = kind;
                 updated[@"time"] = @(now);
@@ -1928,8 +2059,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 if (centerString.length) updated[@"center"] = centerString;
                 [entries removeObjectAtIndex:(NSUInteger)i];
                 [entries addObject:updated];
-                [entries writeToFile:[dir stringByAppendingPathComponent:@"index.plist"]
-                          atomically:YES];
+                if (![entries writeToFile:
+                        [dir stringByAppendingPathComponent:@"index.plist"]
+                               atomically:YES])
+                    NSLog(@"[ScreenshotTools] history index write failed");
                 return;
             }
         }
@@ -1938,8 +2071,13 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         NSString *name = [NSString stringWithFormat:@"snap-%lld-%u.png",
             (long long)(now * 1000),
             (unsigned)arc4random_uniform(100000)];
-        if (![png writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES])
+        NSError *writeError = nil;
+        if (![png writeToFile:[dir stringByAppendingPathComponent:name]
+                      options:NSDataWritingAtomic error:&writeError]) {
+            NSLog(@"[ScreenshotTools] history png write failed: %@",
+                  writeError.localizedDescription);
             return;
+        }
         NSMutableDictionary *entry = [@{
             @"file": name,
             @"time": @(now),
@@ -1956,8 +2094,10 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                     removeItemAtPath:[dir stringByAppendingPathComponent:old] error:nil];
             [entries removeObjectAtIndex:0];
         }
-        [entries writeToFile:[dir stringByAppendingPathComponent:@"index.plist"]
-                  atomically:YES];
+        if (![entries writeToFile:
+                [dir stringByAppendingPathComponent:@"index.plist"]
+                       atomically:YES])
+            NSLog(@"[ScreenshotTools] history index write failed");
     });
 }
 
@@ -1990,6 +2130,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)openLastSnap {
     if (![self ensureWindow]) return;
+    dispatch_sync(_historyQueue, ^{}); // 排空异步写入，刚记录的也能打开
     NSDictionary *last = [self loadHistoryEntries].lastObject;
     UIImage *image = last ? [self historyImageForEntry:last] : nil;
     if (!image) {
@@ -2106,6 +2247,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 - (void)showHistory {
     if (![self ensureWindow]) return;
     if (_cropView) [self exitCropAnimated:NO];
+    dispatch_sync(_historyQueue, ^{}); // 排空异步写入，刚贴/复制/保存的立刻可见
     NSArray<NSDictionary *> *entries = [self loadHistoryEntries];
     UIView *card = [self presentPanelWithTitle:@"历史记录"
                                     cardHeight:_window.bounds.size.height * 0.72];
@@ -2240,6 +2382,51 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         if (!strong) return;
         if (text.length) [strong showOCRResult:text];
         if (message.length) [strong showToast:message];
+    });
+}
+
+// 动作条翻译键：选区 OCR 后直接翻译并展示原文/译文；翻译服务关闭时
+// toast 提示开启并仍展示 OCR 原文（面板内翻译按钮随服务状态出现）。
+- (void)runTranslate:(UIImage *)image {
+    if (!image.CGImage) return;
+    [self showToast:@"识别中…"];
+    __weak typeof(self) weakSelf = self;
+    STOCRRecognize(image, ^(NSString *text, NSString *message) {
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        if (!text.length) {
+            if (message.length) [strong showToast:message];
+            return;
+        }
+        if (STTranslateServiceValue() == STTranslateServiceOff) {
+            [strong showOCRResult:text];
+            [strong showToast:@"翻译服务未开启，请在设置→翻译服务开启"];
+            return;
+        }
+        [strong showToast:@"翻译中…"];
+        STTranslateText(text, ^(NSString *result, NSString *errorMessage) {
+            STSnapManager *strong2 = weakSelf;
+            if (!strong2) return;
+            [strong2 showOCRResult:text];
+            if (!result.length) {
+                [strong2 showToast:errorMessage.length ? errorMessage : @"翻译失败"];
+                return;
+            }
+            // 复用 OCR 面板：填入原文/译文，翻译按钮切为复制译文。
+            UIView *card = strong2->_panelView.subviews.lastObject;
+            UITextView *tv = (UITextView *)[card viewWithTag:9101];
+            if ([tv isKindOfClass:UITextView.class]) {
+                tv.text = [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
+                           text, result];
+                [tv scrollRangeToVisible:NSMakeRange(tv.text.length, 0)];
+            }
+            UIButton *translate = (UIButton *)[card viewWithTag:9102];
+            if ([translate isKindOfClass:UIButton.class]) {
+                objc_setAssociatedObject(translate, &STOCRTranslatedKey, result,
+                                         OBJC_ASSOCIATION_COPY_NONATOMIC);
+                [translate setTitle:@"复制译文" forState:UIControlStateNormal];
+            }
+        });
     });
 }
 

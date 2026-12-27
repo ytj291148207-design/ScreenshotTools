@@ -1003,7 +1003,7 @@ static BOOL STMethodSignatureMatches(Method method, BOOL oneBoolArg);
 
 // 底部条「截图」键入口（STFreezeSelect 调用）：置一次性 bypass 后调
 // SpringBoard 原版截屏入口，与原生按键截图完全一致（带预览）。
-// 优先 _takeScreenshotAndEdit:YES（按键截屏走的入口），退 takeScreenshot。
+// 优先 _takeScreenshotAndEdit:NO（截图后左下预览缩略图，不进标记编辑），退 takeScreenshot。
 // 返回 NO 表示入口不可用/重入，调用方 toast 兜底。
 BOOL STPerformSystemScreenshotWithPreview(void) {
     if (![NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"])
@@ -1027,7 +1027,7 @@ BOOL STPerformSystemScreenshotWithPreview(void) {
         // 走 objc_msgSend 命中 hook，hook 见 bypass 放行原实现；
         // triggerMode=0 时 hook 本就放行，行为同样是原生截图。
         if (useEdit)
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(springBoard, editSel, YES);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(springBoard, editSel, NO);
         else
             ((void (*)(id, SEL))objc_msgSend)(springBoard, plainSel);
     } @catch (__unused NSException *e) {

@@ -123,26 +123,41 @@ static NSArray<NSString *> *STVisionLanguages(STOCRLanguage language) {
         case STOCRLanguageEnglish: return @[@"en-US"];
         case STOCRLanguageJapanese: return @[@"ja-JP", @"en-US"];
         case STOCRLanguageKorean: return @[@"ko-KR", @"en-US"];
+        case STOCRLanguageZhHans: return @[@"zh-Hans", @"en-US"];
         case STOCRLanguageAuto:
-        case STOCRLanguageZhHans:
-        default: return @[@"zh-Hans", @"en-US"];
+        default: return @[@"zh-Hans", @"zh-Hant", @"en-US"];
     }
 }
 
 // 同步执行，调用方放后台队列。
-static NSString *STVisionRecognize(UIImage *image) {
-    if (!image.CGImage) return nil;
+static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
+                                       NSString **errorMessage) {
+    if (!image.CGImage) {
+        if (errorMessage) *errorMessage = @"图片无效";
+        return nil;
+    }
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    // 先定 revision 再查支持语言：默认 revision 可能落到不支持中文的
+    // Revision1，zh-Hans 会被静默过滤、中文必然识别为空。
+    if (@available(iOS 16.0, *)) request.revision = VNRecognizeTextRequestRevision3;
+    else request.revision = VNRecognizeTextRequestRevision2;
+    // 主修复：minimumTextHeight 默认 1/32，截图正文（14-17pt）相对
+    // 选区高度低于阈值被整行忽略。设 0 不设下限。
+    request.minimumTextHeight = 0.0f;
+    NSError *supportedError = nil;
     NSArray<NSString *> *supported = [VNRecognizeTextRequest
         supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
-        revision:request.revision error:nil] ?: @[];
+        revision:request.revision error:&supportedError] ?: @[];
     NSMutableArray<NSString *> *languages = [NSMutableArray array];
     for (NSString *lang in STVisionLanguages(STOCRLanguageValue()))
         if ([supported containsObject:lang]) [languages addObject:lang];
     if (!languages.count && supported.count) [languages addObject:supported.firstObject];
     if (languages.count) request.recognitionLanguages = languages;
-    request.usesLanguageCorrection = YES;
+    else if (supportedError && errorMessage)
+        *errorMessage = [NSString stringWithFormat:@"OCR 语言查询失败：%@",
+                         supportedError.localizedDescription];
+    request.usesLanguageCorrection = correction;
     CGImagePropertyOrientation orientation = kCGImagePropertyOrientationUp;
     switch (image.imageOrientation) {
         case UIImageOrientationDown: orientation = kCGImagePropertyOrientationDown; break;
@@ -156,7 +171,13 @@ static NSString *STVisionRecognize(UIImage *image) {
     }
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:image.CGImage orientation:orientation options:@{}];
-    [handler performRequests:@[request] error:nil];
+    NSError *performError = nil;
+    if (![handler performRequests:@[request] error:&performError]) {
+        if (errorMessage)
+            *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
+                             performError.localizedDescription ?: @"未知错误"];
+        return nil;
+    }
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
@@ -166,13 +187,29 @@ static NSString *STVisionRecognize(UIImage *image) {
     return text.length ? text : nil;
 }
 
+static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
+    NSString *text = STVisionRecognizeOnce(image, YES, errorMessage);
+    if (text.length) return text;
+    // 二段重试：关语言校正（中文不支持校正）再识别一次。
+    NSString *retryError = nil;
+    text = STVisionRecognizeOnce(image, NO, &retryError);
+    if (text.length) return text;
+    if (errorMessage && !*errorMessage) *errorMessage = retryError;
+    return nil;
+}
+
 static void STVisionFallback(UIImage *image, NSString *reason, STOCRCompletion completion) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *text = STVisionRecognize(image);
+        NSString *visionError = nil;
+        NSString *text = STVisionRecognize(image, &visionError);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (text.length) {
                 completion(text, reason.length
                     ? [NSString stringWithFormat:@"%@，已用系统 Vision 识别", reason] : nil);
+            } else if (visionError.length) {
+                completion(nil, reason.length
+                    ? [NSString stringWithFormat:@"%@；%@", reason, visionError]
+                    : visionError);
             } else {
                 completion(nil, reason.length
                     ? [NSString stringWithFormat:@"%@；系统 Vision 也未识别到文字", reason]
@@ -432,7 +469,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
 void STOCRRecognize(UIImage *image, STOCRCompletion completion) {
     if (!completion) return;
     if (!image.CGImage) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"未识别到文字"); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"图片无效，无法 OCR"); });
         return;
     }
     switch (STOCRServiceValue()) {

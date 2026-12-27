@@ -3125,6 +3125,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     UIImage *image = [self renderedImage];
     if (!image) { [self showToast:@"复制失败，请重试"]; return; }
     UIPasteboard.generalPasteboard.image = image;
+    [STFreezeSelectController recordHistoryImage:image kind:@"copy"];
     [self haptic:UIImpactFeedbackStyleMedium];
     // 与保存一致：复制后退出编辑界面，toast 在框选常驻窗口上显示。
     [self finishEditor];

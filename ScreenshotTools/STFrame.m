@@ -85,11 +85,18 @@ NSString *STSharedSupportFolder(void) {
     NSMutableData *cfg=[NSMutableData dataWithLength:_header.cfgLength];
     int result=STReadFrameBytes(_fd,&_header,png.mutableBytes,cfg.mutableBytes);
     close(_fd); _fd=-1;
-    if (result) return nil;
+    if (result) { NSLog(@"[ScreenshotTools] frame read bytes failed %d",result); return nil; }
     UIImage *shell=STReadPNG(png,0);
     STQuad quad;
-    if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL)) return nil;
-    return STComposite(shot,shell,quad);
+    NSString *reason=nil;
+    if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,&reason)) {
+        NSLog(@"[ScreenshotTools] frame cfg decode failed shell=%@ reason=%@",shell,reason);
+        return nil;
+    }
+    UIImage *out=STComposite(shot,shell,quad);
+    if (!out) NSLog(@"[ScreenshotTools] frame composite failed shot=%.0fx%.0f shell=%.0fx%.0f",
+                    shot.size.width,shot.size.height,shell.size.width,shell.size.height);
+    return out;
 }
 - (BOOL)readOverlayImage:(UIImage **)outImage quad:(STQuad *)outQuad {
     if (self.kind==STFrameBuiltin) return STBuiltinFrameShell(outImage,outQuad);
@@ -266,7 +273,8 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     }
     if (w*scale>6000 || h*scale>6000) scale=fmin(6000/w,6000/h);
     if ((w*scale)*(h*scale) > 24000000.0) scale=sqrt(24000000.0/(w*h));
-    if (scale<1) scale=1;
+    // 注意：触发上限后 scale 可 <1，不得再钳回 1 撤销上限（全屏大图
+    // 画布失控会让 createCGImage 失败）。
     static CIContext *context;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ context=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });
@@ -274,8 +282,8 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     CIImage *image=[CIImage imageWithCGImage:shot.CGImage];
     if ((NSUInteger)shot.imageOrientation<8) image=[image imageByApplyingOrientation:orientations[shot.imageOrientation]];
     // 选区套壳不拉伸：选区图比例与手机屏幕区（quad）不一致时，先把图
-    // aspect-fit 居中放进 quad 比例画布，空白处用同图放大模糊+压暗填充，
-    // 再透视贴合。整屏图比例一致时不走此路，像素不变。
+    // aspect-fit 居中放进 quad 比例画布，空白处纯白标准显示（不带
+    // 背景图），再透视贴合。整屏图比例一致时不走此路，像素不变。
     if (qw>0 && qh>0 && shotW>0 && shotH>0) {
         double quadAspect=qw/qh, shotAspect=shotW/shotH;
         if (fabs(shotAspect-quadAspect)/quadAspect>0.01) {
@@ -291,17 +299,9 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
                 initWithSize:canvasSize format:fmt];
             UIImage *fitted=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
                 CGRect full=CGRectMake(0,0,canvasSize.width,canvasSize.height);
-                [[UIColor blackColor] setFill];
+                [[UIColor whiteColor] setFill];
                 CGContextFillRect(ctx.CGContext,full);
-                // 背景：同图 aspect-fill 放大铺满 + 压暗（与套壳深色背景一致）
-                CGFloat fillScale=fmax(canvasSize.width/shotW,canvasSize.height/shotH);
-                CGSize fillSize=CGSizeMake(shotW*fillScale,shotH*fillScale);
-                [shot drawInRect:CGRectMake((canvasSize.width-fillSize.width)/2,
-                                            (canvasSize.height-fillSize.height)/2,
-                                            fillSize.width,fillSize.height)];
-                [[UIColor colorWithWhite:0 alpha:0.55] setFill];
-                CGContextFillRect(ctx.CGContext,full);
-                // 前景：原图 aspect-fit 居中，不裁切不拉伸
+                // 原图 aspect-fit 居中，不裁切不拉伸，空白纯白
                 CGFloat fitScale=fmin(canvasSize.width/shotW,canvasSize.height/shotH);
                 CGSize fitSize=CGSizeMake(shotW*fitScale,shotH*fitScale);
                 [shot drawInRect:CGRectMake((canvasSize.width-fitSize.width)/2,

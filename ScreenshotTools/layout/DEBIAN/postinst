@@ -3,4 +3,8 @@
 JB="${JBROOT:-}"
 if [ -z "$JB" ] && [ -d /var/jb ]; then JB=/var/jb; fi
 rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
+# 历史记录目录（SpringBoard 以 mobile 运行，必须可写）
+mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
+chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null
+chmod 755 "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
 exit 0
