@@ -19,6 +19,7 @@
 // 直接 _exit，永不 dealloc Vision/ANE 对象，崩溃也只死子进程，
 // 父进程 waitpid 后继续服务。
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
