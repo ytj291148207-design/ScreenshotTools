@@ -834,14 +834,26 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         STToolFail(resultPath, @"系统翻译入口不可用");
         return;
     }
-    // 单组尝试（源语言->目标语言，如 en->zh-Hans），最多等 4 秒
-    //（看门狗 10 秒、SB 侧 12 秒；失败探针只在快速报错时跑，
-    // 四组各 2 秒仍在看门狗内）。
+    // 单组尝试（源语言->目标语言，如 en->zh-Hans），最多等 4 秒。
+    // Clippa 日常走 plain translate:（dedicated 仅其「英文上下文」
+    // 选项开启时用）；dedicated 通道对裸守护进程统一回 code=11
+    // （八组 locale 全灭实证），故 plain 优先、dedicated 兜底。
     NSString *failure = nil;
     NSInteger failureCode = 0;
     NSString *translated = STToolTranslateAttempt(
         translatorClass, requestClass, text, sourceId, targetId,
-        4.0, YES, &failure, &failureCode);
+        4.0, NO, &failure, &failureCode);
+    if (!translated.length && failureCode != 0) {
+        NSString *dedicatedFailure = nil;
+        NSInteger dedicatedCode = 0;
+        translated = STToolTranslateAttempt(
+            translatorClass, requestClass, text, sourceId, targetId,
+            3.0, YES, &dedicatedFailure, &dedicatedCode);
+        if (!translated.length && dedicatedFailure.length) {
+            failure = dedicatedFailure;
+            failureCode = dedicatedCode;
+        }
+    }
     if (translated.length) {
         STToolLog(@"translate ok %@->%@ chars=%lu", sourceId, targetId,
                   (unsigned long)translated.length);
@@ -852,10 +864,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     if (failureCode != 0)
         STToolTranslateProbes(translatorClass, requestClass);
     if (failureCode == 11) {
-        // code=11 全 locale 组合实证失败：最可能是离线语言包
-        // 未下载，明确告知去系统「翻译」App 下载（SB 侧谷歌兜底）。
-        STToolFail(resultPath,
-            @"系统翻译未下载该语言包，请到系统「翻译」App 下载后重试");
+        // code=11：同机 Clippa 秒出译文，语言包在；是通道/身份
+        // 问题，探针日志定案。文案不误导用户去下载（谷歌兜底）。
+        STToolFail(resultPath, @"系统翻译暂不可用");
     } else {
         STToolFail(resultPath, failure ?: @"系统翻译超时");
     }
