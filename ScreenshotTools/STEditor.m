@@ -343,7 +343,7 @@ static inline BOOL STToolIsStyleTool(STTool tool) {
 // 不再统一灰底灰图。选中底砖加深到 34% 并描主色边，图标颜色不变。
 static UIColor *STToolAccentColor(NSInteger code) {
     switch (code) {
-        case STToolArrow:     return UIColor.systemRedColor;
+        case STToolArrow:     return [UIColor colorWithRed:0.77 green:0.0 blue:0.0 alpha:1.0]; // 深红 #C40000，底砖16%半透明呈浅红
         case STToolDoodle:    return UIColor.systemOrangeColor;
         case STToolMosaic:    return UIColor.systemPurpleColor;
         case STToolRectangle: return UIColor.systemBlueColor;
