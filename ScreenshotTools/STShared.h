@@ -219,6 +219,52 @@ static inline NSInteger STButtonGlowTier(void) {
 static inline BOOL STButtonTextGlowEnabled(void) {
     return STButtonGlowTier() > 0;
 }
+// 九档炫光实色（相位流动）：辉光阴影/选择器描边用实色，图标本体用
+// 渐变蒙版渲染。图案色作 template tint 在真机只渲染成近白色，禁用。
+static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
+    static const CGFloat anchors[10][9] = {
+        {0,0,0,0,0,0,0,0,0},
+        {0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60},
+        {0.36,0.40,0.33,0.44,0.36,0.40,0.33,0.44,0.36},
+        {0.60,0.64,0.57,0.67,0.60,0.64,0.57,0.67,0.60},
+        {0.78,0.82,0.74,0.85,0.78,0.82,0.74,0.85,0.78},
+        {0.98,0.02,0.96,0.05,0.98,0.02,0.96,0.05,0.98},
+        {0.12,0.15,0.09,0.17,0.12,0.15,0.09,0.17,0.12},
+        {0.92,0.50,0.92,0.50,0.92,0.50,0.92,0.50,0.92},
+        {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
+        {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
+    };
+    tier = MAX(0, MIN(9, tier));
+    if (tier == 0) return UIColor.systemGrayColor;
+    CGFloat t = fmod(fmod(phase, 1.0) + 1.0, 1.0);
+    CGFloat pos = t * 9.0;
+    NSInteger i0 = (NSInteger)floor(pos) % 9;
+    NSInteger i1 = (i0 + 1) % 9;
+    CGFloat frac = pos - floor(pos);
+    CGFloat dh = anchors[tier][i1] - anchors[tier][i0];
+    if (dh > 0.5) dh -= 1.0;
+    if (dh < -0.5) dh += 1.0;
+    CGFloat hue = fmod(anchors[tier][i0] + dh * frac + 1.0, 1.0);
+    return [UIColor colorWithHue:hue
+                      saturation:tier == 1 ? 0.10 : 1.0
+                      brightness:1.0 alpha:1.0];
+}
+// 套壳结果去向：0 相册（默认）1 粘贴板 2 每次询问。不再悬浮贴图。
+#define ST_FRAME_RESULT_KEY CFSTR("STFrameResultDestination")
+typedef NS_ENUM(NSInteger, STFrameResultDestination) {
+    STFrameResultAlbum = 0,
+    STFrameResultPasteboard = 1,
+    STFrameResultAsk = 2
+};
+static inline NSInteger STFrameResultDestinationValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_FRAME_RESULT_KEY, ST_DOMAIN));
+    NSInteger v = [stored isKindOfClass:NSNumber.class] ? [stored integerValue] : 0;
+    return MAX(0, MIN(2, v));
+}
+static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
+    return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
+}
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"灰白", @"绿", @"蓝", @"紫", @"红", @"金",
              @"双色", @"彩色", @"亮彩"];

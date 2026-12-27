@@ -530,100 +530,95 @@ static const CGFloat STCardButtonW = 54.0;
         if ([v isKindOfClass:UIButton.class]) [targets addObject:(UIButton *)v];
     return targets;
 }
-- (UIColor *)buttonGlowPatternColor:(CGFloat)phase tier:(NSInteger)tier {
-    // 品质流光：48 档相位缓存九档霓虹配色渐变（粉→紫→蓝→青→绿→
-    // 黄→橙循环）+ 移动白色高光带 + 闪点，避免每帧重绘。
-    static NSMutableDictionary<NSNumber *, NSArray<UIColor *> *> *caches = nil;
+// 炫光图标渲染：渐变色按图标 alpha 蒙版直接渲染成图（AlwaysOriginal）。
+// 旧版把图案色作 template tintColor，真机只渲染成近白色（图标发白
+// 无色即此因）；阴影同理改实色。原图存 associated object 供恢复。
+static const char STGlowOriginalImageKey;
+- (UIImage *)buttonGlowIconImage:(UIImage *)original
+                            tier:(NSInteger)tier phase:(CGFloat)phase {
+    if (!original.CGImage) return original;
+    NSInteger step = (NSInteger)floor(fmod(fmod(phase, 1.0) + 1.0, 1.0) * 24.0);
+    static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ caches = [NSMutableDictionary dictionary]; });
-    NSArray<UIColor *> *cache = caches[@(tier)];
-    if (!cache) {
-        NSMutableArray<UIColor *> *built = [NSMutableArray array];
-        // 九档锚点：1 灰白(低饱和) 2 绿 3 蓝 4 紫 5 红 6 金
-        // 7 双色粉青 8/9 虹彩九色。单色档同色系深浅流动。
-        static const CGFloat tierAnchors[10][9] = {
-            {0,0,0,0,0,0,0,0,0},
-            {0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60,0.60},
-            {0.36,0.40,0.33,0.44,0.36,0.40,0.33,0.44,0.36},
-            {0.60,0.64,0.57,0.67,0.60,0.64,0.57,0.67,0.60},
-            {0.78,0.82,0.74,0.85,0.78,0.82,0.74,0.85,0.78},
-            {0.98,0.02,0.96,0.05,0.98,0.02,0.96,0.05,0.98},
-            {0.12,0.15,0.09,0.17,0.12,0.15,0.09,0.17,0.12},
-            {0.92,0.50,0.92,0.50,0.92,0.50,0.92,0.50,0.92},
-            {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
-            {0.96,0.90,0.78,0.70,0.60,0.50,0.36,0.15,0.07},
-        };
-        const CGFloat *anchors = tierAnchors[MAX(0, MIN(9, tier))];
-        CGFloat sat = tier == 1 ? 0.08 : 1.0;
-        for (int step = 0; step < 48; step++) {
-            CGFloat offset = step / 48.0;
-            UIGraphicsImageRendererFormat *fmt =
-                [UIGraphicsImageRendererFormat defaultFormat];
-            fmt.scale = 2.0; fmt.opaque = NO;
-            UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
-                initWithSize:CGSizeMake(96, 20) format:fmt];
-            UIImage *img = [renderer imageWithActions:
-                ^(UIGraphicsImageRendererContext *ctx) {
-                for (int x = 0; x < 96; x++) {
-                    CGFloat t = fmod(offset + x / 96.0, 1.0);
-                    CGFloat pos = t * 9.0;
-                    NSInteger i0 = (NSInteger)floor(pos) % 9;
-                    NSInteger i1 = (i0 + 1) % 9;
-                    CGFloat frac = pos - floor(pos);
-                    CGFloat h0 = anchors[i0], h1 = anchors[i1];
-                    CGFloat dh = h1 - h0;
-                    if (dh > 0.5) dh -= 1.0;
-                    if (dh < -0.5) dh += 1.0;
-                    CGFloat hue = fmod(h0 + dh * frac + 1.0, 1.0);
-                    // 白色高光带随相位扫过，带内提亮降饱和出闪光感
-                    CGFloat band = fabs(t - 0.5);
-                    CGFloat shine = MAX(0.0, 1.0 - band * 6.0);
-                    [[UIColor colorWithHue:hue
-                                saturation:sat * (1.0 - shine * 0.55)
-                                brightness:1.0 alpha:1.0] setFill];
-                    CGContextFillRect(ctx.CGContext, CGRectMake(x, 0, 1, 20));
-                }
-                // 闪点：亮彩档最密，其余档少量
-                [[UIColor colorWithWhite:1 alpha:0.95] setFill];
-                for (int k = 0; k < (tier == 9 ? 12 : 4); k++) {
-                    CGFloat sx = fmod((k * 37 + step * 5) % 96 + 96, 96);
-                    CGFloat sy = (k * 11 + step * 3) % 18 + 1;
-                    CGContextFillEllipseInRect(ctx.CGContext,
-                        CGRectMake(sx, sy, 1.6, 1.6));
-                }
-            }];
-            [built addObject:[UIColor colorWithPatternImage:img]];
-        }
-        caches[@(tier)] = built;
-        cache = built;
-    }
-    NSInteger idx = (NSInteger)floor(fmod(phase, 1.0) * 48.0);
-    return cache[(NSUInteger)MAX(0, MIN(47, idx))];
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld",
+                     (void *)original.CGImage, (long)tier, (long)step];
+    UIImage *hit = cache[key];
+    if (hit) return hit;
+    if (cache.count > 600) [cache removeAllObjects];
+    CGSize size = CGSizeMake(26, 26);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 3.0; fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+    CGFloat basePhase = step / 24.0;
+    UIImage *img = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        // 横向流动渐变（9 档锚点色带，相位偏移）
+        NSMutableArray *colors = [NSMutableArray array];
+        for (int i = 0; i <= 9; i++)
+            [colors addObject:(id)STButtonGlowTierColor(tier,
+                basePhase + i / 9.0).CGColor];
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGGradientRef gradient = CGGradientCreateWithColors(space,
+            (__bridge CFArrayRef)colors, NULL);
+        CGContextDrawLinearGradient(cg, gradient,
+            CGPointMake(0, 0), CGPointMake(size.width, size.height), 0);
+        CGGradientRelease(gradient);
+        CGColorSpaceRelease(space);
+        // 白色高光带
+        CGFloat bandX = size.width * (0.25 + 0.5 * basePhase);
+        CGContextSetBlendMode(cg, kCGBlendModeOverlay);
+        [[UIColor colorWithWhite:1 alpha:0.55] setFill];
+        CGContextFillRect(cg, CGRectMake(bandX - 3, 0, 6, size.height));
+        CGContextSetBlendMode(cg, kCGBlendModeNormal);
+        // 以图标 alpha 为蒙版裁出图标形状
+        CGContextSetBlendMode(cg, kCGBlendModeDestinationIn);
+        [original drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        CGContextSetBlendMode(cg, kCGBlendModeNormal);
+    }];
+    img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (img) cache[key] = img;
+    return img ?: original;
 }
 - (void)refreshButtonGlow {
     NSArray<UIButton *> *targets = [self buttonGlowTargets];
     for (NSUInteger i = 0; i < targets.count; i++) {
         CGFloat phase = _buttonGlowPhase + (CGFloat)i * 0.07;
         // 炫光只作用于图标：文字保持普通前景色、不发光。
-        UIColor *pattern = [self buttonGlowPatternColor:phase
-                                                   tier:_buttonGlowTier];
+        UIColor *solid = STButtonGlowTierColor(_buttonGlowTier, phase);
         BOOL bright = _buttonGlowTier == 9;
         for (UIView *sub in targets[i].subviews) {
             if ([sub isKindOfClass:UIImageView.class]) {
-                ((UIImageView *)sub).tintColor = pattern;
-                sub.layer.shadowColor = pattern.CGColor;
+                UIImageView *iv = (UIImageView *)sub;
+                UIImage *original = objc_getAssociatedObject(iv,
+                    &STGlowOriginalImageKey);
+                if (!original) {
+                    original = iv.image;
+                    if (original)
+                        objc_setAssociatedObject(iv, &STGlowOriginalImageKey,
+                            original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                iv.image = [self buttonGlowIconImage:original
+                                                tier:_buttonGlowTier
+                                               phase:phase];
+                iv.tintColor = nil;
+                sub.layer.shadowColor = solid.CGColor;
                 sub.layer.shadowRadius = bright ? 13.0 : 9.0;
                 sub.layer.shadowOpacity = 1.0;
                 sub.layer.shadowOffset = CGSizeZero;
+                sub.layer.masksToBounds = NO;
             } else if ([sub isKindOfClass:UILabel.class]) {
                 sub.layer.shadowOpacity = 0;
                 sub.layer.shadowRadius = 0;
             }
         }
-        targets[i].layer.shadowColor = pattern.CGColor;
+        targets[i].layer.shadowColor = solid.CGColor;
         targets[i].layer.shadowRadius = bright ? 16.0 : 10.0;
         targets[i].layer.shadowOpacity = bright ? 0.6 : 0.35;
         targets[i].layer.shadowOffset = CGSizeZero;
+        targets[i].layer.masksToBounds = NO;
     }
 }
 - (void)clearButtonGlowShadows {
@@ -635,6 +630,11 @@ static const CGFloat STCardButtonW = 54.0;
             sub.layer.shadowOpacity = 0;
             sub.layer.shadowRadius = 0;
             sub.layer.shadowColor = UIColor.clearColor.CGColor;
+            if ([sub isKindOfClass:UIImageView.class]) {
+                UIImage *original = objc_getAssociatedObject(sub,
+                    &STGlowOriginalImageKey);
+                if (original) ((UIImageView *)sub).image = original;
+            }
         }
     }
 }
@@ -1617,6 +1617,7 @@ static const CGFloat STCardButtonW = 54.0;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
+- (void)handleLockScreen;
 - (void)showToast:(NSString *)text;
 @end
 
@@ -2342,11 +2343,60 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (![self presentViewController:vc]) [self showToast:@"无法打开分享"];
 }
 
-// 选区套壳（Clippa 式）：取选区裁图 -> 套壳渲染 -> 保存相册 -> 成功后
-// 成品以悬浮贴图呈现（适配 62%/55%、弹簧弹出、记历史 save+pin）+
-// toast「已套壳保存」；渲染/保存任一失败不贴图、只 toast 报错。
+// 选区套壳：取选区裁图 -> 套壳渲染 -> 按设置去向相册/粘贴板/询问
+// （不再悬浮贴图，历史仍记录）；渲染失败只 toast 报错。
 // 退出框选在动作分发处已完成；渲染放后台队列不卡界面，素材不可用
 // toast 报错（与 URL 套壳一致，不静默换内置），成品黑图不保存。
+- (void)deliverFramedImage:(UIImage *)out {
+    NSInteger dest = STFrameResultDestinationValue();
+    __weak typeof(self) weakSelf = self;
+    void (^toAlbum)(void) = ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        [strong addHistoryImage:out
+                           rect:CGRectMake(0, 0, out.size.width, out.size.height)
+                           kind:@"save"];
+        STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf showToast:success ? @"已套壳保存到相册"
+                                            : @"保存失败，请重试"];
+            });
+        });
+    };
+    void (^toPasteboard)(void) = ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        UIPasteboard.generalPasteboard.image = out;
+        [strong addHistoryImage:out
+                           rect:CGRectMake(0, 0, out.size.width, out.size.height)
+                           kind:@"copy"];
+        [strong showToast:@"已套壳复制到粘贴板"];
+    };
+    if (dest == STFrameResultPasteboard) { toPasteboard(); return; }
+    if (dest == STFrameResultAsk) {
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"套壳完成" message:@"成品去向"
+            preferredStyle:UIAlertControllerStyleActionSheet];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"保存到相册"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *a) { toAlbum(); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"复制到粘贴板"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *a) { toPasteboard(); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        if (sheet.popoverPresentationController) {
+            sheet.popoverPresentationController.sourceView = [self rootView];
+            sheet.popoverPresentationController.sourceRect =
+                CGRectMake(CGRectGetMidX(_window.bounds),
+                           _window.bounds.size.height - 80, 1, 1);
+        }
+        if ([self presentViewController:sheet]) return;
+        // 弹窗打不开时回退相册，不丢成品
+    }
+    toAlbum();
+}
+
 - (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2372,19 +2422,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 });
                 return;
             }
-            STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    STSnapManager *strong = weakSelf;
-                    if (!strong) return;
-                    if (!success) {
-                        [strong showToast:@"保存失败，请重试"]; // 失败不贴
-                        return;
-                    }
-                    [strong addFittedPinImage:out badgeText:nil
-                                  historyKind:@"save+pin"
-                                maxWidthRatio:0.62 maxHeightRatio:0.55];
-                    [strong showToast:@"已套壳保存"];
-                });
+            // 套壳结果去向（设置「套壳结果」）：相册/粘贴板/询问，
+            // 不再悬浮贴图；历史仍记录。
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STSnapManager *strong = weakSelf;
+                if (!strong) return;
+                [strong deliverFramedImage:out];
             });
         }
     });
@@ -2740,7 +2783,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     }
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
     CGFloat itemW = (cardBounds.size.width - 16 * 2 - 10 * 2) / 3.0;
-    layout.itemSize = CGSizeMake(itemW, itemW * 0.85);
+    layout.itemSize = CGSizeMake(itemW, itemW * 0.85 + 36); // 图 + 下方复制/保存按键行
     layout.minimumInteritemSpacing = 10;
     layout.minimumLineSpacing = 10;
     layout.sectionInset = UIEdgeInsetsMake(6, 16, 16, 16);
@@ -2783,37 +2826,72 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [cell.contentView addSubview:iv];
     }
-    UILabel *badge = [cell.contentView viewWithTag:2];
-    if (!badge) {
-        badge = [[UILabel alloc] initWithFrame:CGRectZero];
-        badge.tag = 2;
-        badge.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
-        badge.textColor = UIColor.whiteColor;
-        badge.textAlignment = NSTextAlignmentCenter;
-        badge.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
-        badge.layer.cornerRadius = 8;
-        badge.clipsToBounds = YES;
-        [cell.contentView addSubview:badge];
+    // 每图下方左「复制」右「保存」按键，点按直接执行；无来源角标。
+    UIButton *copyBtn = [cell.contentView viewWithTag:2];
+    UIButton *saveBtn = [cell.contentView viewWithTag:3];
+    if (!copyBtn) {
+        copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        copyBtn.tag = 2;
+        [copyBtn setTitle:@"复制" forState:UIControlStateNormal];
+        copyBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        [copyBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        copyBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+        copyBtn.layer.cornerRadius = 8;
+        copyBtn.layer.cornerCurve = kCACornerCurveContinuous;
+        [copyBtn addTarget:self action:@selector(historyCopyTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
+        [cell.contentView addSubview:copyBtn];
     }
-    iv.frame = cell.contentView.bounds;
+    if (!saveBtn) {
+        saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        saveBtn.tag = 3;
+        [saveBtn setTitle:@"保存" forState:UIControlStateNormal];
+        saveBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        [saveBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        saveBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+        saveBtn.layer.cornerRadius = 8;
+        saveBtn.layer.cornerCurve = kCACornerCurveContinuous;
+        [saveBtn addTarget:self action:@selector(historySaveTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
+        [cell.contentView addSubview:saveBtn];
+    }
+    CGFloat cw = cell.contentView.bounds.size.width;
+    CGFloat ch = cell.contentView.bounds.size.height;
+    iv.frame = CGRectMake(0, 0, cw, ch - 36);
+    CGFloat btnW = (cw - 6) / 2.0;
+    copyBtn.frame = CGRectMake(0, ch - 32, btnW, 32);
+    saveBtn.frame = CGRectMake(btnW + 6, ch - 32, btnW, 32);
+    copyBtn.accessibilityLabel = @"复制";
+    saveBtn.accessibilityLabel = @"保存";
     iv.image = nil;
-    badge.hidden = YES;
     if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count) {
         NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
         iv.image = [self historyImageForEntry:entry];
-        // 来源角标：贴图/复制/保存/套壳/长图（旧条目无 kind 按贴图显示）。
-        NSString *kind = entry[@"kind"];
-        badge.text = [kind isEqualToString:@"copy"] ? @"复制" :
-                     [kind isEqualToString:@"save"] ? @"保存" :
-                     [kind isEqualToString:@"save+pin"] ? @"套壳" :
-                     [kind isEqualToString:@"longpin"] ? @"长图" : @"贴图";
-        badge.hidden = NO;
-        [badge sizeToFit];
-        CGFloat bw = badge.frame.size.width + 14;
-        badge.frame = CGRectMake(6, cell.contentView.bounds.size.height - 24,
-                                 bw, 18);
     }
     return cell;
+}
+
+- (NSDictionary *)historyEntryForButton:(UIButton *)sender {
+    UIView *v = sender;
+    while (v && ![v isKindOfClass:UICollectionViewCell.class]) v = v.superview;
+    if (!v || !_historyGrid) return nil;
+    NSIndexPath *path = [_historyGrid indexPathForCell:(UICollectionViewCell *)v];
+    if (!path || path.item < 0 ||
+        (NSUInteger)path.item >= _historyShown.count) return nil;
+    return _historyShown[(NSUInteger)path.item];
+}
+- (void)historyCopyTapped:(UIButton *)sender {
+    NSDictionary *entry = [self historyEntryForButton:sender];
+    UIImage *image = entry ? [self historyImageForEntry:entry] : nil;
+    if (!image) { [self showToast:@"图片已不存在"]; return; }
+    UIPasteboard.generalPasteboard.image = image;
+    [self showToast:@"已复制"];
+}
+- (void)historySaveTapped:(UIButton *)sender {
+    NSDictionary *entry = [self historyEntryForButton:sender];
+    UIImage *image = entry ? [self historyImageForEntry:entry] : nil;
+    if (!image) { [self showToast:@"图片已不存在"]; return; }
+    [self saveImage:image]; // 保存成功/失败 toast 在 saveImage 内
 }
 
 - (void)collectionView:(UICollectionView *)cv
@@ -2839,41 +2917,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     NSDictionary *entry = _historyShown[(NSUInteger)path.item];
     UIImage *image = [self historyImageForEntry:entry];
     if (!image) { [self showToast:@"图片已不存在"]; return; }
-    // 历史每项长按操作：复制（在保存上方）/ 保存 / 贴图 / 删除。
+    // 长按只删除（复制/保存走图下按键，点图贴图）。
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:nil message:nil
         preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"复制"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            STSnapManager *strong = weakSelf;
-            if (!strong) return;
-            UIPasteboard.generalPasteboard.image = image;
-            [strong addHistoryImage:image
-                               rect:[strong historyRectForEntry:entry image:image]
-                               kind:@"copy"];
-            [strong dismissPanel];
-            [strong showToast:@"已复制"];
-        }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"保存"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            STSnapManager *strong = weakSelf;
-            if (!strong) return;
-            [strong addHistoryImage:image
-                               rect:[strong historyRectForEntry:entry image:image]
-                               kind:@"save"];
-            [strong dismissPanel];
-            [strong saveImage:image];
-        }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"贴图"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            STSnapManager *strong = weakSelf;
-            if (!strong) return;
-            [strong dismissPanel];
-            [strong addPinImage:image
-                          frame:[strong historyRectForEntry:entry image:image]
-                       animated:YES];
-        }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"删除"
         style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
             STSnapManager *strong = weakSelf;
@@ -2910,7 +2958,7 @@ static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
     CGFloat w = image.size.width * image.scale * scaleFactor;
     CGFloat h = image.size.height * image.scale * scaleFactor;
     if (w < 1 || h < 1) return @[];
-    if (MAX(w, h) > 6000) { CGFloat f = 6000 / MAX(w, h); w *= f; h *= f; }
+    if (MAX(w, h) > 2048) { CGFloat f = 2048 / MAX(w, h); w *= f; h *= f; }
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = 1; fmt.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
@@ -2933,8 +2981,18 @@ static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:normalized.CGImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
     NSError *error = nil;
-    if (![handler performRequests:@[request] error:&error]) return @[];
+    BOOL performed = NO;
+    @try {
+        performed = [handler performRequests:@[request] error:&error];
+    } @catch (NSException *exception) {
+        performed = NO;
+    }
+    (void)handler; (void)request;
+    if (!performed) return @[];
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (VNBarcodeObservation *obs in request.results ?: @[]) {
         NSString *payload = obs.payloadStringValue;
@@ -2948,11 +3006,12 @@ static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
     return out;
 }
 static NSArray<NSString *> *STScanPayloads(UIImage *image) {
-    NSArray<NSString *> *found = STScanOnce(image, 1.0, NO);
-    if (found.count) return found;
-    found = STScanOnce(image, 2.0, NO);
-    if (found.count) return found;
-    return STScanOnce(image, 1.0, YES);
+    // 单次识别防 ANE 模型反复建毁崩溃（同 OCR）；小图放大一次到位。
+    CGFloat pixelLong = MAX(image.size.width * image.scale,
+                            image.size.height * image.scale);
+    CGFloat factor = pixelLong < 1024
+        ? MIN(2.0, 1024.0 / MAX(pixelLong, 1)) : 1.0;
+    return STScanOnce(image, factor, NO);
 }
 
 
@@ -3197,10 +3256,38 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
                 (__bridge CFStringRef)name, NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
         }
+        // 锁屏自动退出框选：Darwin 锁屏状态通知 + 受保护数据不可用
+        // 双路监听（任一命中即清会话，解锁不残留冻结画面/选区）。
+        for (NSString *name in @[@"com.apple.springboard.lockstate",
+                                 @"com.apple.springboard.lockcomplete"]) {
+            CFNotificationCenterAddObserver(
+                darwin, NULL, STSnapDarwinCallback,
+                (__bridge CFStringRef)name, NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+        }
+        [[NSNotificationCenter defaultCenter] addObserverForName:
+            UIApplicationProtectedDataWillBecomeUnavailableNotification
+            object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                [[STSnapManager shared] handleLockScreen];
+            }];
     });
 }
 
+- (void)handleLockScreen {
+    // 锁屏：退出框选会话、清冻结画面/选区/卡片底部条与面板；
+    // 贴图保留（解锁后仍在），选区绝不残留。
+    if (_cropView) [self cancelCropNotifying:YES];
+    [self dismissPanel];
+    _sessionImage = nil;
+    [self refreshWindowVisibility];
+}
+
 - (void)handleDarwinEvent:(NSString *)event {
+    if ([event hasPrefix:@"com.apple.springboard.lock"]) {
+        [self handleLockScreen];
+        return;
+    }
     if ([event hasSuffix:@".snap.closeall"]) { [self closeAllPins]; return; }
     if ([event hasSuffix:@".snap.openlast"]) { [self openLastSnap]; return; }
     if ([event hasSuffix:@".snap.history"]) { [self showHistory]; return; }

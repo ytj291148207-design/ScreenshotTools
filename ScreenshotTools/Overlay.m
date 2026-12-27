@@ -940,6 +940,13 @@ static void STRunURLFrameAction(void) {
                 return;
             }
             BOOL builtin = selection.kind == STFrameBuiltin;
+            if (STFrameResultDestinationValue() == STFrameResultPasteboard) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UIPasteboard.generalPasteboard.image = output;
+                    STShowURLToast(@"URL套壳：已复制到粘贴板", YES);
+                });
+                return;
+            }
             STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }

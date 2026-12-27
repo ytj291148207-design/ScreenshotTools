@@ -2,6 +2,7 @@
 #import "../STIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
+#import <QuartzCore/QuartzCore.h>
 #import "WatermarkZip.h"
 
 #import "../STShared.h"
@@ -65,7 +66,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @interface STAppearanceSettingsController : UITableViewController <UIColorPickerViewControllerDelegate>
 @property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框
 @end
-@interface STButtonGlowTierController : UITableViewController
+@interface STButtonGlowTierController : UIViewController
 @end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : UITableViewController
@@ -965,7 +966,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"bgm"];
+    if (section == 0) return @[@"frame", @"result", @"bgm"];
     NSMutableArray<NSString *> *modes = [NSMutableArray array];
     [modes addObject:@"url"];
     if (STFlag(ST_URL_FRAME_KEY, NO)) [modes addObject:@"urlLink"];
@@ -997,6 +998,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
         NSString *folderName = uid && !builtin ? STFrameFolder(uid).lastPathComponent : nil;
         content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" : (folderName.length ? folderName : @"自定义");
+        cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"result"]) {
+        content.text = @"套壳结果";
+        content.image = STSettingIconNamed(@"gallery", 26.0);
+        content.imageProperties.tintColor = UIColor.systemPinkColor;
+        content.secondaryText = [NSString stringWithFormat:@"%@（不再悬浮贴图）",
+            STFrameResultDestinationTitle(STFrameResultDestinationValue())];
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"bgm"]) {
         content.text = @"导入 BGM";
@@ -1053,6 +1061,34 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if ([mode isEqualToString:@"frame"]) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
+    } else if ([mode isEqualToString:@"result"]) {
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"套壳结果" message:@"套壳成品去向"
+            preferredStyle:UIAlertControllerStyleActionSheet];
+        __weak typeof(self) weakSelf = self;
+        for (NSInteger dest = 0; dest < 3; dest++) {
+            NSString *title = STFrameResultDestinationTitle(dest);
+            if (dest == STFrameResultDestinationValue())
+                title = [title stringByAppendingString:@" ✓"];
+            [sheet addAction:[UIAlertAction actionWithTitle:title
+                style:UIAlertActionStyleDefault
+              handler:^(UIAlertAction *a) {
+                CFPreferencesSetAppValue(ST_FRAME_RESULT_KEY,
+                    (__bridge CFPropertyListRef)@(dest), ST_DOMAIN);
+                CFPreferencesAppSynchronize(ST_DOMAIN);
+                STPost(ST_CHANGED);
+                [weakSelf.tableView reloadData];
+              }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        if (sheet.popoverPresentationController) {
+            UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+            sheet.popoverPresentationController.sourceView = cell ?: table;
+            sheet.popoverPresentationController.sourceRect =
+                cell ? cell.bounds : CGRectMake(0, 0, 1, 1);
+        }
+        [self presentViewController:sheet animated:YES completion:nil];
     } else if ([mode isEqualToString:@"bgm"]) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeAudio] asCopy:NO];
         picker.delegate = self;
@@ -2184,47 +2220,180 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 @end
 
-@implementation STButtonGlowTierController
+@implementation STButtonGlowTierController {
+    NSMutableArray<UIButton *> *_tierButtons;
+    CADisplayLink *_glowLink;
+    CGFloat _glowPhase;
+}
+// 高级感九档：深色底 3x3 网格，每格流光发光框 + 图标样本 + 档位名，
+// 选中高亮（描边加粗 + 勾）。关闭档单独一行在网格上方。
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"按键图标炫光";
-    self.tableView.rowHeight = 56;
+    self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1.0];
+    _tierButtons = [NSMutableArray array];
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
+    hint.tag = 7001;
+    hint.text = @"只亮按键图标，文字保持普通颜色";
+    hint.font = [UIFont systemFontOfSize:13];
+    hint.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    hint.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:hint];
+    for (NSInteger tier = 0; tier < 10; tier++) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = tier;
+        btn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
+        btn.layer.cornerRadius = 18;
+        btn.layer.cornerCurve = kCACornerCurveContinuous;
+        btn.layer.masksToBounds = NO;
+        // 流光发光框：渐变描边层（tag 8001）+ 同色辉光阴影
+        CAGradientLayer *border = [CAGradientLayer layer];
+        border.name = @"glowBorder";
+        border.cornerRadius = 18;
+        border.borderWidth = 1.5;
+        [btn.layer insertSublayer:border atIndex:0];
+        UIImageView *iv = [[UIImageView alloc] initWithImage:
+            [[UIImage systemImageNamed:@"camera.viewfinder"]
+                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        iv.tag = 8002;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.userInteractionEnabled = NO;
+        [btn addSubview:iv];
+        UILabel *name = [[UILabel alloc] initWithFrame:CGRectZero];
+        name.tag = 8003;
+        name.text = STButtonGlowTierNames()[(NSUInteger)tier];
+        name.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        name.textColor = UIColor.whiteColor;
+        name.textAlignment = NSTextAlignmentCenter;
+        name.userInteractionEnabled = NO;
+        [btn addSubview:name];
+        UILabel *check = [[UILabel alloc] initWithFrame:CGRectZero];
+        check.tag = 8004;
+        check.text = @"✓";
+        check.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+        check.textColor = UIColor.whiteColor;
+        check.textAlignment = NSTextAlignmentCenter;
+        check.userInteractionEnabled = NO;
+        [btn addSubview:check];
+        [btn addTarget:self action:@selector(tierTapped:)
+      forControlEvents:UIControlEventTouchUpInside];
+        [self.view addSubview:btn];
+        [_tierButtons addObject:btn];
+    }
+    [self refreshTiers];
 }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 10; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"只作用于动作卡片与底部条的按键图标，文字保持普通颜色。单色档同色流光，双色粉青流动，彩色虹彩，亮彩虹彩外散加闪点。";
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (!_glowLink) {
+        _glowLink = [CADisplayLink displayLinkWithTarget:self
+                                                selector:@selector(glowTick:)];
+        if ([_glowLink respondsToSelector:@selector(setPreferredFrameRateRange:)])
+            _glowLink.preferredFrameRateRange = CAFrameRateRangeMake(15, 30, 30);
+        [_glowLink addToRunLoop:NSRunLoop.mainRunLoop
+                        forMode:NSRunLoopCommonModes];
+    }
 }
-- (UIColor *)previewColorForTier:(NSInteger)tier {
-    static const CGFloat hues[10] = {0, 0.60, 0.36, 0.60, 0.78, 0.98, 0.12, 0.92, 0.78, 0.78};
-    if (tier == 0) return UIColor.systemGrayColor;
-    return [UIColor colorWithHue:hues[tier]
-                      saturation:tier == 1 ? 0.08 : 1.0
-                      brightness:1.0 alpha:1.0];
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_glowLink invalidate];
+    _glowLink = nil;
 }
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = STButtonGlowTierNames()[(NSUInteger)path.row];
-    // 图标样本预览：样本图标带该档辉光，文字普通色。
-    content.image = [UIImage systemImageNamed:@"camera.viewfinder"];
-    content.imageProperties.tintColor = [self previewColorForTier:path.row];
-    cell.contentConfiguration = content;
-    cell.imageView.layer.shadowColor = [self previewColorForTier:path.row].CGColor;
-    cell.imageView.layer.shadowRadius = path.row == 9 ? 12.0 : 8.0;
-    cell.imageView.layer.shadowOpacity = path.row == 0 ? 0 : 1.0;
-    cell.imageView.layer.shadowOffset = CGSizeZero;
-    cell.accessoryType = path.row == STButtonGlowTier()
-        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-    return cell;
+- (void)glowTick:(CADisplayLink *)link {
+    _glowPhase = fmod(_glowPhase + link.duration / 5.0, 1.0);
+    [self refreshTiers];
 }
-- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [table deselectRowAtIndexPath:path animated:YES];
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    CGFloat top = self.view.safeAreaInsets.top + 12;
+    UILabel *hint = [self.view viewWithTag:7001];
+    hint.frame = CGRectMake(16, top, b.size.width - 32, 20);
+    CGFloat margin = 16, gap = 12;
+    CGFloat cellW = (b.size.width - margin * 2 - gap * 2) / 3.0;
+    CGFloat cellH = cellW * 0.92;
+    // 关闭档整行，九档 3x3
+    UIButton *off = _tierButtons[0];
+    off.frame = CGRectMake(margin, top + 30, b.size.width - margin * 2, 52);
+    for (NSInteger tier = 1; tier < 10; tier++) {
+        NSInteger idx = tier - 1;
+        CGFloat x = margin + (idx % 3) * (cellW + gap);
+        CGFloat y = top + 30 + 52 + gap + (idx / 3) * (cellH + gap);
+        _tierButtons[(NSUInteger)tier].frame = CGRectMake(x, y, cellW, cellH);
+    }
+    for (UIButton *btn in _tierButtons) {
+        for (CALayer *layer in btn.layer.sublayers)
+            if ([layer.name isEqualToString:@"glowBorder"])
+                layer.frame = btn.bounds;
+        UIImageView *iv = [btn viewWithTag:8002];
+        UILabel *name = [btn viewWithTag:8003];
+        UILabel *check = [btn viewWithTag:8004];
+        if (btn.tag == 0) {
+            iv.frame = CGRectMake(18, 13, 26, 26);
+            name.frame = CGRectMake(54, 14, 80, 24);
+            name.textAlignment = NSTextAlignmentLeft;
+            check.frame = CGRectMake(btn.bounds.size.width - 40, 14, 24, 24);
+        } else {
+            CGFloat w = btn.bounds.size.width, h = btn.bounds.size.height;
+            iv.frame = CGRectMake((w - 34) / 2, h * 0.20, 34, 34);
+            name.frame = CGRectMake(0, h - 32, w, 22);
+            name.textAlignment = NSTextAlignmentCenter;
+            check.frame = CGRectMake(w - 30, 6, 22, 22);
+        }
+    }
+}
+- (void)refreshTiers {
+    NSInteger selected = STButtonGlowTier();
+    for (UIButton *btn in _tierButtons) {
+        NSInteger tier = btn.tag;
+        BOOL isSel = tier == selected;
+        UIColor *solid = STButtonGlowTierColor(tier, _glowPhase);
+        CAGradientLayer *border = nil;
+        for (CALayer *layer in btn.layer.sublayers)
+            if ([layer.name isEqualToString:@"glowBorder"])
+                border = (CAGradientLayer *)layer;
+        if (tier == 0) {
+            border.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.18].CGColor,
+                              (id)[UIColor colorWithWhite:1 alpha:0.18].CGColor];
+            border.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+            btn.layer.shadowOpacity = 0;
+        } else {
+            NSMutableArray *colors = [NSMutableArray array];
+            for (int i = 0; i <= 9; i++)
+                [colors addObject:(id)STButtonGlowTierColor(tier,
+                    _glowPhase + i / 9.0).CGColor];
+            border.colors = colors;
+            border.startPoint = CGPointMake(0, 0);
+            border.endPoint = CGPointMake(1, 1);
+            // 渐变层作描边：用 borderColor 实色 + 渐变底光晕模拟流光框
+            border.borderColor = solid.CGColor;
+            border.opacity = isSel ? 0.28 : 0.14;
+            btn.layer.shadowColor = solid.CGColor;
+            btn.layer.shadowRadius = tier == 9 ? 18 : 12;
+            btn.layer.shadowOpacity = isSel ? 0.95 : 0.55;
+            btn.layer.shadowOffset = CGSizeZero;
+        }
+        border.borderWidth = isSel ? 2.5 : 1.5;
+        UIImageView *iv = [btn viewWithTag:8002];
+        iv.tintColor = tier == 0 ? [UIColor colorWithWhite:1 alpha:0.5] : solid;
+        iv.layer.shadowColor = solid.CGColor;
+        iv.layer.shadowRadius = tier == 9 ? 13 : 9;
+        iv.layer.shadowOpacity = tier == 0 ? 0 : 1.0;
+        iv.layer.shadowOffset = CGSizeZero;
+        iv.layer.masksToBounds = NO;
+        UILabel *check = [btn viewWithTag:8004];
+        check.hidden = !isSel;
+        check.textColor = tier == 0 ? UIColor.whiteColor : solid;
+        btn.backgroundColor = [UIColor colorWithWhite:1
+                                                alpha:isSel ? 0.13 : 0.06];
+    }
+}
+- (void)tierTapped:(UIButton *)sender {
     CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY,
-        (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
+        (__bridge CFPropertyListRef)@(sender.tag), ST_DOMAIN);
     CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
-    [table reloadData];
+    [self refreshTiers];
 }
 @end
 
@@ -2392,7 +2561,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
     if (path.section == 0 && path.row == 1) {
         STButtonGlowTierController *next =
-            [[STButtonGlowTierController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            [[STButtonGlowTierController alloc] init];
         [self.navigationController pushViewController:next animated:YES];
         return;
     }

@@ -210,11 +210,6 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
     request.recognitionLevel = level;
     if (revision > 0) request.revision = (NSUInteger)revision;
-    // Snapper3 默认 usesCPUOnly=YES（SpringBoard 内跑 Vision 踩坑后的
-    // 默认值），照此设置，避免 ANE/GPU 路径异常。
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
     // minimumTextHeight 为 iOS 16+ 属性（默认 1/32 会吞掉截图正文
     // 小字，设 0 不设下限）；iOS 15 无此 setter，必须运行时守卫，
     // 否则 unrecognized selector 崩溃。iOS 15 靠 2x 放大兜底小字。
@@ -229,6 +224,12 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     if (languages.count) request.recognitionLanguages = languages;
     // 中文不支持语言校正，开启会让整请求报错/为空；调用方按语言决定。
     request.usesLanguageCorrection = correction;
+    // usesCPUOnly 最后设置并强制 YES：改 revision/level/语言都可能
+    // 重置内部配置，ANE 路径在 iOS 16.3.1 SpringBoard 内 dealloc
+    // 信号量崩溃（安全模式），只走 CPU。
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
     NSLog(@"[ScreenshotTools OCR] revision=%ld level=%ld correction=%d "
           @"languages=%@ image=%dx%d",
           (long)revision, (long)level, correction,
@@ -244,10 +245,16 @@ static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
     // 线程内 _ANEModel dealloc 时 semaphore deallocated while in use）：
     // 请求/处理器在 autoreleasepool 内保活到结果取完，链路串行化见
     // STVisionRecognize 入口的串行队列，避免并发 OCR/扫码叠加。
-    @autoreleasepool {
+    @try {
         performed = [handler performRequests:@[request] error:&performError];
-        (void)handler; (void)request;
+    } @catch (NSException *exception) {
+        performed = NO;
+        if (!performError)
+            performError = [NSError errorWithDomain:@"STVision" code:-1
+                userInfo:@{NSLocalizedDescriptionKey:
+                    exception.reason ?: @"Vision 异常"}];
     }
+    (void)handler; (void)request;
     if (!performed) {
         if (errorMessage)
             *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
@@ -350,10 +357,16 @@ static NSString *STVisionRecognizeSnapperStyle(UIImage *image,
     // 线程内 _ANEModel dealloc 时 semaphore deallocated while in use）：
     // 请求/处理器在 autoreleasepool 内保活到结果取完，链路串行化见
     // STVisionRecognize 入口的串行队列，避免并发 OCR/扫码叠加。
-    @autoreleasepool {
+    @try {
         performed = [handler performRequests:@[request] error:&performError];
-        (void)handler; (void)request;
+    } @catch (NSException *exception) {
+        performed = NO;
+        if (!performError)
+            performError = [NSError errorWithDomain:@"STVision" code:-1
+                userInfo:@{NSLocalizedDescriptionKey:
+                    exception.reason ?: @"Vision 异常"}];
     }
+    (void)handler; (void)request;
     if (!performed) {
         if (errorMessage)
             *errorMessage = [NSString stringWithFormat:@"Vision 识别失败：%@",
@@ -483,67 +496,33 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
     // 灰度增强 → 快速级别 → 旧 revision。任一出字即返回。
     // 准确优先：原图与 2x 放大都试，按字数×置信度择优（旧版任一
     // 出字即返回，小字误认/漏行也直接交差，与原文对不上）。
-    double bestScore = 0;
-    // 中文选区先跑纯中文语言（zh-Hans 单语言，模型不被 en-US 稀释），
-    // 再跑完整语言列表，按 CJK 加权分择优。
+    // 单次识别（彻底防崩）：旧链最多 3 次 performRequests 仍在
+    // iOS 16.3.1 触发 Vision ANE 模型 dealloc 信号量崩溃。现只跑
+    // 一次：图片长边钳到 1024–2048（过大降采样防 ANE 内存峰值，
+    // 过小放大保小字），Accurate + 单/主语言 + 校正 + CPU only。
+    // 识别为空直接返回，不再重试叠加模型建毁。
+    CGFloat pixelLong = MAX(image.size.width * image.scale,
+                            image.size.height * image.scale);
+    CGFloat factor = pixelLong > 2048 ? 2048.0 / pixelLong
+                   : (pixelLong < 1024 ? MIN(2.0, 1024.0 / MAX(pixelLong, 1)) : 1.0);
+    UIImage *sized = factor == 1.0 ? base
+                                   : STVisionNormalizedImage(image, factor);
+    if (!sized.CGImage) sized = base;
     NSArray<NSString *> *primaryLanguages = languages;
     if (chinese && languages.count > 1)
-        primaryLanguages = @[languages.firstObject];
-    // Snapper 等价组只跑 Accurate 一次：旧链 Fast+Accurate+归一化+
-    // 全语言+放大+增强+反转+Fast+旧 revision 最多 9 次 performRequests，
-    // 每次都建/毁 ANE 模型，iOS 16.3.1 上触发 Vision 内部信号量
-    // dealloc 崩溃（安全模式）。现最多 3 次：Accurate 单语言 →
-    // 归一化对照 → 2x 放大兜底。
-    UIImage *raw = image.imageOrientation == UIImageOrientationUp ? image : base;
-    text = STVisionRecognizeSnapperStyle(raw,
+        primaryLanguages = @[singleLanguage];
+    double score = 0;
+    text = STVisionRecognizeScored(sized, YES,
         VNRequestTextRecognitionLevelAccurate, primaryRevision,
-        singleLanguage, &lastError, &bestScore, chinese);
-    // 期望中文却无 CJK（拉丁乱码）时不提前返回，继续跑完整增强链择优。
-    if (text.length && (!chinese || STTextContainsCJK(text))) {
-        // 仍与下方归一化 Accurate 组比一次分，防漏行。
-        double normScore = 0;
-        NSString *normText = STVisionRecognizeScored(base, YES,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision,
-            primaryLanguages, &lastError, &normScore, chinese);
-        if (normText.length && normScore > bestScore * 1.15) return normText;
-        return text;
-    }
-    {
-        double normScore = 0;
-        NSString *normText = STVisionRecognizeScored(base, YES,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision,
-            primaryLanguages, &lastError, &normScore, chinese);
-        if (normText.length && normScore > bestScore) {
-            text = normText; bestScore = normScore;
-        }
-    }
-    if (chinese && languages.count > 1) {
-        double fullScore = 0;
-        NSString *fullText = STVisionRecognizeScored(base, NO,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages,
-            &lastError, &fullScore, YES);
-        if (fullText.length && fullScore > bestScore * 1.05) {
-            text = fullText; bestScore = fullScore;
-        }
-    }
-    UIImage *big = STVisionNormalizedImage(image, 2.0);
-    if (big.CGImage) {
-        double bigScore = 0;
-        NSString *bigText = STVisionRecognizeScored(big, YES,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision,
-            primaryLanguages, &lastError, &bigScore, chinese);
-        if (bigText.length && bigScore > bestScore * 1.05) {
-            text = bigText; bestScore = bigScore;
-        }
-    }
+        primaryLanguages, &lastError, &score, chinese);
     if (text.length) return text;
     if (errorMessage) {
         *errorMessage = lastError.length ? lastError :
             [NSString stringWithFormat:
-             @"未识别到文字（图 %dx%d，语言 %@，revision %ld，已试单语言/归一化/放大）",
-             (int)CGImageGetWidth(base.CGImage),
-             (int)CGImageGetHeight(base.CGImage),
-             [languages componentsJoinedByString:@"/"],
+             @"未识别到文字（图 %dx%d，语言 %@，revision %ld）",
+             (int)CGImageGetWidth(sized.CGImage),
+             (int)CGImageGetHeight(sized.CGImage),
+             [primaryLanguages componentsJoinedByString:@"/"],
              (long)primaryRevision];
     }
     return nil;
@@ -559,11 +538,28 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
         visionQueue = dispatch_queue_create("com.netskao.screenshottools.vision",
                                             DISPATCH_QUEUE_SERIAL);
     });
+    // 在飞守卫：连点 OCR/翻译不叠加第二次 Vision（串行队列只排队
+    // 不防叠加，排队连跑同样反复建毁 ANE 模型）。忙时直接报错。
+    static NSLock *inFlightLock;
+    static dispatch_once_t lockOnce;
+    dispatch_once(&lockOnce, ^{ inFlightLock = [NSLock new]; });
+    if (![inFlightLock tryLock]) {
+        if (errorMessage) *errorMessage = @"识别中，请稍候再试";
+        return nil;
+    }
     __block NSString *result = nil;
     __block NSString *err = nil;
-    dispatch_sync(visionQueue, ^{
-        @autoreleasepool { result = STVisionRecognizeImpl(image, &err); }
-    });
+    @try {
+        dispatch_sync(visionQueue, ^{
+            @autoreleasepool { result = STVisionRecognizeImpl(image, &err); }
+        });
+    } @catch (NSException *exception) {
+        err = [NSString stringWithFormat:@"Vision 识别失败：%@",
+               exception.reason ?: @"未知异常"];
+        result = nil;
+    } @finally {
+        [inFlightLock unlock];
+    }
     if (errorMessage) *errorMessage = err;
     return result;
 }
