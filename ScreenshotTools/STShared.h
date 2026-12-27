@@ -251,11 +251,12 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
     CGFloat hue = fmod(anchors[tier][i0] + dh * frac + 1.0, 1.0);
     // 流光环绕：亮度/饱和度随相位正弦起伏，渐变各停靠点相位不同，
     // 形成绕 logo 笔画持续流动的明暗波（不是闪一下）。银白档：
-    // 图标本体白色（0.94-1.0 近纯白），银灰色流光带扫过（高光带
-    // 在 STButtonGlowIconImage 内单独按银灰绘制），不可反过来。
+    // 图标本体银灰色（0.62-0.70，以 0.66 为中心随波起伏），白色
+    // 流光带扫过（高光带在 STButtonGlowIconImage 内按纯白绘制），
+    // 不可反过来。
     CGFloat wave = 0.5 + 0.5 * sin((t * 2.0 - 0.25) * 2.0 * M_PI);
     if (tier == 1) {
-        return [UIColor colorWithWhite:0.94 + 0.06 * wave alpha:1.0];
+        return [UIColor colorWithWhite:0.62 + 0.08 * wave alpha:1.0];
     }
     CGFloat sat = tier == 9 ? 1.0 : 0.88 + 0.12 * wave;
     CGFloat bri = 0.82 + 0.18 * wave;
@@ -311,9 +312,8 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
             CGFloat bandW = band == 0 ? size.width * 0.34
                                       : size.width * 0.14;
             CGFloat alpha = band == 0 ? 0.55 : 0.35;
-            // 银白档：本体白、流光带银灰扫过；其余档白高光带。
-            CGFloat bandWhite = tier == 1 ? 0.66 : 1.0;
-            if (tier == 1) alpha = band == 0 ? 0.85 : 0.55;
+            // 银白档：本体银灰、白色流光带扫过；其余档同白高光带。
+            CGFloat bandWhite = 1.0;
             CGColorSpaceRef bSpace = CGColorSpaceCreateDeviceRGB();
             NSArray *bColors = @[
                 (id)[UIColor colorWithWhite:bandWhite alpha:0].CGColor,

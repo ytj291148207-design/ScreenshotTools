@@ -1,6 +1,7 @@
-// stocrtool：OCR/扫码/系统翻译守护进程（学 Snapper3 snapper3ocrd /
-// Clippa clippad：LaunchDaemon 随包发布、mobile 用户、KeepAlive）。
-// Vision 与 LTTranslator 只在这里跑：SpringBoard 内跑 Vision 会在
+// stocrtool：OCR/扫码/系统翻译守护进程（对齐 Clippa 1.3.1 clippad
+// 实查：LaunchDaemon mobile 用户、RunAtLoad+KeepAlive，SB 内零
+// Vision/LT，共享目录请求文件 + Darwin 通知，单飞 + 截止恢复）。
+// Vision 与 _LTTranslator 只在这里跑：SpringBoard 内跑 Vision 会在
 // ANE 模型 dealloc 时崩进安全模式，从 SB spawn 子进程又继承 SB
 // 沙盒使 perform 全败。launchd 拉起的守护进程两者皆无。
 //
@@ -26,6 +27,7 @@
 #import <time.h>
 #import <sys/stat.h>
 #import <sys/wait.h>
+#import <signal.h>
 #import <dirent.h>
 #import <notify.h>
 
@@ -163,6 +165,30 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     // 单语言：多语言列表会让英文模型抢走中文（拉丁乱码）。
     request.recognitionLanguages = @[lang];
     request.usesLanguageCorrection = YES;
+    // Clippa 普通 OCR（非 blocks）设 usesCPUOnly=YES：完全绕开
+    // ANE，CPU 识别截图尺寸足够，且无 ANE dealloc 崩溃面。
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
+    // 对齐 Clippa：用请求实例的支持语言表校验（其不设 revision、
+    // 不设语言修正/自动检测，靠默认；我们显式 revision 只为钉住
+    // iOS 16+ 中文 rev3 / iOS 15 rev2，与默认最新版等价）。
+    if ([request respondsToSelector:
+            @selector(supportedRecognitionLanguagesAndReturnError:)]) {
+        NSArray<NSString *> *supported = [request
+            supportedRecognitionLanguagesAndReturnError:nil];
+        STToolLog(@"ocr config rev=%lu level=accurate lang=%@ supported=%lu contains=%d",
+                  (unsigned long)revision, lang,
+                  (unsigned long)supported.count,
+                  (int)[supported containsObject:lang]);
+        if (supported.count && ![supported containsObject:lang]) {
+            for (NSString *candidate in supported) {
+                if ([candidate hasPrefix:@"zh"] ||
+                    [candidate hasPrefix:@"en"]) { lang = candidate; break; }
+            }
+            request.recognitionLanguages = @[lang];
+        }
+    }
     if ([request respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
             @selector(setAutomaticallyDetectsLanguage:), NO);
@@ -188,7 +214,9 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         [NSMutableArray array];
     for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        if (top.string.length && top.confidence >= 0.1)
+        // Clippa 不设置信度门槛：小字中文 confidence 可低于 0.1，
+        // 设门槛会整行丢失。只丢空串。
+        if (top.string.length)
             [obsList addObject:obs];
     }
     // 按行排序：同行（纵向重叠过半）左→右，否则上→下
@@ -242,6 +270,9 @@ static void STToolOCR(NSString *imagePath, NSString *language,
 
 static NSArray<NSString *> *STToolScanOnce(CGImageRef cgImage) {
     VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
+    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
+            @selector(setUsesCPUOnly:), YES);
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
         initWithCGImage:cgImage
             orientation:kCGImagePropertyOrientationUp options:@{}];
@@ -288,8 +319,84 @@ static void STToolScan(NSString *imagePath, NSString *resultPath) {
 
 // ------------------------------------------------ 系统翻译
 
-// Apple 私有 Translation 框架 LTTranslator（Clippa 同款，iOS 15+）。
-// 全部动态探测；子进程内跑，崩溃只死子进程，SB 侧回退谷歌。
+// Apple 私有 Translation 框架（Clippa 1.3.1 clippad 实查，
+// CLPAppleTranslation）：dlopen Translation.framework（iOS 18 前
+// 在 PrivateFrameworks，之后在 Frameworks，两路都试）；类名带
+// 下划线 _LTTranslator / _LTParagraphTranslationRequest；
+// request = [[_LTParagraphTranslationRequest alloc]
+//   initWithSourceLocale:targetLocale:]，[request setText:]，
+// [request setCompletionHandler:^(result, error)]，
+// translator = [_LTTranslator new]，
+// [translator translate:request useDedicatedTextMachPort:YES]
+//（无此 selector 时退 [translator translate:request]）；
+// 结果取 firstObject.formattedString；清理 [request
+// setCompletionHandler:nil] + [translator cleanup]。源语言用
+// NLLanguageRecognizer dominantLanguageForString: 检测并映射
+// locale，源=目标时直接返回原文。全部在子进程主线程跑，崩溃
+// 只死子进程，SB 侧回退谷歌。
+static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) {
+    dlopen("/System/Library/Frameworks/NaturalLanguage.framework/NaturalLanguage",
+           RTLD_LAZY);
+    Class recognizerClass = NSClassFromString(@"NLLanguageRecognizer");
+    NSString *dominant = nil;
+    if ([recognizerClass respondsToSelector:
+            @selector(dominantLanguageForString:)]) {
+        dominant = ((id (*)(id, SEL, id))objc_msgSend)(recognizerClass,
+            @selector(dominantLanguageForString:), text);
+    }
+    NSDictionary<NSString *, NSString *> *map = @{
+        @"zh-Hans": @"zh-CN", @"zh-Hant": @"zh-TW",
+        @"en": @"en-US", @"ja": @"ja-JP", @"ko": @"ko-KR",
+        @"fr": @"fr-FR", @"de": @"de-DE", @"es": @"es-ES",
+        @"it": @"it-IT", @"pt": @"pt-BR", @"ru": @"ru-RU",
+        @"ar": @"ar-AE", @"hi": @"hi-IN", @"id": @"id-ID",
+        @"nl": @"nl-NL", @"pl": @"pl-PL", @"th": @"th-TH",
+        @"tr": @"tr-TR", @"uk": @"uk-UA", @"vi": @"vi-VN",
+    };
+    NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
+    if (!source.length) {
+        // Clippa englishContext 兜底：检测不到且含拉丁字母按英文，
+        // 含汉字按简体中文，其余放弃（SB 回退谷歌）。
+        BOOL hasLatin = [text rangeOfCharacterFromSet:
+            [NSCharacterSet characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+            ].location != NSNotFound;
+        BOOL hasCJK = NO;
+        for (NSUInteger i = 0; i < text.length; i++) {
+            unichar c = [text characterAtIndex:i];
+            if (c >= 0x4E00 && c <= 0x9FFF) { hasCJK = YES; break; }
+        }
+        if (hasCJK && ![targetLocaleId hasPrefix:@"zh"])
+            source = @"zh-CN";
+        else if (hasLatin && ![targetLocaleId hasPrefix:@"en"])
+            source = @"en-US";
+    }
+    return source;
+}
+
+static NSString *STToolExtractTranslation(id result) {
+    if ([result isKindOfClass:NSString.class]) return result;
+    if ([result isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)result) {
+            NSString *t = STToolExtractTranslation(item);
+            if (t.length) return t;
+        }
+        return nil;
+    }
+    if (result) {
+        for (NSString *key in @[@"formattedString", @"translatedText",
+                                @"text", @"string"]) {
+            id value = nil;
+            @try { value = [result valueForKey:key]; }
+            @catch (__unused NSException *e) {}
+            if ([value isKindOfClass:NSString.class] &&
+                [(NSString *)value length])
+                return value;
+        }
+    }
+    return nil;
+}
+
 static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
                             NSString *resultPath) {
     NSString *text = [NSString stringWithContentsOfFile:textPath
@@ -298,79 +405,83 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         STToolFail(resultPath, @"没有可翻译的文字");
         return;
     }
-    dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
-           RTLD_LAZY);
-    Class translatorClass = NSClassFromString(@"LTTranslator");
-    Class requestClass = NSClassFromString(@"LTParagraphTranslationRequest");
+    NSString *targetId = targetLocaleId.length ? targetLocaleId : @"zh-CN";
+    NSString *sourceId = STToolSourceLocaleId(text, targetId);
+    if (!sourceId.length) {
+        STToolFail(resultPath, @"系统翻译无法判断源语言");
+        return;
+    }
+    if ([sourceId isEqualToString:targetId] ||
+        ([sourceId hasPrefix:@"zh"] && [targetId hasPrefix:@"zh"] &&
+         [sourceId isEqualToString:targetId])) {
+        // 源=目标：Clippa 直接返回原文。
+        if (!STToolWriteResult(resultPath, text))
+            STToolFail(resultPath, @"译文写入失败");
+        return;
+    }
+    if (!dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
+                RTLD_LAZY))
+        dlopen("/System/Library/Frameworks/Translation.framework/Translation",
+               RTLD_LAZY);
+    Class translatorClass = NSClassFromString(@"_LTTranslator")
+        ?: NSClassFromString(@"LTTranslator");
+    Class requestClass = NSClassFromString(@"_LTParagraphTranslationRequest")
+        ?: NSClassFromString(@"LTParagraphTranslationRequest");
     if (!translatorClass || !requestClass) {
         STToolFail(resultPath, @"系统翻译框架不可用");
         return;
     }
-    NSLocale *target = [NSLocale localeWithLocaleIdentifier:
-        targetLocaleId.length ? targetLocaleId : @"zh-CN"];
+    NSLocale *source = [NSLocale localeWithLocaleIdentifier:sourceId];
+    NSLocale *target = [NSLocale localeWithLocaleIdentifier:targetId];
     __block NSString *translated = nil;
     __block NSString *failure = nil;
     __block BOOL finished = NO;
+    id translator = nil;
+    id request = nil;
     @try {
-        id translator = nil;
-        SEL initSel = @selector(initWithSourceLocale:targetLocale:);
-        if ([translatorClass instancesRespondToSelector:initSel]) {
-            translator = ((id (*)(id, SEL, id, id))objc_msgSend)(
-                [translatorClass alloc], initSel, nil, target);
-        } else {
-            translator = [[translatorClass alloc] init];
-            if ([translator respondsToSelector:@selector(setTargetLocale:)])
-                [translator setValue:target forKey:@"targetLocale"];
-        }
-        id request = nil;
-        NSArray *paragraphs = [text componentsSeparatedByString:@"\n"];
-        SEL reqInit = @selector(initWithParagraphs:sourceLocale:targetLocale:);
-        if ([requestClass instancesRespondToSelector:reqInit]) {
-            request = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
-                [requestClass alloc], reqInit, paragraphs, nil, target);
-        } else {
-            request = [[requestClass alloc] init];
-            if ([request respondsToSelector:@selector(setParagraphs:)])
-                [request setValue:paragraphs forKey:@"paragraphs"];
-            if ([request respondsToSelector:@selector(setTargetLocale:)])
-                [request setValue:target forKey:@"targetLocale"];
-        }
-        SEL withCompletion = @selector(translate:useDedicatedTextMachPort:completion:);
-        if (!translator || !request ||
-            ![translator respondsToSelector:withCompletion]) {
+        SEL reqInit = @selector(initWithSourceLocale:targetLocale:);
+        if (![requestClass instancesRespondToSelector:reqInit] ||
+            ![requestClass instancesRespondToSelector:@selector(setText:)] ||
+            ![requestClass instancesRespondToSelector:
+                @selector(setCompletionHandler:)]) {
             STToolFail(resultPath, @"系统翻译入口不可用");
             return;
         }
-        void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
+        request = ((id (*)(id, SEL, id, id))objc_msgSend)(
+            [requestClass alloc], reqInit, source, target);
+        translator = [[translatorClass alloc] init];
+        if (!request || !translator) {
+            STToolFail(resultPath, @"系统翻译入口不可用");
+            return;
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(request,
+            @selector(setText:), text);
+        void (^handler)(id, NSError *) = ^(id result, NSError *error) {
             if (error) {
                 failure = error.localizedDescription ?: @"系统翻译失败";
-                finished = YES;
-                return;
+            } else {
+                NSString *t = STToolExtractTranslation(result);
+                NSString *trimmed = [t stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (trimmed.length) translated = t;
+                else failure = @"系统翻译未返回译文";
             }
-            NSMutableArray *lines = [NSMutableArray array];
-            id paras = nil;
-            @try { paras = [result valueForKey:@"paragraphs"]; }
-            @catch (__unused NSException *e) {}
-            if ([paras isKindOfClass:NSArray.class]) {
-                for (id para in (NSArray *)paras) {
-                    NSString *t = nil;
-                    if ([para isKindOfClass:NSString.class]) t = para;
-                    else @try { t = [para valueForKey:@"translatedText"]; }
-                         @catch (__unused NSException *e) {}
-                    [lines addObject:[t isKindOfClass:NSString.class] ? t : @""];
-                }
-            }
-            if (!lines.count && [result isKindOfClass:NSString.class])
-                [lines addObject:result];
-            NSString *joined = [lines componentsJoinedByString:@"\n"];
-            BOOL hasContent = [joined stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
-            if (hasContent) translated = joined;
-            else failure = @"系统翻译未返回译文";
             finished = YES;
         };
-        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-            translator, withCompletion, request, NO, handleResult);
+        ((void (*)(id, SEL, id))objc_msgSend)(request,
+            @selector(setCompletionHandler:), handler);
+        SEL dedicated = @selector(translate:useDedicatedTextMachPort:);
+        SEL plain = @selector(translate:);
+        if ([translator respondsToSelector:dedicated]) {
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                translator, dedicated, request, YES);
+        } else if ([translator respondsToSelector:plain]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(
+                translator, plain, request);
+        } else {
+            STToolFail(resultPath, @"系统翻译入口不可用");
+            return;
+        }
         // 回调可能落在主队列：转 runloop 等，最多 8 秒（首次可能
         // 要下载语言包，超时由 SB 侧回退谷歌）。
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
@@ -379,15 +490,23 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
                 runMode:NSDefaultRunLoopMode
                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
         }
-        (void)translator;
-        (void)request;
     } @catch (NSException *exception) {
         STToolLog(@"translate exception %@ reason=%@",
                   exception.name ?: @"?", exception.reason ?: @"?");
         failure = @"系统翻译异常";
     }
+    // Clippa clearRequest：先摘 completion 再 cleanup translator。
+    @try {
+        if ([request respondsToSelector:@selector(setCompletionHandler:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(request,
+                @selector(setCompletionHandler:), nil);
+        if ([translator respondsToSelector:@selector(cleanup)])
+            ((void (*)(id, SEL))objc_msgSend)(translator,
+                @selector(cleanup));
+    } @catch (__unused NSException *e) {}
     if (translated.length) {
-        STToolLog(@"translate ok chars=%lu", (unsigned long)translated.length);
+        STToolLog(@"translate ok %@->%@ chars=%lu", sourceId, targetId,
+                  (unsigned long)translated.length);
         if (!STToolWriteResult(resultPath, translated))
             STToolFail(resultPath, @"译文写入失败");
     } else {
@@ -396,6 +515,22 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
 }
 
 // ------------------------------------------------ 守护进程主循环
+
+static void STToolHeartbeat(void) {
+    NSString *heartbeat = [STToolSharedDir()
+        stringByAppendingPathComponent:@"ocr_daemon.alive"];
+    int hb = open(heartbeat.fileSystemRepresentation,
+                  O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (hb < 0) return;
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+    if (len > 0) {
+        ssize_t written = write(hb, buf, (size_t)len);
+        (void)written;
+    }
+    close(hb);
+    chmod(heartbeat.fileSystemRepresentation, 0666);
+}
 
 static void STToolProcessRequest(NSString *reqPath) {
     NSString *content = [NSString stringWithContentsOfFile:reqPath
@@ -437,9 +572,34 @@ static void STToolProcessRequest(NSString *reqPath) {
         STToolFail(resultPath, @"识别组件启动失败，请重试");
         return;
     }
+    // 截止恢复（对齐 Clippa scheduleDeadline→recoverBlockedToken
+    // →exitWorker+KeepAlive 重拉；我们有 fork 隔离，只杀子进程，
+    // 父进程继续服务且心跳不断）。期限短于 SB 侧超时
+    //（OCR/扫码 25s、翻译 12s），SB 不必等满。
+    NSTimeInterval childTimeout =
+        [type isEqualToString:@"translate"] ? 10.0 : 20.0;
+    NSDate *childDeadline = [NSDate dateWithTimeIntervalSinceNow:childTimeout];
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (WIFSIGNALED(status)) {
+    BOOL reaped = NO;
+    BOOL killed = NO;
+    while (!reaped) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) { reaped = YES; break; }
+        if (done < 0 && errno != EINTR) { reaped = YES; break; }
+        if (!killed && childDeadline.timeIntervalSinceNow <= 0) {
+            killed = YES;
+            STToolLog(@"child deadline type=%@ kill pid=%d", type, (int)pid);
+            kill(pid, SIGKILL);
+        }
+        STToolHeartbeat();
+        usleep(100000);
+    }
+    if (killed) {
+        if (access(resultPath.fileSystemRepresentation, F_OK) != 0 &&
+            access([resultPath stringByAppendingString:@".err"]
+                       .fileSystemRepresentation, F_OK) != 0)
+            STToolFail(resultPath, @"识别超时，请重试");
+    } else if (WIFSIGNALED(status)) {
         STToolLog(@"child signal %d type=%@", WTERMSIG(status), type);
         // 子进程崩溃且没写结果/.err 时补写失败，SB 不必等满超时。
         if (access(resultPath.fileSystemRepresentation, F_OK) != 0 &&
@@ -466,27 +626,13 @@ int main(int argc, const char *argv[]) {
         int notifyToken = 0;
         notify_register_check("com.netskao.screenshottools.ocr.request",
                               &notifyToken);
-        NSString *heartbeat = [dir stringByAppendingPathComponent:
-            @"ocr_daemon.alive"];
         time_t lastHeartbeat = 0;
         while (YES) {
             @autoreleasepool {
                 time_t now = time(NULL);
                 if (now != lastHeartbeat) {
                     lastHeartbeat = now;
-                    int hb = open(heartbeat.fileSystemRepresentation,
-                                  O_CREAT | O_WRONLY | O_TRUNC, 0666);
-                    if (hb >= 0) {
-                        char buf[32];
-                        int len = snprintf(buf, sizeof(buf), "%d\n",
-                                           (int)getpid());
-                        if (len > 0) {
-                            ssize_t written = write(hb, buf, (size_t)len);
-                            (void)written;
-                        }
-                        close(hb);
-                        chmod(heartbeat.fileSystemRepresentation, 0666);
-                    }
+                    STToolHeartbeat();
                 }
                 BOOL didWork = NO;
                 DIR *d = opendir(dir.fileSystemRepresentation);

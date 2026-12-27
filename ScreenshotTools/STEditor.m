@@ -16,6 +16,12 @@
 // Editor-only preview cap. The source and final save remain full resolution; only the
 // in-memory canvas/undo working copy is reduced to keep SpringBoard memory bounded.
 static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈现与复制/保存同清晰度
+// 工具选中态（故意效果）：选中图标 26→34pt 并上移站起，选中槽位加宽挤开左右邻居；
+// 加宽量全部由其余槽位让出（左右邻居各让 4pt，其余均摊），工具栏总宽/contentSize 不变。
+static const CGFloat kSTToolIconSize = 26.0;
+static const CGFloat kSTToolSelectedIconSize = 34.0;
+static const CGFloat kSTToolSelectedExtraWidth = 12.0;
+static const CGFloat kSTToolNeighborSqueeze = 4.0;
 // 透明底必须保留：带 alpha 的图一律 opaque=NO 且不垫黑，否则区域套壳的透明
 // 空白在编辑呈现/复制/保存里会变黑，与套壳直出不一致。无 alpha 才走 opaque 快路径。
 static BOOL STEditorImageHasAlpha(UIImage *image) {
@@ -147,7 +153,11 @@ void STEditorPrewarm(void) {
         for (NSString *name in @[@"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
                                  @"mkHighlight", @"mkText", @"mkMagnifier", @"mkEditCrop",
                                  @"mkUndo", @"mkRedo", @"mkCopy"])
-            (void)STIconNamedSized(name, 26.0); // 与 refreshToolButtons 实际图标尺寸一致，预热才命中缓存
+            (void)STIconNamedSized(name, kSTToolIconSize); // 与 refreshToolButtons 实际图标尺寸一致，预热才命中缓存
+        // 选中态放大到 34pt 的样式工具图标一并预热，选中瞬间不现渲染大图。
+        for (NSString *name in @[@"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
+                                 @"mkHighlight", @"mkText", @"mkMagnifier"])
+            (void)STIconNamedSized(name, kSTToolSelectedIconSize);
         (void)STIconNamedSized(@"editorFrame", 15.0);
         (void)STIconNamedSized(@"editorCheck", 15.0);
         (void)STIconNamedSized(@"mkSave", 15.0);
@@ -1811,12 +1821,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UILabel *captionLabel;
 @property(nonatomic,strong) UIView *selectionBackground;
 @property(nonatomic) BOOL lightForeground;   // 冻结模式：未选中的图标/文字也用白色（背景已压暗）
+@property(nonatomic) BOOL toolSelected;      // 选中态：图标放大上移站起（槽位加宽由工具栏布局负责）
 - (void)playPressFeedback;
 @end
 @implementation STToolButton
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        // 圆角背景块常驻（参考图：浅灰块+深灰双调图标）；选中时仅背景块加深。
+        // 圆角背景块常驻（参考图：浅灰块+深灰双调图标）；选中时背景块加深，
+        // 图标同时放大上移站起、槽位加宽挤开左右邻居（故意效果）。
         _selectionBackground = [[UIView alloc] init];
         _selectionBackground.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
             return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithRed:0.17 green:0.17 blue:0.19 alpha:1.0] : [UIColor colorWithRed:0.91 green:0.91 blue:0.925 alpha:1.0];
@@ -1842,17 +1854,18 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }
     return self;
 }
-// 按钮尺寸只由工具栏等宽 frame 决定，禁止 UIButton 按 title/image 的 intrinsic 尺寸参与布局，
-// 否则选中态刷新可能改变按钮宽度、挤开相邻图标。
+// 按钮尺寸只由工具栏槽位 frame 决定（选中槽位加宽、邻居让位，总宽不变），
+// 禁止 UIButton 按 title/image 的 intrinsic 尺寸参与布局，否则宽度会失控。
 - (CGSize)intrinsicContentSize {
     return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
 }
 - (void)playPressFeedback {
-    // 按压反馈只缩小再回到原尺寸：临界阻尼（damping 1.0）不过冲，transform 永不超过 1.0，
-    // 选中瞬间不会变大压住相邻图标（旧 bounceButton 弹簧 damping 0.52 会过冲放大）。
-    [self.layer removeAllAnimations];
-    self.transform = CGAffineTransformIdentity;
-    [UIView animateWithDuration:0.08 animations:^{
+    // 按压反馈只缩小再回到原尺寸：临界阻尼（damping 1.0）不过冲，transform 永不超过 1.0。
+    // 只清 transform 动画不清全部：站起/让位的 frame 弹簧在同一 layer 上，
+    // removeAllAnimations 会把选中动画打断成瞬间跳变。
+    [self.layer removeAnimationForKey:@"transform"];
+    [UIView animateWithDuration:0.08 delay:0.0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.transform = CGAffineTransformMakeScale(0.94, 0.94);
     } completion:^(BOOL finished) {
         [UIView animateWithDuration:0.22 delay:0.0 usingSpringWithDamping:1.0 initialSpringVelocity:0.0
@@ -1864,17 +1877,25 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    // 几何恒定、与选中态无关：背景块内缩恒定 (2,3)，图标恒定 26pt 居中，标题恒定全宽。
+    // 背景块内缩恒定 (2,3)，随槽位加宽/让位同步变宽/变窄；标题恒定全宽。
+    // 选中：图标 26→34pt 且上移 5pt 站起（顶部探出背景块上沿），标题下移 3pt 让开；
+    // 未选中恢复 26pt 居中。h=51 时选中图标 y=1、标题 y=36，未选中图标 y=6、标题 y=33。
     self.selectionBackground.frame = CGRectInset(self.bounds, 2.0, 3.0);
-    CGFloat iconSize = 26.0;
     CGFloat labelHeight = 11.0;
-    CGFloat total = iconSize + 1.0 + labelHeight;
-    CGFloat top = floor((h - total) / 2.0);
-    self.iconView.frame = CGRectMake(floor((w - iconSize) / 2.0), top, iconSize, iconSize);
-    self.captionLabel.frame = CGRectMake(0, top + iconSize + 1.0, w, labelHeight);
+    CGFloat baseTop = floor((h - (kSTToolIconSize + 1.0 + labelHeight)) / 2.0);
+    CGFloat iconSize = self.toolSelected ? kSTToolSelectedIconSize : kSTToolIconSize;
+    CGFloat iconTop = self.toolSelected ? MAX(0.0, baseTop - 5.0) : baseTop;
+    CGFloat captionTop = self.toolSelected
+        ? MIN(h - labelHeight - 4.0, baseTop + kSTToolIconSize + 4.0)
+        : baseTop + kSTToolIconSize + 1.0;
+    self.iconView.frame = CGRectMake(floor((w - iconSize) / 2.0), iconTop, iconSize, iconSize);
+    self.captionLabel.frame = CGRectMake(0, captionTop, w, labelHeight);
 }
 - (void)setIcon:(UIImage *)icon title:(NSString *)title selected:(BOOL)selected enabled:(BOOL)enabled {
-    // 选中只加深背景块，图标/文字颜色选中前后不变。
+    // 选中加深背景块 + 图标放大上移站起；图标/文字颜色选中前后不变。
+    // 槽位加宽/邻居让位由工具栏布局在同一弹簧动画里改 frame，本方法只记状态。
+    _toolSelected = selected;
+    self.selected = selected;
     UIColor *fg = self.lightForeground ? UIColor.whiteColor : [UIColor colorWithRed:0.27 green:0.27 blue:0.27 alpha:1.0];
     self.selectionBackground.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
         if (trait.userInterfaceStyle == UIUserInterfaceStyleDark)
@@ -1890,8 +1911,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.backgroundColor = UIColor.clearColor;
     self.enabled = enabled;
     self.alpha = enabled ? 1.0 : 0.32;
-    // 不 setNeedsLayout：选中切换只换背景色/图标/文字，几何恒定，无需重排、避免布局抖动。
-    // 也不动 transform，按压反馈动画由 playPressFeedback 独占并最终回到 identity。
+    // 选中切换要重排图标几何；工具栏在弹簧动画块内 layoutIfNeeded 使其平滑过渡，
+    // 无动画路径（首帧/尺寸变化）则下一次布局直接落位。不动 transform，
+    // 按压反馈动画由 playPressFeedback 独占并最终回到 identity。
+    [self setNeedsLayout];
 }
 @end
 
@@ -2183,6 +2206,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIVisualEffectView *toolBarBlur;
 @property(nonatomic,strong) UIScrollView *toolScroll;
 @property(nonatomic,strong) NSMutableArray<UIButton *> *toolButtons;
+@property(nonatomic,strong) NSArray<NSValue *> *appliedToolFrames; // 已落位的工具槽位 frame（选中加宽/邻居让位后的目标值）
 @property(nonatomic,strong) UIView *stylePanel;
 @property(nonatomic,strong) UILabel *toastLabel;
 @property(nonatomic) BOOL didAnimateIn;
@@ -2642,15 +2666,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat toolsTop = styleH - 1;
     CGFloat toolsH = toolH - toolsTop - 2;
     self.toolScroll.frame = CGRectMake(4, toolsTop, toolW - 8, toolsH);
-    NSUInteger count = self.toolButtons.count;
-    CGFloat innerW = self.toolScroll.bounds.size.width;
-    CGFloat minItemW = count > 9 ? 33.0 : (count > 7 ? 36.0 : 44.0);
-    CGFloat itemW = count ? MAX(minItemW, innerW / count) : 44;
-    itemW = MIN(itemW, 54);
-    self.toolScroll.contentSize = CGSizeMake(itemW * count, toolsH);
-    [self.toolButtons enumerateObjectsUsingBlock:^(UIButton *button, NSUInteger idx, BOOL *stop) {
-        button.frame = CGRectMake(idx * itemW, 0, itemW, toolsH);
-    }];
+    // 槽位 frame 由选中态决定（选中加宽、邻居让位、总宽不变）；目标未变时
+    // apply 内部直接返回，不打断正在跑的站起弹簧；尺寸真变了才瞬间重排。
+    [self applyToolButtonLayoutAnimated:NO];
 
     BOOL freeze = self.freezeMode;
     // 全图编辑也避让顶部按键与底部工具栏，图片不压住按键。
@@ -2840,6 +2858,142 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 #pragma mark toolbar UI
 
+// 工具槽位 frame：基准等宽 itemW（窄屏保底 33pt、超出可滚动，宽屏封顶 54pt），
+// 选中槽位加宽 kSTToolSelectedExtraWidth，左右邻居各让 kSTToolNeighborSqueeze、
+// 其余槽位均摊剩余（选中在首位时只有右邻居，剩余由其余槽位均摊）。
+// 各槽位首尾相接平铺、总宽恒为 itemW*count：邻居是真实让位不是被覆盖，
+// 工具栏总宽与 contentSize 选中前后不变、不溢出。
+- (NSArray<NSValue *> *)toolButtonFrames {
+    NSUInteger count = self.toolButtons.count;
+    CGFloat innerW = self.toolScroll.bounds.size.width;
+    CGFloat toolsH = self.toolScroll.bounds.size.height;
+    if (!count || innerW <= 0.0 || toolsH <= 0.0) return @[];
+    CGFloat minItemW = count > 9 ? 33.0 : (count > 7 ? 36.0 : 44.0);
+    CGFloat itemW = MIN(MAX(minItemW, innerW / (CGFloat)count), 54.0);
+    NSInteger selectedIndex = -1;
+    for (NSUInteger i = 0; i < count; i++) {
+        NSInteger code = self.toolButtons[i].tag;
+        if (STToolIsStyleTool((STTool)code) && code == (NSInteger)self.currentTool) {
+            selectedIndex = (NSInteger)i;
+            break;
+        }
+    }
+    NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) [widths addObject:@(itemW)];
+    if (selectedIndex >= 0 && count > 1) {
+        widths[(NSUInteger)selectedIndex] = @(itemW + kSTToolSelectedExtraWidth);
+        NSMutableArray<NSNumber *> *neighbors = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *others = [NSMutableArray array];
+        for (NSUInteger i = 0; i < count; i++) {
+            if ((NSInteger)i == selectedIndex) continue;
+            if (labs((NSInteger)i - selectedIndex) == 1) [neighbors addObject:@(i)];
+            else [others addObject:@(i)];
+        }
+        CGFloat remaining = kSTToolSelectedExtraWidth;
+        if (neighbors.count) {
+            CGFloat take = MIN(kSTToolNeighborSqueeze, remaining / (CGFloat)neighbors.count);
+            for (NSNumber *index in neighbors)
+                widths[index.unsignedIntegerValue] = @(itemW - take);
+            remaining -= take * (CGFloat)neighbors.count;
+        }
+        if (remaining > 0.0) {
+            // 其余槽位均摊；没有其余槽位时（槽位极少）改由邻居继续让出，总宽仍不变。
+            NSArray<NSNumber *> *funders = others.count ? others : neighbors;
+            if (funders.count) {
+                CGFloat share = remaining / (CGFloat)funders.count;
+                for (NSNumber *index in funders) {
+                    NSUInteger i = index.unsignedIntegerValue;
+                    widths[i] = @(widths[i].doubleValue - share);
+                }
+            }
+        }
+    }
+    NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:count];
+    CGFloat x = 0.0;
+    for (NSUInteger i = 0; i < count; i++) {
+        CGFloat width = widths[i].doubleValue;
+        [frames addObject:[NSValue valueWithCGRect:CGRectMake(x, 0.0, width, toolsH)]];
+        x += width;
+    }
+    return frames;
+}
+
+// 把槽位 frame 落到按钮上。animated 且已有旧布局、窗口在屏时用弹簧过渡：
+// 全部按钮 frame 与按钮内图标/标题/背景几何在同一动画块内改到目标值，
+// 同一弹簧曲线下槽位全程首尾相接（过冲时选中更宽、邻居更窄，仍不重叠不留缝）。
+// 目标 frame 与已落位相同直接返回，频繁的 refresh/layout 不打断动画。
+- (void)applyToolButtonLayoutAnimated:(BOOL)animated {
+    NSArray<NSValue *> *frames = [self toolButtonFrames];
+    if (!frames.count || frames.count != self.toolButtons.count) return;
+    if (self.appliedToolFrames.count == frames.count) {
+        BOOL same = YES;
+        for (NSUInteger i = 0; i < frames.count; i++) {
+            if (!CGRectEqualToRect(frames[i].CGRectValue,
+                                   self.appliedToolFrames[i].CGRectValue)) {
+                same = NO;
+                break;
+            }
+        }
+        if (same) return;
+    }
+    BOOL canAnimate = animated && self.appliedToolFrames.count == frames.count &&
+                      self.view.window != nil;
+    self.appliedToolFrames = frames;
+    self.toolScroll.contentSize =
+        CGSizeMake(CGRectGetMaxX(frames.lastObject.CGRectValue),
+                   self.toolScroll.bounds.size.height);
+    void (^applyFrames)(void) = ^{
+        for (NSUInteger i = 0; i < frames.count; i++) {
+            UIButton *button = self.toolButtons[i];
+            button.frame = frames[i].CGRectValue;
+            if ([button isKindOfClass:STToolButton.class]) {
+                [button setNeedsLayout];
+                [button layoutIfNeeded]; // 图标放大/上移与槽位同曲线过渡
+            }
+        }
+    };
+    if (canAnimate) {
+        [UIView animateWithDuration:0.42 delay:0.0 usingSpringWithDamping:0.72
+              initialSpringVelocity:0.0
+                            options:UIViewAnimationOptionAllowUserInteraction |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:applyFrames completion:nil];
+        // 窄屏内容可滚动时确保站起的选中槽位完整可见；内容放得下或已可见
+        // 则不动滚动位置，避免选中首个工具时被内缩目标拽出回弹。
+        if (self.toolScroll.contentSize.width > self.toolScroll.bounds.size.width + 0.5) {
+            for (NSUInteger i = 0; i < self.toolButtons.count; i++) {
+                NSInteger code = self.toolButtons[i].tag;
+                if (STToolIsStyleTool((STTool)code) && code == (NSInteger)self.currentTool) {
+                    CGRect visible = CGRectMake(self.toolScroll.contentOffset.x, 0.0,
+                                                self.toolScroll.bounds.size.width,
+                                                self.toolScroll.bounds.size.height);
+                    if (!CGRectContainsRect(visible, frames[i].CGRectValue))
+                        [self.toolScroll scrollRectToVisible:CGRectInset(frames[i].CGRectValue, -2.0, 0.0)
+                                                    animated:YES];
+                    break;
+                }
+            }
+        }
+    } else {
+        // 瞬间重排（首帧/旋转改尺寸）：先摘掉旧 frame 动画，否则旧弹簧会
+        // 继续覆盖呈现值、结束时再跳到新值。transform 按压反馈不在此列。
+        for (UIButton *button in self.toolButtons) {
+            [button.layer removeAnimationForKey:@"position"];
+            [button.layer removeAnimationForKey:@"bounds"];
+            if ([button isKindOfClass:STToolButton.class]) {
+                STToolButton *toolButton = (STToolButton *)button;
+                [toolButton.iconView.layer removeAnimationForKey:@"position"];
+                [toolButton.iconView.layer removeAnimationForKey:@"bounds"];
+                [toolButton.captionLabel.layer removeAnimationForKey:@"position"];
+                [toolButton.captionLabel.layer removeAnimationForKey:@"bounds"];
+                [toolButton.selectionBackground.layer removeAnimationForKey:@"position"];
+                [toolButton.selectionBackground.layer removeAnimationForKey:@"bounds"];
+            }
+        }
+        applyFrames();
+    }
+}
+
 - (void)refreshToolButtons {
     NSArray<NSArray<NSString *> *> *items = [self toolItems];
     for (NSUInteger i = 0; i < self.toolButtons.count && i < items.count; i++) {
@@ -2851,7 +3005,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         BOOL enabled = ![self editorBusy];
         if (code == STToolUndo) enabled = enabled && self.undoStack.count > 0;
         else if (code == STToolRedo) enabled = enabled && self.redoStack.count > 0;
-        UIImage *icon = STIconNamedSized(items[i][1], 26.0) ?: [UIImage systemImageNamed:@"circle"];
+        // 选中图标按 34pt 渲染保证放大后清晰，未选中 26pt；切换时 frame 同步弹簧过渡。
+        UIImage *icon = STIconNamedSized(items[i][1],
+                                         selected ? kSTToolSelectedIconSize : kSTToolIconSize)
+                        ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
             toolButton.lightForeground = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
             [toolButton setIcon:icon title:items[i][0] selected:selected enabled:enabled];
@@ -2869,6 +3026,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
             button.alpha = enabled ? 1.0 : 0.32;
         }
     }
+    // 选中变化时站起/让位弹簧过渡；选中未变的刷新（忙碌/撤销等）目标 frame
+    // 相同，apply 内部直接返回，不重启动画。
+    [self applyToolButtonLayoutAnimated:YES];
 }
 
 - (void)refreshFrameButton {
@@ -3299,7 +3459,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.currentTool = (STTool)tag;
     self.canvas.selectedIndex = -1;
     [self haptic:UIImpactFeedbackStyleLight];
-    [toolButton playPressFeedback];
+    // 不叠加按压缩小反馈：refreshToolButtons 的站起/让位弹簧就是选中反馈，
+    // 两者叠加会互相抵消放大感。点已选中工具时仍走 playPressFeedback。
     [self applyCanvasStyle];
     [self rebuildStylePanel];
     [self refreshToolButtons];

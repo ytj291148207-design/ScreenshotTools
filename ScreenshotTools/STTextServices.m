@@ -124,7 +124,7 @@ static NSString *STImageBase64(UIImage *image) {
 }
 
 // ------------------------------------------------ 守护进程客户端
-// Vision（OCR/扫码）与系统翻译（LTTranslator）一律在 launchd 拉起的
+// Vision（OCR/扫码）与系统翻译（_LTTranslator）一律在 launchd 拉起的
 // stocrtool 守护进程里跑（学 Snapper3 snapper3ocrd / Clippa clippad）：
 // 进程内 Vision 会在 ANE 模型 dealloc 时崩 SpringBoard 进安全模式，
 // 从 SpringBoard 直接 spawn 子进程又继承 SB 沙盒、Vision perform
@@ -807,7 +807,7 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
 }
 
 
-// 系统翻译（Clippa 做法）：LTTranslator 在守护进程里跑（私有
+// 系统翻译（Clippa 做法）：_LTTranslator 在守护进程里跑（私有
 // Translation 框架对象 dealloc/mach port 风险不进 SpringBoard），
 // 失败/超时/守护进程不在时回退谷歌并说明。
 static NSString *STAppleTargetLocaleId(void) {
