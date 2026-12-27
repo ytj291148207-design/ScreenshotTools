@@ -134,8 +134,10 @@ static NSArray<NSString *> *STVisionLanguages(STOCRLanguage language) {
 // 保证 Vision 拿到的是标准位图。scaleFactor>1 时放大（小字兜底）。
 static UIImage *STVisionNormalizedImage(UIImage *image, CGFloat scaleFactor) {
     if (!image.CGImage) return nil;
-    CGFloat w = CGImageGetWidth(image.CGImage) * scaleFactor;
-    CGFloat h = CGImageGetHeight(image.CGImage) * scaleFactor;
+    // 用方向摆正后的像素尺寸：Left/Right 方向宽高互换，按 CGImage
+    // 原始宽高画会把图拉变形，识别文字与原文对不上。
+    CGFloat w = image.size.width * image.scale * scaleFactor;
+    CGFloat h = image.size.height * image.scale * scaleFactor;
     if (w < 1 || h < 1) return nil;
     if (MAX(w, h) > 6000) {
         CGFloat f = 6000 / MAX(w, h);
@@ -175,12 +177,24 @@ static UIImage *STVisionEnhancedImage(UIImage *image) {
     return result;
 }
 
+static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
+    VNRequestTextRecognitionLevel level, NSInteger revision,
+    NSArray<NSString *> *languages, NSString **errorMessage, double *outScore);
 // 同步执行，调用方放后台队列。image 须已归一化（方向 Up）。
 static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
                                        VNRequestTextRecognitionLevel level,
                                        NSInteger revision,
                                        NSArray<NSString *> *languages,
                                        NSString **errorMessage) {
+    return STVisionRecognizeScored(image, correction, level, revision,
+                                   languages, errorMessage, NULL);
+}
+static NSString *STVisionRecognizeScored(UIImage *image, BOOL correction,
+                                       VNRequestTextRecognitionLevel level,
+                                       NSInteger revision,
+                                       NSArray<NSString *> *languages,
+                                       NSString **errorMessage,
+                                       double *outScore) {
     if (!image.CGImage) {
         if (errorMessage) *errorMessage = @"图片无效";
         return nil;
@@ -203,11 +217,55 @@ static NSString *STVisionRecognizeOnce(UIImage *image, BOOL correction,
                              performError.localizedDescription ?: @"未知错误"];
         return nil;
     }
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    // 阅读顺序排序：Vision 结果顺序不保证行序。按 boundingBox
+    // （原点左下）顶边从上到下、同行（纵向重叠过半）从左到右，
+    // 同行碎片合并一行，标点原样保留。低置信噪声（图标误认）过滤。
+    NSMutableArray<VNRecognizedTextObservation *> *obsList =
+        [NSMutableArray array];
     for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        if (top.string.length) [lines addObject:top.string];
+        if (top.string.length && top.confidence >= 0.25) [obsList addObject:obs];
     }
+    [obsList sortUsingComparator:^NSComparisonResult(
+        VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
+        CGRect ba = a.boundingBox, bb = b.boundingBox;
+        CGFloat overlap = MIN(CGRectGetMaxY(ba), CGRectGetMaxY(bb)) -
+                          MAX(CGRectGetMinY(ba), CGRectGetMinY(bb));
+        CGFloat minH = MIN(ba.size.height, bb.size.height);
+        if (minH > 0 && overlap > minH * 0.5) // 同一行
+            return ba.origin.x < bb.origin.x ? NSOrderedAscending
+                                             : NSOrderedDescending;
+        return CGRectGetMaxY(ba) > CGRectGetMaxY(bb) ? NSOrderedAscending
+                                                      : NSOrderedDescending;
+    }];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    CGRect lineBox = CGRectNull;
+    double score = 0;
+    for (VNRecognizedTextObservation *obs in obsList) {
+        VNRecognizedText *top = [obs topCandidates:1].firstObject;
+        score += (double)top.string.length * (0.5 + top.confidence);
+        CGRect box = obs.boundingBox;
+        BOOL sameLine = !CGRectIsNull(lineBox) &&
+            (MIN(CGRectGetMaxY(lineBox), CGRectGetMaxY(box)) -
+             MAX(CGRectGetMinY(lineBox), CGRectGetMinY(box))) >
+                MIN(lineBox.size.height, box.size.height) * 0.5;
+        if (sameLine && lines.count) {
+            NSString *prev = lines.lastObject;
+            BOOL needSpace = prev.length && top.string.length &&
+                ![prev hasSuffix:@" "] &&
+                [[NSCharacterSet alphanumericCharacterSet]
+                    characterIsMember:[prev characterAtIndex:prev.length - 1]] &&
+                [[NSCharacterSet alphanumericCharacterSet]
+                    characterIsMember:[top.string characterAtIndex:0]];
+            lines[lines.count - 1] = [prev stringByAppendingFormat:@"%@%@",
+                needSpace ? @" " : @"", top.string];
+            lineBox = CGRectUnion(lineBox, box);
+        } else {
+            [lines addObject:top.string];
+            lineBox = box;
+        }
+    }
+    if (outScore) *outScore = score;
     NSString *text = [lines componentsJoinedByString:@"\n"];
     return text.length ? text : nil;
 }
@@ -243,18 +301,26 @@ static NSString *STVisionRecognize(UIImage *image, NSString **errorMessage) {
     NSString *text = nil;
     // 兜底链：原图精确（中文关校正）→ 原图开校正 → 2x 放大 →
     // 灰度增强 → 快速级别 → 旧 revision。任一出字即返回。
-    text = STVisionRecognizeOnce(base, !chinese,
-        VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
+    // 准确优先：原图与 2x 放大都试，按字数×置信度择优（旧版任一
+    // 出字即返回，小字误认/漏行也直接交差，与原文对不上）。
+    double bestScore = 0;
+    text = STVisionRecognizeScored(base, !chinese,
+        VNRequestTextRecognitionLevelAccurate, primaryRevision, languages,
+        &lastError, &bestScore);
+    UIImage *big = STVisionNormalizedImage(image, 2.0);
+    if (big.CGImage) {
+        double bigScore = 0;
+        NSString *bigText = STVisionRecognizeScored(big, !chinese,
+            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages,
+            &lastError, &bigScore);
+        if (bigText.length && bigScore > bestScore * 1.05) {
+            text = bigText; bestScore = bigScore;
+        }
+    }
     if (text.length) return text;
     text = STVisionRecognizeOnce(base, chinese,
         VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
     if (text.length) return text;
-    UIImage *big = STVisionNormalizedImage(image, 2.0);
-    if (big.CGImage) {
-        text = STVisionRecognizeOnce(big, !chinese,
-            VNRequestTextRecognitionLevelAccurate, primaryRevision, languages, &lastError);
-        if (text.length) return text;
-    }
     UIImage *enhanced = STVisionEnhancedImage(base);
     if (enhanced.CGImage) {
         text = STVisionRecognizeOnce(enhanced, NO,
@@ -766,6 +832,29 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
     });
 }
 
+// 系统翻译：iOS 17.4+ Translation 框架（SwiftUI translationTask 驱动，
+// 无 ObjC 公开 API）。动态探测框架类；不可用时明确提示并回退谷歌。
+static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
+    BOOL ios174 = [NSProcessInfo.processInfo
+        isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){17, 4, 0}];
+    Class sessionClass = ios174
+        ? NSClassFromString(@"Translation.TranslationSession") : Nil;
+    if (!sessionClass) {
+        STGoogleTranslate(text, ^(NSString *result, NSString *errorMessage) {
+            STTranslateFinish(completion, result, result.length
+                ? @"系统翻译不可用（需 iOS 17.4+），已用谷歌翻译"
+                : (errorMessage ?: @"系统翻译不可用，谷歌翻译也失败"));
+        });
+        return;
+    }
+    // 框架存在但无 ObjC 入口时同样回退并说明，不假装已用系统翻译。
+    STGoogleTranslate(text, ^(NSString *result, NSString *errorMessage) {
+        STTranslateFinish(completion, result, result.length
+            ? @"系统翻译无可用入口，已用谷歌翻译"
+            : (errorMessage ?: @"翻译失败"));
+    });
+}
+
 void STTranslateText(NSString *text, STTranslateCompletion completion) {
     if (!completion) return;
     if (!text.length) {
@@ -776,6 +865,7 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
         case STTranslateServiceGoogle: STGoogleTranslate(text, completion); break;
         case STTranslateServiceYoudao: STYoudaoTranslate(text, completion); break;
         case STTranslateServiceBaidu: STBaiduTranslate(text, completion); break;
+        case STTranslateServiceSystem: STSystemTranslate(text, completion); break;
         case STTranslateServiceOff:
         default:
             STTranslateFinish(completion, nil, @"翻译服务未开启，请在设置→翻译服务开启");

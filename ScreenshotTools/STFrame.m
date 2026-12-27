@@ -78,8 +78,11 @@ NSString *STSharedSupportFolder(void) {
     if (self.kind==STFrameBuiltin) return ST_BUILTIN_ID;
     return self.kind==STFrameCustom?[NSString stringWithUTF8String:_header.uuid]:nil;
 }
-- (UIImage *)applyOnce:(UIImage *)shot {
-    if (self.kind==STFrameBuiltin) return STApplyBuiltinDeviceFrame(shot);
+- (UIImage *)applyOnce:(UIImage *)shot { return [self applyOnce:shot region:NO]; }
+- (UIImage *)applyOnce:(UIImage *)shot region:(BOOL)region {
+    if (self.kind==STFrameBuiltin)
+        return region ? STApplyBuiltinDeviceFrameRegion(shot)
+                      : STApplyBuiltinDeviceFrame(shot);
     if (_fd<0 || self.kind!=STFrameCustom) return nil;
     NSMutableData *png=[NSMutableData dataWithLength:_header.pngLength];
     NSMutableData *cfg=[NSMutableData dataWithLength:_header.cfgLength];
@@ -93,7 +96,8 @@ NSString *STSharedSupportFolder(void) {
         NSLog(@"[ScreenshotTools] frame cfg decode failed shell=%@ reason=%@",shell,reason);
         return nil;
     }
-    UIImage *out=STComposite(shot,shell,quad);
+    UIImage *out=region ? STCompositeRegion(shot,shell,quad)
+                        : STComposite(shot,shell,quad);
     if (!out) NSLog(@"[ScreenshotTools] frame composite failed shot=%.0fx%.0f shell=%.0fx%.0f",
                     shot.size.width,shot.size.height,shell.size.width,shell.size.height);
     return out;
@@ -254,7 +258,16 @@ UIImage *STReadPNG(NSData *data, NSUInteger maxSide) {
     return result;
 }
 
+static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, BOOL region);
+// 整屏截图套壳：cfg+png 原合成，整屏图精确贴合屏幕区，不做填充改造。
 UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
+    return STCompositeInternal(shot, overlay, q, NO);
+}
+// 区域套壳：居中 aspect-fit，空白透明无背景。
+UIImage *STCompositeRegion(UIImage *shot, UIImage *overlay, STQuad q) {
+    return STCompositeInternal(shot, overlay, q, YES);
+}
+static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, BOOL region) {
     if (!shot.CGImage || !overlay.CGImage) return nil;
     CGFloat w=CGImageGetWidth(overlay.CGImage), h=CGImageGetHeight(overlay.CGImage);
     if (!STValidQuad(q,w,h)) return nil;
@@ -281,10 +294,10 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     const int orientations[] = {1,3,8,6,2,4,5,7};
     CIImage *image=[CIImage imageWithCGImage:shot.CGImage];
     if ((NSUInteger)shot.imageOrientation<8) image=[image imageByApplyingOrientation:orientations[shot.imageOrientation]];
-    // 选区套壳不拉伸：选区图比例与手机屏幕区（quad）不一致时，先把图
-    // aspect-fit 居中放进 quad 比例画布，空白处用原图放大压暗填充
-    // （绝不露纯白），再透视贴合。整屏图比例一致时不走此路，像素不变。
-    if (qw>0 && qh>0 && shotW>0 && shotH>0) {
+    // 区域套壳不拉伸：选区图比例与屏幕区（quad）不一致时 aspect-fit
+    // 居中放进 quad 比例画布，空白透明无背景，再透视贴合。
+    // 整屏套壳（region=NO）不走此路：整屏图按 cfg 精确进屏幕区。
+    if (region && qw>0 && qh>0 && shotW>0 && shotH>0) {
         double quadAspect=qw/qh, shotAspect=shotW/shotH;
         if (fabs(shotAspect-quadAspect)/quadAspect>0.01) {
             double cw,ch;
@@ -293,21 +306,12 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
             if (cw>6000 || ch>6000) { double f=fmin(6000/cw,6000/ch); cw*=f; ch*=f; }
             CGSize canvasSize=CGSizeMake(floor(cw),floor(ch));
             UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat defaultFormat];
-            fmt.scale=1; fmt.opaque=YES;
+            fmt.scale=1; fmt.opaque=NO; // 空白透明，无背景填充
             fmt.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
             UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]
                 initWithSize:canvasSize format:fmt];
             UIImage *fitted=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
-                CGRect full=CGRectMake(0,0,canvasSize.width,canvasSize.height);
-                // 空白区绝不露纯白：原图 aspect-fill 放大铺满 + 压暗作底
-                // （横屏图进竖屏壳左右/上下即此填充），再居中放原图。
-                CGFloat fillScale=fmax(canvasSize.width/shotW,canvasSize.height/shotH);
-                CGSize fillSize=CGSizeMake(shotW*fillScale,shotH*fillScale);
-                [shot drawInRect:CGRectMake((canvasSize.width-fillSize.width)/2,
-                                            (canvasSize.height-fillSize.height)/2,
-                                            fillSize.width,fillSize.height)];
-                [[UIColor colorWithWhite:0 alpha:0.45] setFill];
-                CGContextFillRect(ctx.CGContext,full);
+                (void)ctx; // 画布透明：空白无背景，不填充不压暗
                 // 原图 aspect-fit 居中，不裁切不拉伸
                 CGFloat fitScale=fmin(canvasSize.width/shotW,canvasSize.height/shotH);
                 CGSize fitSize=CGSizeMake(shotW*fitScale,shotH*fitScale);
@@ -329,15 +333,10 @@ UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     CGRect canvas=CGRectMake(0,0,outW,outH);
     CIImage *shell=[CIImage imageWithCGImage:overlay.CGImage];
     if (scale!=1) shell=[shell imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
-    // cfg 素材画布透明区（壳外四角/两侧）不得露白：底下垫一层壳图
-    // 自身放大模糊的背景（cfg 背景素材延伸），再叠屏幕图与壳图。
-    // 钳边后模糊：边缘色向外延伸填满画布，壳外透明区呈现素材背景色。
-    CIImage *backdrop=[[shell imageByClampingToExtent]
-        imageByApplyingGaussianBlurWithSigma:40];
-    backdrop=[backdrop imageByCroppingToRect:canvas];
+    // 原合成：屏幕图透视贴合 cfg 屏幕区，壳 PNG 叠上；壳外透明区
+    // 保持透明（cfg+png 本来面貌），不加模糊背景填充。
     CIImage *render=[shell imageByCompositingOverImage:
-        [[background imageByCroppingToRect:canvas]
-            imageByCompositingOverImage:backdrop]];
+        [background imageByCroppingToRect:canvas]];
     CGImageRef result=[context createCGImage:render fromRect:canvas];
     if (!result) return nil;
     UIImage *output=[UIImage imageWithCGImage:result];
@@ -375,4 +374,11 @@ UIImage *STApplyBuiltinDeviceFrame(UIImage *image) {
     STQuad quad;
     if (!STBuiltinFrameShell(&shell, &quad)) return nil;
     return STComposite(image, shell, quad);
+}
+UIImage *STApplyBuiltinDeviceFrameRegion(UIImage *image) {
+    if (!image.CGImage) return nil;
+    UIImage *shell = nil;
+    STQuad quad;
+    if (!STBuiltinFrameShell(&shell, &quad)) return nil;
+    return STCompositeRegion(image, shell, quad);
 }

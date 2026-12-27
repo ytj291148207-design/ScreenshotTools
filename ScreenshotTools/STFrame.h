@@ -25,13 +25,18 @@ FOUNDATION_EXPORT NSString *STSharedSupportFolder(void);
 FOUNDATION_EXPORT NSData *STReadFile(NSURL *url, NSUInteger maximum);
 FOUNDATION_EXPORT UIImage *STReadPNG(NSData *data, NSUInteger maxSide);
 FOUNDATION_EXPORT UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad quad);
+// 区域套壳：选区图 aspect-fit 居中进屏幕区、空白透明无背景、不拉伸。
+FOUNDATION_EXPORT UIImage *STCompositeRegion(UIImage *shot, UIImage *overlay, STQuad quad);
 FOUNDATION_EXPORT BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad);
 FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrame(UIImage *image);
+FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrameRegion(UIImage *image);
 
 @interface STActiveFrame : NSObject
 @property(nonatomic,readonly) STFrameKind kind;
 @property(nonatomic,readonly) NSString *identifier;
 + (instancetype)openWithError:(NSError **)error;
 - (UIImage *)applyOnce:(UIImage *)image;
+// region=YES 走区域套壳（居中无背景）；NO 为整屏截图套壳（cfg+png 原合成）。
+- (UIImage *)applyOnce:(UIImage *)image region:(BOOL)region;
 - (BOOL)readOverlayImage:(UIImage **)outImage quad:(STQuad *)outQuad;
 @end

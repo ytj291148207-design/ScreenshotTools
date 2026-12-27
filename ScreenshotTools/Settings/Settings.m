@@ -758,7 +758,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.accessoryView = switches[(NSUInteger)path.row];
         return cell;
     }
-    if (path.row == 3) {
+    if (path.row == 1) {
         content.text = @"按键排序";
         content.image = STSettingIconNamed(@"sort", 26.0);
         content.imageProperties.tintColor = UIColor.systemGrayColor;
@@ -775,7 +775,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.row == 3) {
+    if (path.row == 1) {
         STButtonOrderController *order = [[STButtonOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:order animated:YES];
     } else if (path.row == 4) {
@@ -2191,8 +2191,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 每组：取色行 + 预设色块行 + 不透明度滑杆；选区框组另加发光开关。
-    return section == 1 ? 4 : 3;
+    // 每组只留一个自定义颜色行（取色器含透明度）；选区框组另加发光开关。
+    return section == 1 ? 2 : 1;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片背景颜色";
@@ -2200,7 +2200,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。不透明度滑杆实时预览。";
+    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。点按自定义颜色，透明度在取色器里调。";
     if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。发光开启后边框与圆点带框色辉光。";
     return @"改色后下次触发框选即生效。";
 }
@@ -2222,7 +2222,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         base = [@"#" stringByAppendingString:
             [[(NSString *)stored substringToIndex:6] uppercaseString]];
     else base = section == 0 ? @"默认白色 #FFFFFF" : @"默认霞红 #F65A5B";
-    int percent = (int)lround(STAppearanceAlphaValue([self alphaKeyForSection:section]) * 100);
+    CGFloat alpha = STAppearanceAlphaValue([self alphaKeyForSection:section]);
+    if ([stored isKindOfClass:NSString.class] && [stored length] == 8) {
+        unsigned int aa = 0;
+        [[NSScanner scannerWithString:[(NSString *)stored substringFromIndex:6]]
+            scanHexInt:&aa];
+        alpha *= aa / 255.0;
+    }
+    int percent = (int)lround(alpha * 100);
     return [NSString stringWithFormat:@"%@ · 不透明度 %d%%", base, percent];
 }
 - (void)saveColor:(UIColor *)color forSection:(NSInteger)section {
@@ -2243,6 +2250,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     }
     r = MAX(0, MIN(1, r)); g = MAX(0, MIN(1, g));
     b = MAX(0, MIN(1, b)); a = MAX(0, MIN(1, a));
+    // 旧版不透明度滑杆值并入颜色 alpha 后清除，避免双重相乘；
+    // 取色器初始色已含滑杆 alpha，故此处不再乘，只清键。
+    CFPreferencesSetAppValue([self alphaKeyForSection:section], NULL, ST_DOMAIN);
     NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X%02X",
         (int)round(r * 255), (int)round(g * 255),
         (int)round(b * 255), (int)round(a * 255)];
@@ -2252,48 +2262,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     STPost(ST_CHANGED);
     [self.tableView reloadData];
 }
-- (void)alphaSliderChanged:(UISlider *)slider {
-    NSInteger section = slider.tag;
-    CFPreferencesSetAppValue([self alphaKeyForSection:section],
-        (__bridge CFPropertyListRef)@((double)slider.value), ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
-    // 实时预览：只刷新该组取色行色块与副标题，不整表 reload 打断拖动。
-    NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:section];
-    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:path];
-    if (cell) {
-        UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = section == 0 ? @"背景颜色" : @"框颜色";
-        content.image = [UIImage systemImageNamed:@"paintpalette"];
-        content.imageProperties.tintColor = [self colorForSection:section];
-        content.secondaryText = [self hexTextForSection:section];
-        cell.contentConfiguration = content;
-        cell.accessoryView.backgroundColor = [self colorForSection:section];
-    }
-}
 - (void)glowSwitchChanged:(UISwitch *)toggle {
     CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY,
         (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
-}
-- (NSArray<NSString *> *)presetHexesForSection:(NSInteger)section {
-    return section == 0
-        ? @[@"FFFFFF", @"F2F2F7", @"FFE9EC", @"E8FFF8", @"FFF4E0", @"1C1C1E", @"2C2C2E", @"0A84FF"]
-        : @[@"F65A5B", @"2EE6C8", @"FF3B30", @"0A84FF", @"FF9500", @"BF5AF2", @"FF2D55", @"30D158"];
-}
-- (UIColor *)colorFromHex:(NSString *)hex {
-    unsigned int rgb = 0;
-    [[NSScanner scannerWithString:hex] scanHexInt:&rgb];
-    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
-                           green:((rgb >> 8) & 0xFF) / 255.0
-                            blue:(rgb & 0xFF) / 255.0 alpha:1.0];
-}
-- (void)presetTapped:(UIButton *)sender {
-    NSInteger section = sender.tag / 100;
-    NSInteger index = sender.tag % 100;
-    [self saveColor:[self colorFromHex:[self presetHexesForSection:section][(NSUInteger)index]]
-         forSection:section];
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -2323,26 +2296,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.accessoryView = swatch;
         return cell;
     }
-    if (path.row == 2) {
-        // 不透明度滑杆行：左标签 + 滑杆，色块在取色行实时预览。
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 76, 54)];
-        label.text = @"不透明度";
-        label.font = [UIFont systemFontOfSize:15];
-        [cell.contentView addSubview:label];
-        UISlider *slider = [[UISlider alloc]
-            initWithFrame:CGRectMake(96, 12, table.bounds.size.width - 96 - 56, 30)];
-        slider.minimumValue = 0.1;
-        slider.maximumValue = 1.0;
-        slider.value = (float)STAppearanceAlphaValue([self alphaKeyForSection:path.section]);
-        slider.tag = path.section;
-        slider.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [slider addTarget:self action:@selector(alphaSliderChanged:)
-         forControlEvents:UIControlEventValueChanged];
-        [cell.contentView addSubview:slider];
-        return cell;
-    }
-    if (path.row == 3) {
+    if (path.row == 1) {
         // 选区框发光开关（仅选区框组）。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框发光";
@@ -2355,25 +2309,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         cell.accessoryView = toggle;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
-    }
-    // 预设色块行
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    NSArray<NSString *> *presets = [self presetHexesForSection:path.section];
-    CGFloat size = 34, gap = 10;
-    CGFloat totalW = presets.count * size + (presets.count - 1) * gap;
-    CGFloat startX = MAX(16, (table.bounds.size.width - totalW) / 2.0);
-    for (NSUInteger i = 0; i < presets.count; i++) {
-        UIButton *swatch = [UIButton buttonWithType:UIButtonTypeCustom];
-        swatch.frame = CGRectMake(startX + i * (size + gap), 10, size, size);
-        swatch.backgroundColor = [self colorFromHex:presets[i]];
-        swatch.layer.cornerRadius = size / 2.0;
-        swatch.layer.borderWidth = 0.5;
-        swatch.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.15].CGColor;
-        swatch.tag = path.section * 100 + (NSInteger)i;
-        swatch.accessibilityLabel = [@"预设颜色 #" stringByAppendingString:presets[i]];
-        [swatch addTarget:self action:@selector(presetTapped:)
-         forControlEvents:UIControlEventTouchUpInside];
-        [cell.contentView addSubview:swatch];
     }
     return cell;
 }
@@ -2394,7 +2329,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.colorTarget = path.section;
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
     picker.selectedColor = [self colorForSection:path.section];
-    picker.supportsAlpha = YES; // 取色器自带透明度，与滑杆相乘
+    picker.supportsAlpha = YES; // 透明度就在取色器里调，不再单独滑杆
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
@@ -2605,7 +2540,7 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     switch (section) {
-        case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥。翻译时识别文本会发送到对应服务器。";
+        case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥；系统翻译需 iOS 17.4+，不可用时提示并回退谷歌。翻译时识别文本会发送到对应服务器。";
         case 2: return @"在有道智云控制台创建文本翻译应用后获取应用 ID（appKey）与应用密钥（appSecret）。密钥只保存在本机。";
         case 3: return @"在百度翻译开放平台获取 APP ID 与密钥。密钥只保存在本机。";
         default: return nil;

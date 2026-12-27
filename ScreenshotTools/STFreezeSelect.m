@@ -338,7 +338,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _borderGlow.fillColor = UIColor.clearColor.CGColor;
         _borderGlow.lineWidth = 5.0;
         _borderGlow.shadowOffset = CGSizeZero;
-        _borderGlow.shadowRadius = 10.0;
+        _borderGlow.shadowRadius = 7.0;
         _borderGlow.shadowOpacity = 0.95;
         [self.layer addSublayer:_borderGlow];
 
@@ -346,7 +346,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _handlesGlow.fillColor = UIColor.clearColor.CGColor;
         _handlesGlow.lineWidth = 4.0;
         _handlesGlow.shadowOffset = CGSizeZero;
-        _handlesGlow.shadowRadius = 9.0;
+        _handlesGlow.shadowRadius = 6.0;
         _handlesGlow.shadowOpacity = 0.95;
         [self.layer addSublayer:_handlesGlow];
 
@@ -749,7 +749,12 @@ static const CGFloat STCardButtonW = 54.0;
     _border.path = rectPath.CGPath;
     _borderDark.path = rectPath.CGPath;
     _borderGlow.path = rectPath.CGPath;
-    _borderGlow.shadowPath = rectPath.CGPath;
+    // shadowPath 必须是描边路径：用闭合矩形会把阴影画成整块填充，
+    // 选区内部全发光（真机截图整框变绿即此因）。只辉光边框本身。
+    CGPathRef borderStroke = CGPathCreateCopyByStrokingPath(rectPath.CGPath,
+        NULL, 5.0, kCGLineCapRound, kCGLineJoinRound, 10.0);
+    _borderGlow.shadowPath = borderStroke;
+    CGPathRelease(borderStroke);
 
     // 四角 + 四边中点手柄（白心圆点 + 框色描边）
     UIBezierPath *h = [UIBezierPath bezierPath];
@@ -769,7 +774,10 @@ static const CGFloat STCardButtonW = 54.0;
     }
     _handles.path = h.CGPath;
     _handlesGlow.path = h.CGPath;
-    _handlesGlow.shadowPath = h.CGPath;
+    CGPathRef handlesStroke = CGPathCreateCopyByStrokingPath(h.CGPath,
+        NULL, 4.0, kCGLineCapRound, kCGLineJoinRound, 10.0);
+    _handlesGlow.shadowPath = handlesStroke;
+    CGPathRelease(handlesStroke);
 
     // 三分辅助线（拖动时显示）
     UIBezierPath *g = [UIBezierPath bezierPath];
@@ -1833,10 +1841,14 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 [strong exitCropAnimated:NO];
                 STShowEditorInWindowCaptured(crop);
                 break;
-            case STActionFrame:
+            case STActionFrame: {
+                // 未拉框（rect=全屏）整屏截图套壳 cfg+png 原合成；
+                // 已拉框区域套壳居中无背景。
+                BOOL region = !CGRectEqualToRect(rect, strong->_window.bounds);
                 [strong exitCropAnimated:NO];
-                [strong applyFrameAndSave:crop];
+                [strong applyFrameAndSave:crop region:region];
                 break;
+            }
             case STActionOCR:
                 [strong exitCropAnimated:NO];
                 [strong runOCR:crop];
@@ -1981,7 +1993,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             break;
         case STActionFrame:
             [self addHistoryImage:image rect:pin.frame kind:@"save"];
-            [self applyFrameAndSave:image];
+            [self applyFrameAndSave:image region:YES]; // 贴图按区域套壳
             break;
         case STActionOCR:
             [self runOCR:image];
@@ -2053,7 +2065,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 // 选区套壳（Clippa 式）：取选区裁图 -> 套壳渲染 -> 保存相册 -> toast，
 // 退出框选在动作分发处已完成；渲染放后台队列不卡界面，素材不可用
 // toast 报错（与 URL 套壳一致，不静默换内置），成品黑图不保存。
-- (void)applyFrameAndSave:(UIImage *)image {
+- (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
@@ -2067,7 +2079,7 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                 STSetSelectedFrame(ST_BUILTIN_ID, NULL);
                 frame = [STActiveFrame openWithError:&frameError];
             }
-            UIImage *out = frame ? [frame applyOnce:image] : nil;
+            UIImage *out = frame ? [frame applyOnce:image region:region] : nil;
             if (!out)
                 NSLog(@"[ScreenshotTools] frame apply failed kind=%ld id=%@ err=%ld img=%.0fx%.0f",
                       (long)frame.kind, frame.identifier, (long)frameError.code,
@@ -2532,16 +2544,124 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (!path || path.item < 0 ||
         (NSUInteger)path.item >= _historyShown.count) return;
     NSDictionary *entry = _historyShown[(NSUInteger)path.item];
-    [self deleteHistoryEntry:entry];
-    NSMutableArray *shown = [_historyShown mutableCopy];
-    [shown removeObjectAtIndex:(NSUInteger)path.item];
-    _historyShown = shown;
-    [_historyGrid deleteItemsAtIndexPaths:@[path]];
-    [self showToast:@"已删除"];
-    if (_historyShown.count == 0) [self showHistory]; // 刷新为空状态
+    UIImage *image = [self historyImageForEntry:entry];
+    if (!image) { [self showToast:@"图片已不存在"]; return; }
+    // 历史每项长按操作：复制（在保存上方）/ 保存 / 贴图 / 删除。
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:nil message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"复制"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            UIPasteboard.generalPasteboard.image = image;
+            [strong addHistoryImage:image
+                               rect:[strong historyRectForEntry:entry image:image]
+                               kind:@"copy"];
+            [strong dismissPanel];
+            [strong showToast:@"已复制"];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            [strong addHistoryImage:image
+                               rect:[strong historyRectForEntry:entry image:image]
+                               kind:@"save"];
+            [strong dismissPanel];
+            [strong saveImage:image];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"贴图"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            [strong dismissPanel];
+            [strong addPinImage:image
+                          frame:[strong historyRectForEntry:entry image:image]
+                       animated:YES];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"删除"
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            [strong deleteHistoryEntry:entry];
+            NSMutableArray *shown = [strong->_historyShown mutableCopy];
+            NSUInteger idx = [shown indexOfObject:entry];
+            if (idx != NSNotFound) {
+                [shown removeObjectAtIndex:idx];
+                strong->_historyShown = shown;
+                [strong->_historyGrid deleteItemsAtIndexPaths:
+                    @[[NSIndexPath indexPathForItem:(NSInteger)idx inSection:0]]];
+            }
+            [strong showToast:@"已删除"];
+            if (strong->_historyShown.count == 0) [strong showHistory];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        UICollectionViewCell *cell = [_historyGrid cellForItemAtIndexPath:path];
+        sheet.popoverPresentationController.sourceView = cell ?: _historyGrid;
+        sheet.popoverPresentationController.sourceRect =
+            cell ? cell.bounds : CGRectMake(0, 0, 1, 1);
+    }
+    if (![self presentViewController:sheet]) [self showToast:@"无法打开菜单"];
 }
 
-// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（Vision） ----------
+// ---------- OCR（服务见设置「OCR 服务」）/ 扫码（系统 Vision） ----------
+
+// 扫码单路：归一化后跑系统 Vision 条码请求，返回全部 payload。
+static NSArray<NSString *> *STScanOnce(UIImage *image, CGFloat scaleFactor,
+                                       BOOL invert) {
+    if (!image.CGImage) return @[];
+    CGFloat w = image.size.width * image.scale * scaleFactor;
+    CGFloat h = image.size.height * image.scale * scaleFactor;
+    if (w < 1 || h < 1) return @[];
+    if (MAX(w, h) > 6000) { CGFloat f = 6000 / MAX(w, h); w *= f; h *= f; }
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1; fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(floor(w), floor(h)) format:fmt];
+    UIImage *normalized = [renderer imageWithActions:^
+        (UIGraphicsImageRendererContext *ctx) {
+        CGRect full = CGRectMake(0, 0, floor(w), floor(h));
+        [[UIColor whiteColor] setFill];
+        CGContextFillRect(ctx.CGContext, full);
+        [image drawInRect:full];
+        if (invert) {
+            CGContextSetBlendMode(ctx.CGContext, kCGBlendModeDifference);
+            [[UIColor whiteColor] setFill];
+            CGContextFillRect(ctx.CGContext, full);
+        }
+    }];
+    if (!normalized.CGImage) return @[];
+    VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
+    // symbologies 默认即全部系统码制（QR/Aztec/PDF417/DataMatrix/一维码）。
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
+        initWithCGImage:normalized.CGImage
+            orientation:kCGImagePropertyOrientationUp options:@{}];
+    NSError *error = nil;
+    if (![handler performRequests:@[request] error:&error]) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (VNBarcodeObservation *obs in request.results ?: @[]) {
+        NSString *payload = obs.payloadStringValue;
+        if (!payload.length && obs.payloadData.length)
+            payload = [[NSString alloc] initWithData:obs.payloadData
+                                            encoding:NSUTF8StringEncoding];
+        if (payload.length && ![out containsObject:payload])
+            [out addObject:payload];
+    }
+    return out;
+}
+static NSArray<NSString *> *STScanPayloads(UIImage *image) {
+    NSArray<NSString *> *found = STScanOnce(image, 1.0, NO);
+    if (found.count) return found;
+    found = STScanOnce(image, 2.0, NO);
+    if (found.count) return found;
+    return STScanOnce(image, 1.0, YES);
+}
+
+
 
 - (void)runOCR:(UIImage *)image {
     if (!image.CGImage) return;
@@ -2578,6 +2698,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             STSnapManager *strong2 = weakSelf;
             if (!strong2) return;
             [strong2 showOCRResult:text];
+            if (result.length && errorMessage.length)
+                [strong2 showToast:errorMessage]; // 系统翻译回退提示
             if (!result.length) {
                 [strong2 showToast:errorMessage.length ? errorMessage : @"翻译失败"];
                 return;
@@ -2688,6 +2810,8 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
         UIButton *button = weakButton;
         if (!strong || !button) return;
         button.enabled = YES;
+        if (result.length && errorMessage.length)
+            [strong showToast:errorMessage];
         if (!result.length) {
             [button setTitle:@"翻译" forState:UIControlStateNormal];
             [strong showToast:errorMessage.length ? errorMessage : @"翻译失败"];
@@ -2707,29 +2831,24 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
 
 - (void)runScan:(UIImage *)image {
     if (!image.CGImage) return;
+    // 系统 Vision VNDetectBarcodesRequest 识别二维码/条码（非第三方）。
+    // 多路兜底：原图 -> 2x 放大 -> 反转（深底码），方向摆正、透明垫白。
     UIImage *img = image;
-    CGImagePropertyOrientation orientation = STVisionOrientation(image.imageOrientation);
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-            initWithCGImage:img.CGImage orientation:orientation options:@{}];
-        NSError *error = nil;
-        [handler performRequests:@[request] error:&error];
-        NSString *payload = nil;
-        for (VNBarcodeObservation *obs in request.results ?: @[]) {
-            if (obs.payloadStringValue.length) { payload = obs.payloadStringValue; break; }
-        }
+        NSArray<NSString *> *payloads = STScanPayloads(img);
         dispatch_async(dispatch_get_main_queue(), ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;
-            if (!payload.length) {
-                [strong showToast:@"未识别到条码/二维码"];
+            if (!payloads.count) {
+                [strong showToast:@"未识别到条码/二维码，请框住完整的码再试"];
                 return;
             }
+            NSString *payload = [payloads componentsJoinedByString:@"\n"];
             UIPasteboard.generalPasteboard.string = payload;
-            BOOL isURL = [payload hasPrefix:@"http://"] ||
-                         [payload hasPrefix:@"https://"];
+            NSString *first = payloads.firstObject;
+            BOOL isURL = payloads.count == 1 &&
+                ([first hasPrefix:@"http://"] || [first hasPrefix:@"https://"]);
             if (!isURL) {
                 NSString *shown = payload.length > 40
                     ? [[payload substringToIndex:40] stringByAppendingString:@"…"]
@@ -2739,12 +2858,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             }
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:@"识别到链接"
-                                 message:payload
+                                 message:first
                           preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"打开"
                 style:UIAlertActionStyleDefault
               handler:^(UIAlertAction *a) {
-                  NSURL *url = [NSURL URLWithString:payload];
+                  NSURL *url = [NSURL URLWithString:first];
                   if (url) [UIApplication.sharedApplication openURL:url
                                                            options:@{}
                                                  completionHandler:nil];

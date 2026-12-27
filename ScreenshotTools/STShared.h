@@ -253,7 +253,8 @@ typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceOff = 0,    // 关闭（默认）
     STTranslateServiceGoogle = 1, // 谷歌翻译（免密钥）
     STTranslateServiceYoudao = 2, // 有道翻译
-    STTranslateServiceBaidu = 3   // 百度翻译
+    STTranslateServiceBaidu = 3,  // 百度翻译
+    STTranslateServiceSystem = 4  // 系统翻译（Translation 框架，不可用回退谷歌）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetZhHans = 0,  // 简体中文
@@ -281,7 +282,7 @@ static inline STOCRLanguage STOCRLanguageValue(void) {
     return (STOCRLanguage)STPrefInteger(ST_OCR_LANGUAGE_KEY, STOCRLanguageAuto, STOCRLanguageKorean);
 }
 static inline STTranslateService STTranslateServiceValue(void) {
-    return (STTranslateService)STPrefInteger(ST_TRANSLATE_SERVICE_KEY, STTranslateServiceOff, STTranslateServiceBaidu);
+    return (STTranslateService)STPrefInteger(ST_TRANSLATE_SERVICE_KEY, STTranslateServiceOff, STTranslateServiceSystem);
 }
 static inline STTranslateTarget STTranslateTargetValue(void) {
     return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetZhHant);
@@ -293,7 +294,7 @@ static inline NSArray<NSString *> *STOCRLanguageTitles(void) {
     return @[@"自动中英", @"简体中文", @"繁体中文", @"英文", @"日文", @"韩文"];
 }
 static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
-    return @[@"关闭", @"谷歌翻译", @"有道翻译", @"百度翻译"];
+    return @[@"关闭", @"谷歌翻译", @"有道翻译", @"百度翻译", @"系统翻译"];
 }
 static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
     return @[@"简体中文", @"英文", @"日文", @"韩文", @"繁体中文"];
