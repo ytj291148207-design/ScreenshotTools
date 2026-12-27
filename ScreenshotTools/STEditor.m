@@ -707,6 +707,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)commitExternalAnnotation:(STEditorAnnotation *)annotation;
 - (CGRect)canvasRectForTextAnnotation:(STEditorAnnotation *)annotation;
 - (void)clampMagnifierDisplayForAnnotation:(STEditorAnnotation *)annotation;
+- (STEditorAnnotation *)selectedAnnotation;
 @end
 
 @implementation STCanvasView {
@@ -774,6 +775,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 }
 
 #pragma mark hit testing
+
+- (STEditorAnnotation *)selectedAnnotation {
+    if (self.selectedIndex < 0 || self.selectedIndex >= (NSInteger)self.annotations.count) return nil;
+    return self.annotations[(NSUInteger)self.selectedIndex];
+}
 
 - (CGRect)canvasRectForTextAnnotation:(STEditorAnnotation *)annotation {
     CGSize size = self.bounds.size;
