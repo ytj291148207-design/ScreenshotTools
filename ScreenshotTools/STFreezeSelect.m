@@ -1685,16 +1685,12 @@ static const char STGlowOriginalImageKey;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind
                 pngData:(NSData *)pngData;
-// 编辑器保存/复制完成信号（recordHistoryImage 唯一外部调用方是编辑器）：
-// 贴图编辑待定时标记已交付，编辑关闭后移除原贴图而非恢复。
-- (void)noteEditorDeliveredKind:(NSString *)kind;
 - (void)prewarmSessionResources:(STCropView *)crop;
 - (void)refreshFrameOverlayCache;
 - (UIImage *)cachedFrameOverlayForID:(NSString *)identifier quad:(STQuad *)outQuad;
 - (void)storeFrameOverlay:(UIImage *)overlay quad:(STQuad)quad
                identifier:(NSString *)identifier;
 - (void)editPin:(STSnapPinView *)pin image:(UIImage *)image;
-- (void)finishPinEdit;
 - (void)saveFramedPNGDataToAlbum:(NSData *)pngData
                       completion:(void (^)(BOOL success))completion;
 - (void)registerDarwinNotifications;
@@ -1729,7 +1725,7 @@ static UIImage *STLoadWatermarkLocked(void) {
 }
 
 // 编辑器是否已打开（其窗口/VC 在任一窗口层级中）：贴图编辑前先查，
-// 已有编辑器时 STShowEditor 会静默忽略新请求，此时绝不能隐藏贴图。
+// 已有编辑器时 STShowEditor 会静默忽略新请求，此时绝不能关闭贴图。
 static BOOL STEditorIsOpen(void) {
     Class editorClass = NSClassFromString(@"STEditorViewController");
     if (!editorClass) return NO;
@@ -1776,11 +1772,6 @@ static BOOL STEditorIsOpen(void) {
     NSData *_frameReadyPNG;        // 询问模式预编码 PNG（弹窗期间完成）
     BOOL _frameAskSheetUp;
     BOOL _frameAskPresentFailed;
-    // 贴图长按→编辑：原贴图隐藏待定，取消恢复、保存/复制交付后移除。
-    __weak STSnapPinView *_pinEditPin;
-    BOOL _pinEditDelivered;
-    BOOL _pinEditSawEditor; // 看门狗见过编辑器打开才允许收尾恢复
-    NSUInteger _pinEditGeneration;
     // OCR/翻译面板代次：关面板/新请求/新会话作废旧回调，防旧结果重开面板。
     NSUInteger _ocrGeneration;
     BOOL _ocrInFlight;        // OCR（+直达翻译）进行中，连点守卫
@@ -2468,7 +2459,6 @@ static BOOL STEditorIsOpen(void) {
 
 - (void)removePin:(STSnapPinView *)pin velocity:(CGPoint)velocity {
     if (!pin || ![_pins containsObject:pin]) return;
-    if (pin == _pinEditPin) { _pinEditPin = nil; _pinEditGeneration++; }
     [_pins removeObject:pin];
     CGPoint target = pin.center;
     if (hypot(velocity.x, velocity.y) > 10) {
@@ -2495,7 +2485,6 @@ static BOOL STEditorIsOpen(void) {
 
 - (void)closePin:(STSnapPinView *)pin {
     if (!pin || ![_pins containsObject:pin]) return;
-    if (pin == _pinEditPin) { _pinEditPin = nil; _pinEditGeneration++; }
     [_pins removeObject:pin];
     [UIView animateWithDuration:0.22 animations:^{
         pin.alpha = 0;
@@ -2508,7 +2497,6 @@ static BOOL STEditorIsOpen(void) {
 }
 
 - (void)closeAllPins {
-    _pinEditPin = nil; _pinEditGeneration++; // 编辑中的贴图一并关闭，编辑关闭回调不再恢复
     NSArray<STSnapPinView *> *all = [_pins copy];
     [_pins removeAllObjects];
     for (STSnapPinView *pin in all) {
@@ -2569,94 +2557,20 @@ static BOOL STEditorIsOpen(void) {
     }
 }
 
-// 贴图长按→编辑：进编辑隐藏原贴图（编辑器里看到的就是这张图，
-// 原贴图再浮在下面是双影）；编辑取消恢复显示，保存/复制完成移除
-// 原贴图（新图按编辑器交付逻辑进相册/粘贴板，不再贴回）。
-// 结果判定：编辑器 completion 不带结果，但保存/复制在关闭前必走
-// recordHistoryImage（见 noteEditorDeliveredKind:），取消不走；
-// 关闭信号走 Darwin ST_EDIT_CLOSED（编辑器窗口淡出后发出）。
+// 贴图长按→编辑：编辑即永久关闭原贴图（用户 2026-12-28 定版），
+// 编辑取消/保存/复制任何结局都不恢复、不贴回。进编辑器前当场摘除，
+// 无待定状态、无看门狗；编辑器打开失败贴图也已关闭，不回滚。
 - (void)editPin:(STSnapPinView *)pin image:(UIImage *)image {
-    if (_pinEditPin) return; // 已有贴图在编辑，连点守卫
     if (STEditorIsOpen()) {
-        // 已有编辑器打开时 STShowEditor 静默忽略新请求：不隐藏贴图，
-        // 免得贴图被藏起来却等不到关闭回调。
+        // 已有编辑器打开时 STShowEditor 静默忽略新请求，根本没进
+        // 编辑：不关贴图，免得贴图白白消失。
         [self showToast:@"编辑器已打开"];
         return;
     }
-    _pinEditPin = pin;
-    _pinEditDelivered = NO;
-    _pinEditSawEditor = NO;
-    NSUInteger generation = ++_pinEditGeneration;
-    // 长按菜单是 UIContextMenuInteraction：系统在预览/消散动画中
-    // 接管源视图 hidden，handler 里设的 hidden=YES 会被消散流程
-    // 恢复（历史贴图实证：进编辑器后贴图又露出来）。alpha=0 双保险，
-    // 消散后若仍在编辑中再断言一次隐藏，系统无从恢复。
-    pin.hidden = YES;
-    pin.alpha = 0;
+    [_pins removeObject:pin];
+    [pin removeFromSuperview];
     [self refreshWindowVisibility];
     STShowEditorInWindowCapturedRegion(image, YES); // 贴图编辑按区域套壳
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                   (int64_t)(0.4 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        STSnapManager *strong = weakSelf;
-        if (!strong || generation != strong->_pinEditGeneration ||
-            strong->_pinEditPin != pin) return;
-        pin.hidden = YES;
-        pin.alpha = 0;
-    });
-    [self schedulePinEditWatchdog:generation delay:0.8];
-}
-
-// 看门狗兜底：编辑器没开起来（异常）或关闭通知丢失时，查不到编辑器
-// VC 就按当前交付标记收尾，贴图绝不永久隐藏。正常路径由 Darwin
-// ST_EDIT_CLOSED 立即收尾，看门狗只作保险。
-- (void)schedulePinEditWatchdog:(NSUInteger)generation delay:(NSTimeInterval)delay {
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                   (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        STSnapManager *strong = weakSelf;
-        if (!strong || generation != strong->_pinEditGeneration ||
-            !strong->_pinEditPin) return;
-        if (STEditorIsOpen()) {
-            strong->_pinEditSawEditor = YES;
-            [strong schedulePinEditWatchdog:generation delay:1.5];
-            return;
-        }
-        // 还没见过编辑器打开（大图加载慢/窗口未上屏）时不收尾，
-        // 免得把贴图提前恢复到编辑器下面；最多等约 6 秒防永久隐藏。
-        if (!strong->_pinEditSawEditor && delay < 3.0) {
-            [strong schedulePinEditWatchdog:generation delay:delay + 0.7];
-            return;
-        }
-        [strong finishPinEdit];
-    });
-}
-
-- (void)noteEditorDeliveredKind:(NSString *)kind {
-    if (!_pinEditPin) return;
-    if ([kind isEqualToString:@"save"] || [kind isEqualToString:@"copy"])
-        _pinEditDelivered = YES;
-}
-
-// 编辑关闭收尾：已交付移除原贴图，未交付（取消）恢复显示。
-- (void)finishPinEdit {
-    STSnapPinView *pin = _pinEditPin;
-    if (!pin) return;
-    BOOL delivered = _pinEditDelivered;
-    _pinEditPin = nil;
-    _pinEditDelivered = NO;
-    _pinEditGeneration++; // 作废看门狗
-    if (![_pins containsObject:pin]) { [self refreshWindowVisibility]; return; }
-    if (delivered) {
-        [_pins removeObject:pin];
-        [pin removeFromSuperview]; // 编辑器淡出后直接移除，不闪原图
-    } else {
-        pin.hidden = NO;
-        if (pin.alpha < 1) pin.alpha = 1;
-    }
-    [self refreshWindowVisibility];
 }
 
 // ---------- 复制/保存/分享/套壳/toast ----------
@@ -4091,7 +4005,6 @@ static BOOL STEditorIsOpen(void) {
             @"com.netskao.screenshottools.snap.closeall",
             @"com.netskao.screenshottools.snap.openlast",
             @"com.netskao.screenshottools.snap.history",
-            @"com.netskao.screenshottools.overlay.editclosed",
         ];
         for (NSString *name in names) {
             CFNotificationCenterAddObserver(
@@ -4129,10 +4042,6 @@ static BOOL STEditorIsOpen(void) {
 - (void)handleDarwinEvent:(NSString *)event {
     if ([event hasPrefix:@"com.apple.springboard.lock"]) {
         [self handleLockScreen];
-        return;
-    }
-    if ([event hasSuffix:@".overlay.editclosed"]) {
-        [self finishPinEdit]; // 贴图编辑关闭：取消恢复/已交付移除
         return;
     }
     if ([event hasSuffix:@".snap.closeall"]) { [self closeAllPins]; return; }
@@ -4218,8 +4127,6 @@ static BOOL STEditorIsOpen(void) {
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind {
     if (!image.CGImage) return;
     CGRect rect = CGRectMake(0, 0, image.size.width, image.size.height);
-    // 编辑器保存/复制的完成信号：贴图编辑待定时标记已交付（取消不走此路）。
-    [[STSnapManager shared] noteEditorDeliveredKind:kind];
     [[STSnapManager shared] addHistoryImage:image rect:rect kind:kind];
 }
 
