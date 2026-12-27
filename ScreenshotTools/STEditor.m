@@ -88,7 +88,7 @@ static BOOL STEditorCachedShell(STActiveFrame *selection, UIImage **outImage, ST
         STQuad quad;
         if ([selection readOverlayImage:&shell quad:&quad] && shell.CGImage) {
             // 后台线程同步解码，合成时不再等懒解码（预热时这步提前完成）。
-            shell = [shell prepareForDisplay] ?: shell;
+            if ([shell respondsToSelector:@selector(prepareForDisplay)]) shell = [shell performSelector:@selector(prepareForDisplay)] ?: shell;
             gSTEditorShellIdentifier = [identifier copy];
             gSTEditorShellImage = shell;
             gSTEditorShellQuad = quad;
@@ -165,11 +165,11 @@ void STEditorPrewarm(void) {
                 UIImage *shell = nil;
                 STQuad quad;
                 if (STBuiltinFrameShell(&shell, &quad) && shell)
-                    (void)[shell prepareForDisplay];
+                    if ([shell respondsToSelector:@selector(prepareForDisplay)]) (void)[shell performSelector:@selector(prepareForDisplay)];
             }
             if (STWatermarkShotEnabled() && STWatermarkFrameEnabled() && STWatermarkReady()) {
                 UIImage *watermark = STEditorWatermarkImage(); // 内部按路径+mtime 缓存
-                if (watermark) (void)[watermark prepareForDisplay];
+                if (watermark && [watermark respondsToSelector:@selector(prepareForDisplay)]) (void)[watermark performSelector:@selector(prepareForDisplay)];
             }
             NSLock *doneLock = STEditorShellCacheLock();
             [doneLock lock];
