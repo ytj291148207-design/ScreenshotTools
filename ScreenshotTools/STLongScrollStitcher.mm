@@ -72,10 +72,11 @@ static NSInteger STLSMaxCanvasRows(int width) {
     return (NSInteger)rows;
 }
 
-@interface STLongScrollStitcher ()
+@interface STLongScrollStitcher () {
+    STLSGrayFrame _lastGray;
+}
 @property(nonatomic, strong) NSMutableData *canvas;
 @property(nonatomic, strong) NSData *lastFrame;
-@property(nonatomic) STLSGrayFrame lastGray;
 @property(nonatomic) NSInteger width, height, distance, totalRows, count;
 @property(nonatomic) double velocity; // full-res rows per frame, EMA
 @property(nonatomic) BOOL started, finished;
@@ -120,7 +121,7 @@ static NSInteger STLSMaxCanvasRows(int width) {
         self.width = w; self.height = h;
         self.canvas = [frame mutableCopy];
         self.lastFrame = frame;
-        self.lastSTLSGrayFrame = STLSGray((const uint8_t *)frame.bytes, w, h);
+        _lastGray = STLSGray((const uint8_t *)frame.bytes, w, h);
         self.distance = 0; self.totalRows = h; self.count = 1;
         self.velocity = 0; self.started = YES;
         return YES;
@@ -135,7 +136,7 @@ static NSInteger STLSMaxCanvasRows(int width) {
     auto search = [&](int center, int radius, int step, double &bestQ) {
         int best = center; bestQ = -2.0;
         for (int d = std::max(-maxD, center - radius); d <= std::min(maxD, center + radius); d += step) {
-            double q = STLSZNCC(self.lastGray, gray, d);
+            double q = STLSZNCC(_lastGray, gray, d);
             // Slight preference for predicted motion breaks repeated-row ties.
             double adj = q - 0.0004 * std::abs(d - predicted);
             if (adj > bestQ) { bestQ = adj; best = d; }
@@ -180,7 +181,7 @@ static NSInteger STLSMaxCanvasRows(int width) {
     } else {
         return NO; // genuinely static or unmatchable with no motion
     }
-    if (std::abs(delta) < 2) { self.lastSTLSGrayFrame = gray; self.lastFrame = frame; return NO; }
+    if (std::abs(delta) < 2) { _lastGray = gray; self.lastFrame = frame; return NO; }
 
     self.velocity = self.velocity * 0.55 + (double)delta * 0.45;
     NSInteger next = self.distance + delta;
@@ -211,7 +212,7 @@ static NSInteger STLSMaxCanvasRows(int width) {
            (size_t)(bottom - top) * rowBytes);
     self.distance = next;
     self.lastFrame = frame;
-    self.lastSTLSGrayFrame = gray;
+    _lastGray = gray;
     self.count++;
     return YES;
 }
