@@ -13,11 +13,14 @@
 // 沙盒使 perform 全败。launchd 拉起的守护进程两者皆无。
 //
 // 协议：轮询共享目录 ocr_req_*.req（四行：类型 ocr|scan|translate /
-// 参数 / 载荷路径 / 结果路径），Darwin 通知唤醒、轮询兜底；每秒
-// 更新心跳文件 mtime 供 SB 侧判断存活。每请求 fork 子进程处理：
-// 子进程写结果（失败写 <result>.err，内容为可 toast 的原因）后
-// 直接 _exit，永不 dealloc Vision/ANE 对象，崩溃也只死子进程，
-// 父进程 waitpid 后继续服务。
+// 参数 / 载荷路径 / 结果路径），Darwin 通知唤醒、轮询兜底；心跳
+// 线程每秒更新心跳文件 mtime 供 SB 侧判断存活。请求在守护主进程
+// 内串行处理（对齐 Clippa clippad 不 fork）：真机日志实证 fork 后
+// CoreVideo/IOSurface 状态损坏，Vision 建 CVPixelBuffer 失败
+// code=-6662（Failed to create CVPixelBuffer 420f），OCR 恒败。
+// Vision/LT 对象挂静态数组永不 dealloc（ANE dealloc 崩溃点），
+// 单请求看门狗超时写 .err 后 _exit，KeepAlive 拉起新进程；崩溃
+// 只死守护进程自动重启，SB 不受影响。
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
@@ -34,17 +37,18 @@
 #import <errno.h>
 #import <time.h>
 #import <sys/stat.h>
-#import <sys/wait.h>
+#import <pthread.h>
 #import <signal.h>
 #import <dirent.h>
 #import <notify.h>
 
-// 子进程内强引用 Vision/翻译对象直到 _exit：ARC 局部变量在函数
-// 返回时释放会走 dealloc（正是 ANE 崩溃点），挂到静态数组上永不
-// 释放，进程退出由内核回收。
+// 强引用 Vision/翻译对象直到进程退出：ARC 局部变量在函数返回时
+// 释放会走 dealloc（正是 ANE 崩溃点），挂到静态数组上永不释放。
+// 数组必须 alloc/init：主进程每轮 autoreleasepool 会 drain，
+// autoreleased 数组被释放将连带 dealloc 全部 Vision 对象。
 static void STToolKeepAlive(id object) {
     static NSMutableArray *kept = nil;
-    if (!kept) kept = [NSMutableArray array];
+    if (!kept) kept = [[NSMutableArray alloc] init];
     if (object) [kept addObject:object];
 }
 
@@ -258,6 +262,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         STToolLog(@"ocr perform fail rev=%lu lang=%@ error=%@ code=%ld %@",
                   (unsigned long)revision, lang, error.domain ?: @"-",
                   (long)error.code, error.localizedDescription ?: @"");
+        CGImageRelease(cgImage);
         STToolFail(resultPath, @"系统 Vision 识别失败，请重试");
         return;
     }
@@ -266,7 +271,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     if (!(request.results ?: @[]).count) {
         // 零观测重试：换一套配置（默认 revision、中英双语、
         // 关语言修正、不设 CPU-only、minimumTextHeight=0）。
-        // ANE 若崩只死本子进程，父进程补写失败，SB 不受影响。
+        // ANE 若崩只死守护进程，KeepAlive 拉起，SB 不受影响。
         STToolLog(@"ocr zero obs, retry alt config");
         VNRecognizeTextRequest *retry = [[VNRecognizeTextRequest alloc] init];
         STToolKeepAlive(retry);
@@ -363,6 +368,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             lineBox = box;
         }
     }
+    CGImageRelease(cgImage);
     NSString *text = [lines componentsJoinedByString:@"\n"];
     STToolLog(@"ocr ok rev=%lu lang=%@ lines=%lu chars=%lu",
               (unsigned long)revision, lang,
@@ -414,9 +420,13 @@ static void STToolScan(NSString *imagePath, NSString *resultPath) {
         return;
     }
     NSArray<NSString *> *payloads = STToolScanOnce(cgImage);
+    CGImageRelease(cgImage);
     if (!payloads.count) {
         CGImageRef inverted = STToolLoadImage(imagePath, YES);
-        if (inverted) payloads = STToolScanOnce(inverted);
+        if (inverted) {
+            payloads = STToolScanOnce(inverted);
+            CGImageRelease(inverted);
+        }
     }
     STToolLog(@"scan ok payloads=%lu", (unsigned long)payloads.count);
     if (!STToolWriteResult(resultPath,
@@ -439,8 +449,8 @@ static void STToolScan(NSString *imagePath, NSString *resultPath) {
 // 结果取 firstObject.formattedString；清理 [request
 // setCompletionHandler:nil] + [translator cleanup]。源语言用
 // NLLanguageRecognizer dominantLanguageForString: 检测并映射
-// locale，源=目标时直接返回原文。全部在子进程主线程跑，崩溃
-// 只死子进程，SB 侧回退谷歌。
+// locale，源=目标时直接返回原文。全部在守护主进程主线程跑，
+// 崩溃只死守护进程（KeepAlive 拉起），SB 侧回退谷歌。
 static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) {
     dlopen("/System/Library/Frameworks/NaturalLanguage.framework/NaturalLanguage",
            RTLD_LAZY);
@@ -680,10 +690,28 @@ static void STToolHeartbeat(void) {
     chmod(heartbeat.fileSystemRepresentation, 0666);
 }
 
+// 看门狗：单请求超时（perform 挂死/翻译回调不来）写 .err 后
+// _exit，launchd KeepAlive 拉起新守护进程。信号处理里只能用
+// async-signal-safe 调用，.err 路径预先存进静态缓冲。
+static char gSTWatchdogErrPath[1024];
+static void STToolWatchdogHandler(int signo) {
+    (void)signo;
+    if (gSTWatchdogErrPath[0]) {
+        int fd = open(gSTWatchdogErrPath, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+        if (fd >= 0) {
+            static const char message[] = "识别超时，请重试";
+            ssize_t written = write(fd, message, sizeof(message) - 1);
+            (void)written;
+            close(fd);
+        }
+    }
+    _exit(2);
+}
+
 static void STToolProcessRequest(NSString *reqPath) {
     NSString *content = [NSString stringWithContentsOfFile:reqPath
         encoding:NSUTF8StringEncoding error:nil];
-    // 先删请求再处理：子进程崩溃也不会重复处理。
+    // 先删请求再处理：守护进程崩溃也不会重复处理。
     unlink(reqPath.fileSystemRepresentation);
     NSArray<NSString *> *parts = [content componentsSeparatedByString:@"\n"];
     if (parts.count < 4) {
@@ -694,67 +722,44 @@ static void STToolProcessRequest(NSString *reqPath) {
     NSString *arg = parts[1];
     NSString *payloadPath = parts[2];
     NSString *resultPath = parts[3];
-    pid_t pid = fork();
-    if (pid == 0) {
-        // 子进程：Vision/Espresso 要写模型缓存，HOME/TMPDIR 指向
-        // mobile 可写位置（launchd 环境极简）。
-        setenv("HOME", "/var/mobile", 1);
-        setenv("CFFIXED_USER_HOME", "/var/mobile", 1);
-        setenv("TMPDIR", STToolSharedDir().fileSystemRepresentation, 1);
-        // 不套 autoreleasepool：pool drain 会释放 Vision/ANE 对象
-        // 走 dealloc（崩溃点）；对象全挂 STToolKeepAlive，处理完
-        // 直接 _exit，内核回收。
-        if ([type isEqualToString:@"ocr"])
-            STToolOCR(payloadPath, arg, resultPath);
-        else if ([type isEqualToString:@"scan"])
-            STToolScan(payloadPath, resultPath);
-        else if ([type isEqualToString:@"translate"])
-            STToolTranslate(payloadPath, arg, resultPath);
-        else
-            STToolFail(resultPath, @"未知请求类型");
-        fflush(NULL);
-        _exit(0);
-    }
-    if (pid < 0) {
-        STToolLog(@"fork fail errno=%d %s", errno, strerror(errno));
-        STToolFail(resultPath, @"识别组件启动失败，请重试");
-        return;
-    }
-    // 截止恢复（对齐 Clippa scheduleDeadline→recoverBlockedToken
-    // →exitWorker+KeepAlive 重拉；我们有 fork 隔离，只杀子进程，
-    // 父进程继续服务且心跳不断）。期限短于 SB 侧超时
-    //（OCR/扫码 25s、翻译 12s），SB 不必等满。
-    NSTimeInterval childTimeout =
-        [type isEqualToString:@"translate"] ? 10.0 : 20.0;
-    NSDate *childDeadline = [NSDate dateWithTimeIntervalSinceNow:childTimeout];
-    int status = 0;
-    BOOL reaped = NO;
-    BOOL killed = NO;
-    while (!reaped) {
-        pid_t done = waitpid(pid, &status, WNOHANG);
-        if (done == pid) { reaped = YES; break; }
-        if (done < 0 && errno != EINTR) { reaped = YES; break; }
-        if (!killed && childDeadline.timeIntervalSinceNow <= 0) {
-            killed = YES;
-            STToolLog(@"child deadline type=%@ kill pid=%d", type, (int)pid);
-            kill(pid, SIGKILL);
+    // 期限短于 SB 侧超时（OCR/扫码 25s、翻译 12s），SB 不必等满；
+    // 翻译内部 runloop 最多等 8s，看门狗 10s 兜底。
+    unsigned int timeout =
+        [type isEqualToString:@"translate"] ? 10 : 20;
+    NSString *errPath = [resultPath stringByAppendingString:@".err"];
+    snprintf(gSTWatchdogErrPath, sizeof(gSTWatchdogErrPath), "%s",
+             errPath.fileSystemRepresentation);
+    signal(SIGALRM, STToolWatchdogHandler);
+    alarm(timeout);
+    NSDate *started = [NSDate date];
+    STToolLog(@"request start type=%@ timeout=%us", type, timeout);
+    // 主进程内串行处理，不 fork：fork 后 CoreVideo/IOSurface
+    // 状态损坏，Vision 建 CVPixelBuffer 失败 code=-6662。
+    if ([type isEqualToString:@"ocr"])
+        STToolOCR(payloadPath, arg, resultPath);
+    else if ([type isEqualToString:@"scan"])
+        STToolScan(payloadPath, resultPath);
+    else if ([type isEqualToString:@"translate"])
+        STToolTranslate(payloadPath, arg, resultPath);
+    else
+        STToolFail(resultPath, @"未知请求类型");
+    alarm(0);
+    gSTWatchdogErrPath[0] = '\0';
+    STToolLog(@"request done type=%@ elapsed=%.0fms", type,
+              -started.timeIntervalSinceNow * 1000.0);
+}
+
+// 心跳独立线程：主线程串行跑 Vision/翻译时心跳不断，SB 侧
+// 6 秒存活判定不会把忙碌中的守护误判为未运行。
+static void *STToolHeartbeatThread(void *unused) {
+    (void)unused;
+    while (YES) {
+        @autoreleasepool {
+            STToolHeartbeat();
         }
-        STToolHeartbeat();
-        usleep(100000);
+        sleep(1);
     }
-    if (killed) {
-        if (access(resultPath.fileSystemRepresentation, F_OK) != 0 &&
-            access([resultPath stringByAppendingString:@".err"]
-                       .fileSystemRepresentation, F_OK) != 0)
-            STToolFail(resultPath, @"识别超时，请重试");
-    } else if (WIFSIGNALED(status)) {
-        STToolLog(@"child signal %d type=%@", WTERMSIG(status), type);
-        // 子进程崩溃且没写结果/.err 时补写失败，SB 不必等满超时。
-        if (access(resultPath.fileSystemRepresentation, F_OK) != 0 &&
-            access([resultPath stringByAppendingString:@".err"]
-                       .fileSystemRepresentation, F_OK) != 0)
-            STToolFail(resultPath, @"识别组件异常退出，请重试");
-    }
+    return NULL;
 }
 
 int main(int argc, const char *argv[]) {
@@ -770,18 +775,23 @@ int main(int argc, const char *argv[]) {
         if (stat(logPath.fileSystemRepresentation, &logStat) == 0 &&
             logStat.st_size > 131072)
             truncate(logPath.fileSystemRepresentation, 0);
-        STToolLog(@"daemon start uid=%d", (int)getuid());
+        // Vision/Espresso 要写模型缓存，HOME/TMPDIR 指向 mobile
+        // 可写位置（launchd 环境极简）；必须在首次 Vision 前设好。
+        setenv("HOME", "/var/mobile", 1);
+        setenv("CFFIXED_USER_HOME", "/var/mobile", 1);
+        setenv("TMPDIR", dir.fileSystemRepresentation, 1);
+        STToolLog(@"daemon start uid=%d (in-process, no fork)", (int)getuid());
+        pthread_t heartbeatThread;
+        if (pthread_create(&heartbeatThread, NULL,
+                           STToolHeartbeatThread, NULL) == 0)
+            pthread_detach(heartbeatThread);
+        else
+            STToolLog(@"heartbeat thread create fail errno=%d", errno);
         int notifyToken = 0;
         notify_register_check("com.netskao.screenshottools.ocr.request",
                               &notifyToken);
-        time_t lastHeartbeat = 0;
         while (YES) {
             @autoreleasepool {
-                time_t now = time(NULL);
-                if (now != lastHeartbeat) {
-                    lastHeartbeat = now;
-                    STToolHeartbeat();
-                }
                 BOOL didWork = NO;
                 DIR *d = opendir(dir.fileSystemRepresentation);
                 if (d) {

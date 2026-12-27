@@ -73,11 +73,13 @@ static NSData *STHMACSHA256(NSData *key, NSString *message) {
 // completion(data, httpStatus, errorMessage)，回调队列任意。
 typedef void (^STHTTPCompletion)(NSData * _Nullable data, NSInteger status,
                                  NSString * _Nullable errorMessage);
-static void STHTTPPerform(NSMutableURLRequest *request, STHTTPCompletion completion) {
-    request.timeoutInterval = STTextServiceTimeout;
+static void STHTTPPerformTimeout(NSMutableURLRequest *request,
+                                 NSTimeInterval timeout,
+                                 STHTTPCompletion completion) {
+    request.timeoutInterval = timeout;
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = STTextServiceTimeout;
-    config.timeoutIntervalForResource = STTextServiceTimeout;
+    config.timeoutIntervalForRequest = timeout;
+    config.timeoutIntervalForResource = timeout;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
     NSURLSessionDataTask *task = [session dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -89,6 +91,9 @@ static void STHTTPPerform(NSMutableURLRequest *request, STHTTPCompletion complet
             [session finishTasksAndInvalidate];
         }];
     [task resume];
+}
+static void STHTTPPerform(NSMutableURLRequest *request, STHTTPCompletion completion) {
+    STHTTPPerformTimeout(request, STTextServiceTimeout, completion);
 }
 
 static id STJSONParse(NSData *data) {
@@ -771,7 +776,9 @@ static void STGoogleTranslate(NSString *text, STTranslateCompletion completion) 
         STGoogleTargetCode(STTranslateTargetValue()), STFormEncode(text)];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
     [request setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
-    STHTTPPerform(request, ^(NSData *data, NSInteger status, NSString *errorMessage) {
+    // 谷歌是系统翻译失败后的回退：超时压到 8 秒，别让用户在
+    // 系统翻译已等过一轮后再干等 15 秒（真机实测超时 16 秒）。
+    STHTTPPerformTimeout(request, 8.0, ^(NSData *data, NSInteger status, NSString *errorMessage) {
         if (errorMessage) {
             STTranslateFinish(completion, nil,
                 [NSString stringWithFormat:@"谷歌翻译请求失败：%@", errorMessage]);
@@ -933,7 +940,7 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
 
 
 // 系统翻译走守护进程（Clippa clippad 同款私有框架调用只在守护
-// 子进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
+// 主进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
 // locale，载荷为原文），守护判源语言/源=目标返回原文/超时失败
 // 写 .err；失败回退谷歌并 toast 原因。
 static NSString *STAppleTargetLocaleId(void) {
