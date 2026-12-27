@@ -76,20 +76,27 @@ before-package::
 	chmod 0644 $(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
 	chmod 0644 $(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
 	@# 插件图标 B（蓝底渐变+白相机白星）：推送工具只支持文本，
-	@# 母版以 icon.b64 入仓，打包时解码覆盖 staging 里所有图标位
-	@# （同一张 512 图，iOS 按 @2x/@3x 逻辑尺寸缩放显示）。
-	@# rootless 带 var/jb 前缀、roothide 无前缀，find 定位现有
-	@# 文件覆盖，找不到按两种前缀创建；失败不挂打包。
-	@icon_tmp=$$(mktemp) && base64 -d icon.b64 > $$icon_tmp 2>/dev/null || base64 -D icon.b64 > $$icon_tmp 2>/dev/null; \
-	if [ -s $$icon_tmp ]; then \
-	  find $(THEOS_STAGING_DIR) \( -path '*ScreenshotToolsSettings.bundle/icon*.png' -o -path '*ScreenshotToolsSettings.bundle/listicon*.png' -o -path '*PreferenceLoader/Preferences/ScreenshotTools*.png' -o -name 'CydiaIcon.png' \) -exec cp $$icon_tmp {} \; 2>/dev/null; \
-	  for prefix in "" "/var/jb"; do \
-	    base="$(THEOS_STAGING_DIR)$$prefix"; \
-	    if [ -d "$$base/Library/PreferenceBundles" ] || [ -d "$$base/Library/PreferenceLoader" ]; then \
-	      mkdir -p "$$base/Library/PreferenceBundles/ScreenshotToolsSettings.bundle" "$$base/Library/PreferenceLoader/Preferences" 2>/dev/null; \
-	      for n in icon.png icon@2x.png icon@3x.png listicon.png listicon@2x.png listicon@3x.png; do cp $$icon_tmp "$$base/Library/PreferenceBundles/ScreenshotToolsSettings.bundle/$$n" 2>/dev/null; done; \
-	      for n in ScreenshotTools.png ScreenshotTools@2x.png ScreenshotTools@3x.png; do cp $$icon_tmp "$$base/Library/PreferenceLoader/Preferences/$$n" 2>/dev/null; done; \
-	      cp $$icon_tmp "$$base/CydiaIcon.png" 2>/dev/null; \
-	    fi; \
-	  done; \
-	fi; rm -f $$icon_tmp; true
+	@# 各尺寸以 icon-<px>.b64 入仓，打包时解码到对应图标位。
+	@# 必须精确像素（listicon 29/58/87、icon 60/120/180）：
+	@# iOS 按后缀+像素算逻辑尺寸，大图原样复制会显示过大。
+	@# rootless 带 var/jb 前缀、roothide 无前缀；失败不挂打包。
+	@icon_dir=$$(mktemp -d); \
+	for s in 29 58 87 60 120 180; do base64 -d icon-$$s.b64 > $$icon_dir/$$s.png 2>/dev/null || base64 -D icon-$$s.b64 > $$icon_dir/$$s.png 2>/dev/null; done; \
+	for prefix in "" "/var/jb"; do \
+	  base="$(THEOS_STAGING_DIR)$$prefix"; \
+	  if [ -d "$$base/Library/PreferenceBundles" ] || [ -d "$$base/Library/PreferenceLoader" ]; then \
+	    bundle="$$base/Library/PreferenceBundles/ScreenshotToolsSettings.bundle"; \
+	    loader="$$base/Library/PreferenceLoader/Preferences"; \
+	    mkdir -p "$$bundle" "$$loader" 2>/dev/null; \
+	    cp $$icon_dir/29.png "$$bundle/listicon.png" 2>/dev/null; \
+	    cp $$icon_dir/58.png "$$bundle/listicon@2x.png" 2>/dev/null; \
+	    cp $$icon_dir/87.png "$$bundle/listicon@3x.png" 2>/dev/null; \
+	    cp $$icon_dir/60.png "$$bundle/icon.png" 2>/dev/null; \
+	    cp $$icon_dir/120.png "$$bundle/icon@2x.png" 2>/dev/null; \
+	    cp $$icon_dir/180.png "$$bundle/icon@3x.png" 2>/dev/null; \
+	    cp $$icon_dir/60.png "$$loader/ScreenshotTools.png" 2>/dev/null; \
+	    cp $$icon_dir/120.png "$$loader/ScreenshotTools@2x.png" 2>/dev/null; \
+	    cp $$icon_dir/180.png "$$loader/ScreenshotTools@3x.png" 2>/dev/null; \
+	    cp $$icon_dir/180.png "$$base/CydiaIcon.png" 2>/dev/null; \
+	  fi; \
+	done; rm -rf $$icon_dir; true
