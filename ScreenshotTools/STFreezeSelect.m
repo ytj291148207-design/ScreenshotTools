@@ -337,31 +337,31 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
         _borderDark = [CAShapeLayer layer];
         _borderDark.fillColor = UIColor.clearColor.CGColor;
         _borderDark.strokeColor = [UIColor colorWithWhite:0 alpha:0.4].CGColor;
-        _borderDark.lineWidth = 3.0;
+        _borderDark.lineWidth = 2.0; // 选区框整体细约 1/3（发光时不显粗）
         [self.layer addSublayer:_borderDark];
 
         // 发光层在边框/圆点之下：同路径宽描边 + shadow 辉光，颜色跟随框色，
         // applyAppearance 按设置开关显隐。shadowPath 随 updateLayers 同步。
         _borderGlow = [CAShapeLayer layer];
         _borderGlow.fillColor = UIColor.clearColor.CGColor;
-        _borderGlow.lineWidth = 5.0;
+        _borderGlow.lineWidth = 3.3;
         _borderGlow.shadowOffset = CGSizeZero;
-        _borderGlow.shadowRadius = 7.0;
+        _borderGlow.shadowRadius = 4.5;
         _borderGlow.shadowOpacity = 0.95;
         [self.layer addSublayer:_borderGlow];
 
         _handlesGlow = [CAShapeLayer layer];
         _handlesGlow.fillColor = UIColor.clearColor.CGColor;
-        _handlesGlow.lineWidth = 4.0;
+        _handlesGlow.lineWidth = 2.7;
         _handlesGlow.shadowOffset = CGSizeZero;
-        _handlesGlow.shadowRadius = 6.0;
+        _handlesGlow.shadowRadius = 4.0;
         _handlesGlow.shadowOpacity = 0.95;
         [self.layer addSublayer:_handlesGlow];
 
         _border = [CAShapeLayer layer];
         _border.fillColor = UIColor.clearColor.CGColor;
         _border.strokeColor = UIColor.clearColor.CGColor; // 框色由 applyAppearance 设置
-        _border.lineWidth = 1.5;
+        _border.lineWidth = 1.0;
         [self.layer addSublayer:_border];
 
         _handles = [CAShapeLayer layer];
@@ -537,7 +537,7 @@ static const char STGlowOriginalImageKey;
 - (UIImage *)buttonGlowIconImage:(UIImage *)original
                             tier:(NSInteger)tier phase:(CGFloat)phase {
     if (!original.CGImage) return original;
-    NSInteger step = (NSInteger)floor(fmod(fmod(phase, 1.0) + 1.0, 1.0) * 24.0);
+    NSInteger step = (NSInteger)floor(fmod(fmod(phase, 1.0) + 1.0, 1.0) * 60.0); // 60 相位连续流动，不跳闪
     static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
@@ -545,9 +545,9 @@ static const char STGlowOriginalImageKey;
                      (void *)original.CGImage, (long)tier, (long)step];
     UIImage *hit = cache[key];
     if (hit) return hit;
-    if (cache.count > 600) [cache removeAllObjects];
+    if (cache.count > 1500) [cache removeAllObjects];
     CGSize size = CGSizeMake(26, 26);
-    CGFloat basePhase = step / 24.0;
+    CGFloat basePhase = step / 60.0;
     UIImage *img = STButtonGlowIconImage(original, tier, basePhase, size);
     img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     if (img) cache[key] = img;
@@ -609,7 +609,7 @@ static const char STGlowOriginalImageKey;
     }
 }
 - (void)buttonGlowTick:(CADisplayLink *)link {
-    _buttonGlowPhase = fmod(_buttonGlowPhase + link.duration / 5.0, 1.0);
+    _buttonGlowPhase = fmod(_buttonGlowPhase + link.duration / 3.2, 1.0); // 流光绕行一圈约 3.2 秒
     [self refreshButtonGlow];
 }
 - (void)startButtonGlowAnimation {
@@ -701,8 +701,10 @@ static const char STGlowOriginalImageKey;
     }
 }
 
-// 底部常驻功能条（参考 Clippa）：截图 / 套壳 / 长截图 / OCR / URL / 关闭，
-// 设置「底部按键选择」可开关与拖动排序（id 0..5 与 STShared.h 一致）；即时模式不显示。
+// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / 关闭。
+// 设置「底部按键选择」可开关与拖动排序（id 与 STShared.h 一致），
+// 关闭固定最后、不可隐藏不可排序；即时模式不显示。
+// 底部按键全部全屏作用，不受选区影响。
 // URL 键：点按 = URL 套壳（ntonia://tk 路径），长按 = URL 编辑（ntonia://bj 路径）。
 - (void)buildBottomBar {
     if (_instant) return;
@@ -714,15 +716,20 @@ static const char STGlowOriginalImageKey;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit"];
-    NSInteger tags[7] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
-                         STActionOCR, STActionURLFrame, STActionCloseCrop, STActionEdit};
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate"];
+    NSInteger tags[8] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
+                         STActionOCR, STActionURLFrame, STActionCloseCrop, STActionEdit,
+                         STActionTranslate};
     NSUInteger hidden = STBottomBarHiddenMask();
     NSMutableArray<NSNumber *> *visible = [NSMutableArray array];
-    for (NSNumber *num in STBottomBarOrder())
-        if (!(hidden & (1u << (NSUInteger)num.integerValue))) [visible addObject:num];
-    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @5, @6] mutableCopy]; // 全关回退全显（mask 层已兜底）
+    for (NSNumber *num in STBottomBarOrder()) {
+        NSInteger bid = num.integerValue;
+        if (bid == ST_BOTTOM_BAR_CLOSE_ID) continue; // 关闭固定最后，单独追加
+        if (!(hidden & (1u << (NSUInteger)bid))) [visible addObject:num];
+    }
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @6, @7] mutableCopy]; // 全关回退全显
+    [visible addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后、永远显示
     _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < visible.count; i++) {
@@ -793,10 +800,9 @@ static const char STGlowOriginalImageKey;
             else if ([sub isKindOfClass:UILabel.class])
                 sub.frame = CGRectMake(0, barH - 20, bw, 15);
         }
-        // OCR 需有选区；套壳无选区=全屏套壳，其余键无选区也可用。
-        BOOL usable = _hasSel || v.tag != STActionOCR;
-        v.alpha = usable ? 1.0 : 0.35;
-        ((UIButton *)v).enabled = usable;
+        // 底部按键全部全屏作用：无选区也可用，不置灰。
+        v.alpha = 1.0;
+        ((UIButton *)v).enabled = YES;
     }
     _bottomBar.hidden = _bottomBarPanelHidden;
 }
@@ -810,7 +816,7 @@ static const char STGlowOriginalImageKey;
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     _urlLongPressTime = CACurrentMediaTime(); // 吞掉松手后的 TouchUpInside
     [self cancelPendingTap];
-    if (self.onAction) self.onAction(STActionURLEdit, _sel);
+    if (self.onAction) self.onAction(STActionURLEdit, self.bounds); // 底部键全屏
 }
 
 - (void)bottomBarTapped:(UIButton *)sender {
@@ -818,19 +824,9 @@ static const char STGlowOriginalImageKey;
     if (sender.tag == STActionURLFrame &&
         CACurrentMediaTime() - _urlLongPressTime < 1.0) return;
     [self cancelPendingTap];
-    // 「截图」：系统原版截屏（带预览），不依赖选区（双击全屏手势不变）。
-    if (sender.tag == STActionScreenshotFull) {
-        if (self.onAction) self.onAction(sender.tag, self.bounds);
-        return;
-    }
-    if (!_hasSel && sender.tag == STActionOCR)
-        return;
-    // 底部套壳/编辑无选区：整屏（rect=全屏，取图走 obtainCrop 全屏路径，
-    // 标准模式隐藏窗口重抓、冻结/即时裁定格图，均不带框选 UI）；
-    // 编辑未拉框=全图编辑，已拉框=选区编辑。
-    CGRect rect = (!_hasSel && (sender.tag == STActionFrame ||
-                                 sender.tag == STActionEdit)) ? self.bounds : _sel;
-    if (self.onAction) self.onAction(sender.tag, rect);
+    // 底部按键全部全屏作用（截图/套壳/长截图/OCR/翻译/URL/编辑/关闭），
+    // 无论是否已拉框都按整屏 rect，与动作卡片的选区作用区分。
+    if (self.onAction) self.onAction(sender.tag, self.bounds);
 }
 
 - (void)presentAnimated {
@@ -891,7 +887,7 @@ static const char STGlowOriginalImageKey;
     // shadowPath 必须是描边路径：用闭合矩形会把阴影画成整块填充，
     // 选区内部全发光（真机截图整框变绿即此因）。只辉光边框本身。
     CGPathRef borderStroke = CGPathCreateCopyByStrokingPath(rectPath.CGPath,
-        NULL, 5.0, kCGLineCapRound, kCGLineJoinRound, 10.0);
+        NULL, 3.3, kCGLineCapRound, kCGLineJoinRound, 10.0);
     _borderGlow.shadowPath = borderStroke;
     CGPathRelease(borderStroke);
 
@@ -919,7 +915,7 @@ static const char STGlowOriginalImageKey;
     _handlesCore.path = core.CGPath;
     _handlesGlow.path = h.CGPath;
     CGPathRef handlesStroke = CGPathCreateCopyByStrokingPath(h.CGPath,
-        NULL, 4.0, kCGLineCapRound, kCGLineJoinRound, 10.0);
+        NULL, 2.7, kCGLineCapRound, kCGLineJoinRound, 10.0);
     _handlesGlow.shadowPath = handlesStroke;
     CGPathRelease(handlesStroke);
 
@@ -1952,14 +1948,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     }
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionScreenshotFull) {
-        // 底部条「截图」：系统原版截屏（闪光+左下预览+进相册），
-        // 不再整屏贴图、不记历史。两条路径：
-        // - 已拉框：选区框/圆点/动作卡片/底部条全部入镜（解除抓屏
-        //   排除标记后经一次性 bypass 调原版入口）。
-        // - 未拉框：干净截图——整窗隐藏（压暗层/底部条都不入镜），
-        //   等合成器下屏后再截；贴图同属本窗一并隐藏，截后恢复。
-        // 抓屏完成后短延迟干净退出框选（贴图保留），预览动画时
-        // 框选 UI 已消失、不盖系统预览缩略图。
+        // 底部条「截图」：全屏干净系统截屏（闪光+左下预览+进相册）。
+        // 底部按键全部全屏作用：已拉框也不带选区框/卡片/底部条入镜，
+        // 整窗隐藏等合成器下屏后再截；贴图同属本窗一并隐藏，截后恢复。
         _actionInFlight = YES; // 防连点叠两次系统截图
         NSUInteger generation = _sessionGeneration;
         __weak typeof(self) weakSelf = self;
@@ -1969,39 +1960,25 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             if (generation != strong->_sessionGeneration || !strong->_cropView) return;
             [strong cancelCropNotifying:YES]; // 贴图保留，refresh 恢复其可见
         };
-        if (_cropView.hasSelection) {
-            STIncludeInSnapshotRecursive(_cropView);
-            [_window layoutIfNeeded];
-            [CATransaction flush];
+        _window.hidden = YES;
+        [CATransaction flush];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            if (generation != strong->_sessionGeneration || !strong->_cropView) {
+                [strong refreshWindowVisibility];
+                return;
+            }
             if (!STPerformSystemScreenshotWithPreview()) {
-                _actionInFlight = NO;
-                STExcludeFromSnapshotRecursive(_cropView); // 恢复排除，留在会话
-                [self showToast:@"截图失败，请重试"];
+                strong->_actionInFlight = NO;
+                [strong refreshWindowVisibility]; // 恢复窗口，留在会话
+                [strong showToast:@"截图失败，请重试"];
                 return;
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), finishShot);
-        } else {
-            _window.hidden = YES;
-            [CATransaction flush];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                STSnapManager *strong = weakSelf;
-                if (!strong) return;
-                if (generation != strong->_sessionGeneration || !strong->_cropView) {
-                    [strong refreshWindowVisibility];
-                    return;
-                }
-                if (!STPerformSystemScreenshotWithPreview()) {
-                    strong->_actionInFlight = NO;
-                    [strong refreshWindowVisibility]; // 恢复窗口，留在会话
-                    [strong showToast:@"截图失败，请重试"];
-                    return;
-                }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), finishShot);
-            });
-        }
+        });
         return;
     }
     if (action == STActionHistory) {

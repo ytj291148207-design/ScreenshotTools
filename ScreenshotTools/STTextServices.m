@@ -11,6 +11,9 @@
 #import <sys/wait.h>
 #import <signal.h>
 #import <unistd.h>
+#import <sys/stat.h>
+#import <errno.h>
+#import <string.h>
 
 extern char **environ;
 
@@ -161,27 +164,81 @@ static UIImage *STVisionNormalizedImage(UIImage *image, CGFloat scaleFactor) {
     }];
 }
 
-// 工具路径解析：rootless /var/jb/usr/bin；roothide 在 .jbroot/usr/bin。
-// 优先按本 dylib 实际位置推导 jbroot（两种方案都准），再试固定路径。
+// 工具路径解析：真机报「组件缺失」= 旧版只试 dylib 后缀推导 +
+// /var/jb + /usr/bin 且用 NSFileManager isExecutableFileAtPath 判定，
+// 隐根（roothide）下 jbroot 路径对 SpringBoard 可能不可 stat，
+// 后缀不匹配时也直接落空。现多路探测：
+// 1. postinst 落到共享目录的副本（/var/mobile/...，SB 必可达）；
+// 2. dylib 每个祖先目录下的 usr/bin/stocrtool；
+// 3. dylib 路径首个 /Library/ 前缀（STJBRootPrefix 同法）；
+// 4. 固定 /var/jb、/usr/bin。
+// 判定用 access()，存在但不可执行时尝试 chmod；全部候选与 errno
+// 写诊断日志。找到 jbroot 原件时顺手复制一份到共享目录供下次直达。
+static NSString *STOCRSharedToolPath(void) {
+    return @"/var/mobile/Library/Preferences/"
+           @"com.netskao.screenshottools.frames/stocrtool";
+}
 static NSString *STOCRToolPath(void) {
-    NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    [candidates addObject:STOCRSharedToolPath()];
     Dl_info info;
     if (dladdr((const void *)STOCRToolPath, &info) && info.dli_fname) {
         NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
-        NSString *suffix = @"/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib";
-        if ([dylibPath hasSuffix:suffix]) {
-            NSString *root = [dylibPath substringToIndex:
-                dylibPath.length - suffix.length];
+        STDiagLog([NSString stringWithFormat:@"OCR dylib=%@", dylibPath]);
+        NSString *dir = dylibPath.stringByDeletingLastPathComponent;
+        while (dir.length > 1) {
+            [candidates addObject:[dir stringByAppendingPathComponent:
+                @"usr/bin/stocrtool"]];
+            NSString *parent = dir.stringByDeletingLastPathComponent;
+            if ([parent isEqualToString:dir]) break;
+            dir = parent;
+        }
+        NSRange libRange = [dylibPath rangeOfString:@"/Library/"];
+        if (libRange.location != NSNotFound && libRange.location > 0) {
+            NSString *root = [dylibPath substringToIndex:libRange.location];
             [candidates addObject:[root stringByAppendingPathComponent:
                 @"usr/bin/stocrtool"]];
         }
     }
     [candidates addObjectsFromArray:@[@"/var/jb/usr/bin/stocrtool",
                                       @"/usr/bin/stocrtool"]];
-    for (NSString *path in candidates)
-        if ([fm isExecutableFileAtPath:path]) return path;
-    return nil;
+    NSString *existing = nil;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *path in candidates) {
+        if ([seen containsObject:path]) continue;
+        [seen addObject:path];
+        const char *fsPath = path.fileSystemRepresentation;
+        if (access(fsPath, X_OK) == 0) {
+            // 原件可达时复制到共享目录（隐根下次免走 jbroot）
+            if (![path isEqualToString:STOCRSharedToolPath()] &&
+                access(STOCRSharedToolPath().fileSystemRepresentation,
+                       X_OK) != 0) {
+                NSFileManager *fm = NSFileManager.defaultManager;
+                NSString *sharedDir = STOCRSharedToolPath()
+                    .stringByDeletingLastPathComponent;
+                [fm createDirectoryAtPath:sharedDir
+                    withIntermediateDirectories:YES attributes:nil error:nil];
+                [fm removeItemAtPath:STOCRSharedToolPath() error:nil];
+                if ([fm copyItemAtPath:path
+                                toPath:STOCRSharedToolPath() error:nil])
+                    chmod(STOCRSharedToolPath().fileSystemRepresentation, 0755);
+            }
+            return path;
+        }
+        int accessErrno = errno;
+        if (access(fsPath, F_OK) == 0) {
+            chmod(fsPath, 0755);
+            if (access(fsPath, X_OK) == 0) return path;
+            if (!existing) existing = path;
+            STDiagLog([NSString stringWithFormat:
+                @"OCR tool exists not exec %@ errno=%d", path, accessErrno]);
+        }
+    }
+    STDiagLog([NSString stringWithFormat:
+        @"OCR tool missing candidates=%@", [seen.allObjects componentsJoinedByString:@","]]);
+    // 存在但权限判定不过也尝试 spawn（stat 被拦时 spawn 可能可达），
+    // 失败由调用方报启动失败并带 errno，不再误报组件缺失。
+    return existing;
 }
 
 // 独立进程 OCR（根治安全模式）：SpringBoard 内绝不跑 Vision，
@@ -240,6 +297,9 @@ static NSString *STVisionRecognizeImpl(UIImage *image, NSString **errorMessage) 
     NSString *text = nil;
     NSString *failure = nil;
     if (spawnResult != 0 || pid <= 0) {
+        STDiagLog([NSString stringWithFormat:
+            @"OCR spawn fail path=%@ result=%d %s", toolPath,
+            spawnResult, strerror(spawnResult)]);
         failure = [NSString stringWithFormat:
             @"OCR 组件启动失败（%d）", spawnResult];
     } else {

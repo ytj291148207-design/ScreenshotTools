@@ -538,8 +538,13 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
             CGContextSetLineWidth(ctx, w);
             CGFloat minSide = MIN(size.width, size.height);
+            // 圆角只按用户圆角设置（默认 10，滑杆 0-36），无自动变圆：
+            // 仅几何上限钳到短边一半；圆角为 0 时直角+斜接，不被
+            // 全局 Round lineJoin 把粗线框角磨圆。
             CGFloat radius = MIN(MAX(0.0, annotation.cornerRadius * minSide),
                                  MIN(rect.size.width, rect.size.height) / 2.0);
+            CGContextSetLineJoin(ctx, radius > 0.5 ? kCGLineJoinRound
+                                                   : kCGLineJoinMiter);
             UIBezierPath *path = radius > 0.5
                 ? [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius]
                 : [UIBezierPath bezierPathWithRect:rect];
@@ -2384,6 +2389,24 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (fabs(self.canvas.displayZoomScale - self.zoomScale) > 0.001) {
         self.canvas.displayZoomScale = self.zoomScale;
         [self.canvas setNeedsDisplay];
+    }
+    // 标注矢量重绘清晰度：画布 backing 按屏幕倍率×缩放倍率栅格化，
+    // 放大时箭头/方框/文字不被 transform 拉糊。倍率量化到 0.5 档
+    // 避免捏合中频繁重分配；backing 长边封顶 6144 防内存爆。
+    {
+        CGFloat screenScale = UIScreen.mainScreen.scale;
+        CGFloat quantizedZoom = ceil(self.zoomScale * 2.0) / 2.0;
+        CGFloat desired = screenScale * quantizedZoom;
+        CGFloat longest = MAX(self.canvas.bounds.size.width,
+                              self.canvas.bounds.size.height);
+        if (longest > 1.0) desired = MIN(desired, 6144.0 / longest);
+        desired = MAX(screenScale, desired);
+        if (fabs(self.canvas.contentScaleFactor - desired) > 0.01) {
+            self.canvas.contentScaleFactor = desired;
+            [self.canvas setNeedsDisplay];
+        }
+        if (fabs(self.imageView.contentScaleFactor - desired) > 0.01)
+            self.imageView.contentScaleFactor = desired;
     }
     BOOL zoomed = self.zoomScale > 1.02;
     self.zoomBadge.hidden = !zoomed;

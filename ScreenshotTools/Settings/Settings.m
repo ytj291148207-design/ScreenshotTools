@@ -82,6 +82,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSNumber *> *)savedOrder;
 - (void)saveOrder:(NSArray<NSNumber *> *)order;
 - (NSString *)footerText;
+- (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（底部条不含固定关闭）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
 @end
@@ -486,10 +487,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             NSUInteger hidden = STBottomBarHiddenMask();
             NSUInteger shown = 0;
             for (NSUInteger i = 0; i < ST_BOTTOM_BAR_COUNT; i++)
-                if (!(hidden & (1u << i))) shown++;
+                if (i != ST_BOTTOM_BAR_CLOSE_ID && !(hidden & (1u << i))) shown++;
             content.secondaryText =
-                [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
-                 (unsigned long)shown, ST_BOTTOM_BAR_COUNT];
+                [NSString stringWithFormat:@"已显示 %lu / 7 个按键 · 关闭固定最后",
+                 (unsigned long)shown];
         } else if (path.row == 10) {
             content.text = @"OCR 服务";
             content.image = [UIImage systemImageNamed:@"text.viewfinder"];
@@ -2040,6 +2041,11 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSString *)footerText {
     return @"选择框选动作卡片上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整工具行顺序。历史与关闭显示在卡片顶行右侧，开关同样控制其显示；关闭「关闭」按键后，仍可点底部条关闭键取消框选。";
 }
+- (NSArray<NSNumber *> *)allActionIDs {
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    for (NSInteger i = 0; i < [self buttonCount]; i++) [ids addObject:@(i)];
+    return ids;
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = [self barTitle];
@@ -2102,7 +2108,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     } else {
         NSUInteger next = mask | (1u << (NSUInteger)sender.tag);
         // 至少保留一个按键：关掉最后一个时拒绝并恢复开关。
-        if (next == (NSUInteger)((1u << (NSUInteger)[self buttonCount]) - 1u)) {
+        NSUInteger allMask = 0;
+        for (NSNumber *num in [self allActionIDs])
+            allMask |= (1u << (NSUInteger)num.integerValue);
+        if ((next & allMask) == allMask) {
             [sender setOn:YES animated:YES];
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:[self barTitle]
@@ -2208,15 +2217,29 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 @implementation STBottomBarSettingsController
 - (NSString *)barTitle { return @"底部按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑"];
+    // 按按键 id 索引（5 关闭固定最后，不在本页列出）
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译"];
 }
-- (NSInteger)buttonCount { return ST_BOTTOM_BAR_COUNT; }
+- (NSInteger)buttonCount { return 7; } // 可调 7 键（不含固定关闭）
+- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @4, @6, @7]; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_BOTTOM_BAR_HIDDEN_KEY; }
-- (NSArray<NSNumber *> *)savedOrder { return STBottomBarOrder(); }
-- (void)saveOrder:(NSArray<NSNumber *> *)order { STBottomBarSaveOrder(order); }
+- (NSArray<NSNumber *> *)savedOrder {
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    for (NSNumber *num in STBottomBarOrder())
+        if (num.integerValue != ST_BOTTOM_BAR_CLOSE_ID) [order addObject:num];
+    for (NSNumber *num in [self allActionIDs])
+        if (![order containsObject:num]) [order addObject:num];
+    return order;
+}
+- (void)saveOrder:(NSArray<NSNumber *> *)order {
+    NSMutableArray<NSNumber *> *full = [order mutableCopy];
+    [full removeObject:@(ST_BOTTOM_BAR_CLOSE_ID)];
+    [full addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后
+    STBottomBarSaveOrder(full);
+}
 - (NSString *)footerText {
-    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整按键顺序。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接呼出别的插件。编辑按键未拉框时整屏图进编辑器，已拉框时编辑选区。";
+    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整顺序。关闭按键固定在底部条最后，不可隐藏、不可排序。底部按键全部按全屏作用（截图/套壳/长截图/OCR/翻译/URL/编辑均整屏，不受选区影响）。URL 按键默认点按 URL 套壳、长按 URL 编辑，可在设置→URL 按键填写自定义链接。";
 }
 @end
 
@@ -2296,7 +2319,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     _glowLink = nil;
 }
 - (void)glowTick:(CADisplayLink *)link {
-    _glowPhase = fmod(_glowPhase + link.duration / 5.0, 1.0);
+    _glowPhase = fmod(_glowPhase + link.duration / 3.2, 1.0);
     [self refreshTiers];
 }
 - (void)viewDidLayoutSubviews {

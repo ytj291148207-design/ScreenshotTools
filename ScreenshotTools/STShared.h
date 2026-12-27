@@ -132,10 +132,14 @@ static inline NSArray<NSNumber *> *STActionBarOrder(void) {
 static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑（新键补末尾，旧顺序兼容）。
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译
+// （新键补末尾，旧顺序兼容）。关闭（5）固定在底部条最后：不可隐藏、
+// 不可排序，设置页不列出；其余 7 键可开关+排序。底部按键全部按
+// 全屏作用，不受选区影响（与动作卡片的选区作用区分）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
-#define ST_BOTTOM_BAR_COUNT 7
+#define ST_BOTTOM_BAR_COUNT 8
+#define ST_BOTTOM_BAR_CLOSE_ID 5
 static inline NSUInteger STBottomBarHiddenMask(void) {
     return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);
 }
@@ -245,9 +249,20 @@ static inline UIColor *STButtonGlowTierColor(NSInteger tier, CGFloat phase) {
     if (dh > 0.5) dh -= 1.0;
     if (dh < -0.5) dh += 1.0;
     CGFloat hue = fmod(anchors[tier][i0] + dh * frac + 1.0, 1.0);
-    return [UIColor colorWithHue:hue
-                      saturation:tier == 1 ? 0.10 : 1.0
-                      brightness:1.0 alpha:1.0];
+    // 流光环绕：亮度/饱和度随相位正弦起伏，渐变各停靠点相位不同，
+    // 形成绕 logo 笔画持续流动的明暗波（不是闪一下）。灰白档做银白
+    // 流光：色相在冷银蓝间漂移、饱和度 0.04-0.38、亮度 0.72-1.0，
+    // 旧版恒定浅灰看不出炫。
+    CGFloat wave = 0.5 + 0.5 * sin((t * 2.0 - 0.25) * 2.0 * M_PI);
+    if (tier == 1) {
+        return [UIColor colorWithHue:0.58 + 0.07 * wave
+                          saturation:0.04 + 0.34 * wave
+                          brightness:0.72 + 0.28 * wave alpha:1.0];
+    }
+    CGFloat sat = tier == 9 ? 1.0 : 0.88 + 0.12 * wave;
+    CGFloat bri = 0.82 + 0.18 * wave;
+    return [UIColor colorWithHue:hue saturation:sat
+                      brightness:bri alpha:1.0];
 }
 // 炫彩只给 logo 笔画像素着色：先以 AlwaysOriginal 画原图（保留其
 // alpha 笔画），再用 SourceIn 渐变上色——SourceIn 只在已有像素
@@ -277,9 +292,9 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
         [plain drawInRect:rect];
         // SourceIn：渐变只落在 logo 笔画像素上，其余透明
         NSMutableArray *colors = [NSMutableArray array];
-        for (int i = 0; i <= 9; i++)
+        for (int i = 0; i <= 12; i++)
             [colors addObject:(id)STButtonGlowTierColor(tier,
-                phase + i / 9.0).CGColor];
+                phase + i / 12.0).CGColor];
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
         CGGradientRef gradient = CGGradientCreateWithColors(space,
             (__bridge CFArrayRef)colors, NULL);
@@ -288,12 +303,33 @@ static inline UIImage *STButtonGlowIconImage(UIImage *original,
             CGPointMake(size.width, size.height), 0);
         CGGradientRelease(gradient);
         CGColorSpaceRelease(space);
-        // 高光带 SourceAtop：只提亮笔画，不溢到透明底
+        // 高光带 SourceAtop：只提亮笔画，不溢到透明底。两条斜带随
+        // 相位绕行（位置 -0.4..1.4 循环），与渐变明暗波同向持续流动。
         CGFloat t = fmod(fmod(phase, 1.0) + 1.0, 1.0);
-        CGFloat bandX = size.width * (0.25 + 0.5 * t);
         CGContextSetBlendMode(cg, kCGBlendModeSourceAtop);
-        [[UIColor colorWithWhite:1 alpha:0.35] setFill];
-        CGContextFillRect(cg, CGRectMake(bandX - 3, 0, 6, size.height));
+        for (int band = 0; band < 2; band++) {
+            CGFloat bt = fmod(t + band * 0.5, 1.0);
+            CGFloat bandX = size.width * (-0.4 + 1.8 * bt);
+            CGFloat bandW = band == 0 ? size.width * 0.34
+                                      : size.width * 0.14;
+            CGFloat alpha = band == 0 ? 0.55 : 0.35;
+            CGColorSpaceRef bSpace = CGColorSpaceCreateDeviceRGB();
+            NSArray *bColors = @[
+                (id)[UIColor colorWithWhite:1 alpha:0].CGColor,
+                (id)[UIColor colorWithWhite:1 alpha:alpha].CGColor,
+                (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+            CGGradientRef bGrad = CGGradientCreateWithColors(bSpace,
+                (__bridge CFArrayRef)bColors, NULL);
+            CGContextSaveGState(cg);
+            CGContextTranslateCTM(cg, bandX, size.height / 2.0);
+            CGContextRotateCTM(cg, -0.6);
+            CGContextDrawLinearGradient(cg, bGrad,
+                CGPointMake(-bandW / 2.0, 0),
+                CGPointMake(bandW / 2.0, 0), 0);
+            CGContextRestoreGState(cg);
+            CGGradientRelease(bGrad);
+            CGColorSpaceRelease(bSpace);
+        }
         CGContextSetBlendMode(cg, kCGBlendModeNormal);
     }];
     return img ? [img imageWithRenderingMode:
