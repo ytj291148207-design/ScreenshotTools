@@ -9,6 +9,7 @@
 #import "STAlbumSaver.h"
 #import <Photos/Photos.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <string.h>
 
@@ -960,8 +961,71 @@ static void (*STOrigTakeScreenshot)(id, SEL);
 static void (*STOrigTakeScreenshotAndEdit)(id, SEL, BOOL);
 static CFTimeInterval gSTLastInterceptTime = 0;
 
+// 底部条「截图」键的一次性 bypass：置标记后主动调用系统原版截屏入口，
+// hook 见标记放行原实现（闪光+预览+进相册）而不是拦截进框选。
+// 标记 2s 内未被消费自动过期清除，防残留吞掉下一次手势截屏；
+// 消费后 0.8s 内同一次调用链的第二个入口（外层调内层）同样放行，
+// 之后恢复拦截。防重入：标记未消费时重复调用直接返回 NO。
+static BOOL gSTScreenshotBypassArmed = NO;
+static CFTimeInterval gSTScreenshotBypassExpiry = 0;
+static CFTimeInterval gSTScreenshotBypassChainUntil = 0;
+
+// 返回 YES 表示本次入口调用是底部条主动触发的系统截图，放行原实现。
+static BOOL STConsumeScreenshotBypass(void) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (gSTScreenshotBypassArmed) {
+        gSTScreenshotBypassArmed = NO; // 一次性：见标记即清除
+        if (now <= gSTScreenshotBypassExpiry) {
+            gSTScreenshotBypassChainUntil = now + 0.8;
+            gSTLastInterceptTime = now; // 链外紧随的手势不叠加框选
+            return YES;
+        }
+        // 已过期：标记作废，按普通手势截屏处理。
+    }
+    return now <= gSTScreenshotBypassChainUntil;
+}
+
+static BOOL STMethodSignatureMatches(Method method, BOOL oneBoolArg);
+
+// 底部条「截图」键入口（STFreezeSelect 调用）：置一次性 bypass 后调
+// SpringBoard 原版截屏入口，与原生按键截图完全一致（带预览）。
+// 优先 _takeScreenshotAndEdit:YES（按键截屏走的入口），退 takeScreenshot。
+// 返回 NO 表示入口不可用/重入，调用方 toast 兜底。
+BOOL STPerformSystemScreenshotWithPreview(void) {
+    if (![NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"])
+        return NO;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (gSTScreenshotBypassArmed && now <= gSTScreenshotBypassExpiry)
+        return NO; // 上一次还没被消费，防连点重入
+    id springBoard = UIApplication.sharedApplication;
+    SEL editSel = NSSelectorFromString(@"_takeScreenshotAndEdit:");
+    SEL plainSel = NSSelectorFromString(@"takeScreenshot");
+    BOOL useEdit = [springBoard respondsToSelector:editSel] &&
+                   STMethodSignatureMatches(
+                       class_getInstanceMethod(springBoard.class, editSel), YES);
+    BOOL usePlain = !useEdit && [springBoard respondsToSelector:plainSel] &&
+                    STMethodSignatureMatches(
+                        class_getInstanceMethod(springBoard.class, plainSel), NO);
+    if (!useEdit && !usePlain) return NO;
+    gSTScreenshotBypassArmed = YES;
+    gSTScreenshotBypassExpiry = now + 2.0; // 超时未消费自动清除（见上）
+    @try {
+        // 走 objc_msgSend 命中 hook，hook 见 bypass 放行原实现；
+        // triggerMode=0 时 hook 本就放行，行为同样是原生截图。
+        if (useEdit)
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(springBoard, editSel, YES);
+        else
+            ((void (*)(id, SEL))objc_msgSend)(springBoard, plainSel);
+    } @catch (__unused NSException *e) {
+        gSTScreenshotBypassArmed = NO;
+        return NO;
+    }
+    return YES;
+}
+
 // 返回 YES 表示已拦截（调用方不要再走原实现）。
 static BOOL STHandleScreenshotIntercept(void) {
+    if (STConsumeScreenshotBypass()) return NO; // 底部条系统截图：放行原实现
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
     if (!STMasterEnabled() || triggerMode < 1) return NO;

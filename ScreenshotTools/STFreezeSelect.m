@@ -536,7 +536,7 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
     if (sender.tag == STActionURLFrame &&
         CACurrentMediaTime() - _urlLongPressTime < 1.0) return;
     [self cancelPendingTap];
-    // 「截图」：整屏抓取贴图，不依赖选区（双击全屏选区手势保留不变）。
+    // 「截图」：系统原版截屏（带预览），不依赖选区（双击全屏手势不变）。
     if (sender.tag == STActionScreenshotFull) {
         if (self.onAction) self.onAction(sender.tag, self.bounds);
         return;
@@ -1498,12 +1498,13 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     }
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionScreenshotFull) {
-        // 底部条「截图」：隐藏整窗（框选层/双条/已有贴图都不入镜），
-        // 等合成器下屏后抓整屏，退出框选并整屏贴图，记贴图历史。
-        _actionInFlight = YES;
+        // 底部条「截图」：系统原版截屏（闪光+左下预览+进相册），
+        // 不再整屏贴图、不记历史。干净退出框选（已有贴图保留），
+        // 隐藏整窗（框选层/双条/贴图都不入镜），等合成器下屏后
+        // 经一次性 bypass 调原版入口（不被源头拦截 hook 吞掉），
+        // 预览出现后再恢复贴图可见。
+        [self cancelCropNotifying:YES];
         NSUInteger generation = _sessionGeneration;
-        CGRect bounds = _window.bounds;
-        void (^onFinish)(UIImage *, CGRect) = _sessionOnFinish;
         _window.hidden = YES;
         [CATransaction flush];
         __weak typeof(self) weakSelf = self;
@@ -1511,23 +1512,21 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                        dispatch_get_main_queue(), ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;
-            strong->_actionInFlight = NO;
             if (generation != strong->_sessionGeneration) {
+                [strong refreshWindowVisibility]; // 已有新会话，放弃本次
+                return;
+            }
+            if (!STPerformSystemScreenshotWithPreview()) {
                 [strong refreshWindowVisibility];
+                [strong showToast:@"截图失败，请重试"];
                 return;
             }
-            UIImage *shot = STNormalizedScreenImage(STCaptureScreenNow(), bounds.size);
-            if (!shot.CGImage || STImageIsMostlyBlack(shot))
-                shot = strong->_sessionImage; // 黑图回退触发时整屏图
-            if (!shot.CGImage) {
-                [strong exitCropAnimated:NO];
-                [strong showToast:@"截图失败"];
-                return;
-            }
-            [strong addHistoryImage:shot rect:bounds kind:@"pin"];
-            [strong addPinImage:shot frame:bounds animated:YES];
-            [strong exitCropAnimated:YES];
-            if (onFinish) onFinish(shot, bounds);
+            // 等系统预览上屏后再恢复贴图，避免贴图盖住预览缩略图；
+            // 期间若用户重新触发框选，refresh 按新会话状态处理。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf refreshWindowVisibility];
+            });
         });
         return;
     }

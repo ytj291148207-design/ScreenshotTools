@@ -1022,5 +1022,9 @@ static inline BOOL STAskDeleteOption(CFStringRef key) {
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
+// 底部条「截图」键：走系统原版截屏（闪光+左下预览+进相册），一次性
+// bypass 标记让源头拦截 hook 放行本次调用。仅 SpringBoard 有效，
+// 入口不可用返回 NO（调用方 toast 兜底）。实现见 Overlay.m。
+FOUNDATION_EXPORT BOOL STPerformSystemScreenshotWithPreview(void);
 FOUNDATION_EXPORT void STShowOverlayToast(NSString *text, BOOL ok);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);
