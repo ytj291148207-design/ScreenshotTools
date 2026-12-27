@@ -214,7 +214,7 @@ static CFStringRef STDlsymCFString(void *handle, const char *name) {
 @property(nonatomic, strong) UILabel *hintLabel;
 @property(nonatomic, strong) STLongScrollStitcher *stitcher;
 @property(nonatomic, strong) UIImage *pendingImage;
-@property(nonatomic, strong) UIButton *copyButton;
+@property(nonatomic, strong) UIButton *duplicateButton;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) CADisplayLink *displayLink;
 @property(nonatomic, strong) STFastScreenSource *fastSource;
@@ -290,10 +290,10 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.sizeLabel.textAlignment = NSTextAlignmentCenter;
     [self.monitorPanel addSubview:self.sizeLabel];
 
-    self.copyButton = [self smallButtonWithTitle:@"复制" tintColor:UIColor.systemBlueColor];
+    self.duplicateButton = [self smallButtonWithTitle:@"复制" tintColor:UIColor.systemBlueColor];
     self.keepButton = [self smallButtonWithTitle:@"保存" tintColor:UIColor.systemGreenColor];
     self.deleteButton = [self smallButtonWithTitle:@"删除" tintColor:UIColor.systemRedColor];
-    [self.monitorPanel addSubview:self.copyButton];
+    [self.monitorPanel addSubview:self.duplicateButton];
     [self.monitorPanel addSubview:self.keepButton];
     [self.monitorPanel addSubview:self.deleteButton];
 
@@ -396,7 +396,7 @@ static STScrollCaptureController *gSTScrollController = nil;
         CGFloat by = 24.0 + previewH + 3.0 + 12.0 + 5.0;
         CGFloat gap = 4.0;
         CGFloat bw = (panelW - 12.0 - gap * 2.0) / 3.0;
-        self.copyButton.frame = CGRectMake(6.0, by, bw, 30.0);
+        self.duplicateButton.frame = CGRectMake(6.0, by, bw, 30.0);
         self.keepButton.frame = CGRectMake(6.0 + bw + gap, by, bw, 30.0);
         self.deleteButton.frame = CGRectMake(6.0 + (bw + gap) * 2.0, by, bw, 30.0);
     }
@@ -408,13 +408,13 @@ static STScrollCaptureController *gSTScrollController = nil;
     BOOL ready = self.stitcher.ready;
     BOOL saving = self.scrollSaving;
     // 复制/保存/删除常驻：有首帧后复制/保存可用，删除随时可用。
-    self.copyButton.hidden = NO;
+    self.duplicateButton.hidden = NO;
     self.keepButton.hidden = NO;
     self.deleteButton.hidden = NO;
-    self.copyButton.enabled = ready && !saving;
+    self.duplicateButton.enabled = ready && !saving;
     self.keepButton.enabled = ready && !saving;
     self.deleteButton.enabled = !saving;
-    self.copyButton.alpha = self.copyButton.enabled ? 1.0 : 0.4;
+    self.duplicateButton.alpha = self.duplicateButton.enabled ? 1.0 : 0.4;
     self.keepButton.alpha = self.keepButton.enabled ? 1.0 : 0.4;
     if (self.scrollPaused) {
         [self.pauseButton setImage:[UIImage systemImageNamed:@"play.fill" withConfiguration:
@@ -636,7 +636,7 @@ static BOOL STScrollControlCenterVisible(void) {
 }
 
 - (void)choiceTapped:(UIButton *)sender {
-    if (sender == self.copyButton) { [self finalizeWithAction:1]; return; }
+    if (sender == self.duplicateButton) { [self finalizeWithAction:1]; return; }
     if (sender == self.keepButton) { [self finalizeWithAction:2]; return; }
     if (sender == self.deleteButton) {
         if (!self.scrollSaving) [self endSession];
