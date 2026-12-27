@@ -3266,7 +3266,7 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
                 CFNotificationSuspensionBehaviorDeliverImmediately);
         }
         [[NSNotificationCenter defaultCenter] addObserverForName:
-            UIApplicationProtectedDataWillBecomeUnavailableNotification
+            UIApplicationProtectedDataWillBecomeUnavailable
             object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(NSNotification *note) {
                 [[STSnapManager shared] handleLockScreen];
