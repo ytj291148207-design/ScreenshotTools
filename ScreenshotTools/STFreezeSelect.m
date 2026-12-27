@@ -11,7 +11,9 @@
 //       框外拖动重新框；点框内贴图、点关闭键取消（点框外不取消）、双击全屏；
 //       动作条跟随选区（下方优先），带分支线连接。
 // 贴图：保持选区原始大小与中心，多张共存，拖动/捏合/双击关闭/
-//       三击保存并关闭/长按菜单/甩出关闭。
+//       三击保存并关闭/长按菜单/甩到极限边缘出关闭图标。
+// 套壳成品保存成功后另以适配尺寸（宽≤62%、高≤55%）弹簧弹出悬浮贴图；
+// 长图结果可经监控窗「贴图」以适配尺寸贴出并带「长」角标。
 // 另含历史（上限 50）、OCR 与扫码（Vision）、Darwin 通知入口。
 
 #import "STFreezeSelect.h"
@@ -235,6 +237,8 @@ static CGImagePropertyOrientation STVisionOrientation(UIImageOrientation o) {
 @interface STSnapPinView : UIView
 @property(nonatomic, strong, readonly) UIImage *image;
 @property(nonatomic) BOOL shadowOn;
+// 左上角标（如长图的「长」）：仅贴图显示层，保存/复制的原图不带角标。
+@property(nonatomic, copy, nullable) NSString *badgeText;
 @property(nonatomic, copy) void (^onAction)(NSInteger action, STSnapPinView *pin);
 @property(nonatomic, copy) void (^onFling)(STSnapPinView *pin, CGPoint velocity);
 - (instancetype)initWithImage:(UIImage *)image frame:(CGRect)frame;
@@ -1284,6 +1288,7 @@ static const CGFloat STCardButtonW = 54.0;
 
 @implementation STSnapPinView {
     UIImageView *_imageView;
+    UILabel *_badgeLabel;
     UIButton *_edgeCloseButton;
     CGPoint _panStartCenter;
     CGSize _pinchStartSize;
@@ -1308,6 +1313,18 @@ static const CGFloat STCardButtonW = 54.0;
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _imageView.userInteractionEnabled = NO;
         [self addSubview:_imageView];
+        _badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _badgeLabel.font = [UIFont systemFontOfSize:11
+                                             weight:UIFontWeightSemibold];
+        _badgeLabel.textColor = UIColor.whiteColor;
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+        _badgeLabel.layer.cornerRadius = 9;
+        _badgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
+        _badgeLabel.clipsToBounds = YES;
+        _badgeLabel.userInteractionEnabled = NO;
+        _badgeLabel.hidden = YES;
+        [self addSubview:_badgeLabel];
         // 极限边缘关闭键：贴图拖/甩到屏幕极限边缘时显示，点它关闭；
         // 离开边缘自动隐藏（见 updateEdgeCloseButton）。
         _edgeCloseButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -1371,11 +1388,37 @@ static const CGFloat STCardButtonW = 54.0;
     [self applyShadow];
 }
 
+- (void)setBadgeText:(NSString *)badgeText {
+    _badgeText = [badgeText copy];
+    _badgeLabel.text = badgeText;
+    _badgeLabel.hidden = badgeText.length == 0;
+    [self setNeedsLayout];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     _imageView.frame = self.bounds;
     if (_shadowOn || self.layer.shadowOpacity > 0) [self applyShadow];
+    if (!_badgeLabel.hidden) {
+        [_badgeLabel sizeToFit];
+        CGFloat bw = _badgeLabel.frame.size.width + 16;
+        _badgeLabel.frame = CGRectMake(8, 8, bw, 20);
+        [self bringSubviewToFront:_badgeLabel];
+    }
     [self updateEdgeCloseButton];
+}
+
+// 拖动/捏合的中心约束（boundedCenter 式）：任一方向至少留 44pt
+// 可见，贴图不被拖/缩到完全出屏找不回，极限边缘关闭图标始终可达。
+- (CGPoint)boundedCenter:(CGPoint)center {
+    UIView *parent = self.superview;
+    if (!parent) return center;
+    CGRect b = parent.bounds;
+    CGFloat hw = self.bounds.size.width / 2, hh = self.bounds.size.height / 2;
+    CGFloat keep = 44.0;
+    center.x = MAX(-hw + keep, MIN(b.size.width + hw - keep, center.x));
+    center.y = MAX(-hh + keep, MIN(b.size.height + hh - keep, center.y));
+    return center;
 }
 
 - (void)edgeCloseTapped {
@@ -1439,7 +1482,8 @@ static const CGFloat STCardButtonW = 54.0;
         _panStartCenter = self.center;
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [g translationInView:parent];
-        self.center = CGPointMake(_panStartCenter.x + t.x, _panStartCenter.y + t.y);
+        self.center = [self boundedCenter:
+            CGPointMake(_panStartCenter.x + t.x, _panStartCenter.y + t.y)];
         [self updateEdgeCloseButton]; // 拖到极限边缘即出关闭图标，拖回即消失
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled) {
@@ -1481,9 +1525,10 @@ static const CGFloat STCardButtonW = 54.0;
         CGFloat maxW = parent.bounds.size.width * 2;
         CGFloat w = MAX(40, MIN(maxW, _pinchStartSize.width * g.scale));
         CGFloat ratio = w / _pinchStartSize.width;
-        CGPoint center = self.center; // 以中心缩放
+        CGPoint center = self.center; // 以中心缩放（pinchCenter/pinchSize 式）
         self.bounds = CGRectMake(0, 0, w, _pinchStartSize.height * ratio);
-        self.center = center;
+        self.center = [self boundedCenter:center];
+        [self updateEdgeCloseButton];
     }
 }
 
@@ -1548,6 +1593,7 @@ static const CGFloat STCardButtonW = 54.0;
 - (void)cancelCropNotifying:(BOOL)notify;
 - (BOOL)isCropActive;
 - (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record;
+- (void)pinLongImage:(UIImage *)image;
 - (void)closeAllPins;
 - (void)openLastSnap;
 - (void)showHistory;
@@ -2053,10 +2099,11 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     return f;
 }
 
-- (void)addPinImage:(UIImage *)image frame:(CGRect)frame animated:(BOOL)animated {
-    if (!image.CGImage || ![self ensureWindow]) return;
-    CGRect f = [self clampedPinFrame:frame image:image];
-    STSnapPinView *pin = [[STSnapPinView alloc] initWithImage:image frame:f];
+// 建贴图并挂回调（阴影默认开、拖动/捏合/双击关闭/三击保存并关闭/
+// 长按复制·保存·分享·编辑·套壳·OCR·扫码·阴影开关·关闭、极限边缘
+// 关闭图标均在 STSnapPinView/handlePinAction 内，套壳/长图贴图共用）。
+- (STSnapPinView *)makePinWithImage:(UIImage *)image frame:(CGRect)frame {
+    STSnapPinView *pin = [[STSnapPinView alloc] initWithImage:image frame:frame];
     __weak typeof(self) weakSelf = self;
     pin.onAction = ^(NSInteger action, STSnapPinView *p) {
         [weakSelf handlePinAction:action pin:p];
@@ -2067,8 +2114,67 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     [_pins addObject:pin];
     [_pinContainer addSubview:pin];
     [self refreshWindowVisibility];
+    return pin;
+}
+
+- (void)addPinImage:(UIImage *)image frame:(CGRect)frame animated:(BOOL)animated {
+    if (!image.CGImage || ![self ensureWindow]) return;
     // 贴图立即以原始大小/位置呈现，不做缩放/淡入（与选区画面一致）。
     (void)animated;
+    [self makePinWithImage:image frame:[self clampedPinFrame:frame image:image]];
+}
+
+// 适配尺寸贴图框：整图等比装进宽≤屏宽*wr、高≤屏高*hr，居中略偏上；
+// 小图最多放大 1.5 倍免糊，大图（套壳成品/长图）等比缩小整图可见。
+- (CGRect)fittedPinFrameForImage:(UIImage *)image
+                   maxWidthRatio:(CGFloat)widthRatio
+                  maxHeightRatio:(CGFloat)heightRatio {
+    CGSize bounds = _window.bounds.size;
+    CGFloat iw = MAX(1, image.size.width), ih = MAX(1, image.size.height);
+    CGFloat scale = MIN(bounds.width * widthRatio / iw,
+                        bounds.height * heightRatio / ih);
+    scale = MIN(scale, 1.5);
+    CGSize size = CGSizeMake(iw * scale, ih * scale);
+    CGFloat x = (bounds.width - size.width) / 2;
+    CGFloat y = bounds.height * 0.44 - size.height / 2; // 居中略偏上
+    y = MAX(12, MIN(bounds.height - size.height - 12, y));
+    return CGRectMake(x, y, size.width, size.height);
+}
+
+// 套壳成品/长图结果的悬浮贴图：适配尺寸 + 弹簧弹出；historyKind
+// 非空时以适配框记历史（套壳 save+pin、长图 longpin）。
+- (void)addFittedPinImage:(UIImage *)image
+                badgeText:(NSString *)badgeText
+              historyKind:(NSString *)historyKind
+            maxWidthRatio:(CGFloat)widthRatio
+           maxHeightRatio:(CGFloat)heightRatio {
+    if (!image.CGImage || ![self ensureWindow]) return;
+    if (_window.bounds.size.width < 1 || _window.bounds.size.height < 1) return;
+    CGRect frame = [self fittedPinFrameForImage:image
+                                  maxWidthRatio:widthRatio
+                                 maxHeightRatio:heightRatio];
+    if (historyKind.length)
+        [self addHistoryImage:image rect:frame kind:historyKind];
+    STSnapPinView *pin = [self makePinWithImage:image frame:frame];
+    pin.badgeText = badgeText;
+    pin.alpha = 0;
+    pin.transform = CGAffineTransformMakeScale(0.82, 0.82);
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.55 delay:0
+         usingSpringWithDamping:0.72 initialSpringVelocity:0.6
+                        options:UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                         pin.alpha = 1;
+                         pin.transform = CGAffineTransformIdentity;
+                     } completion:^(BOOL finished) {
+                         [weakSelf refreshWindowVisibility];
+                     }];
+}
+
+- (void)pinLongImage:(UIImage *)image {
+    // 长图整图预览：高上限放宽到 72% 让窄长条更宽些，捏合可再放大看细节。
+    [self addFittedPinImage:image badgeText:@"长" historyKind:@"longpin"
+              maxWidthRatio:0.62 maxHeightRatio:0.72];
 }
 
 - (void)pinImage:(UIImage *)image fromRect:(CGRect)rect recordHistory:(BOOL)record {
@@ -2219,7 +2325,9 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (![self presentViewController:vc]) [self showToast:@"无法打开分享"];
 }
 
-// 选区套壳（Clippa 式）：取选区裁图 -> 套壳渲染 -> 保存相册 -> toast，
+// 选区套壳（Clippa 式）：取选区裁图 -> 套壳渲染 -> 保存相册 -> 成功后
+// 成品以悬浮贴图呈现（适配 62%/55%、弹簧弹出、记历史 save+pin）+
+// toast「已套壳保存」；渲染/保存任一失败不贴图、只 toast 报错。
 // 退出框选在动作分发处已完成；渲染放后台队列不卡界面，素材不可用
 // toast 报错（与 URL 套壳一致，不静默换内置），成品黑图不保存。
 - (void)applyFrameAndSave:(UIImage *)image region:(BOOL)region {
@@ -2249,7 +2357,16 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
             }
             STSaveImageToAlbum(out, @"tk", ^(BOOL success, NSError *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf showToast:success ? @"已套壳并保存" : @"保存失败，请重试"];
+                    STSnapManager *strong = weakSelf;
+                    if (!strong) return;
+                    if (!success) {
+                        [strong showToast:@"保存失败，请重试"]; // 失败不贴
+                        return;
+                    }
+                    [strong addFittedPinImage:out badgeText:nil
+                                  historyKind:@"save+pin"
+                                maxWidthRatio:0.62 maxHeightRatio:0.55];
+                    [strong showToast:@"已套壳保存"];
                 });
             });
         }
@@ -2667,10 +2784,12 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
     if (indexPath.item >= 0 && (NSUInteger)indexPath.item < _historyShown.count) {
         NSDictionary *entry = _historyShown[(NSUInteger)indexPath.item];
         iv.image = [self historyImageForEntry:entry];
-        // 来源角标：贴图 / 复制 / 保存（旧条目无 kind 按贴图显示）。
+        // 来源角标：贴图/复制/保存/套壳/长图（旧条目无 kind 按贴图显示）。
         NSString *kind = entry[@"kind"];
         badge.text = [kind isEqualToString:@"copy"] ? @"复制" :
-                     [kind isEqualToString:@"save"] ? @"保存" : @"贴图";
+                     [kind isEqualToString:@"save"] ? @"保存" :
+                     [kind isEqualToString:@"save+pin"] ? @"套壳" :
+                     [kind isEqualToString:@"longpin"] ? @"长图" : @"贴图";
         badge.hidden = NO;
         [badge sizeToFit];
         CGFloat bw = badge.frame.size.width + 14;
@@ -3157,6 +3276,10 @@ static NSArray<NSString *> *STScanPayloads(UIImage *image) {
 
 + (void)pinImage:(UIImage *)image fromRect:(CGRect)rectInWindow {
     [[STSnapManager shared] pinImage:image fromRect:rectInWindow recordHistory:YES];
+}
+
++ (void)pinLongImage:(UIImage *)image {
+    [[STSnapManager shared] pinLongImage:image];
 }
 
 + (void)closeAll {
