@@ -1,5 +1,6 @@
 #import <Preferences/PSViewController.h>
 #import "../STIcons.h"
+UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *tint);
 #import "../STMingCuteIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
@@ -71,7 +72,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (CFStringRef)hiddenKey;
 - (NSArray<NSNumber *> *)savedOrder;
 - (void)saveOrder:(NSArray<NSNumber *> *)order;
-- (NSString *)footerText;
 - (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（底部条不含固定关闭）
 - (NSArray<NSString *> *)actionIconNames; // 与 actionTitles 同序的 MingCute 图标名
 - (NSInteger)urlActionID; // URL 按键 id（点行身进链接编辑页）
@@ -386,96 +386,48 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.section == 0) {
         content.text = @"插件开关";
-        content.image = STSettingIconNamed(@"power", 26.0);
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
+        content.image = STSettingIconNamedTinted(@"power", 26.0, UIColor.systemBlueColor);
         cell.accessoryView = self.masterSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if (path.section == 1) {
         if (path.row == 0) {
             content.text = @"套壳功能";
-            content.image = STSettingIconNamed(@"frame", 26.0);
-            content.imageProperties.tintColor = UIColor.systemIndigoColor;
+            content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor);
         } else if (path.row == 1) {
             content.text = @"水印功能";
-            content.image = STSettingIconNamed(@"watermark", 26.0);
-            content.imageProperties.tintColor = UIColor.systemPinkColor;
+            content.image = STSettingIconNamedTinted(@"watermark", 26.0, UIColor.systemPinkColor);
         } else if (path.row == 2) {
             content.text = @"保留原图功能选项";
-            content.image = STSettingIconNamed(@"danger", 26.0);
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
+            content.image = STSettingIconNamedTinted(@"danger", 26.0, UIColor.systemOrangeColor);
         } else if (path.row == 3) {
             content.text = @"控制中心图标";
-            content.image = STSettingIconNamed(@"editorFrame", 26.0);
-            content.imageProperties.tintColor = UIColor.systemPurpleColor;
-            content.secondaryText = @"套壳 / 编辑模块图标大小";
+            content.image = STSettingIconNamedTinted(@"editorFrame", 26.0, UIColor.systemPurpleColor);
         } else if (path.row == 4) {
             content.text = @"触发模式";
-            content.image = STSettingIconNamed(@"magic", 26.0) ?: [UIImage systemImageNamed:@"wand.and.stars"];
-            content.imageProperties.tintColor = UIColor.systemGreenColor;
-            NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
-            NSArray<NSString *> *names = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
-            content.secondaryText = names[(NSUInteger)MAX(0, MIN(3, mode))];
+            content.image = STSettingIconNamedTinted(@"magic", 26.0, UIColor.systemGreenColor);
         } else if (path.row == 5) {
             content.text = @"动作条按键选择";
-            content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.3.group"];
-            content.imageProperties.tintColor = UIColor.systemIndigoColor;
-            NSUInteger hidden = STActionBarHiddenMask();
-            NSUInteger shown = 0;
-            for (NSUInteger i = 0; i < ST_ACTION_BAR_COUNT; i++)
-                if (!(hidden & (1u << i))) shown++;
-            content.secondaryText =
-                [NSString stringWithFormat:@"已显示 %lu / %d 个按键",
-                 (unsigned long)shown, ST_ACTION_BAR_COUNT];
+            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemIndigoColor);
         } else if (path.row == 6) {
             content.text = @"底部按键选择";
-            content.image = STSettingIconNamed(@"keys", 26.0) ?: [UIImage systemImageNamed:@"rectangle.bottomthird.inset.filled"];
-            content.imageProperties.tintColor = UIColor.systemTealColor;
-            NSUInteger hidden = STBottomBarHiddenMask();
-            NSUInteger shown = 0;
-            for (NSUInteger i = 0; i < ST_BOTTOM_BAR_COUNT; i++)
-                if (i != ST_BOTTOM_BAR_CLOSE_ID && !(hidden & (1u << i))) shown++;
-            content.secondaryText =
-                [NSString stringWithFormat:@"已显示 %lu / 7 个按键 · 关闭固定最后",
-                 (unsigned long)shown];
+            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemTealColor);
         } else if (path.row == 7) {
             content.text = @"OCR 服务";
-            content.image = [UIImage systemImageNamed:@"text.viewfinder"];
-            content.imageProperties.tintColor = UIColor.systemBlueColor;
-            content.secondaryText = [NSString stringWithFormat:@"%@ · %@",
-                STOCRServiceTitles()[(NSUInteger)STOCRServiceValue()],
-                STOCRLanguageTitles()[(NSUInteger)STOCRLanguageValue()]];
+            content.image = STSettingIconNamedTinted(@"ocr", 26.0, UIColor.systemBlueColor);
         } else if (path.row == 8) {
             content.text = @"翻译服务";
-            content.image = [UIImage systemImageNamed:@"character.bubble"];
-            content.imageProperties.tintColor = UIColor.systemGreenColor;
-            STTranslateService service = STTranslateServiceValue();
-            content.secondaryText = service == STTranslateServiceOff
-                ? @"关闭"
-                : [NSString stringWithFormat:@"%@ · 译为%@",
-                   STTranslateServiceTitles()[(NSUInteger)service],
-                   STTranslateTargetTitles()[(NSUInteger)STTranslateTargetValue()]];
+            content.image = STSettingIconNamedTinted(@"translate", 26.0, UIColor.systemGreenColor);
         } else if (path.row == 9) {
             content.text = @"URL 按键";
-            content.image = [UIImage systemImageNamed:@"link"];
-            content.imageProperties.tintColor = UIColor.systemOrangeColor;
-            NSString *tap = STURLButtonTapLink(), *lng = STURLButtonLongLink();
-            content.secondaryText = (tap.length || lng.length)
-                ? [NSString stringWithFormat:@"点按 %@ · 长按 %@",
-                   tap.length ? tap : @"URL套壳", lng.length ? lng : @"URL编辑"]
-                : @"点按 URL套壳 · 长按 URL编辑（可自定义链接）";
+            content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemOrangeColor);
         } else {
             content.text = @"外观";
-            content.image = [UIImage systemImageNamed:@"paintpalette"];
-            content.imageProperties.tintColor = UIColor.systemPinkColor;
-            content.secondaryText = @"动作卡片背景颜色 · 选区框颜色";
+            content.image = STSettingIconNamedTinted(@"palette", 26.0, UIColor.systemPinkColor);
         }
         cell.accessoryView = STDisclosureAccessoryView();
     } else {
         content.text = @"关于截图工具";
-        content.image = STSettingIconNamed(@"info", 26.0);
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
-        NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.2";
-        content.secondaryText = [@"v" stringByAppendingString:version];
+        content.image = STSettingIconNamedTinted(@"info", 26.0, UIColor.systemBlueColor);
         cell.accessoryView = STDisclosureAccessoryView();
     }
     cell.contentConfiguration = content;
@@ -493,9 +445,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 3; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"调节控制中心里「套壳」「编辑」「长截图」模块的图标大小（图标始终居中显示）。重新打开控制中心后生效。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UISlider *)sliderWithValue:(CGFloat)value tag:(NSInteger)tag {
     UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 130, 32)];
     slider.minimumValue = 0.5;
@@ -528,21 +478,17 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.row == 0) {
         content.text = @"套壳图标大小";
-        content.image = STSettingIconNamed(@"frame", 26.0);
-        content.imageProperties.tintColor = UIColor.systemIndigoColor;
+        content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor);
         cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_FRAME_GLYPH_SCALE_KEY] tag:0]];
     } else if (path.row == 1) {
         content.text = @"编辑图标大小";
-        content.image = STSettingIconNamed(@"mkEditCrop", 26.0);
-        content.imageProperties.tintColor = UIColor.systemOrangeColor;
+        content.image = STSettingIconNamedTinted(@"mkEditCrop", 26.0, UIColor.systemOrangeColor);
         cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_EDIT_GLYPH_SCALE_KEY] tag:1]];
     } else {
         content.text = @"长截图图标大小";
-        content.image = STSettingIconNamed(@"long", 26.0);
-        content.imageProperties.tintColor = UIColor.systemTealColor;
+        content.image = STSettingIconNamedTinted(@"long", 26.0, UIColor.systemTealColor);
         cell.accessoryView = [self sliderBox:[self sliderWithValue:[self storedScaleForKey:ST_CC_LONG_GLYPH_SCALE_KEY] tag:2]];
     }
-    content.secondaryText = @"居中显示 · 50% – 150%";
     cell.contentConfiguration = content;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return cell;
@@ -609,8 +555,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSArray<UISwitch *> *switches = @[self.frameNoKeepSwitch, self.longNoKeepSwitch, self.editNoKeepSwitch, self.recNoKeepVideoSwitch];
     NSInteger row = MIN((NSInteger)path.row, (NSInteger)3);
     content.text = titles[(NSUInteger)row];
-    content.image = STSettingIconNamed(icons[(NSUInteger)row], 26.0);
-    content.imageProperties.tintColor = colors[(NSUInteger)row];
+    content.image = STSettingIconNamedTinted(icons[(NSUInteger)row], 26.0, colors[(NSUInteger)row]);
     cell.accessoryView = switches[(NSUInteger)row];
     cell.contentConfiguration = content;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -690,69 +635,47 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
         content.text = @"套壳选择";
-        content.image = STSettingIconNamed(@"gallery", 26.0);
-        content.imageProperties.tintColor = UIColor.systemIndigoColor;
-        NSString *uid = STSelectedFrame();
-        BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
-        NSString *folderName = uid && !builtin ? STFrameFolder(uid).lastPathComponent : nil;
-        content.secondaryText = !uid ? @"请点选素材" : builtin ? @"内置极窄边框" : (folderName.length ? folderName : @"自定义");
+        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemIndigoColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"result"]) {
         content.text = @"套壳结果";
-        content.image = STSettingIconNamed(@"gallery", 26.0);
-        content.imageProperties.tintColor = UIColor.systemPinkColor;
-        content.secondaryText = [NSString stringWithFormat:@"%@（不再悬浮贴图）",
-            STFrameResultDestinationTitle(STFrameResultDestinationValue())];
+        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemPinkColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"bgm"]) {
         content.text = @"导入 BGM";
-        content.image = STSettingIconNamed(@"music", 26.0);
-        content.imageProperties.tintColor = UIColor.systemGreenColor;
-        NSArray<NSURL *> *bgms = STBGMURLs();
-        content.secondaryText = bgms.count ? [NSString stringWithFormat:@"已导入 %lu 首 · %@", (unsigned long)bgms.count, bgms.firstObject.lastPathComponent] : @"未导入（可多选）";
+        content.image = STSettingIconNamedTinted(@"musicLibrary", 26.0, UIColor.systemGreenColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"askBGM"]) {
         content.text = @"套壳时询问 BGM";
-        content.image = STSettingIconNamed(@"music", 26.0);
-        content.imageProperties.tintColor = UIColor.systemGreenColor;
+        content.image = STSettingIconNamedTinted(@"musicLibrary", 26.0, UIColor.systemGreenColor);
         cell.accessoryView = self.askBGMSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([mode isEqualToString:@"url"]) {
         content.text = @"URL套壳";
-        content.image = STSettingIconNamed(@"url", 26.0);
-        content.imageProperties.tintColor = UIColor.systemBlueColor;
-        content.secondaryText = @"打开链接即给当前截图套壳";
+        content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemBlueColor);
         cell.accessoryView = self.urlSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([mode isEqualToString:@"urlLink"]) {
         content.text = [NSString stringWithFormat:@"链接：%@", STURLFrameLink()];
-        content.image = STSettingIconNamed(@"url", 26.0);
-        content.imageProperties.tintColor = UIColor.systemTealColor;
-        content.secondaryText = @"点按修改（清空=恢复默认）";
+        content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemTealColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"urlEdit"]) {
         content.text = @"URL编辑";
-        content.image = STSettingIconNamed(@"url", 26.0);
-        content.imageProperties.tintColor = UIColor.systemOrangeColor;
-        content.secondaryText = @"打开链接即编辑当前截图";
+        content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemOrangeColor);
         cell.accessoryView = self.urlEditSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([mode isEqualToString:@"urlEditLink"]) {
         content.text = [NSString stringWithFormat:@"链接：%@", STURLEditLink()];
-        content.image = STSettingIconNamed(@"url", 26.0);
-        content.imageProperties.tintColor = UIColor.systemTealColor;
-        content.secondaryText = @"点按修改（清空=恢复默认）";
+        content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemTealColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"rec"]) {
         content.text = @"启用录屏套壳";
-        content.image = STSettingIconNamed(@"record", 26.0);
-        content.imageProperties.tintColor = UIColor.systemRedColor;
+        content.image = STSettingIconNamedTinted(@"record", 26.0, UIColor.systemRedColor);
         cell.accessoryView = self.recSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
         content.text = @"导入 BGM 不保留原视频音频";
-        content.image = STSettingIconNamed(@"volumeoff", 26.0);
-        content.imageProperties.tintColor = UIColor.systemOrangeColor;
+        content.image = STSettingIconNamedTinted(@"volumeoff", 26.0, UIColor.systemOrangeColor);
         cell.accessoryView = self.bgmMuteSwitch;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
@@ -895,7 +818,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 
 @interface STWatermarkSegmentedCell : UITableViewCell
 @property(nonatomic,strong) UILabel *titleLabel;
-@property(nonatomic,strong) UILabel *detailLabel;
 @property(nonatomic,strong) UISegmentedControl *segmented;
 @end
 
@@ -910,13 +832,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         self.segmented = [[UISegmentedControl alloc] initWithItems:@[]];
         [self.contentView addSubview:self.segmented];
         self.detailLabel = [[UILabel alloc] init];
-        self.detailLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
-        self.detailLabel.textColor = UIColor.secondaryLabelColor;
-        self.detailLabel.numberOfLines = 1;
-        self.detailLabel.adjustsFontSizeToFitWidth = YES;
-        self.detailLabel.minimumScaleFactor = 0.8;
-        [self.contentView addSubview:self.detailLabel];
-    }
+            }
     return self;
 }
 - (void)layoutSubviews {
@@ -924,7 +840,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CGFloat w = CGRectGetWidth(self.contentView.bounds);
     self.titleLabel.frame = CGRectMake(16, 8, w - 32, 20);
     self.segmented.frame = CGRectMake(16, 32, w - 32, 34);
-    self.detailLabel.frame = CGRectMake(16, 70, w - 32, 16);
 }
 @end
 
@@ -1047,19 +962,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 10; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    // 上次截图处理时的水印诊断（截图服务写）。
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id diagValue = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("STWatermarkLastDiag"), ST_DOMAIN));
-    NSString *debug = [diagValue isKindOfClass:NSString.class] ? diagValue : nil;
-    if (!debug.length) {
-        for (NSString *dir in STWatermarkFallbackDirs()) {
-            debug = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.debug"] encoding:NSUTF8StringEncoding error:nil];
-            if (debug.length) break;
-        }
-    }
-    return debug.length ? [@"上次截图水印诊断：" stringByAppendingString:debug] : nil;
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
     if (path.row == 4 || path.row == 5) return 92.0;
     return UITableViewAutomaticDimension;
@@ -1113,9 +1016,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"预览水印效果";
-        content.image = STSettingIconNamed(@"watermarkPhoto", 26.0);
-        content.imageProperties.tintColor = UIColor.systemTealColor;
-        content.secondaryText = STWatermarkReady() ? @"用示例图预览水印" : @"未选择素材";
+        content.image = STSettingIconNamedTinted(@"watermarkPhoto", 26.0, UIColor.systemTealColor);
         cell.accessoryView = STDisclosureAccessoryView();
         cell.contentConfiguration = content;
         return cell;
@@ -1129,8 +1030,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         NSArray<UISwitch *> *switches = @[self.shotWatermarkSwitch, self.frameWatermarkSwitch, self.longWatermarkSwitch, self.recWatermarkSwitch];
         NSUInteger row = (NSUInteger)path.row;
         content.text = titles[row];
-        content.image = STSettingIconNamed(icons[row], 26.0);
-        content.imageProperties.tintColor = colors[row];
+        content.image = STSettingIconNamedTinted(icons[row], 26.0, colors[row]);
         cell.contentConfiguration = content;
         cell.accessoryView = switches[row];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -1148,7 +1048,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 [cell.segmented addTarget:self action:@selector(modeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
             }
             cell.segmented.selectedSegmentIndex = STWatermarkModeValue() == STWatermarkModeAfterFrame ? 1 : 0;
-            cell.detailLabel.text = STWatermarkModeTitle(STWatermarkModeValue());
         } else {
             cell.titleLabel.text = @"水印混合模式";
             if (cell.segmented.numberOfSegments != 5) {
@@ -1158,7 +1057,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                 [cell.segmented addTarget:self action:@selector(blendSegmentChanged:) forControlEvents:UIControlEventValueChanged];
             }
             cell.segmented.selectedSegmentIndex = STWatermarkBlendModeValue();
-            cell.detailLabel.text = STWatermarkBlendModeTitle(STWatermarkBlendModeValue());
         }
         return cell;
     }
@@ -1167,8 +1065,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         BOOL isOpacity = path.row == 6;
         content.text = isOpacity ? @"水印不透明度" : @"高斯模糊强度";
-        content.image = STSettingIconNamed(isOpacity ? @"watermarkOpacity" : @"watermarkBlur", 26.0);
-        content.imageProperties.tintColor = isOpacity ? UIColor.systemPurpleColor : UIColor.systemIndigoColor;
+        content.image = STSettingIconNamedTinted(isOpacity ? @"watermarkOpacity" : @"watermarkBlur", 26.0, isOpacity ? UIColor.systemPurpleColor : UIColor.systemIndigoColor);
         UISlider *slider = isOpacity ? [self watermarkSliderMin:0.0 max:1.0 value:STWatermarkOpacityValue() tag:1]
                                      : [self watermarkSliderMin:0.0 max:100.0 value:STWatermarkBlurValue() tag:2];
         UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 180, 32)];
@@ -1189,19 +1086,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
     content.text = @"选择水印素材";
-    content.image = STSettingIconNamed(@"watermarkPhoto", 26.0);
-    content.imageProperties.tintColor = UIColor.systemPinkColor;
-    NSArray<NSString *> *files = STWatermarkLibraryFiles();
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id active = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ACTIVE_KEY, ST_DOMAIN));
-    NSString *activeFile = [active isKindOfClass:NSString.class] ? active : nil;
-    if (activeFile.length && [files containsObject:activeFile]) {
-        content.secondaryText = [NSString stringWithFormat:@"当前：%@ · 共 %lu 个", STWatermarkLibraryDisplayName(activeFile), (unsigned long)files.count];
-    } else if (files.count) {
-        content.secondaryText = [NSString stringWithFormat:@"共 %lu 个素材", (unsigned long)files.count];
-    } else {
-        content.secondaryText = @"未选择（点按进入素材库）";
-    }
+    content.image = STSettingIconNamedTinted(@"watermarkPhoto", 26.0, UIColor.systemPinkColor);
     cell.accessoryView = STDisclosureAccessoryView();
     cell.contentConfiguration = content;
     return cell;
@@ -1435,12 +1320,10 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         if (path.row == 0) {
             content.text = @"从相册/文件选择";
-            content.image = STSettingIconNamed(@"folder", 26.0);
-            content.imageProperties.tintColor = UIColor.systemBlueColor;
+            content.image = STSettingIconNamedTinted(@"folder", 26.0, UIColor.systemBlueColor);
         } else {
             content.text = @"导入 ZIP 水印包";
-            content.image = STSettingIconNamed(@"filezip", 26.0);
-            content.imageProperties.tintColor = UIColor.systemTealColor;
+            content.image = STSettingIconNamedTinted(@"filezip", 26.0, UIColor.systemTealColor);
         }
         cell.contentConfiguration = content;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -1457,7 +1340,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     BOOL on = [active isKindOfClass:NSString.class] && [active isEqualToString:file];
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
     content.text = STWatermarkLibraryDisplayName(file);
-    content.secondaryText = on ? @"当前正在使用" : @"点按启用 · 右侧 ⓘ 查看/重命名/删除";
     content.image = [self thumbnailForImage:image side:48.0] ?: STSettingIconNamed(@"watermarkPhoto", 26.0);
     content.imageProperties.maximumSize = CGSizeMake(48, 48);
     content.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
@@ -1742,15 +1624,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSArray<NSNumber *> *)savedOrder { return STActionBarOrder(); }
 - (void)saveOrder:(NSArray<NSNumber *> *)order { STActionBarSaveOrder(order); }
 - (NSArray<NSString *> *)actionIconNames {
-    // 与框选动作卡片同一套 MingCute 图标（STFreezeSelect 工具行）。
+    // 图标 key（STSettingIconNamedTinted 的 Solar 双调图标）。
     return @[@"pin", @"copy", @"save", @"share", @"edit",
              @"frame", @"ocr", @"qrcode", @"history", @"close",
              @"link", @"translate"];
 }
 - (NSInteger)urlActionID { return 10; }
-- (NSString *)footerText {
-    return @"选择框选动作卡片上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整工具行顺序。历史与关闭显示在卡片顶行右侧，开关同样控制其显示；关闭「关闭」按键后，仍可点底部条关闭键取消框选。点 URL 行可编辑点按 / 长按自定义链接（默认空链接 = URL 套壳 / URL 编辑）。";
-}
 - (NSArray<NSNumber *> *)allActionIDs {
     NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
     for (NSInteger i = 0; i < [self buttonCount]; i++) [ids addObject:@(i)];
@@ -1772,31 +1651,22 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     return [self buttonCount];
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return [self footerText];
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = [self actionTitles][(NSUInteger)action];
-    // 每行显示对应按键的 MingCute 图标（与动作卡片/底部条同一套，
-    // template 着色随深浅色适配）；预留固定尺寸保证文字左缘对齐。
+    // 每行显示对应按键的 Solar 粗体双调彩色图标（底砖+主色）；
+    // 预留固定尺寸保证文字左缘对齐。
     NSString *iconName = [self actionIconNames][(NSUInteger)action];
-    content.image = [STMingCuteIcon(iconName)
-        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    content.imageProperties.tintColor = [self iconTintColorForName:iconName];
+    NSString *settingIcon = [iconName isEqualToString:@"link"] ? @"url"
+        : [iconName isEqualToString:@"longshot"] ? @"long" : iconName;
+    content.image = STSettingIconNamedTinted(settingIcon, 26.0,
+        [self iconTintColorForName:iconName]);
     content.imageProperties.maximumSize = CGSizeMake(26, 26);
     content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
     BOOL isURL = action == [self urlActionID];
-    if (isURL) {
-        NSString *tap = STURLButtonTapLink(), *lng = STURLButtonLongLink();
-        content.secondaryText = (tap.length || lng.length)
-            ? [NSString stringWithFormat:@"点按 %@ · 长按 %@",
-               tap.length ? tap : @"URL套壳", lng.length ? lng : @"URL编辑"]
-            : @"点按 URL套壳 · 长按 URL编辑 · 点此编辑链接";
-        content.secondaryTextProperties.numberOfLines = 1;
-    }
     cell.contentConfiguration = content;
     // 只有 URL 行可点（进链接编辑页）；其余行不响应点按，开关/≡ 照常。
     cell.selectionStyle = isURL ? UITableViewCellSelectionStyleDefault
@@ -2007,9 +1877,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [full addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后
     STBottomBarSaveOrder(full);
 }
-- (NSString *)footerText {
-    return @"选择框选时底部常驻条上显示的按键，至少保留一个；按住开关右边的 ≡ 上下拖动可调整顺序。关闭按键固定在底部条最后，不可隐藏、不可排序。底部按键全部按全屏作用（截图/套壳/长截图/OCR/翻译/URL/编辑均整屏，不受选区影响）。点 URL 行可编辑点按 / 长按自定义链接（默认空链接 = URL 套壳 / URL 编辑）。";
-}
 @end
 
 @implementation STButtonGlowTierController {
@@ -2025,13 +1892,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     self.title = @"按键图标炫光";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     _tierButtons = [NSMutableArray array];
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
-    hint.tag = 7001;
-    hint.text = @"只亮按键图标，文字保持普通颜色";
-    hint.font = [UIFont systemFontOfSize:13];
-    hint.textColor = UIColor.secondaryLabelColor;
-    hint.textAlignment = NSTextAlignmentCenter;
-    [self.view addSubview:hint];
     for (NSInteger tier = 0; tier < 10; tier++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = tier;
@@ -2042,8 +1902,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         btn.layer.borderWidth = 1.0;
         btn.layer.borderColor = UIColor.separatorColor.CGColor;
         UIImageView *iv = [[UIImageView alloc] initWithImage:
-            [[UIImage systemImageNamed:@"camera.viewfinder"]
-                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+            STIconNamedSized(@"camera", 30.0)];
         iv.tag = 8002;
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
@@ -2095,18 +1954,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
     CGFloat top = self.view.safeAreaInsets.top + 12;
-    UILabel *hint = [self.view viewWithTag:7001];
-    hint.frame = CGRectMake(16, top, b.size.width - 32, 20);
     CGFloat margin = 16, gap = 12;
     CGFloat cellW = (b.size.width - margin * 2 - gap * 2) / 3.0;
     CGFloat cellH = cellW * 0.92;
     // 关闭档整行，九档 3x3
     UIButton *off = _tierButtons[0];
-    off.frame = CGRectMake(margin, top + 30, b.size.width - margin * 2, 52);
+    off.frame = CGRectMake(margin, top, b.size.width - margin * 2, 52);
     for (NSInteger tier = 1; tier < 10; tier++) {
         NSInteger idx = tier - 1;
         CGFloat x = margin + (idx % 3) * (cellW + gap);
-        CGFloat y = top + 30 + 52 + gap + (idx / 3) * (cellH + gap);
+        CGFloat y = top + 52 + gap + (idx / 3) * (cellH + gap);
         _tierButtons[(NSUInteger)tier].frame = CGRectMake(x, y, cellW, cellH);
     }
     for (UIButton *btn in _tierButtons) {
@@ -2142,14 +1999,13 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                                       : UIColor.separatorColor.CGColor;
         UIImageView *iv = [btn viewWithTag:8002];
         if (tier == 0) {
-            iv.image = [[UIImage systemImageNamed:@"camera.viewfinder"]
-                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            iv.image = STIconNamedSized(@"camera", 30.0);
             iv.tintColor = UIColor.secondaryLabelColor;
         } else {
             // 样本同按键：只 logo 笔画渐变着色，底透明不发光
             static UIImage *sample = nil;
             if (!sample)
-                sample = [UIImage systemImageNamed:@"camera.viewfinder"];
+                sample = STIconNamedSized(@"camera", 30.0);
             iv.image = STButtonGlowIconImage(sample, tier, _glowPhase,
                                              CGSizeMake(34, 34));
             iv.tintColor = nil;
@@ -2190,11 +2046,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (section == 1) return @"选区框颜色";
     return nil;
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片与底部常驻条共用此背景色，图标与文字随明暗自动黑白。点按自定义颜色，透明度在取色器里调。按键图标炫光九档配色，只亮图标、文字保持普通颜色。";
-    if (section == 1) return @"边框、圆点手柄与卡片顶行尺寸文字跟随此颜色，默认霞红。发光开启后边框与圆点带框色辉光。";
-    return @"改色后下次触发框选即生效。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (CFStringRef)keyForSection:(NSInteger)section {
     return section == 0 ? ST_CARD_BG_COLOR_KEY : ST_SELECTION_COLOR_KEY;
 }
@@ -2270,8 +2122,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (path.section == 2) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"恢复默认外观";
-        content.image = STSettingIconNamed(@"reset", 26.0);
-        content.imageProperties.tintColor = UIColor.systemRedColor;
+        content.image = STSettingIconNamedTinted(@"reset", 26.0, UIColor.systemRedColor);
         content.textProperties.color = UIColor.systemRedColor;
         cell.contentConfiguration = content;
         return cell;
@@ -2279,9 +2130,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     if (path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = path.section == 0 ? @"背景颜色" : @"框颜色";
-        content.image = [UIImage systemImageNamed:@"paintpalette"];
-        content.imageProperties.tintColor = [self colorForSection:path.section];
-        content.secondaryText = [self hexTextForSection:path.section];
+        content.image = STSettingIconNamedTinted(@"palette", 26.0, [self colorForSection:path.section]);
         cell.contentConfiguration = content;
         // 右侧色块预览 + 箭头，点按打开系统取色器。
         UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
@@ -2298,16 +2147,14 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         if (path.section == 0) {
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
             content.text = @"按键图标炫光";
-            content.secondaryText = [NSString stringWithFormat:@"九档配色 · 当前：%@（只亮图标，文字普通色）",
-                STButtonGlowTierNames()[(NSUInteger)STButtonGlowTier()]];
-            content.image = [UIImage systemImageNamed:@"sparkles"];
+            content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPurpleColor);
             cell.contentConfiguration = content;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框发光";
-        content.secondaryText = @"边框与圆点带框色辉光";
+        content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPinkColor);
         cell.contentConfiguration = content;
         UISwitch *toggle = [UISwitch new];
         toggle.on = STSelectionFrameGlowEnabled();
@@ -2365,17 +2212,12 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 4; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"全面屏机型：音量增+电源键；Home 键机型：Home+电源键。\n原生：使用系统截图。\n标准模式：在实时画面上拖动框选（画面不冻结），点框内贴图、双击全屏。即时模式：拖动拉框，松手立即贴图。冻结模式：先定格当前画面，再拖动框选，其余操作与标准模式相同。说明：贴图可拖动、捏合缩放、双击关闭、三击保存并关闭、长按打开菜单、甩出屏幕极限边缘贴图显示关闭按键图标；多张贴图共存且不挡下面 App 的触摸。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     NSArray<NSString *> *titles = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
-    NSArray<NSString *> *subs = @[@"使用系统截图（音量上 + 电源键）", @"实时画面框选，点框内贴图、关闭键取消", @"每次自己拉框，松手立即贴图", @"定格画面框选，点框内贴图、关闭键取消"];
     NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
     cell.textLabel.text = titles[(NSUInteger)path.row];
-    cell.detailTextLabel.text = subs[(NSUInteger)path.row];
-    cell.detailTextLabel.numberOfLines = 0;
     cell.accessoryType = (path.row == mode) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
 }
@@ -2441,12 +2283,9 @@ static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked) {
 
 static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     UITableViewCell *cell = [[UITableViewCell alloc]
-        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.textLabel.text = title;
-    NSString *value = STPrefString(key);
-    cell.detailTextLabel.text = value.length ? @"已填写（点按修改）" : @"未填写（点按填写）";
-    cell.detailTextLabel.textColor = value.length ? UIColor.secondaryLabelColor
-                                                  : UIColor.systemOrangeColor;
+    (void)key;
     cell.accessoryView = STDisclosureAccessoryView();
     return cell;
 }
@@ -2536,14 +2375,10 @@ static void STShowTestReport(UIViewController *owner, NSString *title,
 
 static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     UITableViewCell *cell = [[UITableViewCell alloc]
-        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.textLabel.text = running ? @"测试中…" : title;
     cell.textLabel.textColor = running ? UIColor.secondaryLabelColor
                                        : UIColor.systemBlueColor;
-    cell.detailTextLabel.text = running
-        ? @"正在走当前服务完整链路，请稍候"
-        : @"点按运行，结果页显示耗时与链路诊断";
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     if (running) {
         UIActivityIndicatorView *spin = [[UIActivityIndicatorView alloc]
             initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -2581,15 +2416,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
         default: return @"识别测试";
     }
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    switch (section) {
-        case 0: return @"系统 Vision 在本机识别，不联网。选择百度/腾讯后，框选图片会发送到对应服务器识别；未填密钥或识别失败时自动回退系统 Vision 并提示原因。";
-        case 2: return @"在百度智能云控制台创建文字识别应用后获取 API Key 与 Secret Key。密钥只保存在本机。";
-        case 3: return @"在腾讯云控制台开通文字识别 OCR 后获取 SecretId 与 SecretKey。密钥只保存在本机。";
-        case 4: return @"生成一张中英文测试图，走当前识别服务完整链路识别，结果页显示识别文字、耗时与守护链路诊断。";
-        default: return nil;
-    }
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0:
@@ -2693,15 +2520,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
         default: return @"翻译测试";
     }
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    switch (section) {
-        case 0: return @"开启后，OCR 识别结果面板会出现「翻译」按钮。谷歌翻译免密钥；有道/百度需填写自己的密钥；系统翻译走系统 Translation 框架，iOS 15+ 即可用（首次使用可能需下载语言包），不可用时提示并回退谷歌。系统 Vision 只负责识别文字、不做翻译。谷歌/有道/百度翻译时识别文本会发送到对应服务器。";
-        case 2: return @"在有道智云控制台创建文本翻译应用后获取应用 ID（appKey）与应用密钥（appSecret）。密钥只保存在本机。";
-        case 3: return @"在百度翻译开放平台获取 APP ID 与密钥。密钥只保存在本机。";
-        case 4: return @"用固定英文句走当前翻译服务，结果页显示译文、耗时与守护链路诊断（系统翻译命中的类名/错误见日志尾部）。";
-        default: return nil;
-    }
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0:
@@ -2792,20 +2611,12 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 2; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"填写链接后，底部条 URL 按键点按/长按会打开该链接，可呼出别的插件的 URL scheme（如 activator://、shortcuts://）。留空则保持默认：点按 URL 套壳、长按 URL 编辑。链接须带 scheme，如 xxx://action。";
-}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc]
-        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     BOOL tap = path.row == 0;
-    NSString *link = tap ? STURLButtonTapLink() : STURLButtonLongLink();
     cell.textLabel.text = tap ? @"点按链接" : @"长按链接";
-    cell.detailTextLabel.text = link.length ? link
-        : (tap ? @"未填写（默认 URL 套壳）" : @"未填写（默认 URL 编辑）");
-    cell.detailTextLabel.textColor = link.length ? UIColor.secondaryLabelColor
-                                                  : UIColor.systemOrangeColor;
-    cell.detailTextLabel.numberOfLines = 0;
     cell.accessoryView = STDisclosureAccessoryView();
     return cell;
 }

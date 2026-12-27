@@ -34,6 +34,8 @@
 #import <unistd.h>
 #import <sys/stat.h>
 
+UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *tint);
+
 typedef NS_ENUM(NSInteger, STSnapMode) {
     STSnapStandard = 1, STSnapInstant = 2, STSnapFreeze = 3
 };
@@ -3591,11 +3593,16 @@ static BOOL STEditorIsOpen(void) {
     hairline.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
     hairline.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [bar.contentView addSubview:hairline];
+    // 带底砖双调彩色图标（不要纯 logo），与设置行同风格。
     NSArray<NSArray<NSString *> *> *items = @[
-        @[@"doc.on.doc", @"复制"],
-        @[@"square.and.arrow.down", @"保存"],
+        @[@"copy", @"复制"],
+        @[@"save", @"保存"],
         @[@"pin", @"贴图"],
-        @[@"trash", @"删除"],
+        @[@"danger", @"删除"],
+    ];
+    NSArray<UIColor *> *iconColors = @[
+        UIColor.systemBlueColor, UIColor.systemGreenColor,
+        UIColor.systemOrangeColor, UIColor.systemRedColor,
     ];
     CGFloat itemW = bounds.size.width / items.count;
     for (NSUInteger i = 0; i < items.count; i++) {
@@ -3606,10 +3613,9 @@ static BOOL STEditorIsOpen(void) {
         btn.tintColor = destructive ? UIColor.systemRedColor
                                     : UIColor.whiteColor;
         UIImageView *icon = [[UIImageView alloc] initWithImage:
-            [UIImage systemImageNamed:items[i][0]]];
+            STSettingIconNamedTinted(items[i][0], 28.0, iconColors[i])];
         icon.contentMode = UIViewContentModeScaleAspectFit;
-        icon.tintColor = btn.tintColor;
-        icon.frame = CGRectMake((itemW - 24) / 2, 4, 24, 24);
+        icon.frame = CGRectMake((itemW - 28) / 2, 2, 28, 28);
         icon.userInteractionEnabled = NO;
         [btn addSubview:icon];
         UILabel *label = [[UILabel alloc]
