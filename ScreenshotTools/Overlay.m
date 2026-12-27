@@ -1016,10 +1016,10 @@ BOOL STPerformSystemScreenshotWithPreview(void) {
     SEL plainSel = NSSelectorFromString(@"takeScreenshot");
     BOOL useEdit = [springBoard respondsToSelector:editSel] &&
                    STMethodSignatureMatches(
-                       class_getInstanceMethod(springBoard.class, editSel), YES);
+                       class_getInstanceMethod([springBoard class], editSel), YES);
     BOOL usePlain = !useEdit && [springBoard respondsToSelector:plainSel] &&
                     STMethodSignatureMatches(
-                        class_getInstanceMethod(springBoard.class, plainSel), NO);
+                        class_getInstanceMethod([springBoard class], plainSel), NO);
     if (!useEdit && !usePlain) return NO;
     gSTScreenshotBypassArmed = YES;
     gSTScreenshotBypassExpiry = now + 2.0; // 超时未消费自动清除（见上）
