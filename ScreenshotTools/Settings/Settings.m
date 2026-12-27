@@ -831,8 +831,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         [self.contentView addSubview:self.titleLabel];
         self.segmented = [[UISegmentedControl alloc] initWithItems:@[]];
         [self.contentView addSubview:self.segmented];
-        self.detailLabel = [[UILabel alloc] init];
-            }
+    }
     return self;
 }
 - (void)layoutSubviews {
