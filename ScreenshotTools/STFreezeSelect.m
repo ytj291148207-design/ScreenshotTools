@@ -1633,10 +1633,15 @@ static const char STGlowOriginalImageKey;
     [self.superview bringSubviewToFront:self];
     __weak typeof(self) weakSelf = self;
     UIAction * (^make)(NSString *, NSString *, NSInteger, BOOL) =
-        ^UIAction *(NSString *title, NSString *symbol, NSInteger action, BOOL destructive) {
-            // "shadow" 等新 SF Symbol 在 iOS 15 返回 nil，回退旧图标。
-            UIImage *menuIcon = [UIImage systemImageNamed:symbol]
-                ?: [UIImage systemImageNamed:@"circle.lefthalf.filled"];
+        ^UIAction *(NSString *title, NSString *iconKey, NSInteger action, BOOL destructive) {
+            // 与动作条/底部按键同一套 Solar 双调图标；72px 按 @3x
+            // 折算 24pt，template 染色由系统菜单处理（含 destructive 红）。
+            UIImage *raw = STMingCuteIcon(iconKey);
+            UIImage *menuIcon = raw.CGImage
+                ? [[UIImage imageWithCGImage:raw.CGImage scale:3.0
+                                 orientation:UIImageOrientationUp]
+                      imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]
+                : nil;
             UIAction *a = [UIAction actionWithTitle:title
                                               image:menuIcon
                                          identifier:nil
@@ -1651,16 +1656,16 @@ static const char STGlowOriginalImageKey;
                             STActionToggleShadow, NO);
     shadow.state = _shadowOn ? UIMenuElementStateOn : UIMenuElementStateOff;
     NSArray<UIMenuElement *> *items = @[
-        make(@"复制", @"doc.on.doc", STActionCopy, NO),
-        make(@"保存", @"square.and.arrow.down", STActionSave, NO),
-        make(@"分享", @"square.and.arrow.up", STActionShare, NO),
-        make(@"编辑", @"pencil", STActionEdit, NO),
-        make(@"套壳", @"iphone", STActionFrame, NO),
-        make(@"OCR", @"text.viewfinder", STActionOCR, NO),
-        make(@"扫码", @"qrcode.viewfinder", STActionScan, NO),
+        make(@"复制", @"copy", STActionCopy, NO),
+        make(@"保存", @"save", STActionSave, NO),
+        make(@"分享", @"share", STActionShare, NO),
+        make(@"编辑", @"edit", STActionEdit, NO),
+        make(@"套壳", @"frame", STActionFrame, NO),
+        make(@"OCR", @"ocr", STActionOCR, NO),
+        make(@"扫码", @"qrcode", STActionScan, NO),
         shadow,
-        make(@"关闭此图", @"xmark.circle", STActionClosePin, YES),
-        make(@"关闭全部", @"xmark.circle.fill", STActionCloseAllPins, YES),
+        make(@"关闭此图", @"close", STActionClosePin, YES),
+        make(@"关闭全部", @"trash", STActionCloseAllPins, YES),
     ];
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
                                                    previewProvider:nil

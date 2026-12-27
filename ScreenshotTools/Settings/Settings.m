@@ -260,10 +260,9 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 1) return 11;
-    if (section == 2) return 1;
     return 1;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
@@ -289,8 +288,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         else if (path.row == 9) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 10) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         if (next) [self.navigationController pushViewController:next animated:YES];
-    } else if (path.section == 2 && path.row == 0) {
-        [self showAbout];
     }
 }
 - (void)confirmResetSettings {
@@ -329,23 +326,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         [self refreshSwitches];
         [self showMessage:@"已恢复默认设置。"];
     }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-- (void)showAbout {
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.2";
-    NSString *message = [NSString stringWithFormat:
-        @"版本 %@\n\n"
-        @"【快捷按键】截图预览旁悬浮按键（横排）：套壳、编辑、长截图；可调整排序、位置、按键大小、背景透明度 / 颜色、文字颜色 / 大小与按键动画。\n\n"
-        @"【套壳】内置极窄边框；支持自定义套壳（PNG 四点定位、JSON CFG、ZIP 素材包导入）；可按需保留或删除原图。\n\n"
-        @"【水印】支持套壳 / 长截图 / 录屏水印；水印模式（壳内 / 壳外）；混合模式（正常 / 叠加 / 滤色 / 柔光 / 高斯模糊）；可调不透明度、高斯模糊强度，可导入多张水印素材并预览效果。\n\n"
-        @"【图片编辑（冻结模式）】点「编辑」立即冻结当前画面并显示编辑工具条：箭头（可编号）、涂鸦（形状识别）、打码、方框、高亮、文字、放大镜、裁切、撤销 / 重做、复制、一键套壳。\n\n"
-        @"【长截图】自动识别重叠区域，拼接为一张长图；控制中心「长截图」模块可开始滚动长截图：边滑边拼，左侧监控窗实时预览，停止滑动自动完成，可继续 / 保留 / 删除。\n\n"
-        @"【录屏套壳】GPU 加速合成，支持导入 BGM（可保留原声或替换），显示紧凑液态流光进度提示。\n\n"
-        @"【其他】「保留原图功能选项」可自动删除原图。\n\n"
-        @"在 设置 → 截图工具 中可自由开关功能与调整外观。\n"
-        @"作者 Ntonia 很懒，有问题反馈，有空再修复。", version];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (NSString *)frameFeatureSummary {
@@ -424,10 +404,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             content.text = @"外观";
             content.image = STSettingIconNamedTinted(@"palette", 26.0, UIColor.systemPinkColor);
         }
-        cell.accessoryView = STDisclosureAccessoryView();
-    } else {
-        content.text = @"关于截图工具";
-        content.image = STSettingIconNamedTinted(@"info", 26.0, UIColor.systemBlueColor);
         cell.accessoryView = STDisclosureAccessoryView();
     }
     cell.contentConfiguration = content;
@@ -2215,8 +2191,15 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     NSArray<NSString *> *titles = @[@"iOS 原生截图", @"标准模式", @"即时模式", @"冻结模式"];
+    NSArray<NSString *> *icons = @[@"camera", @"mkEditCrop", @"pin", @"snowflake"];
+    NSArray<UIColor *> *colors = @[UIColor.systemBlueColor, UIColor.systemIndigoColor,
+                                   UIColor.systemOrangeColor, UIColor.systemTealColor];
     NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
-    cell.textLabel.text = titles[(NSUInteger)path.row];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = titles[(NSUInteger)path.row];
+    content.image = STSettingIconNamedTinted(icons[(NSUInteger)path.row], 26.0,
+                                             colors[(NSUInteger)path.row]);
+    cell.contentConfiguration = content;
     cell.accessoryType = (path.row == mode) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
 }
@@ -2271,10 +2254,15 @@ static void STEditServiceSecret(UIViewController *owner, NSString *title,
     }];
 }
 
-static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked) {
+static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked,
+                                            NSString *icon, UIColor *color) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.textLabel.text = title;
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = title;
+    if (icon.length)
+        content.image = STSettingIconNamedTinted(icon, 26.0, color);
+    cell.contentConfiguration = content;
     cell.accessoryType = checked ? UITableViewCellAccessoryCheckmark
                                  : UITableViewCellAccessoryNone;
     return cell;
@@ -2283,7 +2271,11 @@ static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked) {
 static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.textLabel.text = title;
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = title;
+    content.image = STSettingIconNamedTinted(@"key", 26.0,
+                                             UIColor.systemPurpleColor);
+    cell.contentConfiguration = content;
     (void)key;
     cell.accessoryView = STDisclosureAccessoryView();
     return cell;
@@ -2375,9 +2367,13 @@ static void STShowTestReport(UIViewController *owner, NSString *title,
 static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.textLabel.text = running ? @"测试中…" : title;
-    cell.textLabel.textColor = running ? UIColor.secondaryLabelColor
-                                       : UIColor.systemBlueColor;
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = running ? @"测试中…" : title;
+    content.textProperties.color = running ? UIColor.secondaryLabelColor
+                                           : UIColor.systemBlueColor;
+    content.image = STSettingIconNamedTinted(@"check", 26.0,
+                                             UIColor.systemGreenColor);
+    cell.contentConfiguration = content;
     if (running) {
         UIActivityIndicatorView *spin = [[UIActivityIndicatorView alloc]
             initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -2419,11 +2415,18 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0:
+            NSArray<NSString *> *icons = @[@"ocr", @"cloud", @"cloud"];
+            NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
+                                           UIColor.systemOrangeColor,
+                                           UIColor.systemTealColor];
             return STServiceChoiceCell(STOCRServiceTitles()[(NSUInteger)path.row],
-                                       path.row == STOCRServiceValue());
+                                       path.row == STOCRServiceValue(),
+                                       icons[(NSUInteger)path.row],
+                                       colors[(NSUInteger)path.row]);
         case 1:
             return STServiceChoiceCell(STOCRLanguageTitles()[(NSUInteger)path.row],
-                                       path.row == STOCRLanguageValue());
+                                       path.row == STOCRLanguageValue(),
+                                       nil, nil);
         case 2:
             return path.row == 0
                 ? STServiceSecretCell(@"API Key", ST_OCR_BAIDU_API_KEY)
@@ -2523,11 +2526,21 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0:
+            NSArray<NSString *> *icons = @[@"close", @"translate", @"book",
+                                           @"cloud", @"translate"];
+            NSArray<UIColor *> *colors = @[UIColor.systemRedColor,
+                                           UIColor.systemBlueColor,
+                                           UIColor.systemPinkColor,
+                                           UIColor.systemOrangeColor,
+                                           UIColor.systemGreenColor];
             return STServiceChoiceCell(STTranslateServiceTitles()[(NSUInteger)path.row],
-                                       path.row == STTranslateServiceValue());
+                                       path.row == STTranslateServiceValue(),
+                                       icons[(NSUInteger)path.row],
+                                       colors[(NSUInteger)path.row]);
         case 1:
             return STServiceChoiceCell(STTranslateTargetTitles()[(NSUInteger)path.row],
-                                       path.row == STTranslateTargetValue());
+                                       path.row == STTranslateTargetValue(),
+                                       nil, nil);
         case 2:
             return path.row == 0
                 ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
@@ -2615,7 +2628,11 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     BOOL tap = path.row == 0;
-    cell.textLabel.text = tap ? @"点按链接" : @"长按链接";
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = tap ? @"点按链接" : @"长按链接";
+    content.image = STSettingIconNamedTinted(@"url", 26.0,
+        tap ? UIColor.systemOrangeColor : UIColor.systemTealColor);
+    cell.contentConfiguration = content;
     cell.accessoryView = STDisclosureAccessoryView();
     return cell;
 }
