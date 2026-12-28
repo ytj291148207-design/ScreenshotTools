@@ -100,7 +100,7 @@ static inline NSArray<NSNumber *> *STBarOrder(CFStringRef key, NSInteger count) 
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
-    BOOL seen[16] = {0};
+    BOOL seen[32] = {0};
     if ([value isKindOfClass:NSArray.class]) {
         for (id item in (NSArray *)value) {
             if (![item isKindOfClass:NSNumber.class]) continue;
@@ -119,10 +119,10 @@ static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)order, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠）。
+// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI 13取字 14AI翻译 15键盘侠截图（12-15 键盘侠联动，新键补末尾兼容旧顺序）。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
 #define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
-#define ST_ACTION_BAR_COUNT 13
+#define ST_ACTION_BAR_COUNT 16
 static inline NSUInteger STActionBarHiddenMask(void) {
     return STBarHiddenMask(ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_COUNT);
 }
@@ -132,13 +132,13 @@ static inline NSArray<NSNumber *> *STActionBarOrder(void) {
 static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译 8AI（键盘侠）
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译 8AI 9取字 10AI翻译 11键盘侠截图（8-11 键盘侠联动）
 // （新键补末尾，旧顺序兼容）。关闭（5）固定在底部条最后：不可隐藏、
-// 不可排序，设置页不列出；其余 8 键可开关+排序。底部按键全部按
+// 不可排序，设置页不列出；其余 11 键可开关+排序。底部按键全部按
 // 全屏作用，不受选区影响（与动作卡片的选区作用区分）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
-#define ST_BOTTOM_BAR_COUNT 9
+#define ST_BOTTOM_BAR_COUNT 12
 #define ST_BOTTOM_BAR_CLOSE_ID 5
 static inline NSUInteger STBottomBarHiddenMask(void) {
     return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);

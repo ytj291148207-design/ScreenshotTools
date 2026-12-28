@@ -33,6 +33,7 @@
 #import <errno.h>
 #import <unistd.h>
 #import <sys/stat.h>
+#import <notify.h>
 
 UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *tint);
 
@@ -43,6 +44,7 @@ typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionPin = 0, STActionCopy, STActionSave, STActionShare,
     STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
     STActionCloseCrop, STActionURL, STActionTranslate, STActionAI,
+    STActionAIText, STActionAITranslate, STActionKbShot,
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
@@ -82,14 +84,20 @@ static BOOL STHelloKbAIKeyboardImpl(id *outImpl) {
     return YES;
 }
 
-static void STHelloKbAISendImage(id impl, UIImage *image) {
+static void STHelloKbAISendImage(id impl, UIImage *image, NSString *prompt) {
     if (!impl || !image.CGImage) return;
     SEL sendSel = NSSelectorFromString(@"sendImageToAI:prompt:");
     if (![impl respondsToSelector:sendSel]) return;
     @try {
         ((void (*)(id, SEL, UIImage *, NSString *))objc_msgSend)(
-            impl, sendSel, image, nil);
+            impl, sendSel, image, prompt);
     } @catch (__unused NSException *e) {}
+}
+
+// 键盘侠是否已装（其截图按钮注册类存在；普通版/Havoc 版同名）。
+// 通知打开截图无回执，未装时先靠这个降级 toast，不静默无反应。
+static BOOL STHelloKbAIInstalled(void) {
+    return NSClassFromString(@"HelloKbAIScreenshotButtons") != nil;
 }
 
 static BOOL gSTHelloKbAIRegistered = NO;
@@ -99,25 +107,63 @@ static BOOL STHelloKbAIRegisterOnce(void) {
     SEL regSel = NSSelectorFromString(
         @"registerButtonWithIdentifier:title:image:locations:handler:");
     if (!cls || ![cls respondsToSelector:regSel]) return NO;
-    // 图标用咱们双调贴图素材（彩色底砖版，浅/深工具栏都看得见）。
-    UIImage *icon = STSettingIconNamedTinted(@"pin", 26.0,
-                                             UIColor.systemOrangeColor);
-    void (^handler)(UIImage *, NSInteger) = ^(UIImage *image, NSInteger location) {
-        // 它已关截图界面、主线程回调；图走咱们贴图呈现（记历史 pin）。
-        // 选区图原位置未知，居中贴出；全屏图即整屏大小。
+    // 图标用咱们双调素材（彩色底砖版，浅/深工具栏都看得见）。
+    // 四键：贴图/编辑/套壳/复制，回调走咱们既有路径，历史一致
+    // （贴图记 pin、复制记 copy、套壳由 applyFrameAndSave 记 save、
+    // 编辑保存时由编辑器记 save）。选区图 location=2 按区域语义，
+    // 全屏 location=1 按整屏语义；原位置接口不给，贴图居中。
+    typedef void (^STKbHandler)(UIImage *, NSInteger);
+    BOOL (^reg)(NSString *, NSString *, UIImage *, STKbHandler) =
+        ^BOOL(NSString *identifier, NSString *title, UIImage *icon,
+              STKbHandler handler) {
+        @try {
+            ((void (*)(id, SEL, NSString *, NSString *, UIImage *,
+                       NSInteger, STKbHandler))objc_msgSend)(
+                cls, regSel, identifier, title, icon, 3, handler);
+            return YES;
+        } @catch (__unused NSException *e) { return NO; }
+    };
+    BOOL ok = YES;
+    ok = reg(@"com.netskao.screenshottools.pin", @"贴图",
+             STSettingIconNamedTinted(@"pin", 26.0, UIColor.systemOrangeColor),
+             ^(UIImage *image, NSInteger location) {
+        (void)location;
         if (!image.CGImage) return;
         CGSize screen = UIScreen.mainScreen.bounds.size;
         CGRect rect = CGRectMake((screen.width - image.size.width) / 2.0,
                                  (screen.height - image.size.height) / 2.0,
                                  image.size.width, image.size.height);
         [STPinView pinImage:image fromRect:rect];
-    };
-    @try {
-        ((void (*)(id, SEL, NSString *, NSString *, UIImage *,
-                   NSInteger, void (^)(UIImage *, NSInteger)))objc_msgSend)(
-            cls, regSel, @"com.netskao.screenshottools.pin", @"贴图",
-            icon, 3, handler); // locations=3：全屏+选区两处
-    } @catch (__unused NSException *e) { return NO; }
+    }) && ok;
+    ok = reg(@"com.netskao.screenshottools.edit", @"编辑",
+             STSettingIconNamedTinted(@"edit", 26.0, UIColor.systemPurpleColor),
+             ^(UIImage *image, NSInteger location) {
+        if (!image.CGImage) return;
+        STShowEditorInWindowCapturedRegion(image, location == 2);
+    }) && ok;
+    ok = reg(@"com.netskao.screenshottools.frame", @"套壳",
+             STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor),
+             ^(UIImage *image, NSInteger location) {
+        if (!image.CGImage) return;
+        Class mgrCls = NSClassFromString(@"STSnapManager");
+        SEL sharedSel = NSSelectorFromString(@"shared");
+        SEL frameSel = NSSelectorFromString(@"applyFrameAndSave:region:");
+        if (!mgrCls || ![mgrCls respondsToSelector:sharedSel]) return;
+        id mgr = ((id (*)(id, SEL))objc_msgSend)(mgrCls, sharedSel);
+        if (!mgr || ![mgr respondsToSelector:frameSel]) return;
+        ((void (*)(id, SEL, UIImage *, BOOL))objc_msgSend)(
+            mgr, frameSel, image, location == 2);
+    }) && ok;
+    ok = reg(@"com.netskao.screenshottools.copy", @"复制",
+             STSettingIconNamedTinted(@"copy", 26.0, UIColor.systemBlueColor),
+             ^(UIImage *image, NSInteger location) {
+        (void)location;
+        if (!image.CGImage) return;
+        UIPasteboard.generalPasteboard.image = image;
+        [STFreezeSelectController recordHistoryImage:image kind:@"copy"];
+        [STFreezeSelectController showToast:@"已复制"];
+    }) && ok;
+    if (!ok) return NO;
     gSTHelloKbAIRegistered = YES;
     return YES;
 }
@@ -558,10 +604,12 @@ static const CGFloat STCardButtonW = 54.0;
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
-                                    @"URL", @"翻译", @"AI"];
+                                    @"URL", @"翻译", @"AI", @"取字", @"AI翻译",
+                                    @"键盘侠"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close",
-                                   @"link", @"translate", @"ai"];
+                                   @"link", @"translate", @"ai", @"aitext",
+                                   @"aitranslate", @"kbshot"];
     // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建；
     // 历史/关闭已在顶行，工具行跳过（全关时 mask 回退全显）。
     NSUInteger slot = 0;
@@ -585,6 +633,8 @@ static const CGFloat STCardButtonW = 54.0;
         lb.text = titles[i];
         lb.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         lb.textAlignment = NSTextAlignmentCenter;
+        lb.adjustsFontSizeToFitWidth = YES;
+        lb.minimumScaleFactor = 0.65;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(actionTapped:)
@@ -834,7 +884,7 @@ static const char STGlowOriginalImageKey;
     }
 }
 
-// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / AI / 关闭。
+// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / AI / 取字 / AI翻译 / 键盘侠 / 关闭。
 // 设置「底部按键选择」可开关与拖动排序（id 与 STShared.h 一致），
 // 关闭固定最后、不可隐藏不可排序；即时模式不显示。
 // 底部按键全部全屏作用，不受选区影响。
@@ -849,11 +899,12 @@ static const char STGlowOriginalImageKey;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate", @"ai"];
-    NSInteger tags[9] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI", @"取字", @"AI翻译", @"键盘侠"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
+    NSInteger tags[12] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
                          STActionOCR, STActionURLFrame, STActionCloseCrop, STActionEdit,
-                         STActionTranslate, STActionAI};
+                         STActionTranslate, STActionAI, STActionAIText,
+                         STActionAITranslate, STActionKbShot};
     NSUInteger hidden = STBottomBarHiddenMask();
     NSMutableArray<NSNumber *> *visible = [NSMutableArray array];
     for (NSNumber *num in STBottomBarOrder()) {
@@ -861,7 +912,7 @@ static const char STGlowOriginalImageKey;
         if (bid == ST_BOTTOM_BAR_CLOSE_ID) continue; // 关闭固定最后，单独追加
         if (!(hidden & (1u << (NSUInteger)bid))) [visible addObject:num];
     }
-    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @6, @7, @8] mutableCopy]; // 全关回退全显
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @6, @7, @8, @9, @10, @11] mutableCopy]; // 全关回退全显
     [visible addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后、永远显示
     _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
@@ -881,6 +932,8 @@ static const char STGlowOriginalImageKey;
         lb.text = titles[bid];
         lb.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         lb.textAlignment = NSTextAlignmentCenter;
+        lb.adjustsFontSizeToFitWidth = YES;
+        lb.minimumScaleFactor = 0.65;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
         [btn addTarget:self action:@selector(bottomBarTapped:)
@@ -2098,7 +2151,8 @@ static BOOL STEditorIsOpen(void) {
         @autoreleasepool {
             for (NSString *key in @[@"pin", @"copy", @"save", @"share",
                     @"edit", @"frame", @"ocr", @"qrcode", @"history",
-                    @"close", @"camera", @"longshot", @"link", @"translate", @"ai"])
+                    @"close", @"camera", @"longshot", @"link", @"translate", @"ai",
+                    @"aitext", @"aitranslate", @"kbshot"])
                 (void)STMingCuteIcon(key);
             for (NSString *symbol in @[@"pencil", @"doc.on.doc",
                     @"square.and.arrow.down", @"square.and.arrow.up",
@@ -2380,6 +2434,26 @@ static BOOL STEditorIsOpen(void) {
         [self showHistory];
         return;
     }
+    if (action == STActionKbShot) {
+        // 打开键盘侠截图选区：Darwin 通知无回执，未装先查注册类降级；
+        // 先干净退出咱们框选（贴图保留），延迟一拍再发通知，
+        // 免它截图带上咱们框选层/双条。
+        if (!STHelloKbAIInstalled()) {
+            [self showToast:@"未安装或不支持键盘侠 HelloKbAI"];
+            return; // 留在框选会话
+        }
+        [self cancelCropNotifying:YES];
+        NSUInteger kbGen = _sessionGeneration;
+        __weak typeof(self) weakSelfKb = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                       (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelfKb;
+            if (!strong || kbGen != strong->_sessionGeneration) return;
+            notify_post("cn.zqbb.hello.keyboard.ai.screenshot.notif");
+        });
+        return;
+    }
     void (^onFinish)(UIImage *, CGRect) = _sessionOnFinish;
     NSUInteger generation = _sessionGeneration;
     _actionInFlight = YES;
@@ -2446,9 +2520,12 @@ static BOOL STEditorIsOpen(void) {
                 [strong exitCropAnimated:NO];
                 [strong runTranslate:crop];
                 break;
-            case STActionAI: {
+            case STActionAI:
+            case STActionAIText:
+            case STActionAITranslate: {
                 // 键盘侠联动：动作条=选区图，底部条=整屏 rect 裁出的全屏图
                 // （底部一律全屏规则由 bottomBarTapped 传整屏保证）。
+                // AI=nil 默认看图说话；取字/AI翻译带固定提示词。
                 // 不可用时留在框选会话 toast，不白退出。
                 id impl = nil;
                 if (!STHelloKbAIKeyboardImpl(&impl)) {
@@ -2456,8 +2533,12 @@ static BOOL STEditorIsOpen(void) {
                     [strong showToast:@"未安装或不支持键盘侠 HelloKbAI"];
                     break;
                 }
+                NSString *prompt = action == STActionAIText
+                    ? @"提取图片中的文字，保留段落，只输出文字。"
+                    : action == STActionAITranslate
+                    ? @"提取图片中的文字并翻译成中文，只输出译文。" : nil;
                 [strong exitCropAnimated:NO];
-                STHelloKbAISendImage(impl, crop);
+                STHelloKbAISendImage(impl, crop, prompt);
                 break;
             }
             default:

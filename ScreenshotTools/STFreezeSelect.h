@@ -26,7 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
 @end
 
-// 键盘侠 HelloKbAI 联动：向其截图工具栏注册「贴图」按钮（全屏+选区）。
+// 键盘侠 HelloKbAI 联动：向其截图工具栏注册贴图/编辑/套壳/复制四按钮（全屏+选区）。
 // 仅 SpringBoard 主线程调用；类/方法不存在（未装/旧版）静默跳过并延迟重试一次。
 void STRegisterHelloKbAIButtons(void);
 
