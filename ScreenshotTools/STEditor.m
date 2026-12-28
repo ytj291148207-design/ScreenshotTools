@@ -2399,6 +2399,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UILabel *zoomBadge;
 @property(nonatomic) CGFloat zoomScale;
 @property(nonatomic,strong) UIPanGestureRecognizer *movePanGesture; // 移动工具单指自由拖动
+@property(nonatomic,strong) CADisplayLink *moveInertiaLink; // 移动松手惯性滑动
+@property(nonatomic) CGPoint moveInertiaVelocity; // pt/s
+@property(nonatomic) CFTimeInterval moveInertiaLastTime;
 @property(nonatomic) CGPoint zoomOffset;
 @property(nonatomic) CGFloat pinchStartScale;
 @property(nonatomic,strong) STEditorAnnotation *pinchTextAnnotation;
@@ -2552,8 +2555,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (BOOL)editorBusy {
     return self.framingInFlight || self.savingInFlight || self.deliveringInFlight;
 }
+- (void)stopMoveInertia {
+    [self.moveInertiaLink invalidate];
+    self.moveInertiaLink = nil;
+    self.moveInertiaVelocity = CGPointZero;
+}
 - (void)refreshBusyState {
     BOOL busy = [self editorBusy];
+    // 切工具/裁切/忙碌立即停惯性，避免画布在新状态下继续漂移。
+    if (busy || self.cropping || self.currentTool != STToolMove)
+        [self stopMoveInertia];
     // 移动模式：画布关闭触摸，单指任意方向拖动由 movePanGesture 接管，
     // 不落笔、不触发标注拖动；切回其他工具恢复画布触摸。
     self.canvas.userInteractionEnabled = !busy && self.currentTool != STToolMove;
@@ -2757,6 +2768,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.movePanGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleMovePan:)];
     self.movePanGesture.minimumNumberOfTouches = 1;
     self.movePanGesture.maximumNumberOfTouches = 1;
+    // 立即响应严格跟手：不延迟触摸投递，识别后取消视图触摸防画布抢事件。
+    self.movePanGesture.delaysTouchesBegan = NO;
+    self.movePanGesture.delaysTouchesEnded = NO;
+    self.movePanGesture.cancelsTouchesInView = YES;
     self.movePanGesture.delegate = self;
     self.movePanGesture.enabled = NO;
     [self.stageClip addGestureRecognizer:self.movePanGesture];
@@ -3009,6 +3024,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)resetZoomAnimated:(BOOL)animated {
+    [self stopMoveInertia];
     if (animated) {
         [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
                             options:UIViewAnimationOptionAllowUserInteraction animations:^{
@@ -3026,6 +3042,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)handlePinch:(UIPinchGestureRecognizer *)gesture {
     if ([self editorBusy]) return; // 忙碌中锁定画布：捏合改字号/缩放都不进
     if (gesture.state == UIGestureRecognizerStateBegan) {
+        [self stopMoveInertia]; // 捏合接管立即停惯性
         self.pinchTextAnnotation = nil;
         // 捏合落在选中文字上 = 缩放字号（滑杆实时跟随）；否则缩放图片。
         STEditorAnnotation *selected = [self.canvas selectedAnnotation];
@@ -3077,18 +3094,72 @@ static UIImage *STEditorNormalize(UIImage *image) {
 // 移动工具单指拖动：任意方向（360 度）平移画布，位移直接叠加到
 // zoomOffset，边缘钳制与双指拖动共用 clampZoomOffset（内容小于舞台时
 // 居中不漂移，放大后可上下左右滑到边缘为止）。
+- (void)moveInertiaTick:(CADisplayLink *)link {
+    if ([self editorBusy] || self.cropping || self.currentTool != STToolMove) {
+        [self stopMoveInertia];
+        return;
+    }
+    CFTimeInterval now = link.timestamp;
+    CFTimeInterval dt = self.moveInertiaLastTime > 0 ? now - self.moveInertiaLastTime : 1.0 / 60.0;
+    self.moveInertiaLastTime = now;
+    dt = MIN(MAX(dt, 0.001), 0.05);
+    CGPoint before = self.zoomOffset;
+    self.zoomOffset = CGPointMake(self.zoomOffset.x + self.moveInertiaVelocity.x * dt,
+                                  self.zoomOffset.y + self.moveInertiaVelocity.y * dt);
+    [self clampZoomOffset];
+    // 碰边停：被钳制的轴速度清零，另一轴继续滑（贴边滑动不卡死）。
+    if (fabs(self.zoomOffset.x - before.x) < fabs(self.moveInertiaVelocity.x * dt) - 0.01)
+        self.moveInertiaVelocity = CGPointMake(0, self.moveInertiaVelocity.y);
+    if (fabs(self.zoomOffset.y - before.y) < fabs(self.moveInertiaVelocity.y * dt) - 0.01)
+        self.moveInertiaVelocity = CGPointMake(self.moveInertiaVelocity.x, 0);
+    // 指数衰减：每 1/60s 乘 0.92（约 UIScrollView normal 减速手感），
+    // 按真实 dt 换算，60/120Hz 屏幕衰减速度一致。
+    CGFloat decay = pow(0.92, dt * 60.0);
+    self.moveInertiaVelocity = CGPointMake(self.moveInertiaVelocity.x * decay,
+                                           self.moveInertiaVelocity.y * decay);
+    [self applyZoomTransform];
+    if (hypot(self.moveInertiaVelocity.x, self.moveInertiaVelocity.y) < 20.0)
+        [self stopMoveInertia];
+}
+
 - (void)handleMovePan:(UIPanGestureRecognizer *)gesture {
-    if ([self editorBusy] || self.cropping || self.currentTool != STToolMove) return;
+    if ([self editorBusy] || self.cropping || self.currentTool != STToolMove) {
+        [self stopMoveInertia];
+        return;
+    }
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        [self stopMoveInertia]; // 新拖动接管，旧惯性立即停
+    }
     if (gesture.numberOfTouches > 1) {
         [gesture setTranslation:CGPointZero inView:self.stageClip];
         return; // 第二指落下交给捏合/双指拖动，不跳位
     }
+    // 严格 1:1 跟手：增量位移直接叠加，无方向锁定、无平滑滞后。
     CGPoint translation = [gesture translationInView:self.stageClip];
     self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x,
                                   self.zoomOffset.y + translation.y);
     [gesture setTranslation:CGPointZero inView:self.stageClip];
     [self clampZoomOffset];
     [self applyZoomTransform];
+    if (gesture.state == UIGestureRecognizerStateEnded) {
+        CGPoint velocity = [gesture velocityInView:self.stageClip];
+        // 慢速松手不滑；快速甩动才惯性，速度封顶防飞出失控。
+        if (hypot(velocity.x, velocity.y) > 80.0) {
+            CGFloat cap = 3000.0;
+            velocity.x = MIN(MAX(velocity.x, -cap), cap);
+            velocity.y = MIN(MAX(velocity.y, -cap), cap);
+            self.moveInertiaVelocity = velocity;
+            self.moveInertiaLastTime = 0;
+            [self.moveInertiaLink invalidate];
+            self.moveInertiaLink = [CADisplayLink displayLinkWithTarget:self
+                                                               selector:@selector(moveInertiaTick:)];
+            [self.moveInertiaLink addToRunLoop:NSRunLoop.mainRunLoop
+                                       forMode:NSRunLoopCommonModes];
+        }
+    } else if (gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        [self stopMoveInertia];
+    }
 }
 
 - (void)handleTwoFingerPan:(UIPanGestureRecognizer *)gesture {
