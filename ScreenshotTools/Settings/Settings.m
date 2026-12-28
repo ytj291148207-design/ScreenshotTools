@@ -1591,7 +1591,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSString *)barTitle { return @"动作条按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI"];
 }
 - (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
@@ -1602,7 +1602,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     // 图标 key（STSettingIconNamedTinted 的 Solar 双调图标）。
     return @[@"pin", @"copy", @"save", @"share", @"edit",
              @"frame", @"ocr", @"qrcode", @"history", @"close",
-             @"link", @"translate"];
+             @"link", @"translate", @"ai"];
 }
 - (NSInteger)urlActionID { return 10; }
 - (NSArray<NSNumber *> *)allActionIDs {
@@ -1636,7 +1636,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     // 预留固定尺寸保证文字左缘对齐。
     NSString *iconName = [self actionIconNames][(NSUInteger)action];
     NSString *settingIcon = [iconName isEqualToString:@"link"] ? @"url"
-        : [iconName isEqualToString:@"longshot"] ? @"long" : iconName;
+        : [iconName isEqualToString:@"longshot"] ? @"long"
+        : [iconName isEqualToString:@"ai"] ? @"magic" : iconName;
     content.image = STSettingIconNamedTinted(settingIcon, 26.0,
         [self iconTintColorForName:iconName]);
     content.imageProperties.maximumSize = CGSizeMake(26, 26);
@@ -1692,7 +1693,8 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
                   @"link": UIColor.systemOrangeColor,
                   @"translate": UIColor.systemGreenColor,
                   @"camera": UIColor.systemBlueColor,
-                  @"longshot": UIColor.systemTealColor};
+                  @"longshot": UIColor.systemTealColor,
+                  @"ai": UIColor.systemPinkColor};
     });
     return tints[name] ?: UIColor.labelColor;
 }
@@ -1826,16 +1828,16 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSString *)barTitle { return @"底部按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（5 关闭固定最后，不在本页列出）
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译"];
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI"];
 }
 - (NSArray<NSString *> *)actionIconNames {
     // 按按键 id 索引（5 关闭固定最后，不在本页列出），与底部条同一套图标。
     return @[@"camera", @"frame", @"longshot", @"ocr", @"link",
-             @"close", @"edit", @"translate"];
+             @"close", @"edit", @"translate", @"ai"];
 }
 - (NSInteger)urlActionID { return 4; }
-- (NSInteger)buttonCount { return 7; } // 可调 7 键（不含固定关闭）
-- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @4, @6, @7]; }
+- (NSInteger)buttonCount { return 8; } // 可调 8 键（不含固定关闭）
+- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @4, @6, @7, @8]; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_BOTTOM_BAR_HIDDEN_KEY; }
 - (NSArray<NSNumber *> *)savedOrder {

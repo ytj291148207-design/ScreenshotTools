@@ -26,6 +26,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
 @end
 
+// 键盘侠 HelloKbAI 联动：向其截图工具栏注册「贴图」按钮（全屏+选区）。
+// 仅 SpringBoard 主线程调用；类/方法不存在（未装/旧版）静默跳过并延迟重试一次。
+void STRegisterHelloKbAIButtons(void);
+
 // 悬浮贴图：多张共存于同一窗口，保持选区原始大小与位置；
 // 拖动移动、捏合缩放、双击关闭、三击保存并关闭、长按菜单、甩出关闭。
 @interface STPinView : NSObject

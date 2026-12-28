@@ -119,10 +119,10 @@ static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)order, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译。
+// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠）。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
 #define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
-#define ST_ACTION_BAR_COUNT 12
+#define ST_ACTION_BAR_COUNT 13
 static inline NSUInteger STActionBarHiddenMask(void) {
     return STBarHiddenMask(ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_COUNT);
 }
@@ -132,13 +132,13 @@ static inline NSArray<NSNumber *> *STActionBarOrder(void) {
 static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译 8AI（键盘侠）
 // （新键补末尾，旧顺序兼容）。关闭（5）固定在底部条最后：不可隐藏、
-// 不可排序，设置页不列出；其余 7 键可开关+排序。底部按键全部按
+// 不可排序，设置页不列出；其余 8 键可开关+排序。底部按键全部按
 // 全屏作用，不受选区影响（与动作卡片的选区作用区分）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
-#define ST_BOTTOM_BAR_COUNT 8
+#define ST_BOTTOM_BAR_COUNT 9
 #define ST_BOTTOM_BAR_CLOSE_ID 5
 static inline NSUInteger STBottomBarHiddenMask(void) {
     return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);

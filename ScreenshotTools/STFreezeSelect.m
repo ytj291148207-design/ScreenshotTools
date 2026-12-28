@@ -42,7 +42,7 @@ typedef NS_ENUM(NSInteger, STSnapMode) {
 typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionPin = 0, STActionCopy, STActionSave, STActionShare,
     STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
-    STActionCloseCrop, STActionURL, STActionTranslate,
+    STActionCloseCrop, STActionURL, STActionTranslate, STActionAI,
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
@@ -54,6 +54,88 @@ typedef NS_ENUM(NSUInteger, STDragEdge) {
     STDragLeft = 1 << 2, STDragRight = 1 << 3,
     STDragTop = 1 << 4, STDragBottom = 1 << 5
 };
+
+
+// ------------------------------------------------ 键盘侠 HelloKbAI 联动
+// 接口（github.com/w2599/HelloKbAI-API）：
+// ① 咱们图发给它：当前进程 UIKeyboardImpl sharedInstance 的
+//    sendImageToAI:prompt:（prompt nil 用其默认看图说话，结果弹窗无回调）；
+// ② 它截图工具栏注册咱们按钮：HelloKbAIScreenshotButtons
+//    registerButtonWithIdentifier:title:image:locations:handler:
+//    （locations 1全屏/2选区/3两处，回调前它先关截图界面，主线程回调）。
+// 普通版/Havoc 版同名；接入前查类/方法，旧版/未装一律降级不崩。
+
+// 取可用的 UIKeyboardImpl 实例（类、sharedInstance、sendImageToAI:prompt:
+// 三者齐全才算可用）。outImpl 可为 NULL 只探可用性。
+static BOOL STHelloKbAIKeyboardImpl(id *outImpl) {
+    if (outImpl) *outImpl = nil;
+    Class cls = NSClassFromString(@"UIKeyboardImpl");
+    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+    SEL sendSel = NSSelectorFromString(@"sendImageToAI:prompt:");
+    if (!cls || ![cls respondsToSelector:sharedSel]) return NO;
+    id impl = nil;
+    @try {
+        impl = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSel);
+    } @catch (__unused NSException *e) { return NO; }
+    if (!impl || ![impl respondsToSelector:sendSel]) return NO;
+    if (outImpl) *outImpl = impl;
+    return YES;
+}
+
+static void STHelloKbAISendImage(id impl, UIImage *image) {
+    if (!impl || !image.CGImage) return;
+    SEL sendSel = NSSelectorFromString(@"sendImageToAI:prompt:");
+    if (![impl respondsToSelector:sendSel]) return;
+    @try {
+        ((void (*)(id, SEL, UIImage *, NSString *))objc_msgSend)(
+            impl, sendSel, image, nil);
+    } @catch (__unused NSException *e) {}
+}
+
+static BOOL gSTHelloKbAIRegistered = NO;
+static BOOL STHelloKbAIRegisterOnce(void) {
+    if (gSTHelloKbAIRegistered) return YES;
+    Class cls = NSClassFromString(@"HelloKbAIScreenshotButtons");
+    SEL regSel = NSSelectorFromString(
+        @"registerButtonWithIdentifier:title:image:locations:handler:");
+    if (!cls || ![cls respondsToSelector:regSel]) return NO;
+    // 图标用咱们双调贴图素材（彩色底砖版，浅/深工具栏都看得见）。
+    UIImage *icon = STSettingIconNamedTinted(@"pin", 26.0,
+                                             UIColor.systemOrangeColor);
+    void (^handler)(UIImage *, NSInteger) = ^(UIImage *image, NSInteger location) {
+        // 它已关截图界面、主线程回调；图走咱们贴图呈现（记历史 pin）。
+        // 选区图原位置未知，居中贴出；全屏图即整屏大小。
+        if (!image.CGImage) return;
+        CGSize screen = UIScreen.mainScreen.bounds.size;
+        CGRect rect = CGRectMake((screen.width - image.size.width) / 2.0,
+                                 (screen.height - image.size.height) / 2.0,
+                                 image.size.width, image.size.height);
+        [STPinView pinImage:image fromRect:rect];
+    };
+    @try {
+        ((void (*)(id, SEL, NSString *, NSString *, UIImage *,
+                   NSInteger, void (^)(UIImage *, NSInteger)))objc_msgSend)(
+            cls, regSel, @"com.netskao.screenshottools.pin", @"贴图",
+            icon, 3, handler); // locations=3：全屏+选区两处
+    } @catch (__unused NSException *e) { return NO; }
+    gSTHelloKbAIRegistered = YES;
+    return YES;
+}
+
+void STRegisterHelloKbAIButtons(void) {
+    // 仅 SpringBoard 调用（Overlay 安装观察者处）。主线程注册；
+    // 类还没加载（注入顺序）时延迟重试一次，仍不行静默跳过。
+    void (^attempt)(void) = ^{
+        if (STHelloKbAIRegisterOnce()) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            (void)STHelloKbAIRegisterOnce();
+        });
+    };
+    if (NSThread.isMainThread) attempt();
+    else dispatch_async(dispatch_get_main_queue(), attempt);
+}
 
 static NSString *const STLastRectKey = @"STLastSelectionRect";
 static const CGFloat STMinSelection = 20.0;
@@ -476,10 +558,10 @@ static const CGFloat STCardButtonW = 54.0;
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
-                                    @"URL", @"翻译"];
+                                    @"URL", @"翻译", @"AI"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close",
-                                   @"link", @"translate"];
+                                   @"link", @"translate", @"ai"];
     // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建；
     // 历史/关闭已在顶行，工具行跳过（全关时 mask 回退全显）。
     NSUInteger slot = 0;
@@ -752,7 +834,7 @@ static const char STGlowOriginalImageKey;
     }
 }
 
-// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / 关闭。
+// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / AI / 关闭。
 // 设置「底部按键选择」可开关与拖动排序（id 与 STShared.h 一致），
 // 关闭固定最后、不可隐藏不可排序；即时模式不显示。
 // 底部按键全部全屏作用，不受选区影响。
@@ -767,11 +849,11 @@ static const char STGlowOriginalImageKey;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate"];
-    NSInteger tags[8] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate", @"ai"];
+    NSInteger tags[9] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
                          STActionOCR, STActionURLFrame, STActionCloseCrop, STActionEdit,
-                         STActionTranslate};
+                         STActionTranslate, STActionAI};
     NSUInteger hidden = STBottomBarHiddenMask();
     NSMutableArray<NSNumber *> *visible = [NSMutableArray array];
     for (NSNumber *num in STBottomBarOrder()) {
@@ -779,7 +861,7 @@ static const char STGlowOriginalImageKey;
         if (bid == ST_BOTTOM_BAR_CLOSE_ID) continue; // 关闭固定最后，单独追加
         if (!(hidden & (1u << (NSUInteger)bid))) [visible addObject:num];
     }
-    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @6, @7] mutableCopy]; // 全关回退全显
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @6, @7, @8] mutableCopy]; // 全关回退全显
     [visible addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后、永远显示
     _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
@@ -2016,7 +2098,7 @@ static BOOL STEditorIsOpen(void) {
         @autoreleasepool {
             for (NSString *key in @[@"pin", @"copy", @"save", @"share",
                     @"edit", @"frame", @"ocr", @"qrcode", @"history",
-                    @"close", @"camera", @"longshot", @"link", @"translate"])
+                    @"close", @"camera", @"longshot", @"link", @"translate", @"ai"])
                 (void)STMingCuteIcon(key);
             for (NSString *symbol in @[@"pencil", @"doc.on.doc",
                     @"square.and.arrow.down", @"square.and.arrow.up",
@@ -2364,6 +2446,20 @@ static BOOL STEditorIsOpen(void) {
                 [strong exitCropAnimated:NO];
                 [strong runTranslate:crop];
                 break;
+            case STActionAI: {
+                // 键盘侠联动：动作条=选区图，底部条=整屏 rect 裁出的全屏图
+                // （底部一律全屏规则由 bottomBarTapped 传整屏保证）。
+                // 不可用时留在框选会话 toast，不白退出。
+                id impl = nil;
+                if (!STHelloKbAIKeyboardImpl(&impl)) {
+                    [strong refreshWindowVisibility];
+                    [strong showToast:@"未安装或不支持键盘侠 HelloKbAI"];
+                    break;
+                }
+                [strong exitCropAnimated:NO];
+                STHelloKbAISendImage(impl, crop);
+                break;
+            }
             default:
                 [strong exitCropAnimated:NO];
                 break;
