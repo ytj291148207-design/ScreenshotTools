@@ -918,6 +918,7 @@ static const char STGlowOriginalImageKey;
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < visible.count; i++) {
         NSUInteger bid = (NSUInteger)visible[i].integerValue;
+        if (bid >= titles.count || bid >= icons.count || bid >= 12) continue;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = tags[bid];
         btn.frame = CGRectMake(i * bw, 0, bw, barH);
@@ -2418,9 +2419,16 @@ static BOOL STEditorIsOpen(void) {
         void (^finishShot)(void) = ^{
             STSnapManager *strong = weakSelf;
             if (!strong) return;
-            if (generation != strong->_sessionGeneration || !strong->_cropView) return;
+            strong->_actionInFlight = NO;
+            if (generation != strong->_sessionGeneration || !strong->_cropView) {
+                [strong refreshWindowVisibility];
+                return;
+            }
             [strong cancelCropNotifying:YES]; // 贴图保留，refresh 恢复其可见
         };
+        // 系统截屏预览要接管 key window：先交还咱们窗口的 key 身份，
+        // 避免预览呈现与框选 key window 冲突触发 SpringBoard 断言。
+        if (_window.isKeyWindow) [_window resignKeyWindow];
         if (!withSelection) {
             _window.hidden = YES;
             [CATransaction flush];
@@ -2431,10 +2439,14 @@ static BOOL STEditorIsOpen(void) {
             STSnapManager *strong = weakSelf;
             if (!strong) return;
             if (generation != strong->_sessionGeneration || !strong->_cropView) {
+                strong->_actionInFlight = NO;
                 [strong refreshWindowVisibility];
                 return;
             }
-            if (!STPerformSystemScreenshotWithPreview()) {
+            BOOL shotOK = NO;
+            @try { shotOK = STPerformSystemScreenshotWithPreview(); }
+            @catch (__unused NSException *e) { shotOK = NO; }
+            if (!shotOK) {
                 strong->_actionInFlight = NO;
                 [strong refreshWindowVisibility]; // 恢复窗口，留在会话
                 [strong showToast:@"截图失败，请重试"];
