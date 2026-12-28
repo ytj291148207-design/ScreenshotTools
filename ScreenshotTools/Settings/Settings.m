@@ -1591,7 +1591,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSString *)barTitle { return @"动作条按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI", @"取字", @"AI翻译", @"键盘侠"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI(键盘侠)", @"取字(键盘侠)", @"翻译(键盘侠)", @"截图(键盘侠)"];
 }
 - (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
@@ -1834,7 +1834,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 - (NSString *)barTitle { return @"底部按键选择"; }
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（5 关闭固定最后，不在本页列出）
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI", @"取字", @"AI翻译", @"键盘侠"];
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI(键盘侠)", @"取字(键盘侠)", @"翻译(键盘侠)", @"截图(键盘侠)"];
 }
 - (NSArray<NSString *> *)actionIconNames {
     // 按按键 id 索引（5 关闭固定最后，不在本页列出），与底部条同一套图标。
