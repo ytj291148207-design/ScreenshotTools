@@ -2380,12 +2380,26 @@ static BOOL STEditorIsOpen(void) {
         return;
     }
     if (action == STActionLongCapture) {
-        // 干净退出框选（贴图保留、key window 交还）后再启动长截图，
-        // 延迟一拍等窗口可见性落定，避免长截图抓到框选层。
+        // 长截图联动滚动长截图插件：打开其快捷指令 URL ntonia://cjt。
+        // 预检 canOpenURL（滚动长截图在 SpringBoard hook 了该 scheme，
+        // 未安装返回 NO）：未装留在框选会话 toast，不白退出。
+        NSURL *url = [NSURL URLWithString:@"ntonia://cjt"];
+        if (!url || ![UIApplication.sharedApplication canOpenURL:url]) {
+            [self showToast:@"未安装滚动长截图"];
+            return;
+        }
+        // 干净退出框选（贴图保留、key window 交还）后再触发，
+        // 延迟一拍等窗口可见性落定，避免它抓到框选层。
         [self cancelCropNotifying:YES];
+        __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            STScrollCaptureStart();
+            [UIApplication.sharedApplication openURL:url options:@{}
+                completionHandler:^(BOOL ok) {
+                    if (!ok) dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf showToast:@"打开滚动长截图失败"];
+                    });
+                }];
         });
         return;
     }
