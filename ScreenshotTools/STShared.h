@@ -75,6 +75,11 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_URL_FRAME CFSTR(ST_PREFIX "urlframe")   // URL 套壳触发（URL 处理 App 发出）
 #define ST_URL_EDIT CFSTR(ST_PREFIX "urledit")     // URL 编辑触发（URL 处理 App 发出）
 #define ST_SCROLL_START CFSTR(ST_PREFIX "scroll.start")   // 控制中心「长截图」模块 → 开始滚动长截图
+// 滚动长截图真联动协议（Darwin 通知，非 URL 跳转）：
+// 长截图键发 ping 预检，滚动长截图回 alive 应答，确认在场后发 start 触发。
+#define ST_SCROLLSHOT_PING CFSTR("com.netskao.scrollshot.ping")
+#define ST_SCROLLSHOT_ALIVE CFSTR("com.netskao.scrollshot.alive")
+#define ST_SCROLLSHOT_START CFSTR("com.netskao.scrollshot.start")
 #define ST_TEXTINPUT_REQUEST CFSTR(ST_PREFIX "textinput.request")  // SpringBoard 请求前台 App 帮忙弹文字输入
 #define ST_TEXTINPUT_PRESENTED CFSTR(ST_PREFIX "textinput.presented") // 前台宿主的输入弹窗已真正显示（不代表键盘已显示）
 #define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 系统键盘已实际显示

@@ -1856,6 +1856,7 @@ static const char STGlowOriginalImageKey;
                       completion:(void (^)(BOOL success))completion;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
+- (void)startScrollshotLinkage;
 - (void)handleLockScreen;
 - (void)showToast:(NSString *)text;
 @end
@@ -1945,6 +1946,9 @@ static BOOL STEditorIsOpen(void) {
     STQuad _frameOverlayQuad;
     NSString *_frameOverlayID;
     NSTimeInterval _frameOverlayTime;
+    // 滚动长截图联动预检：ping 发出后短等 alive 应答，token 防旧超时误报。
+    BOOL _scrollshotPingPending;
+    NSUInteger _scrollshotPingToken;
 }
 
 + (instancetype)shared {
@@ -2380,26 +2384,21 @@ static BOOL STEditorIsOpen(void) {
         return;
     }
     if (action == STActionLongCapture) {
-        // 长截图联动滚动长截图插件：打开其快捷指令 URL ntonia://cjt。
-        // 预检 canOpenURL（滚动长截图在 SpringBoard hook 了该 scheme，
-        // 未安装返回 NO）：未装留在框选会话 toast，不白退出。
-        NSURL *url = [NSURL URLWithString:@"ntonia://cjt"];
-        if (!url || ![UIApplication.sharedApplication canOpenURL:url]) {
-            [self showToast:@"未安装滚动长截图"];
-            return;
-        }
-        // 干净退出框选（贴图保留、key window 交还）后再触发，
-        // 延迟一拍等窗口可见性落定，避免它抓到框选层。
-        [self cancelCropNotifying:YES];
+        // 长截图真联动滚动长截图插件（Darwin 通知协议，非 URL 跳转）：
+        // 先发 ping 预检，短等其 alive 应答；无回应视为未安装，
+        // 留在框选会话 toast，不白退出。应答处理见 handleDarwinEvent:。
+        if (_scrollshotPingPending) return; // 预检中防连点
+        _scrollshotPingPending = YES;
+        NSUInteger token = ++_scrollshotPingToken;
+        STPost(ST_SCROLLSHOT_PING);
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [UIApplication.sharedApplication openURL:url options:@{}
-                completionHandler:^(BOOL ok) {
-                    if (!ok) dispatch_async(dispatch_get_main_queue(), ^{
-                        [weakSelf showToast:@"打开滚动长截图失败"];
-                    });
-                }];
+            STSnapManager *strong = weakSelf;
+            if (!strong || !strong->_scrollshotPingPending ||
+                token != strong->_scrollshotPingToken) return;
+            strong->_scrollshotPingPending = NO;
+            [strong showToast:@"未安装滚动长截图"];
         });
         return;
     }
@@ -4324,6 +4323,7 @@ static BOOL STEditorIsOpen(void) {
             @"com.netskao.screenshottools.snap.closeall",
             @"com.netskao.screenshottools.snap.openlast",
             @"com.netskao.screenshottools.snap.history",
+            @"com.netskao.scrollshot.alive",
         ];
         for (NSString *name in names) {
             CFNotificationCenterAddObserver(
@@ -4358,7 +4358,25 @@ static BOOL STEditorIsOpen(void) {
     [self refreshWindowVisibility];
 }
 
+- (void)startScrollshotLinkage {
+    // alive 应答确认滚动长截图在场：干净退出框选（贴图保留）后
+    // 延迟一拍发 start，等窗口可见性落定，免它首帧抓到框选层。
+    if (!_cropView) return; // 预检期间用户已退出会话，不再触发
+    [self cancelCropNotifying:YES];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STPost(ST_SCROLLSHOT_START);
+    });
+}
+
 - (void)handleDarwinEvent:(NSString *)event {
+    if ([event isEqualToString:@"com.netskao.scrollshot.alive"]) {
+        if (!_scrollshotPingPending) return; // 非预检期应答忽略
+        _scrollshotPingPending = NO;
+        _scrollshotPingToken++; // 作废预检超时
+        [self startScrollshotLinkage];
+        return;
+    }
     if ([event hasPrefix:@"com.apple.springboard.lock"]) {
         [self handleLockScreen];
         return;
