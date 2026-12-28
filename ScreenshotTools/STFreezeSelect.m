@@ -604,8 +604,8 @@ static const CGFloat STCardButtonW = 54.0;
 
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
-                                    @"URL", @"翻译", @"AI(键盘侠)", @"取字(键盘侠)", @"翻译(键盘侠)",
-                                    @"截图(键盘侠)"];
+                                    @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）",
+                                    @"截图（键盘侠）"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close",
                                    @"link", @"translate", @"ai", @"aitext",
@@ -884,7 +884,7 @@ static const char STGlowOriginalImageKey;
     }
 }
 
-// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / AI(键盘侠) / 取字(键盘侠) / 翻译(键盘侠) / 截图(键盘侠) / 关闭。
+// 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / URL / 编辑 / 翻译 / AI（键盘侠） / 取字（键盘侠） / 翻译（键盘侠） / 截图（键盘侠） / 关闭。
 // 设置「底部按键选择」可开关与拖动排序（id 与 STShared.h 一致），
 // 关闭固定最后、不可隐藏不可排序；即时模式不显示。
 // 底部按键全部全屏作用，不受选区影响。
@@ -899,7 +899,7 @@ static const char STGlowOriginalImageKey;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI(键盘侠)", @"取字(键盘侠)", @"翻译(键盘侠)", @"截图(键盘侠)"];
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
     NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
     NSInteger tags[12] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
                          STActionOCR, STActionURLFrame, STActionCloseCrop, STActionEdit,
@@ -934,16 +934,17 @@ static const char STGlowOriginalImageKey;
         lb.textAlignment = NSTextAlignmentCenter;
         lb.adjustsFontSizeToFitWidth = YES;
         lb.minimumScaleFactor = 0.65;
-        if ([titles[bid] containsString:@"("]) {
+        if ([titles[bid] containsString:@"（"]) {
             // 键盘侠联动长名：12 键等分每键约 31pt，一行必截断；
-            // 两行显示「动作名 / (键盘侠)」，字号在 layoutBottomBar
-            // 按键宽算（上限 9pt），tag 77 供布局识别。
+            // 两行显示「动作名 / （键盘侠）」，字号在 layoutBottomBar
+            // 按键宽算（上限 8.5pt），tag 77 供布局识别。
             lb.tag = 77;
-            lb.text = [titles[bid] stringByReplacingOccurrencesOfString:@"("
-                                                             withString:@"\n("];
+            lb.text = [titles[bid] stringByReplacingOccurrencesOfString:@"（"
+                                                             withString:@"\n（"];
             lb.numberOfLines = 2;
-            lb.adjustsFontSizeToFitWidth = NO;
-            lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
+            lb.adjustsFontSizeToFitWidth = YES;
+            lb.minimumScaleFactor = 0.75;
+            lb.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightMedium];
             lb.frame = CGRectMake(0, barH - 27, bw, 25);
             iv.tag = 78; // 图标上移 3pt 给两行文字让位（layoutBottomBar）
         }
@@ -999,11 +1000,11 @@ static const char STGlowOriginalImageKey;
                                        sub.tag == 78 ? 4 : 7, 26, 26);
             else if ([sub isKindOfClass:UILabel.class]) {
                 if (sub.tag == 77) {
-                    // 两行长名：「(键盘侠)」约 3.36em 宽，字号按键宽
-                    // 算保证不截断（390pt 屏 bw≈31 → 9pt；320pt 屏
-                    // bw≈25 → 约 7.5pt），下限 6.5pt。
+                    // 两行长名：「（键盘侠）」全角 5em 宽，字号按键宽
+                    // 算保证不截断（390pt 屏 bw≈31 → 约 6.1pt；320pt
+                    // 屏 bw≈25 → 下限 5.8pt + adjusts 兜底）。
                     sub.frame = CGRectMake(0, barH - 27, bw, 25);
-                    CGFloat fs = MIN(9.0, MAX(6.5, bw / 3.36));
+                    CGFloat fs = MIN(8.5, MAX(5.8, bw / 5.05));
                     ((UILabel *)sub).font =
                         [UIFont systemFontOfSize:fs weight:UIFontWeightMedium];
                 } else {
@@ -2550,7 +2551,7 @@ static BOOL STEditorIsOpen(void) {
             case STActionAITranslate: {
                 // 键盘侠联动：动作条=选区图，底部条=整屏 rect 裁出的全屏图
                 // （底部一律全屏规则由 bottomBarTapped 传整屏保证）。
-                // AI(键盘侠)=nil 默认看图说话；取字(键盘侠)/翻译(键盘侠)带固定提示词。
+                // AI（键盘侠）=nil 默认看图说话；取字（键盘侠）/翻译（键盘侠）带固定提示词。
                 // 不可用时留在框选会话 toast，不白退出。
                 id impl = nil;
                 if (!STHelloKbAIKeyboardImpl(&impl)) {
