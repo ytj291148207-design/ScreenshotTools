@@ -1857,6 +1857,7 @@ static const char STGlowOriginalImageKey;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
 - (void)startScrollshotLinkage;
+- (void)showScrollshotMissingAlert;
 - (void)handleLockScreen;
 - (void)showToast:(NSString *)text;
 @end
@@ -1949,6 +1950,7 @@ static BOOL STEditorIsOpen(void) {
     // 滚动长截图联动预检：ping 发出后短等 alive 应答，token 防旧超时误报。
     BOOL _scrollshotPingPending;
     NSUInteger _scrollshotPingToken;
+    BOOL _scrollshotAlertUp; // 未装弹窗在场，防连点重复弹窗
 }
 
 + (instancetype)shared {
@@ -2386,8 +2388,9 @@ static BOOL STEditorIsOpen(void) {
     if (action == STActionLongCapture) {
         // 长截图真联动滚动长截图插件（Darwin 通知协议，非 URL 跳转）：
         // 先发 ping 预检，短等其 alive 应答；无回应视为未安装，
-        // 留在框选会话 toast，不白退出。应答处理见 handleDarwinEvent:。
-        if (_scrollshotPingPending) return; // 预检中防连点
+        // 按键无效并弹窗提示去下载，框选会话保留不白退出。
+        // 应答处理见 handleDarwinEvent:。
+        if (_scrollshotPingPending || _scrollshotAlertUp) return; // 防连点/重复弹窗
         _scrollshotPingPending = YES;
         NSUInteger token = ++_scrollshotPingToken;
         STPost(ST_SCROLLSHOT_PING);
@@ -2398,7 +2401,7 @@ static BOOL STEditorIsOpen(void) {
             if (!strong || !strong->_scrollshotPingPending ||
                 token != strong->_scrollshotPingToken) return;
             strong->_scrollshotPingPending = NO;
-            [strong showToast:@"未安装滚动长截图"];
+            [strong showScrollshotMissingAlert];
         });
         return;
     }
@@ -4356,6 +4359,31 @@ static BOOL STEditorIsOpen(void) {
     [self dismissPanel];
     _sessionImage = nil;
     [self refreshWindowVisibility];
+}
+
+- (void)showScrollshotMissingAlert {
+    // 未装滚动长截图：弹窗提示去下载。框选会话不退出，关弹窗后
+    // 可继续其他动作；_scrollshotAlertUp 防连点重复弹窗，呈现失败
+    // （已有弹窗在场等）清标记并退回 toast，不无反应。
+    if (_scrollshotAlertUp) return;
+    _scrollshotAlertUp = YES;
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"未安装滚动长截图"
+                         message:@"请先下载安装滚动长截图后，再使用长截图功能。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
+        style:UIAlertActionStyleDefault
+      handler:^(UIAlertAction *a) {
+          STSnapManager *strong = weakSelf;
+          if (!strong) return;
+          strong->_scrollshotAlertUp = NO;
+          [strong refreshWindowVisibility];
+      }]];
+    if (![self presentViewController:alert]) {
+        _scrollshotAlertUp = NO;
+        [self showToast:@"未安装滚动长截图，请先下载安装"];
+    }
 }
 
 - (void)startScrollshotLinkage {
