@@ -24,7 +24,7 @@ static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈�
 // 相邻底砖间隙严格等距固定 6pt，不许贴合连体、不许有的宽有的窄：槽位宽=
 // 该工具底砖边长+6，选中底砖 32→42 放大 10pt 时其槽位同步加宽 10pt，左右
 // 邻居被挤开恰好放大增量，间隙全程（弹簧过冲含）恒为 6pt。总宽随选中增长
-// 10pt（未选 418/选中 428pt），超出工具栏内宽（≤384pt）由横向滚动容纳，
+// 10pt（12 个工具未选 456/选中 466pt），超出工具栏内宽（≤384pt）由横向滚动容纳，
 // 保底砖尺寸与等距间隙优先于一屏放全。按钮不裁切。
 static const CGFloat kSTToolIconSize = 22.0;
 static const CGFloat kSTToolSelectedIconSize = 29.0;
@@ -259,12 +259,12 @@ void STEditorPrewarm(void) {
     [lock unlock];
     // 图标缓存非线程安全，主线程异步预渲染编辑器工具图标（不阻塞调用方）。
     dispatch_async(dispatch_get_main_queue(), ^{
-        for (NSString *name in @[@"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
+        for (NSString *name in @[@"mkMove", @"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
                                  @"mkHighlight", @"mkText", @"mkMagnifier", @"mkEditCrop",
                                  @"mkUndo", @"mkRedo", @"mkCopy"])
             (void)STIconNamedSized(name, kSTToolIconSize); // 与 refreshToolButtons 实际图标尺寸一致，预热才命中缓存
         // 选中态放大到 29pt 的样式工具图标一并预热，选中瞬间不现渲染大图。
-        for (NSString *name in @[@"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
+        for (NSString *name in @[@"mkMove", @"mkDoodle", @"mkArrow", @"mkMosaic", @"mkRect",
                                  @"mkHighlight", @"mkText", @"mkMagnifier"])
             (void)STIconNamedSized(name, kSTToolSelectedIconSize);
         (void)STIconNamedSized(@"editorFrame", 15.0);
@@ -332,11 +332,18 @@ typedef NS_ENUM(NSInteger, STTool) {
     STToolUndo = 7,
     STToolRedo = 8,
     STToolCopy = 9,
-    STToolCrop = 10
+    STToolCrop = 10,
+    STToolMove = 11 // 移动：单指 360 度自由拖动画布查看，不落笔
 };
 
 static inline BOOL STToolIsStyleTool(STTool tool) {
     return tool >= STToolArrow && tool <= STToolMagnifier;
+}
+
+// 可选中站起的工具：样式工具 + 移动（移动无样式面板，但选中态/底砖/让位
+// 与样式工具完全一致）。
+static inline BOOL STToolIsSelectableTool(STTool tool) {
+    return STToolIsStyleTool(tool) || tool == STToolMove;
 }
 
 // 每工具专属主色：底砖=主色 16% 半透明、字形=主色双调（与设置页同风格），
@@ -351,6 +358,7 @@ static UIColor *STToolAccentColor(NSInteger code) {
         case STToolText:      return [UIColor colorWithRed:0.0 green:0.62 blue:0.62 alpha:1.0];
         case STToolMagnifier: return UIColor.systemIndigoColor;
         case STToolCrop:      return UIColor.systemGreenColor;
+        case STToolMove:      return [UIColor colorWithRed:0.90 green:0.30 blue:0.55 alpha:1.0]; // 粉色，与其他工具区分
         case STToolCopy:      return [UIColor colorWithRed:0.15 green:0.62 blue:0.95 alpha:1.0];
         case STToolUndo:
         case STToolRedo:      return [UIColor colorWithRed:0.42 green:0.50 blue:0.62 alpha:1.0];
@@ -1151,7 +1159,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 放大后坐标是画布 pt，旧 20pt 热区在 8x 缩放下等于屏幕 160pt，
         // 拖 A 主体老被角吞掉。主体核心区优先：落在 A/B 核心内且不在角的
         // 极近处，一律按主体拖动；多角接近时取最近的角，不取列表顺序。
-        CGFloat zoom = MAX(1.0, self.displayZoomScale);
+        CGFloat zoom = MAX(0.01, self.displayZoomScale); // 缩小到 1/6 时热区仍按屏幕 pt 恒定
         CGFloat handleRadius = 11.0 / zoom;
         CGFloat exactRadius = 6.0 / zoom;
         CGFloat coreInset = 9.0 / zoom;
@@ -1220,7 +1228,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (annotation.kind == STAnnotationKindMagnifier) {
         // 主体热区放大（A 外扩屏幕 16pt、B 外扩 12pt，按缩放反比恒定），
         // 与缩小后的角热区配合，拖主体不再靠抢角。
-        CGFloat zoom = MAX(1.0, self.displayZoomScale);
+        CGFloat zoom = MAX(0.01, self.displayZoomScale); // 缩小到 1/6 时热区仍按屏幕 pt 恒定
         CGFloat aExpand = 16.0 / zoom, bExpand = 12.0 / zoom;
         CGRect a = CGRectInset(STRectToCanvas(CGRectStandardize(annotation.rect), size),
                                -aExpand, -aExpand);
@@ -1243,7 +1251,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGRect b = STMagnifierBRect(annotation, size);
     if (CGRectContainsPoint(a, point)) return 0;
     if (CGRectContainsPoint(b, point)) return 1;
-    CGFloat zoom = MAX(1.0, self.displayZoomScale);
+    CGFloat zoom = MAX(0.01, self.displayZoomScale); // 缩小到 1/6 时热区仍按屏幕 pt 恒定
     CGFloat aExpand = 16.0 / zoom, bExpand = 12.0 / zoom;
     if (CGRectContainsPoint(CGRectInset(a, -aExpand, -aExpand), point)) return 0;
     if (CGRectContainsPoint(CGRectInset(b, -bExpand, -bExpand), point)) return 1;
@@ -1831,7 +1839,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         NSArray<NSValue *> *handles = [self handlesForAnnotation:selected];
         // 手柄固定屏幕尺寸（直径约 11pt），不随图片缩放放大；
         // 画布被 transform 缩放，半径按倍数反比。热区 20pt 不变。
-        CGFloat handleRadius = 5.5 / MAX(1.0, self.displayZoomScale);
+        CGFloat handleRadius = 5.5 / MAX(0.01, self.displayZoomScale); // 缩小状态手柄屏幕尺寸不变
         for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:handleRadius];
     }
 }
@@ -2390,6 +2398,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIView *stageView;
 @property(nonatomic,strong) UILabel *zoomBadge;
 @property(nonatomic) CGFloat zoomScale;
+@property(nonatomic,strong) UIPanGestureRecognizer *movePanGesture; // 移动工具单指自由拖动
 @property(nonatomic) CGPoint zoomOffset;
 @property(nonatomic) CGFloat pinchStartScale;
 @property(nonatomic,strong) STEditorAnnotation *pinchTextAnnotation;
@@ -2500,8 +2509,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (NSArray<NSArray<NSString *> *> *)toolItems {
-    // {标题, 图标名, STTool 代码}；显示顺序：涂鸦在箭头左边。
+    // {标题, 图标名, STTool 代码}；显示顺序：移动在涂鸦左边，涂鸦在箭头左边。
     return @[
+        @[@"移动", @"mkMove", @"11"],
         @[@"涂鸦", @"mkDoodle", @"1"],
         @[@"箭头", @"mkArrow", @"0"],
         @[@"打码", @"mkMosaic", @"2"],
@@ -2544,7 +2554,11 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 - (void)refreshBusyState {
     BOOL busy = [self editorBusy];
-    self.canvas.userInteractionEnabled = !busy;
+    // 移动模式：画布关闭触摸，单指任意方向拖动由 movePanGesture 接管，
+    // 不落笔、不触发标注拖动；切回其他工具恢复画布触摸。
+    self.canvas.userInteractionEnabled = !busy && self.currentTool != STToolMove;
+    self.movePanGesture.enabled = !busy && !self.cropping &&
+                                  self.currentTool == STToolMove;
     self.toolBar.userInteractionEnabled = !busy;
     self.cropBar.userInteractionEnabled = !busy;
     if (self.cropOverlay) self.cropOverlay.userInteractionEnabled = !busy;
@@ -2616,9 +2630,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (void)applyCanvasStyle {
     self.canvas.tool = self.currentTool;
-    self.canvas.strokeColor = [self currentStrokeColor];
-    // 放大镜工具下不覆写共享 thicknessScale，切回其他工具时再按其槽位恢复。
-    if (self.currentTool != STToolMagnifier)
+    if (STToolIsStyleTool(self.currentTool))
+        self.canvas.strokeColor = [self currentStrokeColor];
+    // 放大镜/移动工具下不覆写共享 thicknessScale，切回其他工具时再按其槽位恢复。
+    if (STToolIsStyleTool(self.currentTool) && self.currentTool != STToolMagnifier)
         self.canvas.thicknessScale = [self currentThicknessScale];
     self.canvas.arrowNumberingEnabled = self.arrowNumberingEnabled;
     self.canvas.highlightAlpha = self.highlightStrength;
@@ -2737,6 +2752,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     twoFingerPan.maximumNumberOfTouches = 2;
     twoFingerPan.delegate = self;
     [self.stageClip addGestureRecognizer:twoFingerPan];
+    // 移动工具：单指 360 度自由拖动画布（上下左右任意方向），仅移动
+    // 模式启用（refreshBusyState 按当前工具开关），其他工具不抢触摸。
+    self.movePanGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleMovePan:)];
+    self.movePanGesture.minimumNumberOfTouches = 1;
+    self.movePanGesture.maximumNumberOfTouches = 1;
+    self.movePanGesture.delegate = self;
+    self.movePanGesture.enabled = NO;
+    [self.stageClip addGestureRecognizer:self.movePanGesture];
 
     // Compact merged dock: style row on top, tools row below, in one glass card.
     self.toolBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -2973,10 +2996,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (fabs(self.imageView.contentScaleFactor - desired) > 0.01)
             self.imageView.contentScaleFactor = desired;
     }
-    BOOL zoomed = self.zoomScale > 1.02;
+    BOOL zoomed = self.zoomScale > 1.02 || self.zoomScale < 0.98;
     self.zoomBadge.hidden = !zoomed;
     if (zoomed) {
-        self.zoomBadge.text = [NSString stringWithFormat:@"%.1f×", self.zoomScale];
+        self.zoomBadge.text = self.zoomScale < 0.995
+            ? [NSString stringWithFormat:@"%.2f×", self.zoomScale]
+            : [NSString stringWithFormat:@"%.1f×", self.zoomScale];
         CGSize textSize = [self.zoomBadge.text sizeWithAttributes:@{NSFontAttributeName: self.zoomBadge.font}];
         CGFloat width = MAX(44.0, textSize.width + 16.0);
         self.zoomBadge.frame = CGRectMake(CGRectGetMaxX(self.stageClip.bounds) - width - 10.0, 10.0, width, 22.0);
@@ -3031,7 +3056,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
             return;
         }
         CGFloat rawScale = self.pinchStartScale * gesture.scale;
-        CGFloat newScale = isfinite(rawScale) ? MAX(1.0, MIN(8.0, rawScale)) : self.zoomScale;
+        CGFloat newScale = isfinite(rawScale) ? MAX(1.0 / 6.0, MIN(8.0, rawScale)) : self.zoomScale; // 原图可缩小到 fit 的 1/6 查看
         CGFloat oldScale = MAX(0.001, self.zoomScale);
         CGPoint focal = [gesture locationInView:self.stageClip];
         CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
@@ -3047,6 +3072,23 @@ static UIImage *STEditorNormalize(UIImage *image) {
                gesture.state == UIGestureRecognizerStateFailed) {
         self.pinchTextAnnotation = nil;
     }
+}
+
+// 移动工具单指拖动：任意方向（360 度）平移画布，位移直接叠加到
+// zoomOffset，边缘钳制与双指拖动共用 clampZoomOffset（内容小于舞台时
+// 居中不漂移，放大后可上下左右滑到边缘为止）。
+- (void)handleMovePan:(UIPanGestureRecognizer *)gesture {
+    if ([self editorBusy] || self.cropping || self.currentTool != STToolMove) return;
+    if (gesture.numberOfTouches > 1) {
+        [gesture setTranslation:CGPointZero inView:self.stageClip];
+        return; // 第二指落下交给捏合/双指拖动，不跳位
+    }
+    CGPoint translation = [gesture translationInView:self.stageClip];
+    self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x,
+                                  self.zoomOffset.y + translation.y);
+    [gesture setTranslation:CGPointZero inView:self.stageClip];
+    [self clampZoomOffset];
+    [self applyZoomTransform];
 }
 
 - (void)handleTwoFingerPan:(UIPanGestureRecognizer *)gesture {
@@ -3080,7 +3122,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat totalW = 0.0;
     for (NSUInteger i = 0; i < count; i++) {
         NSInteger code = self.toolButtons[i].tag;
-        BOOL selected = STToolIsStyleTool((STTool)code) &&
+        BOOL selected = STToolIsSelectableTool((STTool)code) &&
                         code == (NSInteger)self.currentTool;
         CGFloat tile = selected ? kSTToolSelectedTileSize : kSTToolTileSize;
         CGFloat width = tile + kSTToolTileGap;
@@ -3146,7 +3188,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (self.toolScroll.contentSize.width > self.toolScroll.bounds.size.width + 0.5) {
             for (NSUInteger i = 0; i < self.toolButtons.count; i++) {
                 NSInteger code = self.toolButtons[i].tag;
-                if (STToolIsStyleTool((STTool)code) && code == (NSInteger)self.currentTool) {
+                if (STToolIsSelectableTool((STTool)code) && code == (NSInteger)self.currentTool) {
                     CGRect visible = CGRectMake(self.toolScroll.contentOffset.x, 0.0,
                                                 self.toolScroll.bounds.size.width,
                                                 self.toolScroll.bounds.size.height);
@@ -3183,8 +3225,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
         UIButton *button = self.toolButtons[i];
         STToolButton *toolButton = [button isKindOfClass:STToolButton.class] ? (STToolButton *)button : nil;
         NSInteger code = button.tag;
-        BOOL drawing = STToolIsStyleTool((STTool)code);
-        BOOL selected = drawing && (code == (NSInteger)self.currentTool);
+        BOOL selectable = STToolIsSelectableTool((STTool)code);
+        BOOL selected = selectable && (code == (NSInteger)self.currentTool);
         BOOL enabled = ![self editorBusy];
         if (code == STToolUndo) enabled = enabled && self.undoStack.count > 0;
         else if (code == STToolRedo) enabled = enabled && self.redoStack.count > 0;
@@ -3630,7 +3672,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (tag == STToolRedo) { [self redoPressed]; return; }
     if (tag == STToolCopy) { [self copyPressed]; return; }
     if (tag == STToolCrop) { [self cropPressed]; return; }
-    if (!STToolIsStyleTool((STTool)tag)) return;
+    if (!STToolIsSelectableTool((STTool)tag)) return;
     STToolButton *toolButton = [sender isKindOfClass:STToolButton.class] ? (STToolButton *)sender : nil;
     if ((NSInteger)self.currentTool == tag) {
         [toolButton playPressFeedback];
@@ -3643,8 +3685,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
     // 不叠加按压缩小反馈：refreshToolButtons 的站起/让位弹簧就是选中反馈，
     // 两者叠加会互相抵消放大感。点已选中工具时仍走 playPressFeedback。
     [self applyCanvasStyle];
-    [self rebuildStylePanel];
+    [self rebuildStylePanel]; // 移动工具无样式面板，rebuild 内自动隐藏
     [self refreshToolButtons];
+    [self refreshBusyState]; // 同步画布触摸与单指移动手势开关
     [self.canvas setNeedsDisplay];
 }
 
@@ -4402,6 +4445,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     [self resetZoomAnimated:NO];
     [self.view layoutIfNeeded];
     self.cropping = YES;
+    [self refreshBusyState]; // 裁切中禁用移动手势，裁切框拖动不被抢
     self.cropRatioIndex = 0;
     self.cropAspectRatio = 0.0;
     self.canvas.selectedIndex = -1;
@@ -4433,6 +4477,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
 - (void)exitCropModeAnimated:(BOOL)animated {
     if (!self.cropping) return;
     self.cropping = NO;
+    [self refreshBusyState]; // 恢复移动模式的画布/手势开关状态
     STCropOverlayView *overlay = self.cropOverlay;
     self.cropOverlay = nil;
     self.toolBar.hidden = NO;
