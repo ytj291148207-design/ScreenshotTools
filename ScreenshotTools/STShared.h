@@ -470,9 +470,6 @@ static inline NSInteger STFrameResultDestinationValue(void) {
 static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
     return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
 }
-// 套壳圆角固定 36pt（与滚动长截图观感一致，不提供自定义滑杆）。
-// 合成时按 pt × 屏幕 scale 换算成屏幕区像素裁切内容四角。
-#define ST_FRAME_CORNER_RADIUS_PT 36.0
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"雪白", @"翠绿", @"冰蓝", @"芋紫", @"焰红", @"纯金",
              @"双色", @"彩色", @"亮彩"];
