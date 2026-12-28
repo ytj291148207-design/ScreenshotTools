@@ -470,6 +470,15 @@ static inline NSInteger STFrameResultDestinationValue(void) {
 static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
     return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
 }
+// 套壳圆角（pt 自定义，与滚动长截图一致：默认 36pt，范围 0–60，0 = 直角）。
+// 合成时按 pt × 屏幕 scale 换算成屏幕区像素裁切内容四角。
+#define ST_FRAME_CORNER_RADIUS_KEY CFSTR("STFrameCornerRadiusPt")
+static inline CGFloat STFrameCornerRadiusPtValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_FRAME_CORNER_RADIUS_KEY, ST_DOMAIN));
+    CGFloat v = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 36.0;
+    return MAX(0.0, MIN(60.0, v));
+}
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"雪白", @"翠绿", @"冰蓝", @"芋紫", @"焰红", @"纯金",
              @"双色", @"彩色", @"亮彩"];

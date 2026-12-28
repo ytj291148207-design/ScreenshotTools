@@ -467,6 +467,55 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, B
     for (int i=0; i<4; i++) [warp setValue:[CIVector vectorWithX:q.p[i].x*scale Y:(h-q.p[i].y)*scale] forKey:keys[i]];
     CIImage *background=warp.outputImage;
     if (!background) return nil;
+    // 套壳圆角 pt 自定义（默认 36pt，0 = 直角）：近矩形 quad 时按
+    // pt × 屏幕 scale × 输出缩放裁切内容四角；透视素材 quad 非矩形
+    // 不裁，保留原透视合成。区域套壳空白透明区不受影响。
+    {
+        CGFloat cornerPt = STFrameCornerRadiusPtValue();
+        CGFloat tolX = MAX(4.0, w * 0.01), tolY = MAX(4.0, h * 0.01);
+        BOOL rectangular = fabs(q.p[0].x - q.p[3].x) <= tolX &&
+                           fabs(q.p[1].x - q.p[2].x) <= tolX &&
+                           fabs(q.p[0].y - q.p[1].y) <= tolY &&
+                           fabs(q.p[3].y - q.p[2].y) <= tolY;
+        if (cornerPt > 0 && rectangular && qw > 0 && qh > 0) {
+            CGFloat screenScale = UIScreen.mainScreen.scale;
+            if (screenScale <= 0) screenScale = 3.0;
+            CGFloat radius = MIN(cornerPt * screenScale * scale,
+                                 MIN(qw, qh) * scale / 2.0);
+            if (radius > 0.5) {
+                // CI 坐标原点左下：屏幕区矩形 y 需翻转。
+                CGRect hole = CGRectMake(minX * scale,
+                                         (h - (minY + qh)) * scale,
+                                         qw * scale, qh * scale);
+                UIGraphicsImageRendererFormat *maskFmt =
+                    [UIGraphicsImageRendererFormat defaultFormat];
+                maskFmt.scale = 1; maskFmt.opaque = NO;
+                UIGraphicsImageRenderer *maskRenderer =
+                    [[UIGraphicsImageRenderer alloc]
+                        initWithSize:CGSizeMake(ceil(w * scale),
+                                                ceil(h * scale))
+                              format:maskFmt];
+                UIImage *mask = [maskRenderer imageWithActions:
+                    ^(UIGraphicsImageRendererContext *ctx) {
+                    CGContextRef cg = ctx.CGContext;
+                    // 渲染器原点左上，翻回 CI 的左下坐标画圆角矩形。
+                    CGContextTranslateCTM(cg, 0, ceil(h * scale));
+                    CGContextScaleCTM(cg, 1, -1);
+                    [[UIColor whiteColor] setFill];
+                    [[UIBezierPath bezierPathWithRoundedRect:hole
+                                                cornerRadius:radius] fill];
+                }];
+                if (mask.CGImage) {
+                    CIFilter *blend = [CIFilter
+                        filterWithName:@"CIBlendWithAlphaMask"];
+                    [blend setValue:background forKey:kCIInputImageKey];
+                    [blend setValue:[CIImage imageWithCGImage:mask.CGImage]
+                             forKey:kCIInputMaskImageKey];
+                    if (blend.outputImage) background = blend.outputImage;
+                }
+            }
+        }
+    }
     CGFloat outW=ceil(w*scale), outH=ceil(h*scale);
     CGRect canvas=CGRectMake(0,0,outW,outH);
     CIImage *shell=[CIImage imageWithCGImage:overlay.CGImage];
@@ -668,12 +717,27 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
         initWithSize:CGSizeMake(outW, outH) format:fmt];
     CGRect contentRect = CGRectMake(screen.origin.x * k, topH,
                                     screen.size.width * k, contentH);
+    // 套壳圆角 pt 自定义：内容四角按 pt × 屏幕 scale × 输出缩放 k 裁切，
+    // 与滚动长截图一致（默认 36pt，0 = 直角）。预览小图同走此路。
+    CGFloat cornerPt = STFrameCornerRadiusPtValue();
+    CGFloat screenScale = UIScreen.mainScreen.scale;
+    if (screenScale <= 0) screenScale = 3.0;
+    CGFloat cornerRadius = MIN(cornerPt * screenScale * k,
+        MIN(contentRect.size.width, contentRect.size.height) / 2.0);
     UIImage *out = [renderer imageWithActions:
         ^(UIGraphicsImageRendererContext *ctx) {
         CGContextRef cg = ctx.CGContext;
         CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
-        // 内容分横带绘制（裁剪带内画整图）， bound 中间栅格内存。
+        // 内容分横带绘制（裁剪带内画整图）， bound 中间栅格内存；
+        // 外层圆角裁剪保证四角按 pt 圆角、壳外透明不露直角内容。
         const CGFloat sliceH = 2048.0;
+        CGContextSaveGState(cg);
+        if (cornerRadius > 0.5) {
+            CGContextAddPath(cg, [UIBezierPath
+                bezierPathWithRoundedRect:contentRect
+                             cornerRadius:cornerRadius].CGPath);
+            CGContextClip(cg);
+        }
         for (CGFloat y = contentRect.origin.y;
              y < CGRectGetMaxY(contentRect); y += sliceH) {
             CGContextSaveGState(cg);
@@ -683,6 +747,7 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
             [shot drawInRect:contentRect];
             CGContextRestoreGState(cg);
         }
+        CGContextRestoreGState(cg);
         // 壳三段叠上：顶/底原样，中段安静带平铺（末带裁剪不压扁）。
         if (topImg) [topImg drawInRect:CGRectMake(0, 0, outW, topH)];
         CGFloat bandOutH = bandH * k;
