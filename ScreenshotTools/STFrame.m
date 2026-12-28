@@ -467,11 +467,11 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, B
     for (int i=0; i<4; i++) [warp setValue:[CIVector vectorWithX:q.p[i].x*scale Y:(h-q.p[i].y)*scale] forKey:keys[i]];
     CIImage *background=warp.outputImage;
     if (!background) return nil;
-    // 套壳圆角 pt 自定义（默认 36pt，0 = 直角）：近矩形 quad 时按
+    // 套壳圆角固定 36pt：近矩形 quad 时按
     // pt × 屏幕 scale × 输出缩放裁切内容四角；透视素材 quad 非矩形
     // 不裁，保留原透视合成。区域套壳空白透明区不受影响。
     {
-        CGFloat cornerPt = STFrameCornerRadiusPtValue();
+        CGFloat cornerPt = ST_FRAME_CORNER_RADIUS_PT;
         CGFloat tolX = MAX(4.0, w * 0.01), tolY = MAX(4.0, h * 0.01);
         BOOL rectangular = fabs(q.p[0].x - q.p[3].x) <= tolX &&
                            fabs(q.p[1].x - q.p[2].x) <= tolX &&
@@ -717,9 +717,9 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
         initWithSize:CGSizeMake(outW, outH) format:fmt];
     CGRect contentRect = CGRectMake(screen.origin.x * k, topH,
                                     screen.size.width * k, contentH);
-    // 套壳圆角 pt 自定义：内容四角按 pt × 屏幕 scale × 输出缩放 k 裁切，
-    // 与滚动长截图一致（默认 36pt，0 = 直角）。预览小图同走此路。
-    CGFloat cornerPt = STFrameCornerRadiusPtValue();
+    // 套壳圆角固定 36pt：内容四角按 pt × 屏幕 scale × 输出缩放 k 裁切，
+    // 与滚动长截图一致。预览小图同走此路。
+    CGFloat cornerPt = ST_FRAME_CORNER_RADIUS_PT;
     CGFloat screenScale = UIScreen.mainScreen.scale;
     if (screenScale <= 0) screenScale = 3.0;
     CGFloat cornerRadius = MIN(cornerPt * screenScale * k,

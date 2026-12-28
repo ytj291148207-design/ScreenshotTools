@@ -260,15 +260,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
-- (void)frameCornerChanged:(UISlider *)slider {
-    CGFloat value = round(slider.value);
-    CFPreferencesSetAppValue(ST_FRAME_CORNER_RADIUS_KEY,
-        (__bridge CFPropertyListRef)@(value), ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
-    if (valueLabel) valueLabel.text = [NSString stringWithFormat:@"%dpt", (int)value];
-    STPost(ST_CHANGED);
-}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 1) return 11;
@@ -309,7 +300,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
             ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
             ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_OVERLAY_TEXT_COLOR_KEY, ST_OVERLAY_TEXT_SCALE_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
             ST_WATERMARK_ENABLED_KEY, ST_WATERMARK_MODE_KEY, ST_WATERMARK_OPACITY_KEY, ST_WATERMARK_SCALE_KEY,
-            ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY, ST_FRAME_CORNER_RADIUS_KEY,
+            ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY,
             ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
             ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
             ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_LONG_NO_KEEP_ORIGINAL_KEY, ST_EDIT_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
@@ -594,7 +585,7 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"result", @"corner", @"bgm", @"askBGM"];
+    if (section == 0) return @[@"frame", @"result", @"bgm", @"askBGM"];
     NSMutableArray<NSString *> *modes = [NSMutableArray array];
     [modes addObject:@"url"];
     if (STFlag(ST_URL_FRAME_KEY, NO)) [modes addObject:@"urlLink"];
@@ -626,26 +617,6 @@ static void STMigrateLegacyWatermarkIfNeeded(void) {
         content.text = @"套壳结果";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemPinkColor);
         cell.accessoryView = STDisclosureAccessoryView();
-    } else if ([mode isEqualToString:@"corner"]) {
-        content.text = @"套壳圆角";
-        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
-        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 130, 32)];
-        slider.minimumValue = 0;
-        slider.maximumValue = 60;
-        slider.value = STFrameCornerRadiusPtValue();
-        [slider addTarget:self action:@selector(frameCornerChanged:)
-         forControlEvents:UIControlEventValueChanged];
-        UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 180, 32)];
-        [box addSubview:slider];
-        UILabel *valueLabel = [[UILabel alloc] initWithFrame:CGRectMake(134, 0, 46, 32)];
-        valueLabel.tag = 900;
-        valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-        valueLabel.textColor = UIColor.secondaryLabelColor;
-        valueLabel.textAlignment = NSTextAlignmentRight;
-        valueLabel.text = [NSString stringWithFormat:@"%dpt", (int)round(slider.value)];
-        [box addSubview:valueLabel];
-        cell.accessoryView = box;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([mode isEqualToString:@"bgm"]) {
         content.text = @"导入 BGM";
         content.image = STSettingIconNamedTinted(@"musicLibrary", 26.0, UIColor.systemGreenColor);
