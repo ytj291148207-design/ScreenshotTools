@@ -14,20 +14,24 @@
 // 逻辑对齐滚动长截图 1.1.5：60fps 快速采集源直通像素进拼接器
 // （STLongScrollStitcher v2：降采样匹配+速度预测+全分辨率精修+硬拼、
 // 上下快滑、写入带 25%–75%、预览 570×1140 抽样、首帧可成图），
-// DisplayLink 30-60fps，系统 UI（控制中心/通知中心/锁屏等）遮挡时跳帧
+// DisplayLink 上限 120Hz（监控窗预览刷新，低刷设备自动降），采集仍由
+// 1/60 时间门闩锁 60fps 不随预览升帧；系统 UI（控制中心/通知中心/
+// 锁屏等）遮挡时跳帧
 // 不拼入；监控窗复制/保存/贴图/删除从开始常驻，录制中点复制/保存/贴图
 // = 排空待处理帧后成图并立即执行（finishWhenDrained 式）；guide 引导
 // 文案随状态动态更新（开始滚动/拼接中高度/画面稳定提示可能到底）；
 // 保存走相册 cjt-n.png（按需水印），失败留在完成态可重试；贴图为带
 // 「长」角标的悬浮预览；删除随时丢弃退出。
 
-static const NSTimeInterval kSTScrollTickInterval = 1.0 / 60.0;   // 60fps 采集+预览
+static const NSTimeInterval kSTScrollTickInterval = 1.0 / 60.0;   // 采集锁 60fps，不随预览升帧
 static const NSTimeInterval kSTScrollFallbackInterval = 0.12;    // 快速源未就绪时的截图兜底
 static const CGFloat kSTScrollPreviewMaxPixelW = 570.0;  // 对齐 1.1.5 预览抽样
 static const CGFloat kSTScrollPreviewMaxPixelH = 1140.0;
-// 预览降频：每 3 帧或高度较上次预览增长 >=240px 才生成预览图，
-// 不再逐帧在拼接队列同步生成拖住下一帧采集（拼接本身仍逐帧）。
-static const NSUInteger kSTScrollPreviewFrameStride = 3;
+// 预览刷新节流 1/120（120Hz 屏跟刷新走，低刷设备由 DisplayLink
+// 上限自动降）；高度较上次预览增长 >=240px 时不等节流立即补一张。
+// 预览内容只在 60fps 采集拼入新帧后变化，实际新图上限随采集，
+// 120Hz 只是刷新/呈现节拍，不提高采集帧率。
+static const NSTimeInterval kSTScrollPreviewInterval = 1.0 / 120.0;
 static const NSUInteger kSTScrollPreviewHeightDelta = 240;
 // 成图（含排空）/保存单阶段超时：超时回完成态可重试，删除键始终可用。
 static const NSTimeInterval kSTScrollOperationTimeout = 15.0;
@@ -282,9 +286,10 @@ static CFStringRef STDlsymCFString(void *handle, const char *name) {
 @property(nonatomic) NSUInteger sessionGeneration;
 @property(nonatomic) CGPoint monitorCenter;
 @property(nonatomic) BOOL monitorMoved;
-// 预览降频（主线程计数）：已派发帧数、上次预览对应高度
+// 预览节流（主线程）：已派发帧数、上次预览对应高度与时刻
 @property(nonatomic) NSUInteger dispatchedFrameCount;
 @property(nonatomic) NSUInteger lastPreviewHeight;
+@property(nonatomic) CFTimeInterval lastPreviewTime;
 // refreshUI 状态签名：签名不变跳过全量刷新（图标/文案/布局）
 @property(nonatomic) NSUInteger refreshSignature;
 @property(nonatomic) BOOL refreshSignatureValid;
@@ -624,6 +629,7 @@ static STScrollCaptureController *gSTScrollController = nil;
     self.monitorMoved = NO;
     self.dispatchedFrameCount = 0;
     self.lastPreviewHeight = 0;
+    self.lastPreviewTime = 0;
     self.refreshSignatureValid = NO;
     self.previewOverlay = nil;
     self.previewOverlayLoaded = NO;
@@ -658,17 +664,22 @@ static STScrollCaptureController *gSTScrollController = nil;
 - (void)startTimer {
     if (self.displayLink) return;
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(captureTick)];
-    // 帧率下限 60（设备支持时）：旧版下限 30，系统负载下可降到
-    // 30fps 拖慢采集；上限仍 60，避免 120Hz 设备空转 tick。
+    // 预览刷新上限 120Hz（120Hz 屏跟满，低刷设备按 maximumFramesPerSecond
+    // 自动降）；下限仍 60 保采集节拍不被系统负载拖到 30。采集本身由
+    // captureTick 的 1/60 时间门闩锁 60fps，120Hz tick 一半直接早退，
+    // 不提高采集/拼接帧率。preferredFrameRateRange 为 iOS 15+ API，
+    // respondsToSelector 守卫。
     NSInteger maxFPS = UIScreen.mainScreen.maximumFramesPerSecond;
-    if (@available(iOS 15.0, *)) {
+    if ([self.displayLink respondsToSelector:
+            @selector(setPreferredFrameRateRange:)]) {
         float floorFPS = maxFPS >= 60 ? 60.0f : (float)MAX(1, maxFPS);
-        float ceilingFPS = maxFPS >= 60 ? 60.0f : floorFPS;
+        float ceilingFPS = (float)MIN(120, MAX(1, maxFPS));
+        if (ceilingFPS < floorFPS) ceilingFPS = floorFPS;
         self.displayLink.preferredFrameRateRange =
             CAFrameRateRangeMake(floorFPS, ceilingFPS, ceilingFPS);
     } else {
         self.displayLink.preferredFramesPerSecond =
-            maxFPS >= 60 ? 60 : (NSInteger)MAX(1, maxFPS);
+            MIN(120, (NSInteger)MAX(1, maxFPS));
     }
     [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
@@ -730,17 +741,19 @@ static BOOL STScrollSystemUIObscured(void) {
     if (obscured) return; // 系统 UI 遮挡跳帧，不把控制中心等拼进去
     self.lastCaptureTime = nowTick;
     // 单帧在途门闩保留：IOSurface 单面复用 + 拼接顺序要求串行；
-    // 靠预览降频/refreshUI 签名门把每帧耗时压回 60fps 预算内。
+    // 靠预览节流/refreshUI 签名门把每帧耗时压回 60fps 预算内。
     self.frameCapturing = YES;
     self.pendingFrameCount++;
     self.dispatchedFrameCount++;
-    // 预览降频判定（主线程）：每 3 帧、首张预览、或高度较上次预览
-    // 增长 >=240px；到达上限时在拼接队列内强制补一张（见下）。
+    // 预览刷新判定（主线程）：节流 1/120、首张预览、或高度较上次
+    // 预览增长 >=240px；到达上限时在拼接队列内强制补一张（见下）。
+    // 采集仍 60fps，预览新图实际随拼入帧产生，120Hz 为刷新节拍上限。
     BOOL wantPreview = self.previewView.image == nil ||
-        self.dispatchedFrameCount % kSTScrollPreviewFrameStride == 0 ||
+        nowTick - self.lastPreviewTime >= kSTScrollPreviewInterval ||
         (self.totalHeight >= self.lastPreviewHeight &&
          self.totalHeight - self.lastPreviewHeight >=
              kSTScrollPreviewHeightDelta);
+    if (wantPreview) self.lastPreviewTime = nowTick;
     NSUInteger generation = self.sessionGeneration;
     __weak typeof(self) weakSelf = self;
     STLongScrollStitcher *stitcher = self.stitcher;
@@ -779,7 +792,7 @@ static BOOL STScrollSystemUIObscured(void) {
                 // 监控窗预览套壳：已选素材时小图抽样合成拉长拼接壳
                 // （壳外透明），与完成套壳一致；未选/素材不可用裸图。
                 // 素材只加载一次，安静带扫描在 STFrame 内缓存，
-                // 预览降频沿用，不拖 60fps 采集（本块在拼接队列）。
+                // 预览节流 1/120 沿用，不拖 60fps 采集（本块在拼接队列）。
                 STScrollCaptureController *ctrl = weakSelf;
                 if (ctrl && !ctrl.previewOverlayLoaded) {
                     ctrl.previewOverlayLoaded = YES;
