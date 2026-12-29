@@ -3088,7 +3088,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             content.secondaryTextProperties.numberOfLines = 1;
             content.secondaryTextProperties.lineBreakMode =
                 NSLineBreakByTruncatingMiddle;
-            content.secondaryTextProperties.alignment = NSTextAlignmentRight;
+            content.secondaryTextProperties.alignment =
+                UIListContentTextAlignmentNatural;
         }
         cell.accessoryView = mode == 3 ? self.urlTranslateSwitch
             : mode == 2 ? self.urlHistorySwitch
