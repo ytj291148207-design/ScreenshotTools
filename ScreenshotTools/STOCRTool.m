@@ -337,8 +337,8 @@ static BOOL STToolPerform(NSString *label,
     }
     STToolLog(@"perform %@ performed=%d obs=%lu ms=%.0f error=%@ code=%ld %@ footprintMB=%lld",
               label, (int)performed,
-              -performStarted.timeIntervalSinceNow * 1000.0,
               (unsigned long)(request.results ?: @[]).count,
+              -performStarted.timeIntervalSinceNow * 1000.0,
               error.domain ?: @"-", (long)error.code,
               error.localizedDescription ?: @"", STToolFootprintMB());
     return performed;
@@ -418,35 +418,11 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     // ANE，CPU 识别截图尺寸足够，且无 ANE dealloc 崩溃面。
     if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-    // 对齐 Clippa：用请求实例的支持语言表校验（其不设 revision、
-    // 不设语言修正/自动检测，靠默认；我们显式 revision 只为钉住
-    // iOS 16+ 中文 rev3 / iOS 15 rev2，与默认最新版等价）。
-    if ([request respondsToSelector:
-            @selector(supportedRecognitionLanguagesAndReturnError:)]) {
-        NSArray<NSString *> *supported = [request
-            supportedRecognitionLanguagesAndReturnError:nil];
-        STToolLog(@"ocr config rev=%lu level=accurate lang=%@ supported=%lu contains=%d",
-                  (unsigned long)revision, lang,
-                  (unsigned long)supported.count,
-                  (int)[supported containsObject:lang]);
-        if (supported.count && ![supported containsObject:lang]) {
-            // 想要中文时优先挑 zh 候选：支持表顺序不定，先碰到
-            // en 就选英文会让中文整段识别不到（未识别到文字）。
-            NSString *prefix = [lang hasPrefix:@"zh"] ? @"zh"
-                : [lang substringToIndex:MIN((NSUInteger)2, lang.length)];
-            NSString *picked = nil;
-            for (NSString *candidate in supported)
-                if ([candidate hasPrefix:prefix]) { picked = candidate; break; }
-            if (!picked)
-                for (NSString *candidate in supported)
-                    if ([candidate hasPrefix:@"zh"] ||
-                        [candidate hasPrefix:@"en"]) { picked = candidate; break; }
-            if (picked) lang = picked;
-            request.recognitionLanguages = @[lang];
-            STToolLog(@"ocr lang remapped to %@", lang);
-        }
-    }
+            @selector(setUsesCPUOnly:), NO);
+    // 语言已由 STToolSupportedLanguage 映射到支持表原样字符串
+    // （结果缓存），不再每请求查实例支持表，省一次模型侧查询。
+    STToolLog(@"ocr config rev=%lu level=accurate lang=%@ ane=on",
+              (unsigned long)revision, lang);
     // automaticallyDetectsLanguage 仅 revision3 有（iOS 16+）：
     // rev2 上不存在该属性，靠 recognitionLanguages 手动塞语种。
     // 保持关闭：自动检测会让英文模型抢走中文（拉丁乱码实证）。
@@ -481,7 +457,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                 @selector(setMinimumTextHeight:), 0.0f);
         if ([retry respondsToSelector:@selector(setUsesCPUOnly:)])
             ((void (*)(id, SEL, BOOL))objc_msgSend)(retry,
-                @selector(setUsesCPUOnly:), YES);
+                @selector(setUsesCPUOnly:), NO);
         BOOL retryOK = STToolPerform(@"ocr zero-retry dual-lang",
                                      STToolHandler(cgImage), retry);
         if (retryOK && (retry.results ?: @[]).count)
@@ -604,16 +580,58 @@ static void STToolOCR(NSString *imagePath, NSString *language,
 
 // ------------------------------------------------ 扫码
 
-static NSArray<NSString *> *STToolScanOnce(CGImageRef cgImage) {
-    // 与 OCR 同款单路：CGImage + usesCPUOnly=YES；零码时外层
-    // 反色兜底再跑一次。
+// 补白边静区 + 小图最近邻放大：用户拉框常紧贴码边裁掉静区，
+// Vision 无静区定位失败（真机扫不出的主因）；小图放大用最近邻
+// 保模块边缘锐利，插值模糊反而糊掉密集码。padRatio 以长边计。
+static CGImageRef STToolScanPaddedImage(CGImageRef image, CGFloat padRatio,
+                                        CGFloat minLongEdge, BOOL darkPad) {
+    size_t w = CGImageGetWidth(image);
+    size_t h = CGImageGetHeight(image);
+    if (!w || !h) return NULL;
+    CGFloat longEdge = MAX(w, h);
+    CGFloat scale = longEdge < minLongEdge ? minLongEdge / longEdge : 1.0;
+    size_t pad = (size_t)ceil(longEdge * scale * padRatio);
+    size_t outW = (size_t)ceil(w * scale) + pad * 2;
+    size_t outH = (size_t)ceil(h * scale) + pad * 2;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL, outW, outH, 8, outW * 4, srgb,
+        (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little));
+    if (srgb) CGColorSpaceRelease(srgb);
+    if (!ctx) return NULL;
+    CGFloat padWhite = darkPad ? 0 : 1;
+    CGContextSetRGBFillColor(ctx, padWhite, padWhite, padWhite, 1);
+    CGContextFillRect(ctx, CGRectMake(0, 0, outW, outH));
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    CGContextDrawImage(ctx, CGRectMake(pad, pad, ceil(w * scale),
+                                       ceil(h * scale)), image);
+    CGImageRef result = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return result;
+}
+
+static NSArray<NSString *> *STToolScanOnce(CGImageRef cgImage,
+                                           NSString *label) {
+    // 码制显式列常用集（对齐 Clippa clippad 显式 setSymbologies；
+    // 默认全码制在部分系统 revision 上慢且定位不稳）。不设
+    // usesCPUOnly（Clippa 亦不设，条码走默认加速路径）。
     VNDetectBarcodesRequest *request =
         [[VNDetectBarcodesRequest alloc] init];
     STToolKeepAlive(request);
-    if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-            @selector(setUsesCPUOnly:), YES);
-    if (!STToolPerform(@"scan", STToolHandler(cgImage), request))
+    request.symbologies = @[
+        VNBarcodeSymbologyQR, VNBarcodeSymbologyAztec,
+        VNBarcodeSymbologyDataMatrix, VNBarcodeSymbologyPDF417,
+        VNBarcodeSymbologyMicroQR, VNBarcodeSymbologyMicroPDF417,
+        VNBarcodeSymbologyEAN13, VNBarcodeSymbologyEAN8,
+        VNBarcodeSymbologyUPCE, VNBarcodeSymbologyCode128,
+        VNBarcodeSymbologyCode39, VNBarcodeSymbologyCode93,
+        VNBarcodeSymbologyITF14, VNBarcodeSymbologyCodabar,
+        VNBarcodeSymbologyI2of5, VNBarcodeSymbologyGS1DataBar,
+    ];
+    STToolLog(@"scan pass=%@ image=%zux%zu symbologies=%lu", label,
+              CGImageGetWidth(cgImage), CGImageGetHeight(cgImage),
+              (unsigned long)request.symbologies.count);
+    if (!STToolPerform(label, STToolHandler(cgImage), request))
         return @[];
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (VNBarcodeObservation *obs in request.results ?: @[]) {
@@ -636,16 +654,31 @@ static void STToolScan(NSString *imagePath, NSString *resultPath) {
         STToolFail(resultPath, @"图片读取失败");
         return;
     }
-    NSArray<NSString *> *payloads = STToolScanOnce(cgImage);
+    // 三路：原图 → 补静区+小图放大（紧贴拉框/小码）→ 反色补
+    // 静区（深底码）。任一路出码即停。
+    NSArray<NSString *> *payloads = STToolScanOnce(cgImage, @"scan");
+    if (!payloads.count) {
+        CGImageRef padded = STToolScanPaddedImage(cgImage, 0.12, 1200, NO);
+        if (padded) {
+            payloads = STToolScanOnce(padded, @"scan-padded");
+            CGImageRelease(padded);
+        }
+    }
     CGImageRelease(cgImage);
     if (!payloads.count) {
         CGImageRef inverted = STToolLoadImage(imagePath, YES);
         if (inverted) {
-            payloads = STToolScanOnce(inverted);
+            CGImageRef paddedInv =
+                STToolScanPaddedImage(inverted, 0.12, 1200, YES);
+            payloads = STToolScanOnce(paddedInv ?: inverted,
+                                      @"scan-inverted");
+            if (paddedInv) CGImageRelease(paddedInv);
             CGImageRelease(inverted);
         }
     }
-    STToolLog(@"scan ok payloads=%lu", (unsigned long)payloads.count);
+    STToolLog(@"scan ok payloads=%lu firstLen=%lu",
+              (unsigned long)payloads.count,
+              (unsigned long)payloads.firstObject.length);
     if (!STToolWriteResult(resultPath,
             [payloads componentsJoinedByString:@"\n"]))
         STToolFail(resultPath, @"扫码结果写入失败");
@@ -956,10 +989,12 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         NSClassFromString(@"_LTParagraphTranslationRequest") ?:
         (NSClassFromString(@"LTParagraphTranslationRequest") ?:
          NSClassFromString(@"LTTextTranslationRequest"));
-    STToolLog(@"translate classes translator=%@ request=%@ %@->%@",
+    STToolLog(@"translate classes translator=%@ request=%@ %@->%@ bundle=%@ home=%@",
               translatorClass ? NSStringFromClass(translatorClass) : @"-",
               requestClass ? NSStringFromClass(requestClass) : @"-",
-              sourceId, targetId);
+              sourceId, targetId,
+              NSBundle.mainBundle.bundleIdentifier ?: @"(none)",
+              NSHomeDirectory() ?: @"-");
     if (!translatorClass || !requestClass) {
         STToolFail(resultPath, @"系统翻译框架不可用");
         return;
@@ -1129,7 +1164,7 @@ static void *STToolPrewarmThread(void *unused) {
         request.usesLanguageCorrection = NO;
         if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
             ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
-                @selector(setUsesCPUOnly:), YES);
+                @selector(setUsesCPUOnly:), NO);
         STToolPerform(@"ocr prewarm", STToolHandler(image), request);
         CGImageRelease(image);
         STToolLog(@"ocr prewarm done ms=%.0f footprintMB=%lld",
@@ -1213,7 +1248,7 @@ int main(int argc, const char *argv[]) {
                     int check = 0;
                     notify_check(notifyToken, &check);
                     // 有通知唤醒则短睡快响应，否则 250ms 轮询。
-                    usleep(check ? 20000 : 250000);
+                    usleep(check ? 3000 : 30000);
                 }
             }
         }

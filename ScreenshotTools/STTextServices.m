@@ -307,7 +307,7 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
                     failure = @"识别组件重启，请重试";
                     break;
                 }
-                [NSThread sleepForTimeInterval:0.1];
+                [NSThread sleepForTimeInterval:0.01];
             }
             if (!result && !failure) {
                 STDiagLog([NSString stringWithFormat:
@@ -371,7 +371,9 @@ static UIImage *STDaemonNormalizedImage(UIImage *image) {
 static NSData *STDaemonImagePayload(UIImage *image) {
     UIImage *normalized = STDaemonNormalizedImage(image);
     if (!normalized) return nil;
-    return UIImagePNGRepresentation(normalized);
+    // JPEG 0.92：PNG 编码全屏图是 IPC 最大耗时，JPEG 编/解码
+    // 快一个量级，0.92 质量对 OCR/扫码精度无可见影响。
+    return UIImageJPEGRepresentation(normalized, 0.92);
 }
 
 // 本地 OCR（守护进程）：在线服务失败/未填密钥的回退与默认服务
@@ -384,7 +386,7 @@ static void STDaemonFallback(UIImage *image, NSString *reason, STOCRCompletion c
             NSData *payload = STDaemonImagePayload(image);
             if (!payload.length) { daemonError = @"图片编码失败"; return; }
             NSString *raw = STDaemonRequestSync(@"ocr",
-                STDaemonLanguage(STOCRLanguageValue()), payload, @"png",
+                STDaemonLanguage(STOCRLanguageValue()), payload, @"jpg",
                 15.0, &daemonError);
             text = [raw stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -422,10 +424,24 @@ void STScanBarcodes(UIImage *image, STScanCompletion completion) {
         __block NSArray<NSString *> *payloads = @[];
         __block NSString *err = nil;
         STLocalRunSingleFlight(@"scan", &err, ^{
-            NSData *payload = STDaemonImagePayload(image);
+            // 扫码载荷走 PNG 无损原图：JPEG 伪影+归一化缩放插值
+            // 会糊掉密集码模块（OCR 的 JPEG 路不适用于扫码）。
+            // 方向已正时直出原像素；需摆正才走归一化重绘。
+            NSData *payload = nil;
+            NSString *ext = @"png";
+            if (image.imageOrientation == UIImageOrientationUp)
+                payload = UIImagePNGRepresentation(image);
+            if (!payload.length) {
+                payload = STDaemonImagePayload(image);
+                ext = @"jpg";
+            }
             if (!payload.length) { err = @"图片编码失败"; return; }
+            STDiagLog([NSString stringWithFormat:
+                @"daemon scan payload ext=%@ bytes=%lu image=%.0fx%.0f@%.0fx",
+                ext, (unsigned long)payload.length,
+                image.size.width, image.size.height, image.scale]);
             NSString *raw = STDaemonRequestSync(@"scan", @"", payload,
-                                                @"png", 15.0, &err);
+                                                ext, 15.0, &err);
             if (!raw) return;
             NSMutableArray<NSString *> *out = [NSMutableArray array];
             for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {

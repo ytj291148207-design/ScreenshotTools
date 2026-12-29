@@ -1830,7 +1830,7 @@ static const char STGlowOriginalImageKey;
 
 // ------------------------------------------------ 管理器
 
-@interface STSnapManager : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching, UIGestureRecognizerDelegate>
+@interface STSnapManager : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching, UIGestureRecognizerDelegate, UITextViewDelegate>
 + (instancetype)shared;
 - (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
               onFinish:(void (^)(UIImage *, CGRect))onFinish
@@ -1861,6 +1861,9 @@ static const char STGlowOriginalImageKey;
 - (void)showScrollshotMissingAlert;
 - (void)handleLockScreen;
 - (void)showToast:(NSString *)text;
+- (NSAttributedString *)stOCRAttributedText:(NSString *)text;
+- (CGFloat)stOCRFontSize;
+- (void)stOCRUpdateFontButtonsInCard:(UIView *)card;
 @end
 
 static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
@@ -1941,6 +1944,7 @@ static BOOL STEditorIsOpen(void) {
     BOOL _ocrInFlight;        // OCR（+直达翻译）进行中，连点守卫
     BOOL _translateInFlight;  // 面板内翻译进行中，连点守卫
     BOOL _scanInFlight;       // 扫码进行中，连点守卫
+    UIView *_scanLineView;    // OCR/扫码红色扫描线容器（不挡触摸）
     // 会话预热防重复 + 套壳素材缓存（预热填充、applyFrameAndSave 复用，
     // 免每次读文件/解码壳图；identifier 变化即失效）。
     BOOL _prewarmInFlight;
@@ -2036,7 +2040,7 @@ static BOOL STEditorIsOpen(void) {
     [_cropView setBottomBarHidden:(_panelView != nil)];
     BOOL presented = _window.rootViewController.presentedViewController != nil;
     BOOL need = _pins.count > 0 || _cropView != nil || _panelView != nil ||
-                _toastLabel != nil || presented;
+                _toastLabel != nil || _scanLineView != nil || presented;
     _window.hidden = !need;
     // 框选/面板期间成为 key window 保证触摸路由；结束后交还，避免抢键盘焦点。
     if ((_cropView != nil || _panelView != nil) && !_window.isKeyWindow)
@@ -2482,6 +2486,22 @@ static BOOL STEditorIsOpen(void) {
         });
         return;
     }
+    // 全屏 OCR/扫码/翻译避开状态栏：底部键 rect=整屏时裁掉顶部
+    // 安全区（刘海/灵动岛高度，状态栏时间电量不进识别，免误读）。
+    // 只调 rect 起点/高度，像素换算由 STCropImage 按倍率处理；
+    // 动作条选区（rect≠整屏）、贴图、其他底部键一律不裁。
+    if ((action == STActionOCR || action == STActionScan ||
+         action == STActionTranslate) &&
+        CGRectEqualToRect(rect, _window.bounds)) {
+        CGFloat topInset = MAX(_window.safeAreaInsets.top,
+                               _cropView.safeAreaInsets.top);
+        if (topInset > 0 && topInset < rect.size.height - 40) {
+            rect.origin.y += topInset;
+            rect.size.height -= topInset;
+            STDiagLog([NSString stringWithFormat:
+                @"fullscreen recognize crop statusbar %.0fpt", topInset]);
+        }
+    }
     void (^onFinish)(UIImage *, CGRect) = _sessionOnFinish;
     NSUInteger generation = _sessionGeneration;
     _actionInFlight = YES;
@@ -2538,15 +2558,15 @@ static BOOL STEditorIsOpen(void) {
             }
             case STActionOCR:
                 [strong exitCropAnimated:NO];
-                [strong runOCR:crop];
+                [strong runOCR:crop inRect:rect];
                 break;
             case STActionScan:
                 [strong exitCropAnimated:NO];
-                [strong runScan:crop];
+                [strong runScan:crop inRect:rect];
                 break;
             case STActionTranslate:
                 [strong exitCropAnimated:NO];
-                [strong runTranslate:crop];
+                [strong runTranslate:crop inRect:rect];
                 break;
             case STActionAI:
             case STActionAIText:
@@ -2830,11 +2850,11 @@ static BOOL STEditorIsOpen(void) {
         }
         case STActionOCR:
             [self removePinImmediately:pin];
-            [self runOCR:image];
+            [self runOCR:image inRect:rect];
             break;
         case STActionScan:
             [self removePinImmediately:pin];
-            [self runScan:image];
+            [self runScan:image inRect:rect];
             break;
         case STActionToggleShadow:
             // 阴影开关是对贴图本身的查看切换，贴图保留。
@@ -3593,7 +3613,8 @@ static BOOL STEditorIsOpen(void) {
 
 // ---------- 面板（历史 / OCR） ----------
 
-// 全屏压暗 + 居中毛玻璃卡片；返回卡片，内容由调用方填充。
+// 全屏压暗 + 居中系统原生背景卡片（无毛玻璃模糊，省 GPU）；
+// 返回卡片本身，内容由调用方填充，深浅模式由语义色自动适配。
 - (UIView *)presentPanelWithTitle:(NSString *)title cardHeight:(CGFloat)cardHeight {
     [self dismissPanel];
     if (![self ensureWindow]) return nil;
@@ -3609,8 +3630,8 @@ static BOOL STEditorIsOpen(void) {
 
     CGFloat cardW = MIN(bounds.size.width - 32, 430);
     CGFloat cardH = MIN(cardHeight, bounds.size.height - 80);
-    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+    UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
+    card.backgroundColor = UIColor.systemBackgroundColor;
     card.frame = CGRectMake((bounds.size.width - cardW) / 2,
                             (bounds.size.height - cardH) / 2, cardW, cardH);
     card.layer.cornerRadius = 22;
@@ -3627,17 +3648,17 @@ static BOOL STEditorIsOpen(void) {
         initWithFrame:CGRectMake(20, 14, cardW - 80, 26)];
     titleLabel.text = title;
     titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
-    titleLabel.textColor = UIColor.whiteColor;
-    [card.contentView addSubview:titleLabel];
+    titleLabel.textColor = UIColor.labelColor;
+    [card addSubview:titleLabel];
 
     UIButton *close = [UIButton buttonWithType:UIButtonTypeCustom];
     close.frame = CGRectMake(cardW - 48, 10, 36, 36);
     [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"]
            forState:UIControlStateNormal];
-    close.tintColor = [UIColor colorWithWhite:1 alpha:0.7];
+    close.tintColor = UIColor.secondaryLabelColor;
     [close addTarget:self action:@selector(dismissPanel)
     forControlEvents:UIControlEventTouchUpInside];
-    [card.contentView addSubview:close];
+    [card addSubview:close];
 
     _panelView = dim;
     [[self rootView] addSubview:dim];
@@ -3648,7 +3669,7 @@ static BOOL STEditorIsOpen(void) {
         dim.alpha = 1;
         card.transform = CGAffineTransformIdentity;
     }];
-    return card.contentView;
+    return card;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
@@ -3671,6 +3692,7 @@ static BOOL STEditorIsOpen(void) {
     _ocrGeneration++;
     _ocrInFlight = NO;
     _translateInFlight = NO;
+    [self hideScanLine];
     if (!_panelView) return;
     UIView *panel = _panelView;
     _panelView = nil;
@@ -3697,7 +3719,7 @@ static BOOL STEditorIsOpen(void) {
                                     cardHeight:_window.bounds.size.height * 0.72];
     if (!card) return;
     _historyShown = [[entries reverseObjectEnumerator] allObjects]; // 最新在前
-    CGRect cardBounds = card.superview.bounds;
+    CGRect cardBounds = card.bounds;
     if (_historyShown.count == 0) {
         UILabel *empty = [[UILabel alloc]
             initWithFrame:CGRectMake(20, 60, cardBounds.size.width - 40, 40)];
@@ -3705,7 +3727,7 @@ static BOOL STEditorIsOpen(void) {
         empty.numberOfLines = 0;
         empty.textAlignment = NSTextAlignmentCenter;
         empty.font = [UIFont systemFontOfSize:15];
-        empty.textColor = [UIColor colorWithWhite:1 alpha:0.65];
+        empty.textColor = UIColor.secondaryLabelColor;
         [card addSubview:empty];
         return;
     }
@@ -3755,15 +3777,15 @@ static BOOL STEditorIsOpen(void) {
         iv.layer.cornerRadius = 10;
         iv.layer.cornerCurve = kCACornerCurveContinuous;
         iv.layer.borderWidth = 0.5;
-        iv.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
-        iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+        iv.layer.borderColor = UIColor.separatorColor.CGColor;
+        iv.backgroundColor = UIColor.secondarySystemBackgroundColor;
         iv.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [cell.contentView addSubview:iv];
-        // 来源角标（贴图/复制/保存/长图）：系统薄材质小胶囊。
-        UIVisualEffectView *chip = [[UIVisualEffectView alloc]
-            initWithEffect:[UIBlurEffect
-                effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+        // 来源角标（贴图/复制/保存/长图）：半透明黑小胶囊，
+        // 压在缩略图上深浅模式都清晰，且无毛玻璃模糊开销。
+        UIView *chip = [[UIView alloc] initWithFrame:CGRectZero];
+        chip.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
         chip.tag = 2;
         chip.layer.cornerRadius = 8;
         chip.layer.cornerCurve = kCACornerCurveContinuous;
@@ -3775,13 +3797,13 @@ static BOOL STEditorIsOpen(void) {
                                            weight:UIFontWeightSemibold];
         chipLabel.textColor = UIColor.whiteColor;
         chipLabel.textAlignment = NSTextAlignmentCenter;
-        [chip.contentView addSubview:chipLabel];
+        [chip addSubview:chipLabel];
         [cell.contentView addSubview:chip];
     }
     iv.frame = cell.contentView.bounds;
     iv.image = nil;
-    UIVisualEffectView *chip = [cell.contentView viewWithTag:2];
-    UILabel *chipLabel = [chip.contentView viewWithTag:3];
+    UIView *chip = [cell.contentView viewWithTag:2];
+    UILabel *chipLabel = [chip viewWithTag:3];
     if (indexPath.item < 0 || (NSUInteger)indexPath.item >= _historyShown.count) {
         chip.hidden = YES;
         objc_setAssociatedObject(iv, &STHistoryThumbTokenKey, nil,
@@ -3886,11 +3908,11 @@ static BOOL STEditorIsOpen(void) {
         forControlEvents:UIControlEventTouchUpInside];
     [viewer addSubview:close];
 
-    // 底部四键：系统薄材质工具条（systemThinMaterial）+ 顶部发丝线，
-    // 复制/保存/贴图/删除，与系统相册工具栏一致。
+    // 底部四键：纯色工具条（无毛玻璃模糊，省 GPU）+ 顶部发丝线，
+    // 复制/保存/贴图/删除。查看页恒黑底，工具条恒深色。
     CGFloat barH = 76;
-    UIVisualEffectView *bar = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectZero];
+    bar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
     bar.frame = CGRectMake(0, bounds.size.height - barH,
                            bounds.size.width, barH);
     bar.autoresizingMask = UIViewAutoresizingFlexibleWidth |
@@ -3900,7 +3922,7 @@ static BOOL STEditorIsOpen(void) {
         initWithFrame:CGRectMake(0, 0, bounds.size.width, 0.5)];
     hairline.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
     hairline.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [bar.contentView addSubview:hairline];
+    [bar addSubview:hairline];
     // 带底砖双调彩色图标（不要纯 logo），与设置行同风格。
     NSArray<NSArray<NSString *> *> *items = @[
         @[@"copy", @"复制"],
@@ -3937,7 +3959,7 @@ static BOOL STEditorIsOpen(void) {
         btn.accessibilityLabel = items[i][1];
         [btn addTarget:self action:@selector(historyViewerAction:)
             forControlEvents:UIControlEventTouchUpInside];
-        [bar.contentView addSubview:btn];
+        [bar addSubview:btn];
     }
     _historyViewer = viewer;
     [_panelView addSubview:viewer];
@@ -4086,19 +4108,82 @@ static BOOL STEditorIsOpen(void) {
     if (![self presentViewController:sheet]) [self showToast:@"无法打开菜单"];
 }
 
+
+// ---------- 红色扫描线（OCR/翻译/扫码进行中） ----------
+// 选区内上下往返；全屏（底部键）走中央区域；贴图按原位置。
+// 纯 transform 动画（GPU 合成，不重绘），不挡触摸、不抢 key window。
+- (void)showScanLineInRect:(CGRect)rect {
+    [self hideScanLine];
+    if (![self ensureWindow]) return;
+    // 全屏 OCR/扫码/翻译（底部键）不显示扫描线；只有选区/贴图原位才扫。
+    if (CGRectIsNull(rect)) return;
+    CGRect bounds = _window.bounds;
+    CGRect area = CGRectIntersection(rect, bounds);
+    BOOL full = CGRectIsEmpty(area) ||
+        (area.size.width >= bounds.size.width * 0.9 &&
+         area.size.height >= bounds.size.height * 0.9);
+    if (full) return;
+    area = CGRectInset(area, 4, 4);
+    if (area.size.width < 40 || area.size.height < 30) return;
+    UIView *box = [[UIView alloc] initWithFrame:area];
+    box.userInteractionEnabled = NO;
+    box.clipsToBounds = YES;
+    box.backgroundColor = UIColor.clearColor;
+    // 光晕层：竖向渐变透明→淡红→透明，随线一起移动。
+    UIView *line = [[UIView alloc]
+        initWithFrame:CGRectMake(0, -9, area.size.width, 18)];
+    line.userInteractionEnabled = NO;
+    CAGradientLayer *glow = [CAGradientLayer layer];
+    glow.frame = line.bounds;
+    glow.colors = @[(id)[UIColor colorWithRed:1 green:0.15 blue:0.15 alpha:0].CGColor,
+                    (id)[UIColor colorWithRed:1 green:0.15 blue:0.15 alpha:0.28].CGColor,
+                    (id)[UIColor colorWithRed:1 green:0.15 blue:0.15 alpha:0].CGColor];
+    glow.locations = @[@0, @0.5, @1];
+    [line.layer addSublayer:glow];
+    // 核心细线 2pt 实红，居光晕中央。
+    UIView *core = [[UIView alloc]
+        initWithFrame:CGRectMake(0, 8, area.size.width, 2)];
+    core.backgroundColor = [UIColor colorWithRed:1 green:0.12 blue:0.12 alpha:0.95];
+    core.userInteractionEnabled = NO;
+    [line addSubview:core];
+    [box addSubview:line];
+    _scanLineView = box;
+    [[self rootView] addSubview:box];
+    [self refreshWindowVisibility];
+    CABasicAnimation *move =
+        [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+    move.fromValue = @0;
+    move.toValue = @(area.size.height);
+    move.duration = MAX(0.7, MIN(1.6, area.size.height / 420.0));
+    move.autoreverses = YES;
+    move.repeatCount = HUGE_VALF;
+    move.timingFunction =
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [line.layer addAnimation:move forKey:@"stScanLine"];
+}
+
+- (void)hideScanLine {
+    if (!_scanLineView) return;
+    [_scanLineView removeFromSuperview];
+    _scanLineView = nil;
+    [self refreshWindowVisibility];
+}
+
 // ---------- OCR（服务见设置「OCR 服务」）/ 扫码（stocrtool 守护进程） ----------
 
-- (void)runOCR:(UIImage *)image {
+- (void)runOCR:(UIImage *)image inRect:(CGRect)rect {
     if (!image.CGImage) { [self showToast:@"图片无效，无法 OCR"]; return; }
     if (_ocrInFlight) return; // 连点守卫：识别中不叠新请求
     STDiagLog(@"runOCR tap");
     _ocrInFlight = YES;
     NSUInteger generation = ++_ocrGeneration; // 新请求作废旧回调
+    [self showScanLineInRect:rect];
     [self showToast:@"识别中…"];
     __weak typeof(self) weakSelf = self;
     STOCRRecognize(image, ^(NSString *text, NSString *message) {
         STSnapManager *strong = weakSelf;
         if (!strong || generation != strong->_ocrGeneration) return;
+        [strong hideScanLine];
         strong->_ocrInFlight = NO; // 先清再呈现（呈现会作废代次）
         if (text.length) [strong showOCRResult:text];
         if (message.length) [strong showToast:message];
@@ -4107,23 +4192,26 @@ static BOOL STEditorIsOpen(void) {
 
 // 动作条翻译键：选区 OCR 后直接翻译并展示原文/译文；翻译服务关闭时
 // toast 提示开启并仍展示 OCR 原文（面板内翻译按钮随服务状态出现）。
-- (void)runTranslate:(UIImage *)image {
+- (void)runTranslate:(UIImage *)image inRect:(CGRect)rect {
     if (!image.CGImage) { [self showToast:@"图片无效，无法翻译"]; return; }
     if (_ocrInFlight) return; // 连点守卫（与 OCR 共用进行中标记）
     STDiagLog(@"runTranslate tap");
     _ocrInFlight = YES;
     NSUInteger generation = ++_ocrGeneration; // 新请求作废旧回调
+    [self showScanLineInRect:rect];
     [self showToast:@"识别中…"];
     __weak typeof(self) weakSelf = self;
     STOCRRecognize(image, ^(NSString *text, NSString *message) {
         STSnapManager *strong = weakSelf;
         if (!strong || generation != strong->_ocrGeneration) return;
         if (!text.length) {
+            [strong hideScanLine];
             strong->_ocrInFlight = NO;
             if (message.length) [strong showToast:message];
             return;
         }
         if (STTranslateServiceValue() == STTranslateServiceOff) {
+            [strong hideScanLine];
             strong->_ocrInFlight = NO;
             [strong showOCRResult:text];
             [strong showToast:@"翻译服务未开启，请在设置→翻译服务开启"];
@@ -4133,6 +4221,7 @@ static BOOL STEditorIsOpen(void) {
         STTranslateText(text, ^(NSString *result, NSString *errorMessage) {
             STSnapManager *strong2 = weakSelf;
             if (!strong2 || generation != strong2->_ocrGeneration) return;
+            [strong2 hideScanLine];
             strong2->_ocrInFlight = NO; // 先清再呈现
             [strong2 showOCRResult:text];
             if (result.length && errorMessage.length)
@@ -4145,8 +4234,9 @@ static BOOL STEditorIsOpen(void) {
             UIView *card = strong2->_panelView.subviews.lastObject;
             UITextView *tv = (UITextView *)[card viewWithTag:9101];
             if ([tv isKindOfClass:[UITextView class]]) {
-                tv.text = [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
-                           text, result];
+                tv.attributedText = [strong2 stOCRAttributedText:
+                    [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
+                     text, result]];
                 [tv scrollRangeToVisible:NSMakeRange(tv.text.length, 0)];
             }
             UIButton *translate = (UIButton *)[card viewWithTag:9102];
@@ -4159,21 +4249,188 @@ static BOOL STEditorIsOpen(void) {
     });
 }
 
+
+// OCR 文字标注：普通数字（至少 2 位，含小数/千分位/百分号，如
+// 3.14、1,234、12%）标系统蓝+下划线，点按复制该数字；单字数字
+// 不标免得满屏蓝。链接/手机号里的数字不抢标注，仍走系统检测
+// （点开 Safari/拨号确认）。长按选字复制不受影响。
+- (NSAttributedString *)stOCRAttributedText:(NSString *)text {
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
+        initWithString:text ?: @"" attributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:[self stOCRFontSize]],
+            NSForegroundColorAttributeName: UIColor.labelColor,
+        }];
+    if (!text.length) return attr;
+    // 先圈出链接/手机号范围，数字标注避开它们。
+    NSMutableArray<NSValue *> *reserved = [NSMutableArray array];
+    NSDataDetector *detector = [NSDataDetector
+        dataDetectorWithTypes:NSTextCheckingTypeLink | NSTextCheckingTypePhoneNumber
+                        error:nil];
+    [detector enumerateMatchesInString:text options:0
+                                 range:NSMakeRange(0, text.length)
+                            usingBlock:^(NSTextCheckingResult *m,
+                                         NSMatchingFlags flags, BOOL *stop) {
+        [reserved addObject:[NSValue valueWithRange:m.range]];
+        // 链接/手机号也自己标注（系统检测对 attributedText 不可靠，
+        // 还可能冲掉 stnum 自定义链接）；点按仍走系统默认跳转。
+        NSURL *url = m.URL;
+        if (!url && m.phoneNumber.length) {
+            NSString *digits = [[m.phoneNumber componentsSeparatedByCharactersInSet:
+                [[NSCharacterSet characterSetWithCharactersInString:@"+0123456789"]
+                    invertedSet]] componentsJoinedByString:@""];
+            if (digits.length)
+                url = [NSURL URLWithString:[@"tel:" stringByAppendingString:digits]];
+        }
+        if (url) [attr addAttributes:@{
+            NSLinkAttributeName: url,
+            NSForegroundColorAttributeName: UIColor.systemBlueColor,
+            NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+        } range:m.range];
+    }];
+    NSRegularExpression *regex = [NSRegularExpression
+        regularExpressionWithPattern:@"\\d+(?:[.,]\\d+)*%?"
+                             options:0 error:nil];
+    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+    NSCharacterSet *urlSafe = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.,-"];
+    [regex enumerateMatchesInString:text options:0
+                              range:NSMakeRange(0, text.length)
+                         usingBlock:^(NSTextCheckingResult *m,
+                                      NSMatchingFlags flags, BOOL *stop) {
+        NSString *num = [text substringWithRange:m.range];
+        NSUInteger digitCount = 0;
+        for (NSUInteger i = 0; i < num.length; i++)
+            if ([digits characterIsMember:[num characterAtIndex:i]]) digitCount++;
+        if (digitCount < 2) return; // 单字数字不标
+        for (NSValue *v in reserved)
+            if (NSIntersectionRange(v.rangeValue, m.range).length) return;
+        NSString *encoded = [num stringByAddingPercentEncodingWithAllowedCharacters:urlSafe];
+        NSURL *url = [NSURL URLWithString:
+            [@"stnum://" stringByAppendingString:encoded ?: num]];
+        if (!url) return;
+        [attr addAttributes:@{
+            NSLinkAttributeName: url,
+            NSForegroundColorAttributeName: UIColor.systemBlueColor,
+            NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+        } range:m.range];
+    }];
+    return attr;
+}
+
+// 点普通数字复制它；链接/手机号返回 YES 走系统默认跳转。
+- (BOOL)textView:(UITextView *)textView
+    shouldInteractWithURL:(NSURL *)URL
+                  inRange:(NSRange)characterRange
+              interaction:(UITextItemInteraction)interaction {
+    if ([URL.scheme isEqualToString:@"stnum"]) {
+        if (interaction != UITextItemInteractionInvokeDefaultAction)
+            return NO; // 长按预览不复制
+        NSString *num = [[URL.absoluteString
+            substringFromIndex:@"stnum://".length]
+            stringByRemovingPercentEncoding];
+        if (num.length) {
+            UIPasteboard.generalPasteboard.string = num;
+            [self showToast:@"已复制数字"];
+        }
+        return NO;
+    }
+    return YES;
+}
+
+// OCR 面板文字大小：12–28pt 步进 2，默认 16，存偏好下次记住。
+- (CGFloat)stOCRFontSize {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSNumber *stored = CFBridgingRelease(CFPreferencesCopyAppValue(
+        CFSTR("STOCRFontSize"), ST_DOMAIN));
+    CGFloat size = [stored isKindOfClass:[NSNumber class]]
+        ? stored.doubleValue : 16;
+    size = MIN(28, MAX(12, size));
+    return 12 + llround((size - 12) / 2) * 2; // 对齐步进档位
+}
+
+- (void)stOCRUpdateFontButtonsInCard:(UIView *)card {
+    CGFloat size = [self stOCRFontSize];
+    UIButton *minus = (UIButton *)[card viewWithTag:9103];
+    UIButton *plus = (UIButton *)[card viewWithTag:9104];
+    if ([minus isKindOfClass:[UIButton class]]) {
+        minus.enabled = size > 12;
+        minus.alpha = minus.enabled ? 1 : 0.35;
+    }
+    if ([plus isKindOfClass:[UIButton class]]) {
+        plus.enabled = size < 28;
+        plus.alpha = plus.enabled ? 1 : 0.35;
+    }
+}
+
+- (void)ocrFontSizeTapped:(UIButton *)sender {
+    CGFloat size = [self stOCRFontSize] + (sender.tag == 9104 ? 2 : -2);
+    size = MIN(28, MAX(12, size));
+    CFPreferencesSetAppValue(CFSTR("STOCRFontSize"),
+        (__bridge CFPropertyListRef)@(size), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    UIView *card = sender.superview;
+    UITextView *tv = (UITextView *)[card viewWithTag:9101];
+    if ([tv isKindOfClass:[UITextView class]]) {
+        // 实时生效：同文本重标注（链接/数字标蓝字体同步），
+        // 保留滚动位置与选区。
+        CGPoint offset = tv.contentOffset;
+        NSRange selection = tv.selectedRange;
+        tv.font = [UIFont systemFontOfSize:size];
+        tv.attributedText = [self stOCRAttributedText:tv.text];
+        tv.contentOffset = offset;
+        if (selection.location != NSNotFound &&
+            NSMaxRange(selection) <= tv.text.length)
+            tv.selectedRange = selection;
+    }
+    [self stOCRUpdateFontButtonsInCard:card];
+}
+
 - (void)showOCRResult:(NSString *)text {
     UIView *card = [self presentPanelWithTitle:@"识别文字"
                                     cardHeight:_window.bounds.size.height * 0.55];
     if (!card) return;
-    CGRect cardBounds = card.superview.bounds;
+    CGRect cardBounds = card.bounds;
+    // 标题行 A- / A+ 调文字大小（关闭键左侧），语义色深浅自动。
+    for (NSInteger i = 0; i < 2; i++) {
+        UIButton *fontBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        fontBtn.tag = 9103 + i;
+        fontBtn.frame = CGRectMake(cardBounds.size.width - 132 + i * 42,
+                                   10, 36, 36);
+        [fontBtn setTitle:i ? @"A+" : @"A-"
+                 forState:UIControlStateNormal];
+        fontBtn.titleLabel.font = [UIFont systemFontOfSize:i ? 17 : 14
+                                                    weight:UIFontWeightSemibold];
+        [fontBtn setTitleColor:UIColor.labelColor
+                      forState:UIControlStateNormal];
+        fontBtn.backgroundColor = UIColor.secondarySystemFillColor;
+        fontBtn.layer.cornerRadius = 10;
+        fontBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [fontBtn addTarget:self action:@selector(ocrFontSizeTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:fontBtn];
+    }
+    [self stOCRUpdateFontButtonsInCard:card];
     UITextView *tv = [[UITextView alloc]
         initWithFrame:CGRectMake(16, 52, cardBounds.size.width - 32,
                                  cardBounds.size.height - 52 - 64)];
     tv.tag = 9101;
-    tv.text = text;
     tv.editable = NO;
     tv.selectable = YES;
-    tv.font = [UIFont systemFontOfSize:16];
-    tv.textColor = UIColor.whiteColor;
-    tv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+    // 链接/手机号/普通数字标蓝可点（系统蓝+下划线）；
+    // 链接点开 Safari、电话拨号确认、普通数字点按复制。
+    // 须在赋 text 前设好，赋文本时才跑检测；长按选字复制不受影响。
+    // 链接/电话/普通数字全由 stOCRAttributedText 标注，系统检测关掉
+    // 免得冲掉自定义 stnum 链接。
+    tv.dataDetectorTypes = UIDataDetectorTypeNone;
+    tv.linkTextAttributes = @{
+        NSForegroundColorAttributeName: UIColor.systemBlueColor,
+        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+    };
+    tv.delegate = self; // 普通数字 stnum 拦截复制，链接/电话系统默认
+    tv.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
+    tv.attributedText = [self stOCRAttributedText:text];
+    tv.backgroundColor = UIColor.secondarySystemBackgroundColor;
     tv.layer.cornerRadius = 12;
     tv.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -4187,8 +4444,8 @@ static BOOL STEditorIsOpen(void) {
     [copy setTitle:translateOn ? @"复制原文" : @"复制全部"
           forState:UIControlStateNormal];
     copy.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    [copy setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    copy.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+    [copy setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+    copy.backgroundColor = UIColor.secondarySystemFillColor;
     copy.layer.cornerRadius = 12;
     copy.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleTopMargin;
@@ -4206,7 +4463,7 @@ static BOOL STEditorIsOpen(void) {
         translate.titleLabel.font =
             [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
         [translate setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        translate.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.75];
+        translate.backgroundColor = UIColor.systemBlueColor;
         translate.layer.cornerRadius = 12;
         translate.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                      UIViewAutoresizingFlexibleLeftMargin |
@@ -4266,22 +4523,25 @@ static BOOL STEditorIsOpen(void) {
         [button setTitle:@"复制译文" forState:UIControlStateNormal];
         UITextView *tv = (UITextView *)[button.superview viewWithTag:9101];
         if ([tv isKindOfClass:[UITextView class]]) {
-            tv.text = [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
-                       text, result];
+            tv.attributedText = [strong stOCRAttributedText:
+                [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
+                 text, result]];
             [tv scrollRangeToVisible:NSMakeRange(tv.text.length, 0)];
         }
     });
 }
 
-- (void)runScan:(UIImage *)image {
+- (void)runScan:(UIImage *)image inRect:(CGRect)rect {
     if (!image.CGImage || _scanInFlight) return; // 连点守卫
     _scanInFlight = YES;
+    [self showScanLineInRect:rect];
     // 扫码走 stocrtool 守护进程（串行队列+单飞，反色兜底在守护
     // 子进程内，守护不在只 toast）。
     __weak typeof(self) weakSelf = self;
     STScanBarcodes(image, ^(NSArray<NSString *> *payloads, NSString *message) {
         STSnapManager *strong = weakSelf;
         if (!strong) return;
+        [strong hideScanLine];
         strong->_scanInFlight = NO;
         if (!payloads.count) {
             [strong showToast:message ?: @"未识别到条码/二维码，请框住完整的码再试"];
@@ -4289,9 +4549,60 @@ static BOOL STEditorIsOpen(void) {
         }
         NSString *payload = [payloads componentsJoinedByString:@"\n"];
         UIPasteboard.generalPasteboard.string = payload;
-        NSString *first = payloads.firstObject;
-        BOOL isURL = payloads.count == 1 &&
-            ([first hasPrefix:@"http://"] || [first hasPrefix:@"https://"]);
+        NSString *first = [payloads.firstObject
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        // 所有 App scheme 都可跳转，不设白名单：单个码内容形如
+        // scheme:...（scheme 以字母开头、后接字母/数字/+.-，至少
+        // 2 字符，冒号后非空，整体无空白）即弹窗打开/仅复制，
+        // 网页/支付宝/微信/任意第三方 App scheme 一视同仁，跳转
+        // 失败（没装对应 App）toast 已复制。纯文本、纯数字只复制：
+        // 12:30 以数字开头、"说明: 文字"含空白，都不会误判。
+        // 仅排除非 App 链接的结构化载荷（WIFI:/BEGIN:/MECARD:，
+        // 复制更合适）与危险/内部 scheme（file/data/javascript/
+        // blob/about/stnum），其余一律放行。
+        NSString *scanScheme = nil;
+        NSRange colon = [first rangeOfString:@":"];
+        BOOL hasWhitespace = [first rangeOfCharacterFromSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound;
+        if (payloads.count == 1 && !hasWhitespace &&
+            colon.location != NSNotFound && colon.location >= 2 &&
+            colon.location + 1 < first.length) {
+            NSString *candidate = [first substringToIndex:colon.location];
+            BOOL valid = YES;
+            for (NSUInteger i = 0; i < candidate.length; i++) {
+                unichar c = [candidate characterAtIndex:i];
+                BOOL alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+                BOOL digit = (c >= '0' && c <= '9');
+                if (i == 0 ? !alpha
+                           : !(alpha || digit || c == '+' || c == '.' || c == '-')) {
+                    valid = NO;
+                    break;
+                }
+            }
+            if (valid) {
+                NSString *lower = candidate.lowercaseString;
+                static NSSet<NSString *> *excludedSchemes;
+                static dispatch_once_t onceExcluded;
+                dispatch_once(&onceExcluded, ^{
+                    excludedSchemes = [NSSet setWithObjects:
+                        @"wifi", @"begin", @"mecard",
+                        @"file", @"data", @"javascript",
+                        @"blob", @"about", @"stnum", nil];
+                });
+                if (![excludedSchemes containsObject:lower])
+                    scanScheme = lower;
+            }
+        }
+        NSURL *scanURL = scanScheme ? [NSURL URLWithString:first] : nil;
+        if (scanScheme && !scanURL) {
+            NSString *encoded = [first
+                stringByAddingPercentEncodingWithAllowedCharacters:
+                    NSCharacterSet.URLQueryAllowedCharacterSet];
+            if (encoded) scanURL = [NSURL URLWithString:encoded];
+        }
+        BOOL isURL = scanScheme && scanURL &&
+            [scanURL.scheme.lowercaseString isEqualToString:scanScheme];
         if (!isURL) {
             NSString *shown = payload.length > 40
                 ? [[payload substringToIndex:40] stringByAppendingString:@"…"]
@@ -4306,11 +4617,19 @@ static BOOL STEditorIsOpen(void) {
         [alert addAction:[UIAlertAction actionWithTitle:@"打开"
             style:UIAlertActionStyleDefault
           handler:^(UIAlertAction *a) {
-              NSURL *url = [NSURL URLWithString:first];
-              if (url) [UIApplication.sharedApplication openURL:url
-                                                       options:@{}
-                                             completionHandler:nil];
-              [strong refreshWindowVisibility];
+              // 内容已先复制到粘贴板；跳转失败（没装对应 App 等）
+              // toast 未安装该软件，用户可手动粘贴打开。
+              if (!scanURL) {
+                  [strong showToast:@"未安装该软件，已复制链接"];
+                  [strong refreshWindowVisibility];
+                  return;
+              }
+              [UIApplication.sharedApplication openURL:scanURL
+                                               options:@{}
+                                     completionHandler:^(BOOL ok) {
+                  if (!ok) [strong showToast:@"未安装该软件，已复制链接"];
+                  [strong refreshWindowVisibility];
+              }];
           }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"仅复制"
             style:UIAlertActionStyleCancel
@@ -4368,6 +4687,7 @@ static BOOL STEditorIsOpen(void) {
     // 锁屏：退出框选会话、清冻结画面/选区/卡片底部条与面板；
     // 贴图保留（解锁后仍在），选区绝不残留。
     if (_cropView) [self cancelCropNotifying:YES];
+    [self hideScanLine];
     [self dismissPanel];
     _sessionImage = nil;
     [self refreshWindowVisibility];

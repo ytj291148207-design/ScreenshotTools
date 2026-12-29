@@ -63,6 +63,10 @@ stocrtool_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 stocrtool_FRAMEWORKS = Foundation UIKit Vision ImageIO CoreGraphics CoreVideo CoreImage
 stocrtool_INSTALL_PATH = /usr/bin
 stocrtool_CODESIGN_FLAGS = -Sstocrtool-entitlements.plist
+# 内嵌 Info.plist 给裸守护进程 bundle 身份：translationd 按
+# audit token 查客户端身份，无 CFBundleIdentifier 时离线翻译
+# 统一回 code=11（同机 Clippa clippad 有身份秒出）。
+stocrtool_LDFLAGS = -Wl,-sectcreate,__TEXT,__info_plist,stocrtool-Info.plist
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/bundle.mk

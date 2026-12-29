@@ -4,6 +4,10 @@
 <dict>
 	<key>platform-application</key>
 	<true/>
+	<key>application-identifier</key>
+	<string>com.netskao.screenshottools.ocrd</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>com.netskao.screenshottools</string>
 	<key>com.apple.private.security.no-sandbox</key>
 	<true/>
 	<key>com.apple.private.security.storage.AppBundles</key>
