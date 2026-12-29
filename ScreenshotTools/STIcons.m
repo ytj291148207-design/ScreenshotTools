@@ -2433,6 +2433,17 @@ static UIImage *STIconBaseImage(NSString *name) {
         map=[dict copy]; cache=[NSMutableDictionary dictionary]; });
     if(!name.length)return nil; UIImage *image=cache[name]; if(image)return image; NSString *s=map[name]; if(!s)return nil; NSData *data=[[NSData alloc]initWithBase64EncodedString:s options:0]; image=data?[UIImage imageWithData:data scale:1.0]:nil; if(image)cache[name]=image; return image;
 }
+// 图标渲染倍率。UIKit 未初始化时（%ctor/dyld 初始化期）
+// +[UIScreen mainScreen] 会断言 abort（2026-12-30 .ips），
+// 兜底 3.0 只影响像素密度，不影响点尺寸与缓存键。
+static CGFloat STIconRenderScale(void) {
+    @try {
+        CGFloat scale = UIScreen.mainScreen.scale;
+        return scale > 0 ? scale : 3.0;
+    } @catch (__unused NSException *e) {
+        return 3.0;
+    }
+}
 UIImage *STIconNamedSized(NSString *name, CGFloat pointSize) {
     if(pointSize<=0)pointSize=24; static NSMutableDictionary<NSString *,UIImage *> *cache; static dispatch_once_t once; dispatch_once(&once,^{cache=[NSMutableDictionary dictionary];});
     // 录屏结束 BGM 弹窗行沿用旧 key @"music"（调用处 STRecord.m
@@ -2446,7 +2457,7 @@ UIImage *STIconNamedSized(NSString *name, CGFloat pointSize) {
                                          UIColor.systemGreenColor);
     NSString *baseName=name;
     NSString *key=[NSString stringWithFormat:@"%@|%.1f",name,pointSize]; UIImage *image=cache[key]; if(image)return image; UIImage *base=STIconBaseImage(baseName); if(!base)return nil;
-    UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat defaultFormat]; fmt.scale=UIScreen.mainScreen.scale; fmt.opaque=NO; UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(pointSize,pointSize) format:fmt];
+    UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat defaultFormat]; fmt.scale=STIconRenderScale(); fmt.opaque=NO; UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(pointSize,pointSize) format:fmt];
     image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){[base drawInRect:CGRectMake(0,0,pointSize,pointSize)];}]; image=[image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]; if(image)cache[key]=image; return image;
 }
 UIImage *STIconNamed(NSString *name){return STIconNamedSized(name,24);}
@@ -2468,7 +2479,7 @@ UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *ti
     UIImage *base = STIconBaseImage(name);
     if (!base) return nil;
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = UIScreen.mainScreen.scale; fmt.opaque = NO;
+    fmt.scale = STIconRenderScale(); fmt.opaque = NO;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
         initWithSize:CGSizeMake(pointSize, pointSize) format:fmt];
     image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {

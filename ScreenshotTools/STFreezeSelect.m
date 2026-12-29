@@ -185,8 +185,18 @@ static BOOL STHelloKbAIRegisterOnce(void) {
 }
 
 void STRegisterHelloKbAIButtons(void) {
-    // 仅 SpringBoard 调用（Overlay 安装观察者处）。主线程注册；
-    // 类还没加载（注入顺序）时延迟重试一次，仍不行静默跳过。
+    // 仅 SpringBoard 调用（Overlay 安装观察者处）。调用点在 %ctor
+    // （dyld 初始化期，UIApplicationMain 之前）：此时 UIKit 尚未
+    // 初始化，注册要生成的图标会碰 UIScreen.mainScreen，触发
+    // NSAssertionHandler 断言直接 abort SpringBoard（2026-12-30
+    // 00:14 .ips：STInstallScreenshotOverlayObservers →
+    // STRegisterHelloKbAIButtons → 图标渲染 → +[UIScreen mainScreen]）。
+    // 故延后到启动完成通知再注册；5 秒兜底覆盖通知错过/启动后
+    // 注入。attempt 幂等（已注册直接返回），类还没加载时再延迟
+    // 重试一次，仍不行静默跳过。
+    static BOOL scheduled = NO;
+    if (scheduled) return;
+    scheduled = YES;
     void (^attempt)(void) = ^{
         if (STHelloKbAIRegisterOnce()) return;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -195,8 +205,21 @@ void STRegisterHelloKbAIButtons(void) {
             (void)STHelloKbAIRegisterOnce();
         });
     };
-    if (NSThread.isMainThread) attempt();
-    else dispatch_async(dispatch_get_main_queue(), attempt);
+    __block id observer = nil;
+    observer = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        attempt();
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        attempt();
+    });
 }
 
 static NSString *const STLastRectKey = @"STLastSelectionRect";
@@ -1388,7 +1411,8 @@ static const char STGlowOriginalImageKey;
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            weakSelf->_urlLongPressFired = NO;
+            STCropView *strong = weakSelf;
+            if (strong) strong->_urlLongPressFired = NO;
         });
     }
 }
