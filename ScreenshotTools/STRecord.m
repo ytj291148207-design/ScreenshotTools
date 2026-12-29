@@ -60,232 +60,40 @@ void STPresentSystemAlert(UIAlertController *alert) {
 static void STShowResultAlert(NSString *title, NSString *message);
 typedef void (^STBGMChoiceHandler)(BOOL useBGM, NSURL *bgmURL);
 
-// BGM card: plain views laid out by hand instead of a table view. Every entry is
-// a fixed-height row (the imported tracks first, then "no BGM / keep original
-// audio"), so the card height is exactly entries*rowHeight + chrome and nothing
-// ever scrolls, jumps or clips. Touching the dim area does nothing on purpose.
-static const CGFloat kSTBGMRowHeight = 52.0;
-static const CGFloat kSTBGMCardPadding = 16.0;
-static const NSInteger kSTBGMRowNoBGM = -1000;
-
-@interface STBGMChooserController : UIViewController
-@property(nonatomic,copy) NSArray<NSURL *> *bgms;
-@property(nonatomic,copy) STBGMChoiceHandler choice;
-- (void)cancel;
-- (void)rowTapped:(UIControl *)sender;
-@end
-@implementation STBGMChooserController
-- (void)cancel {
-    // Closing the card without choosing = keep the original audio; never leave
-    // the recorder waiting forever on a dismissed prompt.
-    STBGMChoiceHandler handler = self.choice;
-    self.choice = nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        STDismissSystemAlert();
-        @try { if (handler) handler(NO, nil); }
-        @catch (__unused NSException *e) {}
-    });
-}
-- (void)rowTapped:(UIControl *)sender {
-    if (sender.tag == kSTBGMRowNoBGM) { [self cancel]; return; }
-    NSInteger row = sender.tag;
-    if (row < 0 || row >= (NSInteger)self.bgms.count) return;
-    STBGMChoiceHandler handler = self.choice;
-    NSURL *url = self.bgms[(NSUInteger)row];
-    self.choice = nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        STDismissSystemAlert();
-        @try { if (handler) handler(YES, url); }
-        @catch (__unused NSException *e) { STShowResultAlert(@"录屏套壳", @"读取 BGM 失败，请换一首音乐。"); }
-    });
-}
-@end
-
+// BGM 选择走系统弹窗（UIAlertController）：每首已导入 BGM 一个选项，
+// 「不使用 BGM（保留原声）」即取消语义，点选后先收弹窗窗口再回调，
+// 绝不让录屏流程等在一个已消失的提示上。
 static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handler) {
-    STDismissSystemAlert();
-    @try {
-        STBGMChooserController *list = [[STBGMChooserController alloc] initWithNibName:nil bundle:nil];
-        list.bgms = bgms ?: @[];
-        list.choice = handler;
-        UIWindowScene *scene = STActiveScene();
-        CGRect screen = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-        BOOL landscape = screen.size.width > screen.size.height;
-
-        UIFont *titleFont = [UIFont systemFontOfSize:16.5 weight:UIFontWeightBold];
-        UIFont *nameFont = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
-        UIFont *subFont = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
-        UIFont *actionFont = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-        CGFloat actionHeight = MAX(44.0, ceil(actionFont.lineHeight) + 18.0);
-        CGFloat titleHeight = ceil(titleFont.lineHeight);
-        NSInteger entryCount = (NSInteger)list.bgms.count + 1;   // + "keep original"
-        const CGFloat rowGap = 6.0;
-        const CGFloat actionGap = 16.0;   // 最后一行卡片与「确定并关闭」按钮之间的间距
-        // 固定高度：上边距 + 标题 + 小标题 + (间距-行间距) + 按钮 + 下边距
-        CGFloat fixedChrome = kSTBGMCardPadding + titleHeight + 10.0 + 24.0
-                            + (actionGap - rowGap) + actionHeight + kSTBGMCardPadding;
-        CGFloat chrome = fixedChrome + (kSTBGMRowHeight + rowGap) * (CGFloat)entryCount;
-
-        CGFloat usable = screen.size.height - (landscape ? 40.0 : 120.0);
-        CGFloat rowHeight = kSTBGMRowHeight;
-        if (chrome > usable) {
-            // Only when dozens of tracks are imported: squeeze row height evenly so
-            // every entry is still on screen, never hidden behind a scroll view.
-            rowHeight = MAX(34.0, (usable - fixedChrome) / (CGFloat)MAX(entryCount, 1) - rowGap);
-            chrome = fixedChrome + (rowHeight + rowGap) * (CGFloat)entryCount;
-        }
-        CGFloat cardHeight = MIN(chrome, usable);
-        CGFloat cardWidth = MIN(landscape ? 500.0 : 460.0, screen.size.width - 36.0);
-        CGFloat innerWidth = cardWidth - kSTBGMCardPadding * 2.0;
-
-        gAlertWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:screen];
-        gAlertWindow.frame = screen;
-        gAlertWindow.windowLevel = UIWindowLevelAlert + 20000;
-        gAlertWindow.backgroundColor = UIColor.clearColor;
-        UIViewController *root = [UIViewController new];
-        root.view.backgroundColor = UIColor.clearColor;
-        root.view.frame = screen;
-        gAlertRoot = root;
-        gAlertWindow.rootViewController = root;
-        // Tapping outside does nothing: the choice is mandatory once recording stopped.
-        UIView *dimmer = [[UIView alloc] initWithFrame:root.view.bounds];
-        dimmer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        dimmer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
-        dimmer.userInteractionEnabled = YES;
-        [root.view addSubview:dimmer];
-
-        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(round((screen.size.width - cardWidth) / 2.0),
-                                                                round((screen.size.height - cardHeight) / 2.0),
-                                                                cardWidth, cardHeight)];
-        card.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin |
-                                UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-        card.layer.cornerRadius = 20.0;
-        card.layer.cornerCurve = kCACornerCurveContinuous;
-        card.clipsToBounds = YES;
-        card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, kSTBGMCardPadding, innerWidth - 34.0, titleHeight)];
-        title.text = @"选择录屏 BGM";
-        title.font = titleFont;
-        title.textAlignment = NSTextAlignmentCenter;
-        title.textColor = UIColor.labelColor;
-        [card addSubview:title];
-
-        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-        close.frame = CGRectMake(cardWidth - 42.0, kSTBGMCardPadding - 6.0, 34.0, 34.0);
-        close.tintColor = UIColor.secondaryLabelColor;
-        UIImage *closeImage = STIconNamedSized(@"mkCancel", 22.0);
-        if (!closeImage) closeImage = [UIImage systemImageNamed:@"xmark.circle.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]];
-        if (closeImage) [close setImage:closeImage forState:UIControlStateNormal];
-        else [close setTitle:@"✕" forState:UIControlStateNormal];
-        [close addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
-        [card addSubview:close];
-
-        __block CGFloat y = kSTBGMCardPadding + titleHeight + 10.0;
-        UILabel *section = [[UILabel alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, 20.0)];
-        section.text = list.bgms.count ? [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)list.bgms.count]
-                                       : @"还没有导入 BGM";
-        section.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
-        section.textColor = UIColor.secondaryLabelColor;
-        [card addSubview:section];
-        y += 24.0;
-
-        CGFloat nameLine = nameFont.lineHeight, subLine = subFont.lineHeight;
-        CGFloat textTop = MAX(3.0, (rowHeight - (nameLine + subLine)) / 2.0 - 1.0);
-        CGFloat iconSide = MIN(24.0, MAX(16.0, rowHeight - 14.0));
-        void (^addRow)(NSInteger, NSString *, NSString *, NSArray<NSString *> *, UIColor *) =
-        ^(NSInteger tag, NSString *name, NSString *subtitle, NSArray<NSString *> *icons, UIColor *tint) {
-            UIControl *row = [[UIControl alloc] initWithFrame:CGRectMake(kSTBGMCardPadding, y, innerWidth, rowHeight)];
-            row.tag = tag;
-            row.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.06];
-            row.layer.cornerRadius = 11.0;
-            row.layer.cornerCurve = kCACornerCurveContinuous;
-            [row addTarget:list action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
-
-            UIImage *iconImage = nil;
-            for (NSString *iconName in icons) {
-                iconImage = STIconNamedSized(iconName, iconSide);
-                if (iconImage) break;
-                if (@available(iOS 13.0, *)) iconImage = [UIImage systemImageNamed:iconName withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:iconSide - 4.0 weight:UIImageSymbolWeightRegular]];
-                if (iconImage) break;
-            }
-            UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12.0, (rowHeight - iconSide) / 2.0, iconSide, iconSide)];
-            icon.image = iconImage;
-            icon.tintColor = tint;
-            icon.contentMode = UIViewContentModeScaleAspectFit;
-            [row addSubview:icon];
-
-            CGFloat textX = 12.0 + iconSide + 8.0;
-            CGFloat textW = innerWidth - textX - 34.0;
-            UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(textX, textTop, textW, nameLine)];
-            nameLabel.text = name;
-            nameLabel.font = nameFont;
-            nameLabel.textColor = UIColor.labelColor;
-            nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-            [row addSubview:nameLabel];
-
-            UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(textX, CGRectGetMaxY(nameLabel.frame) + 1.0, textW, subLine)];
-            sub.text = subtitle;
-            sub.font = subFont;
-            sub.textColor = UIColor.secondaryLabelColor;
-            [row addSubview:sub];
-
-            UIImageView *chevron = [[UIImageView alloc] initWithFrame:CGRectMake(innerWidth - 26.0, (rowHeight - 16.0) / 2.0, 16.0, 16.0)];
-            chevron.image = STIconNamedSized(@"chevronRight", 15.0);
-            if (!chevron.image) {
-                if (@available(iOS 13.0, *)) chevron.image = [UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
-            }
-            chevron.tintColor = UIColor.tertiaryLabelColor;
-            chevron.contentMode = UIViewContentModeScaleAspectFit;
-            [row addSubview:chevron];
-
-            [card addSubview:row];
-            y += rowHeight + rowGap;
-        };
-
-        for (NSUInteger i = 0; i < list.bgms.count; i++) {
-            NSURL *url = list.bgms[i];
-            NSString *name = url.lastPathComponent.stringByDeletingPathExtension;
-            if (!name.length) name = url.lastPathComponent;
-            addRow((NSInteger)i, name, @"使用这首音乐", @[@"music"], UIColor.systemBlueColor);
-        }
-        // The "no BGM" choice lives in the same list, so it can never be missed.
-        addRow(kSTBGMRowNoBGM, @"不使用 BGM（保留原声）", @"视频里的声音原样保留", @[@"volumeoff", @"speaker.slash.fill"], UIColor.secondaryLabelColor);
-
-        y += (actionGap - rowGap);   // 上一步已加 rowGap，这里补足到 actionGap
-        UIButton *keep = [UIButton buttonWithType:UIButtonTypeSystem];
-        keep.frame = CGRectMake(kSTBGMCardPadding, y, innerWidth, actionHeight);
-        [keep setTitle:@"确定并关闭" forState:UIControlStateNormal];
-        keep.titleLabel.font = actionFont;
-        keep.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.12];
-        keep.layer.cornerRadius = 12.0;
-        keep.tintColor = UIColor.secondaryLabelColor;
-        [keep addTarget:list action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
-        [card addSubview:keep];
-
-        [root addChildViewController:list];
-        list.view.frame = card.bounds;
-        list.view.backgroundColor = UIColor.clearColor;
-        [root.view addSubview:card];
-        [list didMoveToParentViewController:root];
-
-        card.alpha = 0.0;
-        card.transform = CGAffineTransformMakeScale(0.95, 0.95);
-        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-            card.alpha = 1.0;
-            card.transform = CGAffineTransformIdentity;
-        } completion:nil];
-        [gAlertWindow makeKeyAndVisible];
-    } @catch (__unused NSException *e) {
-        STDismissSystemAlert();
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择录屏 BGM" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-        NSInteger limit = MIN((NSInteger)bgms.count, 24);
-        for (NSInteger i = 0; i < limit; i++) {
-            NSURL *url = bgms[(NSUInteger)i];
-            [sheet addAction:[UIAlertAction actionWithTitle:url.lastPathComponent style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(YES,url); }]];
-        }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"不使用 BGM（保留原声）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (handler) handler(NO,nil); }]];
-        STPresentSystemAlert(sheet);
+    NSArray<NSURL *> *tracks = bgms ?: @[];
+    NSString *message = tracks.count
+        ? [NSString stringWithFormat:@"已导入 BGM（%lu 首）", (unsigned long)tracks.count]
+        : @"还没有导入 BGM";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"选择录屏 BGM"
+                                                                     message:message
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    for (NSURL *url in tracks) {
+        NSString *name = url.lastPathComponent.stringByDeletingPathExtension;
+        if (!name.length) name = url.lastPathComponent;
+        [alert addAction:[UIAlertAction actionWithTitle:name
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(__unused UIAlertAction *action) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STDismissSystemAlert();
+                @try { if (handler) handler(YES, url); }
+                @catch (__unused NSException *e) { STShowResultAlert(@"录屏套壳", @"读取 BGM 失败，请换一首音乐。"); }
+            });
+        }]];
     }
+    [alert addAction:[UIAlertAction actionWithTitle:@"不使用 BGM（保留原声）"
+                                               style:UIAlertActionStyleCancel
+                                             handler:^(__unused UIAlertAction *action) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STDismissSystemAlert();
+            @try { if (handler) handler(NO, nil); }
+            @catch (__unused NSException *e) {}
+        });
+    }]];
+    STPresentSystemAlert(alert);
 }
 
 static void STShowResultAlert(NSString *title, NSString *message) {
@@ -1357,7 +1165,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)finishBGMOnlyCancelled {
-    // 仅 BGM 模式下选择了「保留原声」/关闭卡片：不做任何处理，安静收尾。
+    // 仅 BGM 模式下选择了「保留原声」：不做任何处理，安静收尾。
     self.waitingVideo = NO;
     self.processing = NO;
     self.pendingDCIMURL = nil;

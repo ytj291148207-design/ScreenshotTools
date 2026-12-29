@@ -26,6 +26,13 @@ static const size_t kSTEditorPreviewMaxSide = 8192; // 不降采样：编辑呈�
 // 邻居被挤开恰好放大增量，间隙全程（弹簧过冲含）恒为 6pt。总宽随选中增长
 // 10pt（12 个工具未选 456/选中 466pt），超出工具栏内宽（≤384pt）由横向滚动容纳，
 // 保底砖尺寸与等距间隙优先于一屏放全。按钮不裁切。
+// 自定义图标优先（原色，不染色）；无自定义走内置双调 template。
+static UIImage *STEditorResolvedIcon(NSString *name, CGFloat size) {
+    UIImage *custom = STCustomButtonIcon(name);
+    if (custom)
+        return [custom imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    return STIconNamedSized(name, size);
+}
 static const CGFloat kSTToolIconSize = 22.0;
 static const CGFloat kSTToolSelectedIconSize = 29.0;
 static const CGFloat kSTToolTileSize = 32.0;
@@ -2033,7 +2040,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIImageView *iconView;
 @property(nonatomic,strong) UILabel *captionLabel;
 @property(nonatomic,strong) UIView *selectionBackground;
-@property(nonatomic) BOOL lightForeground;   // 冻结模式：未选中的图标/文字也用白色（背景已压暗）
 @property(nonatomic) BOOL toolSelected;      // 选中态：正方形背景块+图标放大站起（槽位加宽由工具栏布局负责）
 - (void)playPressFeedback;
 @end
@@ -2108,7 +2114,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     // 槽位加宽/邻居让位由工具栏布局在同一弹簧动画里改 frame，本方法只记状态。
     _toolSelected = selected;
     self.selected = selected;
-    UIColor *fg = self.lightForeground ? UIColor.whiteColor : [UIColor colorWithRed:0.27 green:0.27 blue:0.27 alpha:1.0];
+    UIColor *fg = UIColor.labelColor; // 工具条是系统原生背景，标题语义色深浅自动
     // 底砖=工具主色半透明（未选 16%、选中 34%+主色描边），字形主色双调；
     // 深浅模式同一套半透明主色都搭。标题保持中性色可读。
     self.selectionBackground.backgroundColor = [color colorWithAlphaComponent:selected ? 0.34 : 0.16];
@@ -2388,9 +2394,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL baseImageIsSourcePreview; // baseImage 是 originalSourceImage 的低清工作预览
 @property(nonatomic,copy) void (^completion)(void);
 @property(nonatomic) BOOL freezeMode;   // 冻结模式：冻结当前画面铺满整屏 + 立即显示编辑工具条（不进入带边框的编辑页）
-@property(nonatomic,strong) UIImageView *backdropImageView;
-@property(nonatomic,strong) UIView *tintOverlay;
-@property(nonatomic,strong) UIVisualEffectView *blurView;
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
 @property(nonatomic,strong) STZoomImageView *imageView;
 @property(nonatomic,strong) STCanvasView *canvas;
@@ -2419,7 +2422,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIButton *colorButton;
 @property(nonatomic) NSInteger pickingTool;
 @property(nonatomic,strong) UIView *toolBar;
-@property(nonatomic,strong) UIVisualEffectView *toolBarBlur;
 @property(nonatomic,strong) UIScrollView *toolScroll;
 @property(nonatomic,strong) NSMutableArray<UIButton *> *toolButtons;
 @property(nonatomic,strong) NSArray<NSValue *> *appliedToolFrames; // 已落位的工具槽位 frame（选中加宽/邻居让位后的目标值）
@@ -2435,7 +2437,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 // 裁切
 @property(nonatomic,strong) STCropOverlayView *cropOverlay;
 @property(nonatomic,strong) UIView *cropBar;
-@property(nonatomic,strong) UIVisualEffectView *cropBarBlur;
 @property(nonatomic,strong) UIScrollView *cropRatioScroll;
 @property(nonatomic,strong) NSArray<NSNumber *> *cropRatioRatios;
 @property(nonatomic,strong) NSMutableArray<UIButton *> *cropRatioButtons;
@@ -2611,8 +2612,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (!self.toastLabel) {
         UILabel *label = [[UILabel alloc] init];
         label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        label.textColor = UIColor.whiteColor;
-        label.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.86];
+        label.textColor = UIColor.labelColor;
+        label.backgroundColor = UIColor.secondarySystemBackgroundColor;
         label.textAlignment = NSTextAlignmentCenter;
         label.layer.cornerRadius = 17;
         label.layer.masksToBounds = YES;
@@ -2658,15 +2659,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)applyPillStyleToButton:(UIButton *)button title:(NSString *)title primary:(BOOL)primary {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
     style.title = title;
-    UIImage *pillIcon = STIconNamedSized(primary ? @"mkSave" : @"mkCancel", 15.0);
+    UIImage *pillIcon = STEditorResolvedIcon(primary ? @"mkSave" : @"mkCancel", 15.0);
     if (pillIcon) { style.image = pillIcon; style.imagePadding = 4; }
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.imagePlacement = NSDirectionalRectEdgeLeading;
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.baseForegroundColor = primary ? UIColor.whiteColor : UIColor.systemRedColor;
-    style.baseBackgroundColor = primary ? UIColor.systemBlueColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.16 alpha:0.92] : [UIColor colorWithWhite:1 alpha:0.94];
-    }];
+    style.baseBackgroundColor = primary ? UIColor.systemBlueColor
+                                        : UIColor.secondarySystemBackgroundColor;
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
         d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
@@ -2686,33 +2686,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // 系统原生背景：纯语义色底（无照片虚化层/毛玻璃，省 GPU），
+    // 深浅模式自动切换；冻结/选区/全图编辑共用同一原生底。
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.view.clipsToBounds = YES;
-    // Frosted-white / gaussian blurred version of the edited photo as the backdrop.
-    self.backdropImageView = [[UIImageView alloc] initWithImage:self.baseImage];
-    self.backdropImageView.contentMode = UIViewContentModeScaleAspectFill;
-    self.backdropImageView.clipsToBounds = YES;
-    self.backdropImageView.frame = self.view.bounds;
-    self.backdropImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:self.backdropImageView];
-    self.blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-    self.blurView.frame = self.view.bounds;
-    self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:self.blurView];
-    UIView *tint = [[UIView alloc] initWithFrame:self.view.bounds];
-    tint.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
-    }];
-    tint.userInteractionEnabled = NO;
-    tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:tint];
-    self.tintOverlay = tint;
-    if (self.freezeMode) {
-        // 冻结模式：静态画面铺满整屏，不需要背景虚化层。
-        self.backdropImageView.hidden = YES;
-        self.blurView.hidden = YES;
-        self.tintOverlay.hidden = YES;
-    }
 
     // Clipped stage that hosts the zoomable/pan-able image + canvas.
     self.stageClip = [[UIView alloc] initWithFrame:CGRectZero];
@@ -2734,7 +2711,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.imageView.layer.shadowOffset = CGSizeMake(0, 7);
     self.imageView.clipsToBounds = NO;
     self.imageView.layer.borderWidth = 0;
-    self.imageView.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
+    self.imageView.layer.borderColor = UIColor.separatorColor.CGColor;
     [self.stageView addSubview:self.imageView];
 
     self.canvas = [[STCanvasView alloc] initWithFrame:CGRectZero];
@@ -2746,8 +2723,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.stageView addSubview:self.canvas];
     self.zoomBadge = [[UILabel alloc] init];
     self.zoomBadge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
-    self.zoomBadge.textColor = UIColor.whiteColor;
-    self.zoomBadge.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.78];
+    self.zoomBadge.textColor = UIColor.labelColor;
+    self.zoomBadge.backgroundColor = UIColor.secondarySystemBackgroundColor;
     self.zoomBadge.textAlignment = NSTextAlignmentCenter;
     self.zoomBadge.layer.cornerRadius = 11;
     self.zoomBadge.clipsToBounds = YES;
@@ -2776,23 +2753,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.movePanGesture.enabled = NO;
     [self.stageClip addGestureRecognizer:self.movePanGesture];
 
-    // Compact merged dock: style row on top, tools row below, in one glass card.
+    // Compact merged dock: style row on top, tools row below.
+    // 系统原生次级背景（无毛玻璃模糊），深浅模式自动切换。
     self.toolBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.toolBar.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
-    }];
+    self.toolBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
     self.toolBar.layer.cornerRadius = 26;
     self.toolBar.layer.cornerCurve = kCACornerCurveContinuous;
     self.toolBar.layer.borderWidth = 0.5;
-    self.toolBar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.75].CGColor;
+    self.toolBar.layer.borderColor = UIColor.separatorColor.CGColor;
     self.toolBar.clipsToBounds = YES;
     self.toolBar.layer.shadowColor = UIColor.blackColor.CGColor;
     self.toolBar.layer.shadowOpacity = 0.16;
     self.toolBar.layer.shadowRadius = 18;
     self.toolBar.layer.shadowOffset = CGSizeMake(0, 8);
-    self.toolBarBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
-    self.toolBarBlur.userInteractionEnabled = NO;
-    [self.toolBar addSubview:self.toolBarBlur];
     [self.view addSubview:self.toolBar];
 
     self.stylePanel = [[UIView alloc] initWithFrame:CGRectZero];
@@ -2843,9 +2816,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.cropBar.layer.shadowRadius = 18;
     self.cropBar.layer.shadowOffset = CGSizeMake(0, 8);
     self.cropBar.hidden = YES;
-    self.cropBarBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
-    self.cropBarBlur.userInteractionEnabled = NO;
-    [self.cropBar addSubview:self.cropBarBlur];
     self.cropRatioScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
     self.cropRatioScroll.showsHorizontalScrollIndicator = NO;
     self.cropRatioScroll.alwaysBounceHorizontal = YES;
@@ -2878,7 +2848,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.cropBar addSubview:self.cropSizeLabel];
     [self.view addSubview:self.cropBar];
 
-    // 全图/冻结编辑同样保留磨砂卡片背景，工具按键在任意画面上都清晰。
+    // 全图/冻结编辑同样用系统原生背景卡片，工具按键在任意画面上都清晰。
 
     [self applyCanvasStyle];
     [self rebuildStylePanel];
@@ -2904,7 +2874,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat toolW = MIN(bounds.size.width - 12, 392);
     CGFloat toolY = bounds.size.height - safeBottom - 4 - toolH;
     self.toolBar.frame = CGRectMake((bounds.size.width - toolW) / 2.0, toolY, toolW, toolH);
-    self.toolBarBlur.frame = self.toolBar.bounds;
     CGFloat styleH = 34;
     self.stylePanel.frame = CGRectMake(0, 0, toolW, styleH);
     CGFloat toolsTop = styleH - 1;
@@ -2920,7 +2889,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat imageBottom = CGRectGetMinY(self.toolBar.frame) - 8;
     CGFloat clipH = MAX(0.0, imageBottom - imageTop);
     self.stageClip.frame = CGRectMake(0, imageTop, bounds.size.width, clipH);
-    if (self.backdropImageView.image != self.baseImage) self.backdropImageView.image = self.baseImage;
     CGFloat availW = bounds.size.width - 12;
     CGFloat availH = clipH;
     CGSize img = self.baseImage.size;
@@ -3302,11 +3270,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (code == STToolUndo) enabled = enabled && self.undoStack.count > 0;
         else if (code == STToolRedo) enabled = enabled && self.redoStack.count > 0;
         // 选中图标按 29pt 渲染保证放大后清晰，未选中 22pt；切换时 frame 同步弹簧过渡。
-        UIImage *icon = STIconNamedSized(items[i][1],
+        UIImage *icon = STEditorResolvedIcon(items[i][1],
                                          selected ? kSTToolSelectedIconSize : kSTToolIconSize)
                         ?: [UIImage systemImageNamed:@"circle"];
         if (toolButton) {
-            toolButton.lightForeground = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
             [toolButton setIcon:icon title:items[i][0] color:STToolAccentColor(code) selected:selected enabled:enabled];
         } else {
             UIButtonConfiguration *style = [UIButtonConfiguration plainButtonConfiguration];
@@ -3327,15 +3294,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (void)refreshFrameButton {
     UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
-    style.image = STIconNamedSized(self.framed ? @"editorCheck" : @"editorFrame", 15.0) ?: [UIImage systemImageNamed:self.framed ? @"checkmark" : @"iphone"];
+    style.image = STEditorResolvedIcon(self.framed ? @"editorCheck" : @"editorFrame", 15.0) ?: [UIImage systemImageNamed:self.framed ? @"checkmark" : @"iphone"];
     style.title = self.framingInFlight ? @"套壳中" : (self.savingInFlight ? @"保存中" : (self.framed ? @"已套壳" : @"套壳"));
     style.imagePadding = 4;
     style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
     style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     style.baseForegroundColor = self.framed ? UIColor.whiteColor : UIColor.systemIndigoColor;
-    style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor colorWithWhite:1 alpha:0.72];
-    }];
+    style.baseBackgroundColor = self.framed ? UIColor.systemGreenColor
+                                            : UIColor.secondarySystemBackgroundColor;
     style.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
         NSMutableDictionary *d = [attrs mutableCopy];
         d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
@@ -3362,7 +3328,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     slider.maximumValue = max;
     slider.value = value;
     slider.minimumTrackTintColor = UIColor.systemBlueColor;
-    slider.maximumTrackTintColor = [UIColor.labelColor colorWithAlphaComponent:0.16];
+    slider.maximumTrackTintColor = UIColor.secondarySystemFillColor;
     slider.accessibilityIdentifier = key;
     slider.accessibilityLabel = label;
     [slider addTarget:self action:@selector(styleSliderChanged:) forControlEvents:UIControlEventValueChanged];
@@ -3452,10 +3418,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
         colorButton.frame = CGRectMake(x, centerY - 13.0, 26.0, 26.0);
         colorButton.layer.cornerRadius = 13.0;
         colorButton.layer.borderWidth = 2.0;
-        colorButton.layer.borderColor = [UIColor.labelColor colorWithAlphaComponent:0.20].CGColor;
+        colorButton.layer.borderColor = UIColor.separatorColor.CGColor;
         UIColor *current = [self currentStrokeColor];
         if (CGColorGetAlpha(current.CGColor) < 0.02) {
-            colorButton.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.08];
+            colorButton.backgroundColor = UIColor.secondarySystemFillColor;
         } else {
             colorButton.backgroundColor = current;
         }
@@ -3538,15 +3504,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (self.colorButton) {
         UIColor *current = [self currentStrokeColor];
         if (CGColorGetAlpha(current.CGColor) < 0.02) {
-            self.colorButton.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.08];
+            self.colorButton.backgroundColor = UIColor.secondarySystemFillColor;
         } else {
             self.colorButton.backgroundColor = current;
         }
-        self.colorButton.layer.borderColor = [UIColor.labelColor colorWithAlphaComponent:0.20].CGColor;
+        self.colorButton.layer.borderColor = UIColor.separatorColor.CGColor;
     }
     if (self.sequenceButton) {
         BOOL on = self.arrowNumberingEnabled;
-        self.sequenceButton.backgroundColor = on ? UIColor.systemBlueColor : [UIColor.labelColor colorWithAlphaComponent:0.08];
+        self.sequenceButton.backgroundColor = on ? UIColor.systemBlueColor : UIColor.secondarySystemFillColor;
         [self.sequenceButton setTitleColor:(on ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
     }
     [self syncStyleSliderValues];
@@ -3999,7 +3965,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
 
     UITextView *textView = [[UITextView alloc] initWithFrame:CGRectZero];
     textView.delegate = self;
-    textView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    textView.backgroundColor = UIColor.secondarySystemBackgroundColor;
     textView.layer.cornerRadius = 10;
     textView.layer.cornerCurve = kCACornerCurveContinuous;
     textView.textAlignment = NSTextAlignmentCenter;
@@ -4007,7 +3973,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
         STEditorBaseFontSize(STToolText) * [self currentThicknessScale]
         weight:UIFontWeightSemibold];
     textView.textColor = [self currentStrokeColor];
-    textView.tintColor = UIColor.whiteColor;
+    textView.tintColor = UIColor.systemBlueColor;
     textView.returnKeyType = UIReturnKeyDone;
     textView.scrollEnabled = NO;
     textView.textContainerInset = UIEdgeInsetsMake(8, 10, 8, 10);
@@ -4453,7 +4419,6 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
 - (void)layoutCropBar {
     if (!self.cropBar || CGRectIsEmpty(self.cropBar.bounds)) return;
     CGRect b = self.cropBar.bounds;
-    self.cropBarBlur.frame = b;
     // 裁切条与工具栏同高（96pt）：两行（30+6+34）整体垂直居中，
     // 不再顶对齐留 22pt 空底。h=96 时比例行 y=13、操作行 y=49。
     CGFloat groupTop = MAX(4.0, floor((b.size.height - 70.0) / 2.0));
@@ -4476,7 +4441,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     for (NSUInteger i = 0; i < self.cropRatioButtons.count; i++) {
         UIButton *button = self.cropRatioButtons[i];
         BOOL selected = ((NSInteger)i == self.cropRatioIndex);
-        button.backgroundColor = selected ? UIColor.systemBlueColor : [UIColor.labelColor colorWithAlphaComponent:0.08];
+        button.backgroundColor = selected ? UIColor.systemBlueColor : UIColor.secondarySystemFillColor;
         [button setTitleColor:(selected ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
     }
 }
@@ -4634,13 +4599,12 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
 }
 
 - (void)applyEditorAppearance {
-    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    self.tintOverlay.backgroundColor = dark ? [UIColor colorWithWhite:0 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.32];
-    self.toolBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.78] : [UIColor colorWithWhite:1 alpha:0.82];
-    self.toolBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
-    self.toolBarBlur.hidden = NO;
-    self.cropBar.backgroundColor = dark ? [UIColor colorWithWhite:0.05 alpha:0.42] : [UIColor colorWithWhite:1 alpha:0.46];
-    self.cropBar.layer.borderColor = (dark ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.75]).CGColor;
+    // 背景全是语义色、深浅自动；这里只刷新 layer.borderColor 的
+    // CGColor 快照与按键配置（语义色本身无需手动切换）。
+    self.toolBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    self.toolBar.layer.borderColor = UIColor.separatorColor.CGColor;
+    self.cropBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    self.cropBar.layer.borderColor = UIColor.separatorColor.CGColor;
     [self applyPillStyleToButton:self.cancelButton title:@"取消" primary:NO];
     [self applyPillStyleToButton:self.saveButton title:@"保存" primary:YES];
     [self applyPillStyleToButton:self.cropCancelButton title:@"取消" primary:NO];
@@ -4829,21 +4793,6 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     }
     // The editor has its own save prompt; when the global ask switch is off,
     // keep the original silently. Do not create a dead-end alert.
-    // 「图片编辑不保留原图」开启且未开询问 → 保存后直接静默删除原图。
-    if (STFlag(ST_EDIT_NO_KEEP_ORIGINAL_KEY, NO) && !STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) {
-        [self deleteOriginalScreenshotWithCompletion:^(BOOL ok, NSString *message) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!ok) {
-                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
-                    [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf finishEditor]; }]];
-                    [weakSelf presentViewController:fail animated:YES completion:nil];
-                } else {
-                    [weakSelf finishEditor];
-                }
-            });
-        }];
-        return;
-    }
     if (!STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) { [self finishEditor]; return; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"图片已保存" message:@"是否删除原图？" preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
@@ -4990,7 +4939,7 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
     gEditorWindow = scene ? [[STEditorWindow alloc] initWithWindowScene:scene] : [[STEditorWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     gEditorWindow.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     gEditorWindow.windowLevel = UIWindowLevelAlert + 13000; // 高于贴图窗12000，贴图不压编辑器
-    gEditorWindow.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
+    gEditorWindow.backgroundColor = UIColor.systemBackgroundColor;
     gEditorVC = [[STEditorViewController alloc] initWithImage:image completion:^{
         UIWindow *closing = gEditorWindow;
         [UIView animateWithDuration:0.18 animations:^{ closing.alpha = 0; } completion:^(BOOL finished) {
@@ -5013,7 +4962,6 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
         fabs(imageAspect - screenAspect) / screenAspect < 0.01 &&
         image.size.width >= screenSize.width * 0.9;
     gEditorVC.freezeMode = fullScreenImage;
-    if (fullScreenImage) gEditorWindow.backgroundColor = UIColor.blackColor;
     gEditorWindow.rootViewController = gEditorVC;
     gEditorWindow.alpha = 0;
     // 编辑窗口成为 key window：触摸与键盘焦点都归编辑器，

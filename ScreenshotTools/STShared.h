@@ -57,7 +57,7 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_URL_FRAME_LINK_KEY CFSTR("STURLFrameLink")
 #define ST_URL_EDIT_KEY CFSTR("STURLEditEnabled")
 #define ST_URL_EDIT_LINK_KEY CFSTR("STURLEditLink")
-// 底部条 URL 按键自定义链接：填了则点按/长按打开该 URL（呼出别的插件），空则走 URL 套壳/编辑。
+// URL 按键自定义链接：填了则点按/长按打开该 URL（呼出别的插件/URL 互动），未填默认为空、无动作。
 #define ST_URL_BUTTON_TAP_LINK_KEY CFSTR("STURLButtonTapLink")
 #define ST_URL_BUTTON_LONG_LINK_KEY CFSTR("STURLButtonLongLink")
 #define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
@@ -137,19 +137,27 @@ static inline NSArray<NSNumber *> *STActionBarOrder(void) {
 static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）
-// （新键补末尾，旧顺序兼容）。关闭（5）固定在底部条最后：不可隐藏、
-// 不可排序，设置页不列出；其余 11 键可开关+排序。底部按键全部按
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）
+// （新键补末尾，旧顺序兼容）。原 4URL 已删除（动作条 URL 保留）：id 4
+// 保留占位兼容旧顺序/隐藏位，STBottomBarOrder/HiddenMask 统一过滤，
+// 设置页与底部条都不再出现。关闭（5）固定在底部条最后：不可隐藏、
+// 不可排序，设置页不列出；其余 10 键可开关+排序。底部按键全部按
 // 全屏作用，不受选区影响（与动作卡片的选区作用区分）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
 #define ST_BOTTOM_BAR_COUNT 12
 #define ST_BOTTOM_BAR_CLOSE_ID 5
+#define ST_BOTTOM_BAR_URL_ID 4 // 已删除的底部 URL 键 id（占位兼容旧偏好）
 static inline NSUInteger STBottomBarHiddenMask(void) {
-    return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);
+    // 已删 URL 键恒隐藏，旧偏好里它显示/隐藏都不再生效。
+    return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT)
+        | (1u << ST_BOTTOM_BAR_URL_ID);
 }
 static inline NSArray<NSNumber *> *STBottomBarOrder(void) {
-    return STBarOrder(ST_BOTTOM_BAR_ORDER_KEY, ST_BOTTOM_BAR_COUNT);
+    NSMutableArray<NSNumber *> *order =
+        [STBarOrder(ST_BOTTOM_BAR_ORDER_KEY, ST_BOTTOM_BAR_COUNT) mutableCopy];
+    [order removeObject:@(ST_BOTTOM_BAR_URL_ID)]; // 旧顺序里的 URL 剔除
+    return order;
 }
 static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_BOTTOM_BAR_ORDER_KEY, order);
@@ -163,6 +171,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 #define ST_BUTTON_GLOW_KEY CFSTR("STButtonTextGlow")
 #define ST_BUTTON_GLOW_TIER_KEY CFSTR("STButtonGlowTier")
 #define ST_BUTTON_ICON_COLOR_KEY CFSTR("STButtonIconCustomColor")
+#define ST_BUTTON_ICON_SCALE_KEY CFSTR("STButtonIconScale")
 // 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
 // 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
@@ -203,9 +212,18 @@ static inline UIColor *STColorWithAppearanceAlpha(UIColor *color, CFStringRef ke
     return [UIColor colorWithRed:r green:g blue:b alpha:a * slider];
 }
 static inline UIColor *STActionCardBackgroundColor(void) {
-    return STColorWithAppearanceAlpha(
-        STHexColorValue(ST_CARD_BG_COLOR_KEY, UIColor.whiteColor),
-        ST_CARD_BG_ALPHA_KEY);
+    // 用户在「外观」自选了颜色则用自选色（+不透明度滑杆）；未自选时
+    // 用系统原生次级背景语义色，深浅模式自动切换（无毛玻璃模糊）。
+    UIColor *custom = STHexColorValue(ST_CARD_BG_COLOR_KEY, nil);
+    if (custom)
+        return STColorWithAppearanceAlpha(custom, ST_CARD_BG_ALPHA_KEY);
+    CGFloat alpha = STAppearanceAlphaValue(ST_CARD_BG_ALPHA_KEY);
+    if (alpha >= 0.999) return UIColor.secondarySystemBackgroundColor;
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return [[UIColor.secondarySystemBackgroundColor
+                    resolvedColorWithTraitCollection:trait]
+                    colorWithAlphaComponent:alpha];
+    }];
 }
 static inline UIColor *STSelectionFrameColor(void) {
     // 默认霞红 #F65A5B，设置「外观」可改成薄荷绿等任意颜色。
@@ -233,6 +251,13 @@ static inline BOOL STButtonTextGlowEnabled(void) {
 // 设置后图标主体染该色（双调次层半透明保留），流光带照常扫过。
 static inline UIColor *STButtonIconCustomColor(void) {
     return STHexColorValue(ST_BUTTON_ICON_COLOR_KEY, nil);
+}
+// 动作条/底部条图标大小缩放（外观滑杆 0.6–1.4，默认 1.0，基准 26pt）。
+static inline CGFloat STButtonIconScale(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ICON_SCALE_KEY, ST_DOMAIN));
+    CGFloat scale = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 1.0;
+    return MAX(0.6, MIN(1.4, scale));
 }
 // 九档炫光实色（相位流动）：辉光阴影/选择器描边用实色，图标本体用
 // 渐变蒙版渲染。图案色作 template tint 在真机只渲染成近白色，禁用。
@@ -496,13 +521,15 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 }
 // OCR / 翻译服务（密钥只存本机 CFPreferences 同域；在线服务会把图片/文本发到对应服务器）。
 #define ST_OCR_SERVICE_KEY CFSTR("STOCRService")
-#define ST_OCR_LANGUAGE_KEY CFSTR("STOCRLanguage")
 #define ST_OCR_BAIDU_API_KEY CFSTR("STOCRBaiduAPIKey")
 #define ST_OCR_BAIDU_SECRET_KEY CFSTR("STOCRBaiduSecretKey")
 #define ST_OCR_TENCENT_SECRET_ID_KEY CFSTR("STOCRTencentSecretId")
 #define ST_OCR_TENCENT_SECRET_KEY_KEY CFSTR("STOCRTencentSecretKey")
+#define ST_OCR_FILTER_SPACES_KEY CFSTR("STOCRFilterSpaces")
 #define ST_TRANSLATE_SERVICE_KEY CFSTR("STTranslateService")
 #define ST_TRANSLATE_TARGET_KEY CFSTR("STTranslateTarget")
+#define ST_FULLSCREEN_TRANSLATE_MODE_KEY CFSTR("STFullscreenTranslateMode")
+#define ST_FULLSCREEN_TRANSLATE_ALPHA_KEY CFSTR("STFullscreenTranslateAlpha")
 #define ST_TRANSLATE_YOUDAO_APP_KEY CFSTR("STTranslateYoudaoAppKey")
 #define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
 #define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
@@ -512,27 +539,35 @@ typedef NS_ENUM(NSInteger, STOCRService) {
     STOCRServiceBaidu = 1,    // 百度 OCR
     STOCRServiceTencent = 2   // 腾讯 OCR
 };
-typedef NS_ENUM(NSInteger, STOCRLanguage) {
-    STOCRLanguageAuto = 0,    // 自动中英
-    STOCRLanguageZhHans = 1,  // 简体中文
-    STOCRLanguageZhHant = 2,  // 繁体中文
-    STOCRLanguageEnglish = 3, // 英文
-    STOCRLanguageJapanese = 4,// 日文
-    STOCRLanguageKorean = 5   // 韩文
-};
 typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceOff = 0,    // 关闭（默认）
     STTranslateServiceGoogle = 1, // 谷歌翻译（免密钥）
     STTranslateServiceYoudao = 2, // 有道翻译
     STTranslateServiceBaidu = 3,  // 百度翻译
-    STTranslateServiceSystem = 4  // 系统翻译（Translation 框架，不可用回退谷歌）
+    STTranslateServiceSystem = 4, // 系统翻译（Translation 框架，不可用回退谷歌）
+    STTranslateServiceDeepL = 5   // DeepL（免API，网页免费接口，失败回退谷歌）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetZhHans = 0,  // 简体中文
     STTranslateTargetEnglish = 1, // 英文
     STTranslateTargetJapanese = 2,// 日文
     STTranslateTargetKorean = 3,  // 韩文
-    STTranslateTargetZhHant = 4   // 繁体中文
+    STTranslateTargetZhHant = 4,  // 繁体中文
+    // 以下为系统翻译（iOS 15-17）支持的其余语言，追加不改旧序号
+    STTranslateTargetVietnamese = 5,
+    STTranslateTargetFrench = 6,
+    STTranslateTargetGerman = 7,
+    STTranslateTargetSpanish = 8,
+    STTranslateTargetRussian = 9,
+    STTranslateTargetThai = 10,
+    STTranslateTargetArabic = 11,
+    STTranslateTargetPortuguese = 12,
+    STTranslateTargetItalian = 13,
+    STTranslateTargetIndonesian = 14,
+    STTranslateTargetDutch = 15,
+    STTranslateTargetPolish = 16,
+    STTranslateTargetTurkish = 17,
+    STTranslateTargetUkrainian = 18
 };
 static inline NSInteger STPrefInteger(CFStringRef key, NSInteger fallback, NSInteger maxValue) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -549,26 +584,43 @@ static inline NSString *STPrefString(CFStringRef key) {
 static inline STOCRService STOCRServiceValue(void) {
     return (STOCRService)STPrefInteger(ST_OCR_SERVICE_KEY, STOCRServiceVision, STOCRServiceTencent);
 }
-static inline STOCRLanguage STOCRLanguageValue(void) {
-    return (STOCRLanguage)STPrefInteger(ST_OCR_LANGUAGE_KEY, STOCRLanguageAuto, STOCRLanguageKorean);
-}
 static inline STTranslateService STTranslateServiceValue(void) {
-    return (STTranslateService)STPrefInteger(ST_TRANSLATE_SERVICE_KEY, STTranslateServiceOff, STTranslateServiceSystem);
+    return (STTranslateService)STPrefInteger(ST_TRANSLATE_SERVICE_KEY, STTranslateServiceOff, STTranslateServiceDeepL);
 }
 static inline STTranslateTarget STTranslateTargetValue(void) {
-    return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetZhHant);
+    return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetUkrainian);
+}
+// 底部全屏翻译覆盖方式：盖住原文（默认，译文层不透明）/ 译文半透明
+// （整层 alpha 由滑杆调，原文透出来）。alpha 为译文层不透明度
+// 0.1–1.0，默认 0.65，越小原文越清楚。
+typedef NS_ENUM(NSInteger, STFullscreenTranslateMode) {
+    STFullscreenTranslateCover = 0,      // 盖住原文（默认）
+    STFullscreenTranslateTranslucent = 1 // 译文半透明
+};
+static inline STFullscreenTranslateMode STFullscreenTranslateModeValue(void) {
+    return (STFullscreenTranslateMode)STPrefInteger(
+        ST_FULLSCREEN_TRANSLATE_MODE_KEY,
+        STFullscreenTranslateCover, STFullscreenTranslateTranslucent);
+}
+static inline CGFloat STFullscreenTranslateAlphaValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_FULLSCREEN_TRANSLATE_ALPHA_KEY, ST_DOMAIN));
+    CGFloat alpha = [stored isKindOfClass:NSNumber.class]
+        ? [stored doubleValue] : 0.65;
+    return MAX(0.1, MIN(1.0, alpha));
 }
 static inline NSArray<NSString *> *STOCRServiceTitles(void) {
     return @[@"系统 Vision（本地）", @"百度 OCR", @"腾讯 OCR"];
 }
-static inline NSArray<NSString *> *STOCRLanguageTitles(void) {
-    return @[@"自动中英", @"简体中文", @"繁体中文", @"英文", @"日文", @"韩文"];
-}
 static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
-    return @[@"关闭", @"谷歌翻译", @"有道翻译", @"百度翻译", @"系统翻译"];
+    return @[@"关闭", @"谷歌翻译", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）"];
 }
 static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
-    return @[@"简体中文", @"英文", @"日文", @"韩文", @"繁体中文"];
+    return @[@"简体中文", @"English", @"日本語", @"한국어", @"繁體中文",
+             @"Tiếng Việt", @"Français", @"Deutsch", @"Español", @"Русский",
+             @"ไทย", @"العربية", @"Português", @"Italiano", @"Bahasa Indonesia",
+             @"Nederlands", @"Polski", @"Türkçe", @"Українська"];
 }
 #define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
 #define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
@@ -685,6 +737,12 @@ static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
 static inline BOOL STRawEnabled(CFStringRef key) {
     return STFlag(key, YES);
 }
+// OCR 自动过滤空格（默认关）：开时结果去掉全部空格（含英文词间空格、
+// 全角空格、制表符），保留换行。过滤在 STOCRRecognize 出口统一做，
+// 面板显示/复制/翻译/识别测试拿到的都是过滤后文本。
+static inline BOOL STOCRFilterSpacesEnabled(void) {
+    return STFlag(ST_OCR_FILTER_SPACES_KEY, NO);
+}
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
 FOUNDATION_EXPORT void STSetForcedActiveState(BOOL forced);
@@ -708,9 +766,11 @@ static inline UIColor *STOverlayButtonBackgroundColor(void) {
                                     blue:(rgb & 0xFF) / 255.0 alpha:alpha];
         }
     }
+    // 未自选颜色：系统原生次级背景语义色（深浅自动），alpha 滑杆照旧。
     return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:0.14 alpha:alpha] : [UIColor colorWithWhite:1.0 alpha:alpha];
+        return [[UIColor.secondarySystemBackgroundColor
+                    resolvedColorWithTraitCollection:trait]
+                    colorWithAlphaComponent:alpha];
     }];
 }
 static inline BOOL STEnabled(CFStringRef key) {
@@ -727,6 +787,68 @@ static inline void STPostInfo(CFStringRef name, NSDictionary *info) {
 static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, callback, name,
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+
+// 自定义按键图标：按图标 key（pin/copy/save/...）存 PNG，动作条/底部条/
+// 贴图长按菜单共用同一 key 即自动同步。存偏好 frames 目录（设置进程
+// mobile 写入、SpringBoard mobile 读取，rootless/roothide 均为真实
+// /var/mobile 路径；目录 755、文件 644 保证跨进程可读）。
+static inline NSString *STCustomIconFolder(void) {
+    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/custom-icons";
+}
+static inline NSString *STCustomIconPath(NSString *key) {
+    if (!key.length) return nil;
+    NSCharacterSet *bad = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+    if ([key rangeOfCharacterFromSet:bad].location != NSNotFound) return nil;
+    return [STCustomIconFolder() stringByAppendingPathComponent:
+            [key stringByAppendingPathExtension:@"png"]];
+}
+static inline UIImage *STCustomButtonIcon(NSString *key) {
+    NSString *path = STCustomIconPath(key);
+    if (!path) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+    return image.CGImage ? image : nil;
+}
+static inline BOOL STHasCustomButtonIcon(NSString *key) {
+    NSString *path = STCustomIconPath(key);
+    return path && [[NSFileManager defaultManager] fileExistsAtPath:path];
+}
+static inline BOOL STSaveCustomButtonIcon(NSString *key, UIImage *image) {
+    NSString *path = STCustomIconPath(key);
+    if (!path || !image.CGImage) return NO;
+    // 中心裁正方形缩到 144px（26pt 图标 @3x 绰绰有余），保透明。
+    CGFloat side = 144.0;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1; format.opaque = NO;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(side, side) format:format];
+    UIImage *square = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGFloat w = image.size.width, h = image.size.height;
+        CGFloat scale = MAX(side / MAX(w, 1), side / MAX(h, 1));
+        CGSize draw = CGSizeMake(w * scale, h * scale);
+        [image drawInRect:CGRectMake((side - draw.width) / 2.0,
+                                     (side - draw.height) / 2.0,
+                                     draw.width, draw.height)];
+        (void)ctx;
+    }];
+    NSData *png = UIImagePNGRepresentation(square);
+    if (!png.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:STCustomIconFolder() withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @0755} error:nil];
+    chmod(STCustomIconFolder().fileSystemRepresentation, 0755);
+    if (![png writeToFile:path atomically:YES]) return NO;
+    chmod(path.fileSystemRepresentation, 0644);
+    return YES;
+}
+static inline void STRemoveCustomButtonIcon(NSString *key) {
+    NSString *path = STCustomIconPath(key);
+    if (path) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+}
+static inline void STRemoveAllCustomButtonIcons(void) {
+    [[NSFileManager defaultManager] removeItemAtPath:STCustomIconFolder() error:nil];
 }
 
 static inline NSArray<NSString *> *STLiveMarkerPaths(void) {
@@ -1000,8 +1122,6 @@ static inline NSURL *STBGMFileURL(void) {
 // Default OFF = keep original; ON = delete the exact source screenshot silently.
 #define ST_FRAME_NO_KEEP_ORIGINAL_KEY CFSTR("STFrameNoKeepOriginal")
 #define ST_PAIR_NO_KEEP_ORIGINAL_KEY CFSTR("STPairNoKeepOriginal")
-#define ST_LONG_NO_KEEP_ORIGINAL_KEY CFSTR("STLongNoKeepOriginal")
-#define ST_EDIT_NO_KEEP_ORIGINAL_KEY CFSTR("STEditNoKeepOriginal")
 #define ST_REC_NO_KEEP_VIDEO_KEY CFSTR("STRecNoKeepOriginalVideo")
 
 // 轻量跨进程诊断日志：放在 active.stf 同一共享目录（App/SpringBoard/ScreenshotServicesService 均可读写），

@@ -11,6 +11,14 @@ typedef void (^STOCRCompletion)(NSString * _Nullable text,
                                 NSString * _Nullable message);
 FOUNDATION_EXPORT void STOCRRecognize(UIImage *image, STOCRCompletion completion);
 
+// 带坐标 OCR（底部全屏翻译原位覆盖用）：恒走守护 Vision（云端
+// 服务无坐标）。segments 为 [{t,x,y,w,h}]，坐标为图片归一化
+// Vision 坐标（原点左下）；为空时 message 为 toast 原因。
+typedef void (^STOCRBoxesCompletion)(
+    NSArray<NSDictionary *> *segments, NSString * _Nullable message);
+FOUNDATION_EXPORT void STOCRRecognizeBoxes(UIImage *image,
+                                           STOCRBoxesCompletion completion);
+
 // translated 为译文（nil = 失败）；errorMessage 为失败原因（成功时 nil）。
 // completion 在主线程回调。
 typedef void (^STTranslateCompletion)(NSString * _Nullable translated,

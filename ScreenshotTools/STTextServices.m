@@ -327,20 +327,8 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
     return result;
 }
 
-// 单语言识别：多语言列表会让英文模型抢走中文变拉丁乱码，默认
-// 只给 zh-Hans（中英混排守护侧单模型可处理），设置里选了其他
-// 语言时也只传那一种。
-static NSString *STDaemonLanguage(STOCRLanguage language) {
-    switch (language) {
-        case STOCRLanguageZhHant: return @"zh-Hant";
-        case STOCRLanguageEnglish: return @"en-US";
-        case STOCRLanguageJapanese: return @"ja-JP";
-        case STOCRLanguageKorean: return @"ko-KR";
-        case STOCRLanguageAuto:
-        case STOCRLanguageZhHans:
-        default: return @"zh-Hans";
-    }
-}
+// OCR 恒自动多语言：传 "*" 给守护，展开系统全部支持语种并排序
+// （简中优先防拉丁模型抢中文），不再有识别语言选择。
 
 // 图片归一化：方向摆正、透明底垫白、不透明重绘（脱离 IOSurface
 // 背衬），长边压到 2048、小图放大到 1024（小字识别率）。守护侧
@@ -386,7 +374,7 @@ static void STDaemonFallback(UIImage *image, NSString *reason, STOCRCompletion c
             NSData *payload = STDaemonImagePayload(image);
             if (!payload.length) { daemonError = @"图片编码失败"; return; }
             NSString *raw = STDaemonRequestSync(@"ocr",
-                STDaemonLanguage(STOCRLanguageValue()), payload, @"jpg",
+                @"*", payload, @"jpg",
                 15.0, &daemonError);
             text = [raw stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -406,6 +394,49 @@ static void STDaemonFallback(UIImage *image, NSString *reason, STOCRCompletion c
                     ? [NSString stringWithFormat:@"%@；系统 Vision 也未识别到文字", reason]
                     : @"未识别到文字");
             }
+        });
+    });
+}
+
+// 带坐标 OCR：守护 ocrboxes 返回 JSON 行段（文本+归一化坐标）。
+void STOCRRecognizeBoxes(UIImage *image, STOCRBoxesCompletion completion) {
+    if (!completion) return;
+    if (!image.CGImage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(@[], @"图片无效，无法识别");
+        });
+        return;
+    }
+    dispatch_async(STLocalQueue(), ^{
+        __block NSArray<NSDictionary *> *segments = @[];
+        __block NSString *err = nil;
+        STLocalRunSingleFlight(@"ocrboxes", &err, ^{
+            NSData *payload = STDaemonImagePayload(image);
+            if (!payload.length) { err = @"图片编码失败"; return; }
+            NSString *raw = STDaemonRequestSync(@"ocrboxes", @"*",
+                payload, @"jpg", 15.0, &err);
+            if (!raw.length) return;
+            id json = [NSJSONSerialization
+                JSONObjectWithData:[raw dataUsingEncoding:
+                    NSUTF8StringEncoding] options:0 error:nil];
+            if (![json isKindOfClass:NSArray.class]) {
+                err = @"识别结果异常，请重试";
+                return;
+            }
+            NSMutableArray *out = [NSMutableArray array];
+            for (id item in (NSArray *)json)
+                if ([item isKindOfClass:NSDictionary.class] &&
+                    [item[@"t"] isKindOfClass:NSString.class] &&
+                    [item[@"t"] length])
+                    [out addObject:item];
+            segments = out;
+            STDiagLog([NSString stringWithFormat:
+                @"daemon ocrboxes segments=%lu",
+                (unsigned long)segments.count]);
+        });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(segments, segments.count ? nil
+                : (err ?: @"未识别到文字"));
         });
     });
 }
@@ -528,19 +559,6 @@ NSString *STDaemonDiagnostics(void) {
 
 // ------------------------------------------------ 百度 OCR
 
-static NSString *STBaiduOCRLanguageType(STOCRLanguage language) {
-    switch (language) {
-        case STOCRLanguageEnglish: return @"ENG";
-        case STOCRLanguageJapanese: return @"JAP";
-        case STOCRLanguageKorean: return @"KOR";
-        // 百度 general_basic 无繁体单独类型，中英混合 CHN_ENG 覆盖简/繁。
-        case STOCRLanguageAuto:
-        case STOCRLanguageZhHans:
-        case STOCRLanguageZhHant:
-        default: return @"CHN_ENG";
-    }
-}
-
 static id STBaiduTokenLock(void) {
     static id lock = nil;
     static dispatch_once_t once;
@@ -617,7 +635,7 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
         [request setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
         request.HTTPBody = [STFormBody(@{
             @"image": base64,
-            @"language_type": STBaiduOCRLanguageType(STOCRLanguageValue()),
+            @"language_type": @"CHN_ENG" /* 云端单语言类型，默认中英混合 */,
             @"detect_direction": @"true",
         }) dataUsingEncoding:NSUTF8StringEncoding];
         STHTTPPerform(request, ^(NSData *data, NSInteger status, NSString *errorMessage) {
@@ -665,18 +683,6 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
 
 // ------------------------------------------------ 腾讯 OCR（TC3-HMAC-SHA256）
 
-static NSString *STTencentOCRLanguageType(STOCRLanguage language) {
-    switch (language) {
-        case STOCRLanguageEnglish: return @"en";
-        case STOCRLanguageJapanese: return @"jap";
-        case STOCRLanguageKorean: return @"kor";
-        case STOCRLanguageAuto:
-        case STOCRLanguageZhHans:
-        case STOCRLanguageZhHant:
-        default: return @"zh";
-    }
-}
-
 static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     NSString *secretId = STPrefString(ST_OCR_TENCENT_SECRET_ID_KEY);
     NSString *secretKey = STPrefString(ST_OCR_TENCENT_SECRET_KEY_KEY);
@@ -691,7 +697,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     }
     NSDictionary *payloadDict = @{
         @"ImageBase64": base64,
-        @"LanguageType": STTencentOCRLanguageType(STOCRLanguageValue()),
+        @"LanguageType": @"zh" /* 云端单语言类型，默认中英文 */,
     };
     NSData *payload = [NSJSONSerialization dataWithJSONObject:payloadDict options:0 error:nil];
     if (!payload.length) {
@@ -773,8 +779,66 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     });
 }
 
-void STOCRRecognize(UIImage *image, STOCRCompletion completion) {
-    if (!completion) return;
+// 自动过滤空格：中文/标点旁的空格去掉，英文单词之间保留。
+// 规则：空格串（半角/全角/不换行空格/制表符，连续多个算一串）
+// 两侧都是拉丁字母或数字时保留为一个半角空格（如 hello world、
+// iPhone 16、138 0013 分组数字）；英文句读（,.;:!?）后接拉丁字母
+// 也保留（hello, world）。其余一律去掉：中文之间、中文与英文/数字
+// 之间、中文标点旁、行首行尾。换行保留。
+static BOOL STOCRIsLatinWordChar(unichar c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9')) return YES;
+    if (c >= 0x00C0 && c <= 0x024F && c != 0x00D7 && c != 0x00F7) return YES;
+    if (c >= 0x1E00 && c <= 0x1EFF) return YES; // 越南语等拉丁扩展
+    if (c >= 0x0300 && c <= 0x036F) return YES; // 组合变音符
+    return NO;
+}
+
+static NSString *STOCRFilterSpaces(NSString *text) {
+    if (!text.length) return text;
+    NSUInteger len = text.length;
+    NSMutableString *out = [NSMutableString stringWithCapacity:len];
+    NSUInteger i = 0;
+    while (i < len) {
+        unichar c = [text characterAtIndex:i];
+        if (c == ' ' || c == '\t' || c == 0x3000 || c == 0x00A0) {
+            NSUInteger j = i;
+            while (j < len) {
+                unichar s = [text characterAtIndex:j];
+                if (s != ' ' && s != '\t' && s != 0x3000 && s != 0x00A0) break;
+                j++;
+            }
+            unichar prev = out.length ? [out characterAtIndex:out.length - 1] : 0;
+            unichar next = j < len ? [text characterAtIndex:j] : 0;
+            BOOL keep = NO;
+            if (prev && next) {
+                if (STOCRIsLatinWordChar(prev) && STOCRIsLatinWordChar(next))
+                    keep = YES;
+                else if ((prev == ',' || prev == '.' || prev == ';' ||
+                          prev == ':' || prev == '!' || prev == '?') &&
+                         STOCRIsLatinWordChar(next) &&
+                         !(next >= '0' && next <= '9'))
+                    keep = YES; // 英文句读后空格
+            }
+            if (keep) [out appendString:@" "];
+            i = j;
+        } else {
+            [out appendFormat:@"%C", c];
+            i++;
+        }
+    }
+    return out;
+}
+
+void STOCRRecognize(UIImage *image, STOCRCompletion rawCompletion) {
+    if (!rawCompletion) return;
+    // 出口统一过滤：本地/百度/腾讯/回退四路结果都经此回调，
+    // 面板显示、复制、翻译、识别测试用到的都是过滤后文本。
+    STOCRCompletion completion = ^(NSString *text, NSString *message) {
+        if (text.length && STOCRFilterSpacesEnabled())
+            text = STOCRFilterSpaces(text);
+        rawCompletion(text, message);
+    };
     if (!image.CGImage) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"图片无效，无法 OCR"); });
         return;
@@ -809,8 +873,22 @@ static NSString *STGoogleTargetCode(STTranslateTarget target) {
         case STTranslateTargetJapanese: return @"ja";
         case STTranslateTargetKorean: return @"ko";
         case STTranslateTargetZhHant: return @"zh-TW";
-        case STTranslateTargetZhHans:
-        default: return @"zh-CN";
+        case STTranslateTargetZhHans: return @"zh-CN";
+        case STTranslateTargetVietnamese: return @"vi";
+        case STTranslateTargetFrench: return @"fr";
+        case STTranslateTargetGerman: return @"de";
+        case STTranslateTargetSpanish: return @"es";
+        case STTranslateTargetRussian: return @"ru";
+        case STTranslateTargetThai: return @"th";
+        case STTranslateTargetArabic: return @"ar";
+        case STTranslateTargetPortuguese: return @"pt";
+        case STTranslateTargetItalian: return @"it";
+        case STTranslateTargetIndonesian: return @"id";
+        case STTranslateTargetDutch: return @"nl";
+        case STTranslateTargetPolish: return @"pl";
+        case STTranslateTargetTurkish: return @"tr";
+        case STTranslateTargetUkrainian: return @"uk";
+default: return @"zh-CN";
     }
 }
 
@@ -851,8 +929,22 @@ static NSString *STYoudaoTargetCode(STTranslateTarget target) {
         case STTranslateTargetJapanese: return @"ja";
         case STTranslateTargetKorean: return @"ko";
         case STTranslateTargetZhHant: return @"zh-CHT";
-        case STTranslateTargetZhHans:
-        default: return @"zh-CHS";
+        case STTranslateTargetZhHans: return @"zh-CHS";
+        case STTranslateTargetVietnamese: return @"vi";
+        case STTranslateTargetFrench: return @"fr";
+        case STTranslateTargetGerman: return @"de";
+        case STTranslateTargetSpanish: return @"es";
+        case STTranslateTargetRussian: return @"ru";
+        case STTranslateTargetThai: return @"th";
+        case STTranslateTargetArabic: return @"ar";
+        case STTranslateTargetPortuguese: return @"pt";
+        case STTranslateTargetItalian: return @"it";
+        case STTranslateTargetIndonesian: return @"id";
+        case STTranslateTargetDutch: return @"nl";
+        case STTranslateTargetPolish: return @"pl";
+        case STTranslateTargetTurkish: return @"tr";
+        case STTranslateTargetUkrainian: return @"uk";
+default: return @"zh-CHS";
     }
 }
 
@@ -922,8 +1014,22 @@ static NSString *STBaiduTranslateTargetCode(STTranslateTarget target) {
         case STTranslateTargetJapanese: return @"jp";
         case STTranslateTargetKorean: return @"kor";
         case STTranslateTargetZhHant: return @"cht";
-        case STTranslateTargetZhHans:
-        default: return @"zh";
+        case STTranslateTargetZhHans: return @"zh";
+        case STTranslateTargetVietnamese: return @"vie";
+        case STTranslateTargetFrench: return @"fra";
+        case STTranslateTargetGerman: return @"de";
+        case STTranslateTargetSpanish: return @"spa";
+        case STTranslateTargetRussian: return @"ru";
+        case STTranslateTargetThai: return @"th";
+        case STTranslateTargetArabic: return @"ara";
+        case STTranslateTargetPortuguese: return @"pt";
+        case STTranslateTargetItalian: return @"it";
+        case STTranslateTargetIndonesian: return @"id";
+        case STTranslateTargetDutch: return @"nl";
+        case STTranslateTargetPolish: return @"pl";
+        case STTranslateTargetTurkish: return @"tr";
+        case STTranslateTargetUkrainian: return @"ukr";
+default: return @"zh";
     }
 }
 
@@ -982,6 +1088,137 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
     });
 }
 
+// DeepL 免 API：走网页端公开 jsonrpc 端点 LMT_handle_texts，
+// 无需密钥。非官方接口，DeepL 可能限流（429）/改协议/封 IP，
+// 失败回退谷歌并把原因报给用户（同系统翻译回退文案模式）。
+// 目标语言 DeepL 不支持越南语/泰语，同样回退谷歌。
+static NSString *STDeepLTargetCode(STTranslateTarget target) {
+    switch (target) {
+        case STTranslateTargetZhHans: return @"ZH";
+        case STTranslateTargetZhHant: return @"ZH-HANT";
+        case STTranslateTargetEnglish: return @"EN";
+        case STTranslateTargetJapanese: return @"JA";
+        case STTranslateTargetKorean: return @"KO";
+        case STTranslateTargetFrench: return @"FR";
+        case STTranslateTargetGerman: return @"DE";
+        case STTranslateTargetSpanish: return @"ES";
+        case STTranslateTargetRussian: return @"RU";
+        case STTranslateTargetArabic: return @"AR";
+        case STTranslateTargetPortuguese: return @"PT";
+        case STTranslateTargetItalian: return @"IT";
+        case STTranslateTargetIndonesian: return @"ID";
+        case STTranslateTargetDutch: return @"NL";
+        case STTranslateTargetPolish: return @"PL";
+        case STTranslateTargetTurkish: return @"TR";
+        case STTranslateTargetUkrainian: return @"UK";
+        case STTranslateTargetVietnamese:
+        case STTranslateTargetThai:
+        default: return nil;
+    }
+}
+
+static void STDeepLFallback(NSString *text, NSString *reason,
+                            STTranslateCompletion completion) {
+    STGoogleTranslate(text, ^(NSString *translated, NSString *errorMessage) {
+        if (translated.length) {
+            STTranslateFinish(completion, translated,
+                [NSString stringWithFormat:@"%@，已用谷歌翻译", reason]);
+        } else {
+            STTranslateFinish(completion, nil,
+                [NSString stringWithFormat:@"%@；谷歌回退也失败（%@）",
+                 reason, errorMessage ?: @"翻译失败"]);
+        }
+    });
+}
+
+static void STDeepLTranslate(NSString *text, STTranslateCompletion completion) {
+    NSString *target = STDeepLTargetCode(STTranslateTargetValue());
+    if (!target.length) {
+        STDeepLFallback(text, @"DeepL 不支持当前目标语言", completion);
+        return;
+    }
+    // 网页端校验：id 为 83xxxxx000 量级、timestamp 须按原文
+    // 小写 i 个数对齐、"method" 后空格数随 id 变化，照网页端
+    // 规则生成，否则直接 429。
+    long long requestId =
+        (long long)(8300000 + arc4random_uniform(100000)) * 1000 + 1;
+    long long iCount = 0;
+    for (NSUInteger i = 0; i < text.length; i++)
+        if ([text characterAtIndex:i] == 'i') iCount++;
+    long long timestamp =
+        (long long)(NSDate.date.timeIntervalSince1970 * 1000.0);
+    if (iCount > 0)
+        timestamp = timestamp - (timestamp % (iCount + 1)) + iCount + 1;
+    NSDictionary *body = @{
+        @"jsonrpc": @"2.0",
+        @"method": @"LMT_handle_texts",
+        @"id": @(requestId),
+        @"params": @{
+            @"texts": @[@{@"text": text, @"requestAlternatives": @0}],
+            @"splitting": @"newlines",
+            @"lang": @{
+                @"source_lang_user_selected": @"auto",
+                @"target_lang": target,
+            },
+            @"timestamp": @(timestamp),
+        },
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:body
+                                                       options:0
+                                                         error:nil];
+    if (!jsonData.length) {
+        STDeepLFallback(text, @"DeepL 请求构造失败", completion);
+        return;
+    }
+    NSMutableString *json = [[NSMutableString alloc]
+        initWithData:jsonData encoding:NSUTF8StringEncoding];
+    NSString *methodSpacing =
+        ((requestId + 5) % 29 == 0 || (requestId + 3) % 13 == 0)
+            ? @"\"method\" : \"" : @"\"method\": \"";
+    [json replaceOccurrencesOfString:@"\"method\":\""
+                          withString:methodSpacing
+                             options:0
+                               range:NSMakeRange(0, json.length)];
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:@"https://www2.deepl.com/jsonrpc"]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+                      @"AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                      @"Version/16.0 Mobile/15E148 Safari/604.1"
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"https://www.deepl.com" forHTTPHeaderField:@"Origin"];
+    [request setValue:@"https://www.deepl.com/" forHTTPHeaderField:@"Referer"];
+    request.HTTPBody = [json dataUsingEncoding:NSUTF8StringEncoding];
+    STHTTPPerform(request, ^(NSData *data, NSInteger status, NSString *errorMessage) {
+        if (errorMessage) {
+            STDeepLFallback(text,
+                [NSString stringWithFormat:@"DeepL 请求失败：%@", errorMessage],
+                completion);
+            return;
+        }
+        NSDictionary *root = STJSONParse(data);
+        NSString *result = nil;
+        if ([root isKindOfClass:NSDictionary.class] &&
+            [root[@"result"] isKindOfClass:NSDictionary.class]) {
+            id texts = root[@"result"][@"texts"];
+            if ([texts isKindOfClass:NSArray.class] &&
+                [(NSArray *)texts count] > 0 &&
+                [((NSArray *)texts)[0] isKindOfClass:NSDictionary.class])
+                result = STJSONStringValue(((NSArray *)texts)[0][@"text"]);
+        }
+        if (result.length) {
+            STTranslateFinish(completion, result, nil);
+        } else if (status == 429) {
+            STDeepLFallback(text, @"DeepL 免费接口限流（429）", completion);
+        } else {
+            STDeepLFallback(text,
+                [NSString stringWithFormat:@"DeepL 翻译失败（HTTP %ld）",
+                 (long)status],
+                completion);
+        }
+    });
+}
 
 // 系统翻译走守护进程（Clippa clippad 同款私有框架调用只在守护
 // 主进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
@@ -993,8 +1230,22 @@ static NSString *STAppleTargetLocaleId(void) {
         case STTranslateTargetJapanese: return @"ja-JP";
         case STTranslateTargetKorean: return @"ko-KR";
         case STTranslateTargetZhHant: return @"zh-TW";
-        case STTranslateTargetZhHans:
-        default: return @"zh-CN";
+        case STTranslateTargetZhHans: return @"zh-CN";
+        case STTranslateTargetVietnamese: return @"vi-VN";
+        case STTranslateTargetFrench: return @"fr-FR";
+        case STTranslateTargetGerman: return @"de-DE";
+        case STTranslateTargetSpanish: return @"es-ES";
+        case STTranslateTargetRussian: return @"ru-RU";
+        case STTranslateTargetThai: return @"th-TH";
+        case STTranslateTargetArabic: return @"ar-SA";
+        case STTranslateTargetPortuguese: return @"pt-BR";
+        case STTranslateTargetItalian: return @"it-IT";
+        case STTranslateTargetIndonesian: return @"id-ID";
+        case STTranslateTargetDutch: return @"nl-NL";
+        case STTranslateTargetPolish: return @"pl-PL";
+        case STTranslateTargetTurkish: return @"tr-TR";
+        case STTranslateTargetUkrainian: return @"uk-UA";
+default: return @"zh-CN";
     }
 }
 
@@ -1046,6 +1297,7 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
         case STTranslateServiceYoudao: STYoudaoTranslate(text, completion); break;
         case STTranslateServiceBaidu: STBaiduTranslate(text, completion); break;
         case STTranslateServiceSystem: STSystemTranslate(text, completion); break;
+        case STTranslateServiceDeepL: STDeepLTranslate(text, completion); break;
         case STTranslateServiceOff:
         default:
             STTranslateFinish(completion, nil, @"翻译服务未开启，请在设置→翻译服务开启");

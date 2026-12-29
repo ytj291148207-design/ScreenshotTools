@@ -375,10 +375,11 @@ static STScrollCaptureController *gSTScrollController = nil;
     [self.monitorPanel addSubview:self.deleteButton];
 
     self.controlBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.controlBar.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.86];
+    // 系统原生次级背景（无毛玻璃模糊），深浅模式自动切换。
+    self.controlBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
     self.controlBar.layer.cornerRadius = 26.0;
     self.controlBar.layer.borderWidth = 0.5;
-    self.controlBar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.controlBar.layer.borderColor = UIColor.separatorColor.CGColor;
     self.controlBar.layer.shadowColor = UIColor.blackColor.CGColor;
     self.controlBar.layer.shadowOpacity = 0.28;
     self.controlBar.layer.shadowRadius = 10.0;
@@ -405,6 +406,12 @@ static STScrollCaptureController *gSTScrollController = nil;
     [self.view addSubview:self.hintLabel];
 }
 
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    // layer.borderColor 是 CGColor 快照，深浅切换时手动刷新语义色。
+    self.controlBar.layer.borderColor = UIColor.separatorColor.CGColor;
+}
+
 - (UIButton *)smallButtonWithTitle:(NSString *)title tintColor:(UIColor *)tint {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
@@ -424,7 +431,7 @@ static STScrollCaptureController *gSTScrollController = nil;
     UIImage *image = [UIImage systemImageNamed:symbol withConfiguration:
                       [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold]];
     [button setImage:image forState:UIControlStateNormal];
-    button.tintColor = UIColor.whiteColor;
+    button.tintColor = UIColor.labelColor;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return button;
 }

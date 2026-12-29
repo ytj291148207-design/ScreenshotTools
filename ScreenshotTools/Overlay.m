@@ -18,7 +18,6 @@
 @property(nonatomic, strong) UIButton *editButton;
 @property(nonatomic, strong) UIButton *longButton;
 @property(nonatomic, strong) UIView *statusPill;
-@property(nonatomic, strong) UIVisualEffectView *statusBlur;
 @property(nonatomic, strong) UIImageView *statusIcon;
 @property(nonatomic, strong) UILabel *statusLabel;
 @property(nonatomic, strong) UIActivityIndicatorView *statusSpinner;
@@ -71,15 +70,22 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
 
 // 解除抓屏排除（清 bit 1，保留其它位）：底部「截图」键要把当前屏幕
 // 原样入镜（红框/手柄/双条），截图前对框选层调用。
-void STIncludeInSnapshotRecursive(UIView *view) {
+static void STIncludeLayerInSnapshotRecursive(CALayer *layer) {
     static NSString *const key = @"disableUpdateMask";
     SEL selector = NSSelectorFromString(key);
-    if (view.layer && [view.layer respondsToSelector:selector]) {
+    if (layer && [layer respondsToSelector:selector]) {
         @try {
-            NSUInteger mask = [[view.layer valueForKey:key] unsignedIntegerValue];
-            [view.layer setValue:@(mask & ~(NSUInteger)(1 << 1)) forKey:key];
+            NSUInteger mask = [[layer valueForKey:key] unsignedIntegerValue];
+            [layer setValue:@(mask & ~(NSUInteger)(1 << 1)) forKey:key];
         } @catch (__unused NSException *exception) {}
     }
+    // 选区边框/手柄/压暗是 CAShapeLayer 子层（非 subview），必须一并清，
+    // 否则按键入镜但红框仍被抓屏排除（用户实测拉框截图纯净图即此因）。
+    for (CALayer *sub in layer.sublayers) STIncludeLayerInSnapshotRecursive(sub);
+}
+
+void STIncludeInSnapshotRecursive(UIView *view) {
+    STIncludeLayerInSnapshotRecursive(view.layer);
     for (UIView *subview in view.subviews) STIncludeInSnapshotRecursive(subview);
 }
 
@@ -160,29 +166,26 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 
     // Animated status pill (spinner / success / error).
     self.statusPill = [[UIView alloc] init];
-    self.statusPill.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.86];
+    // 系统原生次级背景（无毛玻璃模糊），深浅模式自动切换。
+    self.statusPill.backgroundColor = UIColor.secondarySystemBackgroundColor;
     self.statusPill.layer.cornerRadius = 19;
     self.statusPill.layer.borderWidth = 0.5;
-    self.statusPill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.16].CGColor;
+    self.statusPill.layer.borderColor = UIColor.separatorColor.CGColor;
     self.statusPill.layer.shadowColor = UIColor.blackColor.CGColor;
     self.statusPill.layer.shadowOpacity = 0.24;
     self.statusPill.layer.shadowRadius = 10;
     self.statusPill.layer.shadowOffset = CGSizeMake(0, 4);
     self.statusPill.clipsToBounds = YES;
-    self.statusBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
-    self.statusBlur.userInteractionEnabled = NO;
-    [self.statusPill addSubview:self.statusBlur];
-
     self.statusIcon = [[UIImageView alloc] init];
     self.statusIcon.contentMode = UIViewContentModeScaleAspectFit;
     [self.statusPill addSubview:self.statusIcon];
     self.statusSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    self.statusSpinner.color = UIColor.whiteColor;
+    self.statusSpinner.color = UIColor.labelColor;
     self.statusSpinner.hidesWhenStopped = YES;
     [self.statusPill addSubview:self.statusSpinner];
     self.statusLabel = [[UILabel alloc] init];
     self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    self.statusLabel.textColor = UIColor.whiteColor;
+    self.statusLabel.textColor = UIColor.labelColor;
     self.statusLabel.adjustsFontSizeToFitWidth = YES;
     self.statusLabel.minimumScaleFactor = 0.8;
     [self.statusPill addSubview:self.statusLabel];
@@ -196,6 +199,8 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     self.bgSignature = nil;
+    // layer.borderColor 存的是 CGColor 快照，深浅切换时手动刷新语义色。
+    self.statusPill.layer.borderColor = UIColor.separatorColor.CGColor;
     [self refreshButtonBackgrounds];
 }
 - (NSArray<UIButton *> *)orderedButtons {
@@ -277,7 +282,6 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     CGFloat pillHeight = 38;
     self.statusPill.frame = CGRectMake(CGRectGetMidX(self.view.bounds) - pillWidth / 2.0,
                                        CGRectGetMinY(area) + 6, pillWidth, pillHeight);
-    self.statusBlur.frame = self.statusPill.bounds;
     self.statusSpinner.frame = CGRectMake(12, (pillHeight - 20) / 2.0, 20, 20);
     self.statusIcon.frame = CGRectMake(12, (pillHeight - 18) / 2.0, 18, 18);
     CGFloat labelX = 12 + 20 + 7;
@@ -339,7 +343,7 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
     } else {
         [self.statusSpinner stopAnimating];
         self.statusIcon.image = STIconNamedSized(symbol, 18.0) ?: [UIImage systemImageNamed:symbol];
-        self.statusIcon.tintColor = tint ?: UIColor.whiteColor;
+        self.statusIcon.tintColor = tint ?: UIColor.labelColor;
     }
     self.statusPill.hidden = NO;
     [self.view setNeedsLayout];
@@ -792,8 +796,7 @@ static void STAutoDeleteRetry(NSInteger retries) {
 static void STWriteSharedFlagsMirror(void) {
     NSArray<NSString *> *keys = @[@"STPluginEnabled", @"STDeviceFrameEnabled", @"STSideBySideEnabled",
                                   @"STLongScreenshotEnabled", @"STImageEditEnabled", @"STPairFrameEnabled",
-                                  @"STFrameNoKeepOriginal", @"STPairNoKeepOriginal", @"STLongNoKeepOriginal",
-                                  @"STEditNoKeepOriginal", @"STRecNoKeepOriginalVideo", @"STAskDeleteOriginalEnabled",
+                                  @"STFrameNoKeepOriginal", @"STPairNoKeepOriginal", @"STRecNoKeepOriginalVideo", @"STAskDeleteOriginalEnabled",
                                   @"STAskDeleteFrameOriginal", @"STAskDeletePairOriginal",
                                   @"STAskDeleteLongOriginal", @"STAskDeleteEditOriginal",
                                   @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
@@ -851,7 +854,7 @@ static void STShowFrameDeletePrompt(void) { STShowDeleteOriginalPrompt(1); }
 static void STHandleMultiSaved(BOOL pair, NSInteger count) {
     if (!STMasterEnabled() || count < 1) return;
     BOOL ask = pair ? STAskDeleteOption(ST_ASK_DELETE_PAIR_KEY) : STAskDeleteOption(ST_ASK_DELETE_LONG_KEY);
-    BOOL noKeep = pair ? STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO) : STFlag(ST_LONG_NO_KEEP_ORIGINAL_KEY, NO);
+    BOOL noKeep = pair && STFlag(ST_PAIR_NO_KEEP_ORIGINAL_KEY, NO);
     if (ask) {
         STShowDeleteOriginalPrompt(count);
     } else if (noKeep) {

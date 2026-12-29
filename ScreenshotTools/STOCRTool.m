@@ -380,8 +380,249 @@ static NSString *STToolSupportedLanguage(NSString *wanted, NSUInteger revision) 
     return mapped;
 }
 
+// 逗号分隔多语言规格 -> 支持表原样字符串数组（保序去重）。
+// 表外语言直接剔除：recognitionLanguages 含不支持语种 perform
+// 会整路失败，旧单语言映射回退传原样在多语言下不能再用；
+// 全被剔（极旧系统）回退 zh-Hans 单语言保底。
+static NSArray<NSString *> *STToolSupportedLanguages(NSString *spec,
+                                                     NSUInteger revision) {
+    NSArray<NSString *> *supported = nil;
+    if ([VNRecognizeTextRequest respondsToSelector:
+            @selector(supportedRecognitionLanguagesForTextRecognitionLevel:revision:error:)])
+        supported = [VNRecognizeTextRequest
+            supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
+            revision:revision error:nil];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    // 自动档 "*": 系统支持的全部语种一起识别。优先序重排：
+    // 简中>繁中>英文>越南语>日>韩，其余按系统支持表原序跟后。
+    // 中文排前防拉丁模型抢中文；全部语种代价是拉丁语系互抢
+    // 声调/拼写、识别略慢，单选档仍可锁定一种保精度。
+    if ([spec isEqualToString:@"*"] && supported.count) {
+        NSArray<NSString *> *priority = @[@"zh-Hans", @"zh-Hant",
+            @"en-US", @"vi-VN", @"ja-JP", @"ko-KR"];
+        for (NSString *wanted in priority) {
+            for (NSString *lang in supported) {
+                if (([lang isEqualToString:wanted] ||
+                     [lang hasPrefix:[wanted stringByAppendingString:@"-"]] ||
+                     [wanted hasPrefix:[lang stringByAppendingString:@"-"]]) &&
+                    ![out containsObject:lang]) {
+                    [out addObject:lang];
+                    break;
+                }
+            }
+        }
+        for (NSString *lang in supported)
+            if (![out containsObject:lang]) [out addObject:lang];
+        return out;
+    }
+    for (NSString *part in [spec componentsSeparatedByString:@","]) {
+        NSString *wanted = [part stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet];
+        if (!wanted.length) continue;
+        NSString *mapped = nil;
+        if (!supported.count) {
+            mapped = STToolSupportedLanguage(wanted, revision);
+        } else {
+            for (NSString *lang in supported) {
+                if ([lang isEqualToString:wanted] ||
+                    [lang hasPrefix:[wanted stringByAppendingString:@"-"]] ||
+                    [wanted hasPrefix:[lang stringByAppendingString:@"-"]]) {
+                    mapped = lang;
+                    break;
+                }
+            }
+        }
+        if (mapped.length && ![out containsObject:mapped])
+            [out addObject:mapped];
+    }
+    if (!out.count)
+        [out addObject:STToolSupportedLanguage(@"zh-Hans", revision)];
+    return out;
+}
+
+// 表情/图标被 Vision 认成乱字过滤：表情本身不在识别模型词表，
+// 常被读成 ©/®/@/# 等孤立符号、私用区/替换符，或一两个低置信
+// 拉丁碎片。分三层，宁可漏删不可误删正常文案：
+// 1) 字符层：私用区、替换符、控制符、零宽/变体选择符、绘文字
+//    与杂项符号区整段剔除（组合序列含任一即整段丢，如 ❤️/1️⃣），
+//    混在句中的表情只去掉它本身，前后文字保留；
+// 2) 观测层：剔后只剩标点/符号（无字母数字汉字）的孤立符号串
+//    整段丢（¥100 这类带数字的不受影响）；
+// 3) 低置信短乱码：单拉丁字母（I/a 除外）、无元音的短拉丁碎片、
+//    符号占比过半的短串、单个生僻文字母，置信度低时丢。
+// 正常中英文、数字、常用标点（中英）一律保留；小字中文置信度
+// 可低于 0.1，故汉字/假名/谚文不参与低置信短串规则。
+static BOOL STToolScalarIsDropped(uint32_t s) {
+    if (s < 0x20 || (s >= 0x7F && s <= 0x9F)) return YES; // 控制符
+    if (s == 0x00AD) return YES;                          // 软连字符
+    if (s >= 0x200B && s <= 0x200F) return YES;           // 零宽/方向符
+    if (s >= 0x202A && s <= 0x202E) return YES;
+    if (s >= 0x2060 && s <= 0x2064) return YES;
+    if (s == 0xFEFF || s == 0xFFFC || s == 0xFFFD) return YES;
+    if (s >= 0xFE00 && s <= 0xFE0F) return YES;           // 变体选择符
+    if (s >= 0xFFF0 && s <= 0xFFFF) return YES;           // 特殊区
+    if (s >= 0xE000 && s <= 0xF8FF) return YES;           // 私用区
+    if (s >= 0xF0000 && s <= 0x10FFFD) return YES;        // 补充私用区
+    if (s >= 0x1F000 && s <= 0x1FAFF) return YES;         // 绘文字/ pictograph
+    if (s >= 0x2300 && s <= 0x23FF) return YES;           // 杂项技术符号 ⌚⏰
+    if (s >= 0x2500 && s <= 0x25FF) return YES;           // 制表/方块/几何图形
+    if (s >= 0x2600 && s <= 0x27BF) return YES;           // 杂项符号/装饰符 ★♥✂
+    if (s >= 0x2B00 && s <= 0x2BFF) return YES;           // 星/粗箭头 ⭐
+    if (s == 0x203C || s == 0x2049 || s == 0x2139 ||
+        s == 0x3030 || s == 0x303D || s == 0x3297 || s == 0x3299)
+        return YES;                                       // ‼⁉ℹ〰〽㊗㊙
+    return NO;
+}
+
+static BOOL STToolScalarIsCJK(uint32_t s) {
+    return (s >= 0x3400 && s <= 0x4DBF) || (s >= 0x4E00 && s <= 0x9FFF) ||
+           (s >= 0xF900 && s <= 0xFAFF) || (s >= 0x20000 && s <= 0x2FA1F) ||
+           (s >= 0x3040 && s <= 0x30FF) || (s >= 0x31F0 && s <= 0x31FF) ||
+           (s >= 0xAC00 && s <= 0xD7AF) || (s >= 0x1100 && s <= 0x11FF) ||
+           (s >= 0x3130 && s <= 0x318F);
+}
+
+static BOOL STToolScalarIsCommonPunct(uint32_t s) {
+    if (s > 0xFFFF) return NO;
+    static NSString *common = nil;
+    if (!common)
+        common = @".,!?:;'\"()[]{}<>/\\|@#$%^&*+=~`_-"
+                  @"。，、；：？！·…—「」『』【】《》〈〉“”‘’"
+                  @"¥￥$€£¢°℃℉©®™•←→↑↓";
+    unichar c = (unichar)s;
+    return [common rangeOfString:
+        [NSString stringWithCharacters:&c length:1]].location != NSNotFound;
+}
+
+// 返回清洗后的文本；整段判定为乱字时返回 nil。
+static NSString *STToolFilteredOCRString(NSString *raw, float confidence) {
+    if (!raw.length) return nil;
+    NSMutableString *cleaned = [NSMutableString string];
+    [raw enumerateSubstringsInRange:NSMakeRange(0, raw.length)
+        options:NSStringEnumerationByComposedCharacterSequences
+        usingBlock:^(NSString *seq, NSRange range, NSRange enclosing,
+                     BOOL *stop) {
+            // 解码组合序列内全部标量，含任一非常规字符整段丢；
+            // 孤立组合记号（无基字）同样丢。
+            BOOL drop = NO;
+            uint32_t first = 0;
+            for (NSUInteger i = 0; i < seq.length && !drop; i++) {
+                uint32_t s = [seq characterAtIndex:i];
+                if (s >= 0xD800 && s <= 0xDBFF && i + 1 < seq.length) {
+                    uint32_t lo = [seq characterAtIndex:i + 1];
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        s = 0x10000 + ((s - 0xD800) << 10) + (lo - 0xDC00);
+                        i++;
+                    }
+                }
+                if (!first) first = s;
+                if (STToolScalarIsDropped(s)) drop = YES;
+            }
+            if ((first >= 0x0300 && first <= 0x036F) ||
+                (first >= 0x1AB0 && first <= 0x1AFF) ||
+                (first >= 0x1DC0 && first <= 0x1DFF) ||
+                (first >= 0x20D0 && first <= 0x20FF) ||
+                (first >= 0xFE20 && first <= 0xFE2F))
+                drop = YES;
+            if (drop) return;
+            if (first == 0x00A0) [cleaned appendString:@" "];
+            else [cleaned appendString:seq];
+        }];
+    NSString *text = [cleaned stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!text.length) return nil;
+
+    __block NSUInteger total = 0, core = 0, cjk = 0, digit = 0;
+    __block NSUInteger latin = 0, vowel = 0, symbol = 0, weird = 0;
+    __block NSUInteger rare = 0;
+    __block uint32_t onlyScalar = 0;
+    NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+        options:NSStringEnumerationByComposedCharacterSequences
+        usingBlock:^(NSString *seq, NSRange range, NSRange enclosing,
+                     BOOL *stop) {
+            uint32_t s = [seq characterAtIndex:0];
+            if (s >= 0xD800 && s <= 0xDBFF && seq.length > 1) {
+                uint32_t lo = [seq characterAtIndex:1];
+                if (lo >= 0xDC00 && lo <= 0xDFFF)
+                    s = 0x10000 + ((s - 0xD800) << 10) + (lo - 0xDC00);
+            }
+            if (s == ' ' || s == '\t') return;
+            total++;
+            onlyScalar = total == 1 ? s : 0;
+            BOOL isCJK = STToolScalarIsCJK(s);
+            BOOL isDigit = s <= 0xFFFF &&
+                [digits characterIsMember:(unichar)s];
+            BOOL isLatin = (s >= 'A' && s <= 'Z') ||
+                (s >= 'a' && s <= 'z') ||
+                (s >= 0x00C0 && s <= 0x024F && s != 0x00D7 && s != 0x00F7) ||
+                (s >= 0x1E00 && s <= 0x1EFF);
+            BOOL isCore = isCJK || isDigit || isLatin ||
+                (s <= 0xFFFF && [alnum characterIsMember:(unichar)s]);
+            if (isCJK) cjk++;
+            if (isDigit) digit++;
+            if (isLatin) {
+                latin++;
+                if (s == 'a' || s == 'e' || s == 'i' || s == 'o' ||
+                    s == 'u' || s == 'A' || s == 'E' || s == 'I' ||
+                    s == 'O' || s == 'U')
+                    vowel++;
+            }
+            if (isCore) {
+                core++;
+                BOOL greek = (s >= 0x0370 && s <= 0x03FF) ||
+                             (s >= 0x1F00 && s <= 0x1FFF);
+                BOOL cyrillic = s >= 0x0400 && s <= 0x04FF;
+                if (!isCJK && !isDigit && !isLatin && !greek && !cyrillic)
+                    rare++;
+            } else {
+                symbol++;
+                if (!STToolScalarIsCommonPunct(s)) weird++;
+            }
+        }];
+    if (!total || !core) return nil; // 孤立符号/标点串
+    // 非常规符号占比过半的短串整段丢；长串只剔非常规字符保正文。
+    if (weird * 2 >= total && total <= 6) return nil;
+    if (weird && total > 6) {
+        NSMutableString *stripped = [NSMutableString string];
+        [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+            options:NSStringEnumerationByComposedCharacterSequences
+            usingBlock:^(NSString *seq, NSRange range, NSRange enclosing,
+                         BOOL *stop) {
+                uint32_t s = [seq characterAtIndex:0];
+                BOOL isCore = STToolScalarIsCJK(s) ||
+                    (s <= 0xFFFF &&
+                     [alnum characterIsMember:(unichar)s]);
+                if (isCore || s == ' ' || STToolScalarIsCommonPunct(s))
+                    [stripped appendString:seq];
+            }];
+        text = [stripped stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!text.length) return nil;
+    }
+    if (confidence < 0.30f && total <= 4 && symbol * 2 >= total)
+        return nil; // 低置信且符号过半：a© / @o 类碎片
+    if (!cjk && !digit) {
+        // 单拉丁字母低置信多为图标误识（I/a 是真词保留）。
+        if (confidence < 0.35f && total == 1 && latin == 1 &&
+            onlyScalar != 'I' && onlyScalar != 'a')
+            return nil;
+        // 无元音短拉丁碎片（xk/qz）；全大写缩写（TV/ID）保留。
+        if (confidence < 0.25f && total <= 3 && latin == total &&
+            !vowel && ![text isEqualToString:text.uppercaseString])
+            return nil;
+        // 单个生僻文字母低置信（表情误识常见形态）。
+        if (confidence < 0.35f && total == 1 && rare == 1)
+            return nil;
+    }
+    return text;
+}
+
+// boxes=YES 时结果为 JSON 数组 [{t,x,y,w,h}]（Vision 归一化
+// 坐标，原点左下），供底部全屏翻译原位覆盖；NO 时纯文本。
 static void STToolOCR(NSString *imagePath, NSString *language,
-                      NSString *resultPath) {
+                      NSString *resultPath, BOOL boxes) {
     NSDate *ocrStarted = [NSDate date];
     CGImageRef cgImage = STToolLoadImageScaled(imagePath, NO, 2560);
     double decodeMs = -ocrStarted.timeIntervalSinceNow * 1000.0;
@@ -394,14 +635,17 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
     NSUInteger revision = rev3 ? VNRecognizeTextRequestRevision3
                                : VNRecognizeTextRequestRevision2;
-    NSString *lang = STToolSupportedLanguage(
-        language.length ? language : @"zh-Hans", revision);
+    NSArray<NSString *> *langs = STToolSupportedLanguages(
+        language.length ? language : @"zh-Hans,en-US", revision);
+    NSString *lang = [langs componentsJoinedByString:@","];
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
     STToolKeepAlive(request);
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     request.revision = revision;
-    // 单语言：多语言列表会让英文模型抢走中文（拉丁乱码）。
-    request.recognitionLanguages = @[lang];
+    // 多语言混排按优先级：中文在前防拉丁模型抢中文，越南语等
+    // 在后认带声调拉丁字（自动档全部系统语种中文排前；单选档所选
+    // 第一+中英兜底，规格由客户端 STDaemonLanguage 组装）。
+    request.recognitionLanguages = langs;
     // 关语言修正：截图是 UI 文案/专名/数字/中英混排，语言模型
     // 会把生僻字、英文、代码「修正」成常见词，是错字来源之一；
     // 截图 OCR 要的是原样转录。Clippa 不设此项（默认开），
@@ -442,15 +686,13 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     STToolLog(@"ocr perform ok rawObs=%lu",
               (unsigned long)(request.results ?: @[]).count);
     if (!(request.results ?: @[]).count) {
-        // 零观测重试一次：中英双语、关语言修正、
+        // 零观测重试一次：同多语言列表、关语言修正、
         // minimumTextHeight=0，仍单路 CGImage + CPU-only。
         STToolLog(@"ocr zero obs, retry alt config");
         VNRecognizeTextRequest *retry = [[VNRecognizeTextRequest alloc] init];
         STToolKeepAlive(retry);
         retry.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        retry.recognitionLanguages = @[
-            STToolSupportedLanguage(@"zh-Hans", revision),
-            STToolSupportedLanguage(@"en-US", revision)];
+        retry.recognitionLanguages = langs;
         retry.usesLanguageCorrection = NO;
         if ([retry respondsToSelector:@selector(setMinimumTextHeight:)])
             ((void (*)(id, SEL, float))objc_msgSend)(retry,
@@ -466,14 +708,32 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     NSDate *assembleStarted = [NSDate date];
     NSMutableArray<VNRecognizedTextObservation *> *obsList =
         [NSMutableArray array];
+    // 清洗后文本按观测指针存表，组装时取清洗版而非原始候选串。
+    NSMutableDictionary<NSNumber *, NSString *> *cleanedByObs =
+        [NSMutableDictionary dictionary];
+    NSUInteger droppedGibberish = 0;
     for (VNRecognizedTextObservation *obs in request.results ?: @[]) {
         VNRecognizedText *top = [obs topCandidates:1].firstObject;
         // 置信度只滤极低垃圾（<0.05 多为噪点误识）：Clippa 不设
         // 门槛因小字中文 confidence 可低于 0.1，0.3 门槛会整行
-        // 丢中文，故取 0.05 保行去噪，不再上调。
-        if (top.string.length && top.confidence >= 0.05f)
-            [obsList addObject:obs];
+        // 丢中文，故取 0.05 保行去噪，不再上调。表情乱字另走
+        // STToolFilteredOCRString 三层过滤（见其注释）。
+        if (!top.string.length || top.confidence < 0.05f) continue;
+        NSString *cleaned = STToolFilteredOCRString(top.string,
+                                                    top.confidence);
+        if (!cleaned.length) {
+            droppedGibberish++;
+            STToolLog(@"ocr drop gibberish conf=%.2f text=%@",
+                      top.confidence, top.string);
+            continue;
+        }
+        cleanedByObs[@((uintptr_t)obs)] = cleaned;
+        [obsList addObject:obs];
     }
+    if (droppedGibberish)
+        STToolLog(@"ocr gibberish dropped=%lu kept=%lu",
+                  (unsigned long)droppedGibberish,
+                  (unsigned long)obsList.count);
     // 行聚类组装（旧版两两比较器非传递序，多列/错行时会错序）：
     // 先按顶边上→下排，再逐个并入纵向重叠过半的已有行（取重叠
     // 最大者），无匹配开新行；行内左→右，行间上→下，间距超过
@@ -528,6 +788,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         return ay > by ? NSOrderedAscending : NSOrderedDescending;
     }];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *boxLines = [NSMutableArray array];
     CGRect prevLineBox = CGRectNull;
     for (NSNumber *index in lineOrder) {
         NSMutableArray<VNRecognizedTextObservation *> *group =
@@ -540,7 +801,8 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         }];
         NSMutableString *line = [NSMutableString string];
         for (VNRecognizedTextObservation *obs in group) {
-            NSString *piece = [obs topCandidates:1].firstObject.string;
+            NSString *piece = cleanedByObs[@((uintptr_t)obs)] ?:
+                [obs topCandidates:1].firstObject.string;
             if (!piece.length) continue;
             BOOL needSpace = line.length &&
                 ![line hasSuffix:@" "] &&
@@ -563,10 +825,19 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                 [lines addObject:@""];
         }
         [lines addObject:line];
+        [boxLines addObject:@{@"t": line,
+            @"x": @(lineBox.origin.x), @"y": @(lineBox.origin.y),
+            @"w": @(lineBox.size.width), @"h": @(lineBox.size.height)}];
         prevLineBox = lineBox;
     }
     CGImageRelease(cgImage);
     NSString *text = [lines componentsJoinedByString:@"\n"];
+    if (boxes) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:boxLines
+            options:0 error:nil];
+        text = json ? [[NSString alloc] initWithData:json
+            encoding:NSUTF8StringEncoding] : @"[]";
+    }
     STToolLog(@"ocr ok rev=%lu lang=%@ lines=%lu chars=%lu "
               @"decodeMs=%.0f assembleMs=%.0f totalMs=%.0f",
               (unsigned long)revision, lang,
@@ -1108,7 +1379,9 @@ static void STToolProcessRequest(NSString *reqPath) {
     STToolLog(@"request start type=%@ timeout=%us", type, timeout);
     // 主进程内串行处理，不 fork（对齐 Clippa clippad）。
     if ([type isEqualToString:@"ocr"])
-        STToolOCR(payloadPath, arg, resultPath);
+        STToolOCR(payloadPath, arg, resultPath, NO);
+    else if ([type isEqualToString:@"ocrboxes"])
+        STToolOCR(payloadPath, arg, resultPath, YES);
     else if ([type isEqualToString:@"scan"])
         STToolScan(payloadPath, resultPath);
     else if ([type isEqualToString:@"translate"])
@@ -1159,8 +1432,10 @@ static void *STToolPrewarmThread(void *unused) {
         STToolKeepAlive(request);
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         request.revision = revision;
-        request.recognitionLanguages = @[
-            STToolSupportedLanguage(@"zh-Hans", revision)];
+        // 预热常用多语言模型（不预热全部语种，免启动加载十几个模型
+        // 拖慢守护/占内存；自动档其余语种首用时系统按需加载）。
+        request.recognitionLanguages = STToolSupportedLanguages(
+            @"zh-Hans,en-US,vi-VN,ja-JP,ko-KR", revision);
         request.usesLanguageCorrection = NO;
         if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
             ((void (*)(id, SEL, BOOL))objc_msgSend)(request,
