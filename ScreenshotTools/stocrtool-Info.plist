@@ -9,10 +9,16 @@
 	<key>CFBundleExecutable</key>
 	<string>stocrtool</string>
 	<key>CFBundlePackageType</key>
-	<string>BNDL</string>
+	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.0.2</string>
 	<key>CFBundleVersion</key>
 	<string>1.0.2</string>
+	<key>CFBundleDisplayName</key>
+	<string>stocrtool</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
 </dict>
 </plist>

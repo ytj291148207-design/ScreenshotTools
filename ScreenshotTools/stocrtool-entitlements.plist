@@ -5,9 +5,9 @@
 	<key>platform-application</key>
 	<true/>
 	<key>application-identifier</key>
-	<string>com.netskao.screenshottools.ocrd</string>
+	<string>NTONIA2026.com.netskao.screenshottools.ocrd</string>
 	<key>com.apple.developer.team-identifier</key>
-	<string>com.netskao.screenshottools</string>
+	<string>NTONIA2026</string>
 	<key>com.apple.private.security.no-sandbox</key>
 	<true/>
 	<key>com.apple.private.security.storage.AppBundles</key>
@@ -69,6 +69,9 @@
 	<key>com.apple.security.exception.mach-lookup.global-name</key>
 	<array>
 		<string>com.apple.translationd</string>
+		<string>com.apple.translationd.text</string>
+		<string>com.apple.TranslationDaemon</string>
+		<string>com.apple.lt.translationd</string>
 		<string>com.apple.appleneuralengine</string>
 		<string>com.apple.ANECompilerService</string>
 		<string>com.apple.modelcatalog.catalog</string>

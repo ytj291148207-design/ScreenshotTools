@@ -446,8 +446,9 @@ static NSArray<NSString *> *STToolSupportedLanguages(NSString *spec,
 // 1) 字符层：私用区、替换符、控制符、零宽/变体选择符、绘文字
 //    与杂项符号区整段剔除（组合序列含任一即整段丢，如 ❤️/1️⃣），
 //    混在句中的表情只去掉它本身，前后文字保留；
-// 2) 观测层：剔后只剩标点/符号（无字母数字汉字）的孤立符号串
-//    整段丢（¥100 这类带数字的不受影响）；
+// 2) 观测层：标点一律保留——Vision 常把行尾逗号/句号拆成独立
+//    观测（无字母数字汉字），整段丢会吃掉句中标点（真机实证）；
+//    只有非常规符号（非中英常用标点）孤立串才丢；
 // 3) 低置信短乱码：单拉丁字母（I/a 除外）、无元音的短拉丁碎片、
 //    符号占比过半的短串、单个生僻文字母，置信度低时丢。
 // 正常中英文、数字、常用标点（中英）一律保留；小字中文置信度
@@ -468,9 +469,9 @@ static BOOL STToolScalarIsDropped(uint32_t s) {
     if (s >= 0x2500 && s <= 0x25FF) return YES;           // 制表/方块/几何图形
     if (s >= 0x2600 && s <= 0x27BF) return YES;           // 杂项符号/装饰符 ★♥✂
     if (s >= 0x2B00 && s <= 0x2BFF) return YES;           // 星/粗箭头 ⭐
-    if (s == 0x203C || s == 0x2049 || s == 0x2139 ||
-        s == 0x3030 || s == 0x303D || s == 0x3297 || s == 0x3299)
-        return YES;                                       // ‼⁉ℹ〰〽㊗㊙
+    if (s == 0x2139 || s == 0x3030 || s == 0x303D ||
+        s == 0x3297 || s == 0x3299)
+        return YES;                                       // ℹ〰〽㊗㊙（‼⁉ 是标点保留）
     return NO;
 }
 
@@ -486,9 +487,11 @@ static BOOL STToolScalarIsCommonPunct(uint32_t s) {
     if (s > 0xFFFF) return NO;
     static NSString *common = nil;
     if (!common)
-        common = @".,!?:;'\"()[]{}<>/\\|@#$%^&*+=~`_-"
+        common = @".,!?:;'\"()[]{}<>/" @"\\|@#$%^&*+=~`_-"
                   @"。，、；：？！·…—「」『』【】《》〈〉“”‘’"
-                  @"¥￥$€£¢°℃℉©®™•←→↑↓";
+                  @"＂＇（）［］｛｝＜＞／＼｜＠＃＄％＾＆＊＋＝～｀＿－"
+                  @"｡､･«»‹›„‚‛“”„†‡§¶•·‥…‰‱′″‴※‼⁉"
+                  @"¥￥$€£¢°℃℉©®™←→↑↓";
     unichar c = (unichar)s;
     return [common rangeOfString:
         [NSString stringWithCharacters:&c length:1]].location != NSNotFound;
@@ -581,7 +584,10 @@ static NSString *STToolFilteredOCRString(NSString *raw, float confidence) {
                 if (!STToolScalarIsCommonPunct(s)) weird++;
             }
         }];
-    if (!total || !core) return nil; // 孤立符号/标点串
+    if (!total) return nil;
+    // 孤立标点串保留（行尾逗号被拆成独立观测）；只有非常规
+    // 符号（weird）孤立串才丢，如图标误识的杂符号。
+    if (!core && weird) return nil;
     // 非常规符号占比过半的短串整段丢；长串只剔非常规字符保正文。
     if (weird * 2 >= total && total <= 6) return nil;
     if (weird && total > 6) {
@@ -601,8 +607,9 @@ static NSString *STToolFilteredOCRString(NSString *raw, float confidence) {
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (!text.length) return nil;
     }
-    if (confidence < 0.30f && total <= 4 && symbol * 2 >= total)
-        return nil; // 低置信且符号过半：a© / @o 类碎片
+    if (confidence < 0.30f && total <= 4 && weird &&
+        symbol * 2 >= total && weird * 2 >= symbol)
+        return nil; // 低置信且非常规符号过半碎片；常用标点不参与
     if (!cjk && !digit) {
         // 单拉丁字母低置信多为图标误识（I/a 是真词保留）。
         if (confidence < 0.35f && total == 1 && latin == 1 &&
@@ -1018,6 +1025,8 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
 
 static NSString *STToolExtractTranslation(id result) {
     if ([result isKindOfClass:NSString.class]) return result;
+    if ([result isKindOfClass:NSAttributedString.class])
+        return [(NSAttributedString *)result string];
     if ([result isKindOfClass:NSArray.class]) {
         for (id item in (NSArray *)result) {
             NSString *t = STToolExtractTranslation(item);
@@ -1029,7 +1038,15 @@ static NSString *STToolExtractTranslation(id result) {
         // LTTextTranslationRequest 结果可能带 sentences 数组，
         // 每句取 translatedText/formattedString 拼接。
         @try {
-            id sentences = [result valueForKey:@"sentences"];
+            id sentences = nil;
+            for (NSString *arrayKey in @[@"sentences", @"results",
+                                         @"paragraphs"]) {
+                @try { sentences = [result valueForKey:arrayKey]; }
+                @catch (__unused NSException *e) { sentences = nil; }
+                if ([sentences isKindOfClass:NSArray.class] &&
+                    [(NSArray *)sentences count]) break;
+                sentences = nil;
+            }
             if ([sentences isKindOfClass:NSArray.class] &&
                 [(NSArray *)sentences count]) {
                 NSMutableString *joined = [NSMutableString string];
@@ -1041,10 +1058,13 @@ static NSString *STToolExtractTranslation(id result) {
             }
         } @catch (__unused NSException *e) {}
         for (NSString *key in @[@"formattedString", @"translatedText",
-                                @"text", @"string"]) {
+                                @"targetText", @"translation",
+                                @"attributedString", @"text", @"string"]) {
             id value = nil;
             @try { value = [result valueForKey:key]; }
             @catch (__unused NSException *e) {}
+            if ([value isKindOfClass:NSAttributedString.class])
+                value = [(NSAttributedString *)value string];
             if ([value isKindOfClass:NSString.class] &&
                 [(NSString *)value length])
                 return value;
@@ -1128,7 +1148,19 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
                 NSString *trimmed = [t stringByTrimmingCharactersInSet:
                     NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (trimmed.length) translated = t;
-                else failure = @"系统翻译未返回译文";
+                else {
+                    failure = @"系统翻译未返回译文";
+                    // 空结果定案日志：结果类名/描述，区分框架回空
+                    // 与提取键不对（下次看 stocrtool.log 即知）。
+                    NSString *desc = result ? [result description] : @"(nil)";
+                    if (desc.length > 300)
+                        desc = [desc substringToIndex:300];
+                    STToolLog(@"translate try %@->%@ %@ empty result=%@ %@",
+                              sourceId, targetId,
+                              useDedicated ? @"dedicated" : @"plain",
+                              result ? NSStringFromClass([result class])
+                                     : @"(nil)", desc);
+                }
             }
             finished = YES;
         };
@@ -1149,7 +1181,7 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:waitSeconds];
         while (!finished && deadline.timeIntervalSinceNow > 0) {
             [[NSRunLoop currentRunLoop]
-                runMode:NSDefaultRunLoopMode
+                runMode:NSRunLoopCommonModes
                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
         }
         if (!finished)
@@ -1178,50 +1210,6 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
     if (failureOut) *failureOut = failure;
     if (codeOut) *codeOut = failureCode;
     return translated;
-}
-
-// 翻译失败探针（只在系统翻译失败时跑，不拖慢成功路径）：四组
-// 短文本各超时 2 秒，区分语言包缺失（en->zh 全 code=11 而
-// en->ja 通）/ 入口问题（plain 通 dedicated 不通）/ 框架整体不可用
-//（全败）；再列 /var/mobile/Library 下 Translation 相关目录。
-static void STToolTranslateProbes(Class translatorClass,
-                                  Class requestClass) {
-    struct { const char *text; const char *src; const char *tgt;
-             BOOL dedicated; } probes[] = {
-        {"hello", "en", "zh-Hans", YES},
-        {"hello", "en", "zh-Hans", NO},
-        {"hello", "en", "ja", YES},
-        {"你好", "zh-Hans", "en", YES},
-    };
-    for (NSUInteger i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
-        NSInteger code = 0;
-        NSString *failure = nil;
-        NSString *out = STToolTranslateAttempt(
-            translatorClass, requestClass,
-            [NSString stringWithUTF8String:probes[i].text],
-            [NSString stringWithUTF8String:probes[i].src],
-            [NSString stringWithUTF8String:probes[i].tgt],
-            2.0, probes[i].dedicated, &failure, &code);
-        STToolLog(@"translate probe %s->%s %s ok=%d code=%ld",
-                  probes[i].src, probes[i].tgt,
-                  probes[i].dedicated ? "dedicated" : "plain",
-                  (int)(out.length > 0), (long)code);
-    }
-    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
-    DIR *d = opendir("/var/mobile/Library");
-    if (d) {
-        struct dirent *entry;
-        while ((entry = readdir(d)) != NULL) {
-            NSString *name = [NSString stringWithUTF8String:entry->d_name];
-            if ([name rangeOfString:@"Translation"
-                            options:NSCaseInsensitiveSearch].location
-                    != NSNotFound)
-                [dirs addObject:name];
-        }
-        closedir(d);
-    }
-    STToolLog(@"translate library dirs=%@",
-              dirs.count ? [dirs componentsJoinedByString:@","] : @"(none)");
 }
 
 static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
@@ -1278,24 +1266,28 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         STToolFail(resultPath, @"系统翻译入口不可用");
         return;
     }
-    // 单组尝试（源语言->目标语言，如 en->zh-Hans），最多等 4 秒。
-    // Clippa 日常走 plain translate:（dedicated 仅其「英文上下文」
-    // 选项开启时用）；dedicated 通道对裸守护进程统一回 code=11
-    // （八组 locale 全灭实证），故 plain 优先、dedicated 兜底。
+    // 两通道都试：dedicated 优先（Clippa「英文上下文」走
+    // translate:useDedicatedTextMachPort:YES，专属 mach port
+    // 直连 translationd）、plain 兜底。旧顺序 plain 优先且仅
+    // failureCode!=0 才试 dedicated，真机 plain 回「未返回译文」
+    // （error=nil、code=0）时 dedicated 根本没跑过——这正是
+    // 系统翻译一直不通的漏试通道。身份补齐（内嵌 Info.plist +
+    // application-identifier）后 dedicated 不再是旧 code=11
+    // 环境，两路各等 5 秒，任一出译文即成功。
     NSString *failure = nil;
     NSInteger failureCode = 0;
     NSString *translated = STToolTranslateAttempt(
         translatorClass, requestClass, text, sourceId, targetId,
-        4.0, NO, &failure, &failureCode);
-    if (!translated.length && failureCode != 0) {
-        NSString *dedicatedFailure = nil;
-        NSInteger dedicatedCode = 0;
+        5.0, YES, &failure, &failureCode);
+    if (!translated.length) {
+        NSString *plainFailure = nil;
+        NSInteger plainCode = 0;
         translated = STToolTranslateAttempt(
             translatorClass, requestClass, text, sourceId, targetId,
-            3.0, YES, &dedicatedFailure, &dedicatedCode);
-        if (!translated.length && dedicatedFailure.length) {
-            failure = dedicatedFailure;
-            failureCode = dedicatedCode;
+            5.0, NO, &plainFailure, &plainCode);
+        if (!translated.length && plainFailure.length) {
+            failure = plainFailure;
+            failureCode = plainCode;
         }
     }
     if (translated.length) {
@@ -1305,11 +1297,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
             STToolFail(resultPath, @"译文写入失败");
         return;
     }
-    if (failureCode != 0)
-        STToolTranslateProbes(translatorClass, requestClass);
     if (failureCode == 11) {
         // code=11：同机 Clippa 秒出译文，语言包在；是通道/身份
-        // 问题，探针日志定案。文案不误导用户去下载（谷歌兜底）。
+        // 问题，看 stocrtool.log 定案。不误导用户去下载语言包。
         STToolFail(resultPath, @"系统翻译暂不可用");
     } else {
         STToolFail(resultPath, failure ?: @"系统翻译超时");
@@ -1367,9 +1357,9 @@ static void STToolProcessRequest(NSString *reqPath) {
     NSString *payloadPath = parts[2];
     NSString *resultPath = parts[3];
     // 期限短于 SB 侧超时（OCR/扫码 15s、翻译 12s），SB 不必等满；
-    // 翻译单组等 4s + 失败探针最多 8s，看门狗 10s 兜底。
+    // 翻译两通道各等 5s，看门狗 14s 兜底（SB 侧等 16s）。
     unsigned int timeout =
-        [type isEqualToString:@"translate"] ? 10 : 12;
+        [type isEqualToString:@"translate"] ? 14 : 12;
     NSString *errPath = [resultPath stringByAppendingString:@".err"];
     snprintf(gSTWatchdogErrPath, sizeof(gSTWatchdogErrPath), "%s",
              errPath.fileSystemRepresentation);

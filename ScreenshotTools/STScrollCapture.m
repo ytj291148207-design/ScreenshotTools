@@ -10,7 +10,7 @@
 #include <string.h>
 
 // 滚动长截图（仅 SpringBoard 进程）
-// 控制中心「长截图」模块 → Darwin 通知 ST_SCROLL_START → STScrollCaptureStart()
+// 内部滚动长截图入口 STScrollCaptureStart()（控制中心长截图模块已删）
 // 逻辑对齐滚动长截图 1.1.5：60fps 快速采集源直通像素进拼接器
 // （STLongScrollStitcher v2：降采样匹配+速度预测+全分辨率精修+硬拼、
 // 上下快滑、写入带 25%–75%、预览 570×1140 抽样、首帧可成图），

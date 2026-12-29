@@ -64,8 +64,11 @@ if [ -z "$JB" ]; then
 fi
 log "jbroot=$JB"
 
-# 旧版「截图拼图」控制中心模块已移除，升级时清掉旧的 ScreenshotToolsCC.bundle
-rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle"
+# 控制中心模块已移除，升级时清掉旧模块包。
+rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle" \
+       "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle" \
+       "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle" \
+       "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle"
 # 历史记录目录（SpringBoard 以 mobile 运行，必须可写）
 mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
 chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null

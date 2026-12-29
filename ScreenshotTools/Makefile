@@ -14,7 +14,7 @@ ScreenshotTools_LIBRARIES = z
 # usesCPUOnly=YES 未阻止），tweak 不链接 Vision。
 ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
 
-BUNDLE_NAME = ScreenshotToolsSettings ScreenshotToolsCCFrame ScreenshotToolsCCEdit ScreenshotToolsCCLong
+BUNDLE_NAME = ScreenshotToolsSettings
 ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m STTextServices.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m STWatermark.m
 ScreenshotToolsSettings_INSTALL_PATH = /Library/PreferenceBundles
 ScreenshotToolsSettings_RESOURCE_DIRS = Settings/Resources
@@ -24,33 +24,6 @@ ScreenshotToolsSettings_LDFLAGS = -undefined dynamic_lookup
 ScreenshotToolsSettings_FRAMEWORKS = Foundation UIKit CoreFoundation CoreGraphics QuartzCore CoreImage ImageIO UniformTypeIdentifiers PhotosUI Photos Accelerate
 ScreenshotToolsSettings_LIBRARIES = archive z
 ScreenshotToolsSettings_INSTALL = 1
-
-ScreenshotToolsCCFrame_BUNDLE_NAME = ScreenshotToolsCCFrame
-ScreenshotToolsCCFrame_FILES = ControlCenter/Module.m STIcons.m
-ScreenshotToolsCCFrame_INSTALL_PATH = /Library/ControlCenter/Bundles
-ScreenshotToolsCCFrame_RESOURCE_DIRS = ControlCenter/ResourcesFrame
-ScreenshotToolsCCFrame_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-ScreenshotToolsCCFrame_FRAMEWORKS = Foundation UIKit CoreFoundation
-ScreenshotToolsCCFrame_LDFLAGS = -undefined dynamic_lookup
-ScreenshotToolsCCFrame_INSTALL = 1
-
-ScreenshotToolsCCEdit_BUNDLE_NAME = ScreenshotToolsCCEdit
-ScreenshotToolsCCEdit_FILES = ControlCenter/Module.m STIcons.m
-ScreenshotToolsCCEdit_INSTALL_PATH = /Library/ControlCenter/Bundles
-ScreenshotToolsCCEdit_RESOURCE_DIRS = ControlCenter/ResourcesEdit
-ScreenshotToolsCCEdit_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-ScreenshotToolsCCEdit_FRAMEWORKS = Foundation UIKit CoreFoundation
-ScreenshotToolsCCEdit_LDFLAGS = -undefined dynamic_lookup
-ScreenshotToolsCCEdit_INSTALL = 1
-
-ScreenshotToolsCCLong_BUNDLE_NAME = ScreenshotToolsCCLong
-ScreenshotToolsCCLong_FILES = ControlCenter/Module.m STIcons.m
-ScreenshotToolsCCLong_INSTALL_PATH = /Library/ControlCenter/Bundles
-ScreenshotToolsCCLong_RESOURCE_DIRS = ControlCenter/ResourcesLong
-ScreenshotToolsCCLong_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-ScreenshotToolsCCLong_FRAMEWORKS = Foundation UIKit CoreFoundation
-ScreenshotToolsCCLong_LDFLAGS = -undefined dynamic_lookup
-ScreenshotToolsCCLong_INSTALL = 1
 
 # stocrtool 守护进程（Clippa clippad 模式）：Vision/系统翻译只在
 # 这里跑，主进程串行处理（不 fork，fork 损坏 IOSurface 状态），
@@ -79,28 +52,34 @@ before-package::
 	chmod 0755 $(THEOS_STAGING_DIR)/var/jb/usr/bin/stocrtool 2>/dev/null || true
 	chmod 0644 $(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
 	chmod 0644 $(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
-	@# 插件图标 B（蓝底渐变+白相机白星）：推送工具只支持文本，
+	@# 插件图标 B：推送工具只支持文本，
 	@# 各尺寸以 icon-<px>.b64 入仓，打包时解码到对应图标位。
 	@# 必须精确像素（listicon 29/58/87、icon 60/120/180）：
 	@# iOS 按后缀+像素算逻辑尺寸，大图原样复制会显示过大。
-	@# rootless 带 var/jb 前缀、roothide 无前缀；失败不挂打包。
+	@# rootless 带 var/jb 前缀、roothide 无前缀。Sileo 的
+	@# control Icon 指向包内 B 版蓝底白相机白星 icon@3x.png
+	@#（file:// 本地图，不依赖远程仓库图）；图标缺失必须挂打包，
+	@# 不能再静默出无图标包。
 	@icon_dir=$$(mktemp -d); \
-	for s in 29 58 87 60 120 180; do base64 -d icon-$$s.b64 > $$icon_dir/$$s.png 2>/dev/null || base64 -D icon-$$s.b64 > $$icon_dir/$$s.png 2>/dev/null; done; \
+	for s in 29 58 87 60 120 180; do base64 -d icon-$$s.b64 > $$icon_dir/$$s.png || base64 -D icon-$$s.b64 > $$icon_dir/$$s.png; test -s $$icon_dir/$$s.png; done; \
 	for prefix in "" "/var/jb"; do \
 	  base="$(THEOS_STAGING_DIR)$$prefix"; \
 	  if [ -d "$$base/Library/PreferenceBundles" ] || [ -d "$$base/Library/PreferenceLoader" ]; then \
 	    bundle="$$base/Library/PreferenceBundles/ScreenshotToolsSettings.bundle"; \
 	    loader="$$base/Library/PreferenceLoader/Preferences"; \
-	    mkdir -p "$$bundle" "$$loader" 2>/dev/null; \
-	    cp $$icon_dir/29.png "$$bundle/listicon.png" 2>/dev/null; \
-	    cp $$icon_dir/58.png "$$bundle/listicon@2x.png" 2>/dev/null; \
-	    cp $$icon_dir/87.png "$$bundle/listicon@3x.png" 2>/dev/null; \
-	    cp $$icon_dir/60.png "$$bundle/icon.png" 2>/dev/null; \
-	    cp $$icon_dir/120.png "$$bundle/icon@2x.png" 2>/dev/null; \
-	    cp $$icon_dir/180.png "$$bundle/icon@3x.png" 2>/dev/null; \
-	    cp $$icon_dir/60.png "$$loader/ScreenshotTools.png" 2>/dev/null; \
-	    cp $$icon_dir/120.png "$$loader/ScreenshotTools@2x.png" 2>/dev/null; \
-	    cp $$icon_dir/180.png "$$loader/ScreenshotTools@3x.png" 2>/dev/null; \
-	    cp $$icon_dir/180.png "$$base/CydiaIcon.png" 2>/dev/null; \
+	    mkdir -p "$$bundle" "$$loader"; \
+	    cp $$icon_dir/29.png "$$bundle/listicon.png"; \
+	    cp $$icon_dir/58.png "$$bundle/listicon@2x.png"; \
+	    cp $$icon_dir/87.png "$$bundle/listicon@3x.png"; \
+	    cp $$icon_dir/60.png "$$bundle/icon.png"; \
+	    cp $$icon_dir/120.png "$$bundle/icon@2x.png"; \
+	    cp $$icon_dir/180.png "$$bundle/icon@3x.png"; \
+	    cp $$icon_dir/60.png "$$loader/ScreenshotTools.png"; \
+	    cp $$icon_dir/120.png "$$loader/ScreenshotTools@2x.png"; \
+	    cp $$icon_dir/180.png "$$loader/ScreenshotTools@3x.png"; \
+	    cp $$icon_dir/180.png "$$base/CydiaIcon.png"; \
+	    chmod 0644 "$$bundle"/listicon*.png "$$bundle"/icon*.png \
+	      "$$loader"/ScreenshotTools*.png "$$base/CydiaIcon.png"; \
+	    test -s "$$bundle/icon@3x.png"; \
 	  fi; \
-	done; rm -rf $$icon_dir; true
+	done; rm -rf $$icon_dir

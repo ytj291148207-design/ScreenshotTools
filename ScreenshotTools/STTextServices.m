@@ -898,12 +898,11 @@ static void STGoogleTranslate(NSString *text, STTranslateCompletion completion) 
         STGoogleTargetCode(STTranslateTargetValue()), STFormEncode(text)];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
     [request setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
-    // 谷歌是系统翻译失败后的回退：超时压到 8 秒，别让用户在
-    // 系统翻译已等过一轮后再干等 15 秒（真机实测超时 16 秒）。
+    // Google 超时压到 8 秒（真机实测超时 16 秒），别干等 15 秒。
     STHTTPPerformTimeout(request, 8.0, ^(NSData *data, NSInteger status, NSString *errorMessage) {
         if (errorMessage) {
             STTranslateFinish(completion, nil,
-                [NSString stringWithFormat:@"谷歌翻译请求失败：%@", errorMessage]);
+                [NSString stringWithFormat:@"Google 请求失败：%@", errorMessage]);
             return;
         }
         id json = STJSONParse(data);
@@ -919,7 +918,7 @@ static void STGoogleTranslate(NSString *text, STTranslateCompletion completion) 
         }
         if (result.length) STTranslateFinish(completion, result, nil);
         else STTranslateFinish(completion, nil,
-            [NSString stringWithFormat:@"谷歌翻译失败（HTTP %ld）", (long)status]);
+            [NSString stringWithFormat:@"Google 失败（HTTP %ld）", (long)status]);
     });
 }
 
@@ -1088,30 +1087,33 @@ static void STBaiduTranslate(NSString *text, STTranslateCompletion completion) {
     });
 }
 
-// DeepL 免 API：走网页端公开 jsonrpc 端点 LMT_handle_texts，
-// 无需密钥。非官方接口，DeepL 可能限流（429）/改协议/封 IP，
-// 失败回退谷歌并把原因报给用户（同系统翻译回退文案模式）。
-// 目标语言 DeepL 不支持越南语/泰语，同样回退谷歌。
+// DeepL 免 API（新版协议）：旧 www2.deepl.com/jsonrpc
+// LMT_handle_texts 已被服务端封禁——返回「旧版本」15 国语言
+// 提示当译文或 429。改走官方 Chrome 扩展/iOS App 同款
+// oneshot 端点 oneshot-free.www.deepl.com/v1/translate：
+// Authorization: None（字面量）、纯 JSON、服务端自动判源语言。
+// 非官方接口，失败回退谷歌并把原因报给用户。目标语言 oneshot
+// 不支持泰语，同样回退谷歌；越南语新版已支持。
 static NSString *STDeepLTargetCode(STTranslateTarget target) {
     switch (target) {
-        case STTranslateTargetZhHans: return @"ZH";
-        case STTranslateTargetZhHant: return @"ZH-HANT";
-        case STTranslateTargetEnglish: return @"EN";
-        case STTranslateTargetJapanese: return @"JA";
-        case STTranslateTargetKorean: return @"KO";
-        case STTranslateTargetFrench: return @"FR";
-        case STTranslateTargetGerman: return @"DE";
-        case STTranslateTargetSpanish: return @"ES";
-        case STTranslateTargetRussian: return @"RU";
-        case STTranslateTargetArabic: return @"AR";
-        case STTranslateTargetPortuguese: return @"PT";
-        case STTranslateTargetItalian: return @"IT";
-        case STTranslateTargetIndonesian: return @"ID";
-        case STTranslateTargetDutch: return @"NL";
-        case STTranslateTargetPolish: return @"PL";
-        case STTranslateTargetTurkish: return @"TR";
-        case STTranslateTargetUkrainian: return @"UK";
-        case STTranslateTargetVietnamese:
+        case STTranslateTargetZhHans: return @"zh-Hans";
+        case STTranslateTargetZhHant: return @"zh-Hant";
+        case STTranslateTargetEnglish: return @"en-US";
+        case STTranslateTargetJapanese: return @"ja";
+        case STTranslateTargetKorean: return @"ko";
+        case STTranslateTargetVietnamese: return @"vi";
+        case STTranslateTargetFrench: return @"fr";
+        case STTranslateTargetGerman: return @"de";
+        case STTranslateTargetSpanish: return @"es";
+        case STTranslateTargetRussian: return @"ru";
+        case STTranslateTargetArabic: return @"ar";
+        case STTranslateTargetPortuguese: return @"pt-BR";
+        case STTranslateTargetItalian: return @"it";
+        case STTranslateTargetIndonesian: return @"id";
+        case STTranslateTargetDutch: return @"nl";
+        case STTranslateTargetPolish: return @"pl";
+        case STTranslateTargetTurkish: return @"tr";
+        case STTranslateTargetUkrainian: return @"uk";
         case STTranslateTargetThai:
         default: return nil;
     }
@@ -1122,7 +1124,7 @@ static void STDeepLFallback(NSString *text, NSString *reason,
     STGoogleTranslate(text, ^(NSString *translated, NSString *errorMessage) {
         if (translated.length) {
             STTranslateFinish(completion, translated,
-                [NSString stringWithFormat:@"%@，已用谷歌翻译", reason]);
+                [NSString stringWithFormat:@"%@，已用 Google", reason]);
         } else {
             STTranslateFinish(completion, nil,
                 [NSString stringWithFormat:@"%@；谷歌回退也失败（%@）",
@@ -1131,36 +1133,33 @@ static void STDeepLFallback(NSString *text, NSString *reason,
     });
 }
 
+// instance_id 进程内固定一个 UUID（扩展同款 chrome.storage
+// 固定 ID；每请求轮换反而是更强指纹信号）。
+static NSString *STDeepLInstanceId(void) {
+    static NSString *instanceId = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        instanceId = NSUUID.UUID.UUIDString.lowercaseString;
+    });
+    return instanceId;
+}
+
 static void STDeepLTranslate(NSString *text, STTranslateCompletion completion) {
     NSString *target = STDeepLTargetCode(STTranslateTargetValue());
     if (!target.length) {
         STDeepLFallback(text, @"DeepL 不支持当前目标语言", completion);
         return;
     }
-    // 网页端校验：id 为 83xxxxx000 量级、timestamp 须按原文
-    // 小写 i 个数对齐、"method" 后空格数随 id 变化，照网页端
-    // 规则生成，否则直接 429。
-    long long requestId =
-        (long long)(8300000 + arc4random_uniform(100000)) * 1000 + 1;
-    long long iCount = 0;
-    for (NSUInteger i = 0; i < text.length; i++)
-        if ([text characterAtIndex:i] == 'i') iCount++;
-    long long timestamp =
-        (long long)(NSDate.date.timeIntervalSince1970 * 1000.0);
-    if (iCount > 0)
-        timestamp = timestamp - (timestamp % (iCount + 1)) + iCount + 1;
     NSDictionary *body = @{
-        @"jsonrpc": @"2.0",
-        @"method": @"LMT_handle_texts",
-        @"id": @(requestId),
-        @"params": @{
-            @"texts": @[@{@"text": text, @"requestAlternatives": @0}],
-            @"splitting": @"newlines",
-            @"lang": @{
-                @"source_lang_user_selected": @"auto",
-                @"target_lang": target,
-            },
-            @"timestamp": @(timestamp),
+        @"text": @[text],
+        @"target_lang": target,
+        @"usage_type": @"Translate",
+        @"app_information": @{
+            @"os": @"brex_macOS",
+            @"os_version": @"brex_chrome_120.0.0.0",
+            @"app_version": @"1.86.0",
+            @"app_build": @"chrome_web_store",
+            @"instance_id": STDeepLInstanceId(),
         },
     };
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:body
@@ -1170,26 +1169,20 @@ static void STDeepLTranslate(NSString *text, STTranslateCompletion completion) {
         STDeepLFallback(text, @"DeepL 请求构造失败", completion);
         return;
     }
-    NSMutableString *json = [[NSMutableString alloc]
-        initWithData:jsonData encoding:NSUTF8StringEncoding];
-    NSString *methodSpacing =
-        ((requestId + 5) % 29 == 0 || (requestId + 3) % 13 == 0)
-            ? @"\"method\" : \"" : @"\"method\": \"";
-    [json replaceOccurrencesOfString:@"\"method\":\""
-                          withString:methodSpacing
-                             options:0
-                               range:NSMakeRange(0, json.length)];
     NSMutableURLRequest *request = [NSMutableURLRequest
-        requestWithURL:[NSURL URLWithString:@"https://www2.deepl.com/jsonrpc"]];
+        requestWithURL:[NSURL URLWithString:
+            @"https://oneshot-free.www.deepl.com/v1/translate"]];
     request.HTTPMethod = @"POST";
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
-                      @"AppleWebKit/605.1.15 (KHTML, like Gecko) "
-                      @"Version/16.0 Mobile/15E148 Safari/604.1"
+    [request setValue:@"None" forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      @"AppleWebKit/537.36 (KHTML, like Gecko) "
+                      @"Chrome/120.0.0.0 Safari/537.36"
         forHTTPHeaderField:@"User-Agent"];
-    [request setValue:@"https://www.deepl.com" forHTTPHeaderField:@"Origin"];
-    [request setValue:@"https://www.deepl.com/" forHTTPHeaderField:@"Referer"];
-    request.HTTPBody = [json dataUsingEncoding:NSUTF8StringEncoding];
+    [request setValue:@"chrome-extension://cofdbpoegempjloogbagkncekinflcnj"
+        forHTTPHeaderField:@"Origin"];
+    [request setValue:@"en-US,en;q=0.9" forHTTPHeaderField:@"Accept-Language"];
+    request.HTTPBody = jsonData;
     STHTTPPerform(request, ^(NSData *data, NSInteger status, NSString *errorMessage) {
         if (errorMessage) {
             STDeepLFallback(text,
@@ -1199,14 +1192,20 @@ static void STDeepLTranslate(NSString *text, STTranslateCompletion completion) {
         }
         NSDictionary *root = STJSONParse(data);
         NSString *result = nil;
-        if ([root isKindOfClass:NSDictionary.class] &&
-            [root[@"result"] isKindOfClass:NSDictionary.class]) {
-            id texts = root[@"result"][@"texts"];
-            if ([texts isKindOfClass:NSArray.class] &&
-                [(NSArray *)texts count] > 0 &&
-                [((NSArray *)texts)[0] isKindOfClass:NSDictionary.class])
-                result = STJSONStringValue(((NSArray *)texts)[0][@"text"]);
+        if ([root isKindOfClass:NSDictionary.class]) {
+            id translations = root[@"translations"];
+            if ([translations isKindOfClass:NSArray.class] &&
+                [(NSArray *)translations count] > 0 &&
+                [((NSArray *)translations)[0] isKindOfClass:NSDictionary.class])
+                result = STJSONStringValue(((NSArray *)translations)[0][@"text"]);
         }
+        // 旧版封禁提示绝不当译文输出（服务端曾把 15 国语言
+        // 「请更新」塞进译文字段返回 200）。
+        if (result.length &&
+            ([result containsString:@"older version of DeepL"] ||
+             [result containsString:@"旧版本的 DeepL"] ||
+             [result containsString:@"update to the latest version"]))
+            result = nil;
         if (result.length) {
             STTranslateFinish(completion, result, nil);
         } else if (status == 429) {
@@ -1223,7 +1222,9 @@ static void STDeepLTranslate(NSString *text, STTranslateCompletion completion) {
 // 系统翻译走守护进程（Clippa clippad 同款私有框架调用只在守护
 // 主进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
 // locale，载荷为原文），守护判源语言/源=目标返回原文/超时失败
-// 写 .err；失败回退谷歌，toast/测试页以系统翻译原因为主。
+// 写 .err；失败直接报错，不回退 Google——用户选系统翻译就是要
+// 看系统翻译本身行不行，回退成功会掩盖系统翻译的问题（翻译
+// 测试尤其要看得出来）。
 static NSString *STAppleTargetLocaleId(void) {
     switch (STTranslateTargetValue()) {
         case STTranslateTargetEnglish: return @"en-US";
@@ -1256,7 +1257,7 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
         STLocalRunSingleFlight(@"translate", &err, ^{
             NSData *payload = [text dataUsingEncoding:NSUTF8StringEncoding];
             NSString *raw = STDaemonRequestSync(@"translate",
-                STAppleTargetLocaleId(), payload, @"txt", 12.0, &err);
+                STAppleTargetLocaleId(), payload, @"txt", 16.0, &err);
             result = [raw stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if (raw && !result.length && !err)
@@ -1266,24 +1267,12 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
             STTranslateFinish(completion, result, nil);
             return;
         }
-        // 用户选的是系统翻译：失败原因以系统翻译为主报，谷歌只是
-        // 回退。旧版谷歌也失败时只报谷歌，用户以为选错了服务。
+        // 系统翻译失败直接报错，不回退 Google（见上方注释）。
         NSString *reason = err.length ? err : @"未返回译文";
         if (![reason hasPrefix:@"系统翻译"])
             reason = [NSString stringWithFormat:@"系统翻译失败：%@",
                       reason];
-        STGoogleTranslate(text, ^(NSString *translated, NSString *errorMessage) {
-            if (translated.length) {
-                STTranslateFinish(completion, translated,
-                    [NSString stringWithFormat:@"%@，已用谷歌翻译",
-                     reason]);
-            } else {
-                STTranslateFinish(completion, nil,
-                    [NSString stringWithFormat:
-                        @"%@；谷歌回退也失败（%@）", reason,
-                        errorMessage ?: @"翻译失败"]);
-            }
-        });
+        STTranslateFinish(completion, nil, reason);
     });
 }
 void STTranslateText(NSString *text, STTranslateCompletion completion) {

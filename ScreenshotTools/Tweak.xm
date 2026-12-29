@@ -1188,15 +1188,19 @@ static NSString *STURLConfiguredLink(CFStringRef key, NSString *fallback) {
     } @catch (__unused NSException *e) {}
     return fallback;
 }
-// 0 = 不是我们的链接；1 = URL套壳；2 = URL编辑
+// 0 = 不是我们的链接；1 = URL套壳；2 = URL编辑；3 = URL历史；4 = URL翻译
 static NSInteger STURLMatchKind(NSURL *url) {
     if (![url isKindOfClass:NSURL.class]) return 0;
     NSString *text = url.absoluteString.lowercaseString;
     if (!text.length) return 0;
     NSString *frameLink = STURLConfiguredLink(ST_URL_FRAME_LINK_KEY, @"ntonia://tk");
     NSString *editLink = STURLConfiguredLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj");
+    NSString *historyLink = STURLConfiguredLink(ST_URL_HISTORY_LINK_KEY, @"ntonia://ls");
+    NSString *translateLink = STURLConfiguredLink(ST_URL_TRANSLATE_LINK_KEY, @"ntonia://fy");
     // 只做完整精确匹配：自定义 URL 只要有一个字母/数字/符号不对就不触发。
     // （不再接受尾部路径，也不再用 ntoria:// 前缀做兜底匹配）
+    if (translateLink.length && [text isEqualToString:translateLink]) return 4;
+    if (historyLink.length && [text isEqualToString:historyLink]) return 3;
     if (editLink.length && [text isEqualToString:editLink]) return 2;
     if (frameLink.length && [text isEqualToString:frameLink]) return 1;
     return 0;
@@ -1205,7 +1209,10 @@ static BOOL STURLHandleIfNeeded(NSURL *url) {
     NSInteger kind = STURLMatchKind(url);
     if (kind == 0) return NO;
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-        kind == 2 ? CFSTR("com.netskao.screenshottools.urledit") : CFSTR("com.netskao.screenshottools.urlframe"), NULL, NULL, YES);
+        kind == 4 ? CFSTR("com.netskao.screenshottools.urltranslate")
+        : kind == 3 ? CFSTR("com.netskao.screenshottools.urlhistory")
+        : kind == 2 ? CFSTR("com.netskao.screenshottools.urledit")
+        : CFSTR("com.netskao.screenshottools.urlframe"), NULL, NULL, YES);
     return YES;
 }
 static BOOL STURLIsOurs(NSURL *url) {

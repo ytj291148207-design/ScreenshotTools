@@ -57,6 +57,10 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_URL_FRAME_LINK_KEY CFSTR("STURLFrameLink")
 #define ST_URL_EDIT_KEY CFSTR("STURLEditEnabled")
 #define ST_URL_EDIT_LINK_KEY CFSTR("STURLEditLink")
+#define ST_URL_HISTORY_KEY CFSTR("STURLHistoryEnabled")
+#define ST_URL_HISTORY_LINK_KEY CFSTR("STURLHistoryLink")
+#define ST_URL_TRANSLATE_KEY CFSTR("STURLTranslateEnabled")
+#define ST_URL_TRANSLATE_LINK_KEY CFSTR("STURLTranslateLink")
 // URL 按键自定义链接：填了则点按/长按打开该 URL（呼出别的插件/URL 互动），未填默认为空、无动作。
 #define ST_URL_BUTTON_TAP_LINK_KEY CFSTR("STURLButtonTapLink")
 #define ST_URL_BUTTON_LONG_LINK_KEY CFSTR("STURLButtonLongLink")
@@ -74,7 +78,8 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_FRAME CFSTR(ST_PREFIX "action.deviceframe.v2")
 #define ST_URL_FRAME CFSTR(ST_PREFIX "urlframe")   // URL 套壳触发（URL 处理 App 发出）
 #define ST_URL_EDIT CFSTR(ST_PREFIX "urledit")     // URL 编辑触发（URL 处理 App 发出）
-#define ST_SCROLL_START CFSTR(ST_PREFIX "scroll.start")   // 控制中心「长截图」模块 → 开始滚动长截图
+#define ST_URL_HISTORY CFSTR(ST_PREFIX "urlhistory") // URL 历史触发（URL 处理 App 发出）
+#define ST_URL_TRANSLATE CFSTR(ST_PREFIX "urltranslate") // URL 翻译触发（URL 处理 App 发出）
 // 滚动长截图真联动协议（Darwin 通知，非 URL 跳转）：
 // 长截图键发 ping 预检，滚动长截图回 alive 应答，确认在场后发 start 触发。
 #define ST_SCROLLSHOT_PING CFSTR("com.netskao.scrollshot.ping")
@@ -85,11 +90,20 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 系统键盘已实际显示
 #define ST_TEXTINPUT_RESULT  CFSTR(ST_PREFIX "textinput.result")   // 前台 App 输入完成（文字写入剪贴板）
 #define ST_TEXTINPUT_CANCEL  CFSTR(ST_PREFIX "textinput.cancel")   // 前台 App 取消输入
-// 控制中心「套壳」「编辑」模块的图标大小（0.5 – 1.5，默认 1.0，固定 48pt 画布居中绘制）
-#define ST_CC_FRAME_GLYPH_SCALE_KEY CFSTR("STCCFrameGlyphScale")
-#define ST_CC_EDIT_GLYPH_SCALE_KEY CFSTR("STCCEditGlyphScale")
-#define ST_CC_LONG_GLYPH_SCALE_KEY CFSTR("STCCLongGlyphScale")
 #define ST_TRIGGER_MODE_KEY CFSTR("STTriggerMode")
+// 自定义触发（触发模式页）：全部默认关，开启后才占用对应手势/实体键。
+// 手势：左/右下角上滑到自定义高度（pt）震动，松手仍在位置点才触发。
+#define ST_GESTURE_TRIGGER_ENABLED_KEY CFSTR("STGestureTriggerEnabled")
+#define ST_GESTURE_TRIGGER_HEIGHT_KEY CFSTR("STGestureTriggerHeight")
+// 锁屏键长按秒数 0.5–3.0。
+#define ST_LOCK_LONG_TRIGGER_ENABLED_KEY CFSTR("STLockLongTriggerEnabled")
+#define ST_LOCK_LONG_DURATION_KEY CFSTR("STLockLongDuration")
+// 音量键长按秒数 0.5–3.0、双击间隔 0.2–1.0；按键选择 0=音量+ 1=音量-。
+#define ST_VOLUME_LONG_TRIGGER_ENABLED_KEY CFSTR("STVolumeLongTriggerEnabled")
+#define ST_VOLUME_LONG_DURATION_KEY CFSTR("STVolumeLongDuration")
+#define ST_VOLUME_DOUBLE_TRIGGER_ENABLED_KEY CFSTR("STVolumeDoubleTriggerEnabled")
+#define ST_VOLUME_DOUBLE_INTERVAL_KEY CFSTR("STVolumeDoubleInterval")
+#define ST_VOLUME_TRIGGER_BUTTON_KEY CFSTR("STVolumeTriggerButton")
 // 按键条选择（动作条/底部条共用）：bit i = 1 表示隐藏第 i 个按键，默认全部显示；
 // 顺序偏好存按键 id 的排列数组，设置页拖动排序后写入。
 static inline NSUInteger STBarHiddenMask(CFStringRef key, NSInteger count) {
@@ -528,8 +542,6 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 #define ST_OCR_FILTER_SPACES_KEY CFSTR("STOCRFilterSpaces")
 #define ST_TRANSLATE_SERVICE_KEY CFSTR("STTranslateService")
 #define ST_TRANSLATE_TARGET_KEY CFSTR("STTranslateTarget")
-#define ST_FULLSCREEN_TRANSLATE_MODE_KEY CFSTR("STFullscreenTranslateMode")
-#define ST_FULLSCREEN_TRANSLATE_ALPHA_KEY CFSTR("STFullscreenTranslateAlpha")
 #define ST_TRANSLATE_YOUDAO_APP_KEY CFSTR("STTranslateYoudaoAppKey")
 #define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
 #define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
@@ -541,11 +553,11 @@ typedef NS_ENUM(NSInteger, STOCRService) {
 };
 typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceOff = 0,    // 关闭（默认）
-    STTranslateServiceGoogle = 1, // 谷歌翻译（免密钥）
+    STTranslateServiceGoogle = 1, // Google（免API，免密钥）
     STTranslateServiceYoudao = 2, // 有道翻译
     STTranslateServiceBaidu = 3,  // 百度翻译
     STTranslateServiceSystem = 4, // 系统翻译（Translation 框架，不可用回退谷歌）
-    STTranslateServiceDeepL = 5   // DeepL（免API，网页免费接口，失败回退谷歌）
+    STTranslateServiceDeepL = 5   // DeepL（免API，网页免费接口，失败回退 Google）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetZhHans = 0,  // 简体中文
@@ -590,31 +602,11 @@ static inline STTranslateService STTranslateServiceValue(void) {
 static inline STTranslateTarget STTranslateTargetValue(void) {
     return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetUkrainian);
 }
-// 底部全屏翻译覆盖方式：盖住原文（默认，译文层不透明）/ 译文半透明
-// （整层 alpha 由滑杆调，原文透出来）。alpha 为译文层不透明度
-// 0.1–1.0，默认 0.65，越小原文越清楚。
-typedef NS_ENUM(NSInteger, STFullscreenTranslateMode) {
-    STFullscreenTranslateCover = 0,      // 盖住原文（默认）
-    STFullscreenTranslateTranslucent = 1 // 译文半透明
-};
-static inline STFullscreenTranslateMode STFullscreenTranslateModeValue(void) {
-    return (STFullscreenTranslateMode)STPrefInteger(
-        ST_FULLSCREEN_TRANSLATE_MODE_KEY,
-        STFullscreenTranslateCover, STFullscreenTranslateTranslucent);
-}
-static inline CGFloat STFullscreenTranslateAlphaValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(
-        ST_FULLSCREEN_TRANSLATE_ALPHA_KEY, ST_DOMAIN));
-    CGFloat alpha = [stored isKindOfClass:NSNumber.class]
-        ? [stored doubleValue] : 0.65;
-    return MAX(0.1, MIN(1.0, alpha));
-}
 static inline NSArray<NSString *> *STOCRServiceTitles(void) {
-    return @[@"系统 Vision（本地）", @"百度 OCR", @"腾讯 OCR"];
+    return @[@"系统 Vision", @"百度 OCR", @"腾讯 OCR"];
 }
 static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
-    return @[@"关闭", @"谷歌翻译", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）"];
+    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）"];
 }
 static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
     return @[@"简体中文", @"English", @"日本語", @"한국어", @"繁體中文",
@@ -727,6 +719,8 @@ static inline NSString *STURLPreferenceLink(CFStringRef key, NSString *fallback)
 }
 static inline NSString *STURLFrameLink(void) { return STURLPreferenceLink(ST_URL_FRAME_LINK_KEY, @"ntonia://tk"); }
 static inline NSString *STURLEditLink(void) { return STURLPreferenceLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj"); }
+static inline NSString *STURLHistoryLink(void) { return STURLPreferenceLink(ST_URL_HISTORY_LINK_KEY, @"ntonia://ls"); }
+static inline NSString *STURLTranslateLink(void) { return STURLPreferenceLink(ST_URL_TRANSLATE_LINK_KEY, @"ntonia://fy"); }
 static inline NSString *STURLButtonTapLink(void) { return STPrefString(ST_URL_BUTTON_TAP_LINK_KEY); }
 static inline NSString *STURLButtonLongLink(void) { return STPrefString(ST_URL_BUTTON_LONG_LINK_KEY); }
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
@@ -752,6 +746,40 @@ static inline BOOL STMasterEnabled(void) {
 static inline CGFloat STFloatValue(CFStringRef key, CGFloat defaultValue) {
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : defaultValue;
+}
+// 自定义触发参数（读出统一钳制，设置滑杆与 SpringBoard 触发共用）。
+static inline BOOL STGestureTriggerEnabled(void) {
+    return STFlag(ST_GESTURE_TRIGGER_ENABLED_KEY, NO);
+}
+static inline CGFloat STGestureTriggerHeight(void) {
+    return MAX(60.0, MIN(360.0,
+        STFloatValue(ST_GESTURE_TRIGGER_HEIGHT_KEY, 160.0)));
+}
+static inline BOOL STLockLongTriggerEnabled(void) {
+    return STFlag(ST_LOCK_LONG_TRIGGER_ENABLED_KEY, NO);
+}
+static inline CGFloat STLockLongDuration(void) {
+    return MAX(0.5, MIN(3.0,
+        STFloatValue(ST_LOCK_LONG_DURATION_KEY, 0.8)));
+}
+static inline BOOL STVolumeLongTriggerEnabled(void) {
+    return STFlag(ST_VOLUME_LONG_TRIGGER_ENABLED_KEY, NO);
+}
+static inline CGFloat STVolumeLongDuration(void) {
+    return MAX(0.5, MIN(3.0,
+        STFloatValue(ST_VOLUME_LONG_DURATION_KEY, 1.0)));
+}
+static inline BOOL STVolumeDoubleTriggerEnabled(void) {
+    return STFlag(ST_VOLUME_DOUBLE_TRIGGER_ENABLED_KEY, NO);
+}
+static inline CGFloat STVolumeDoubleInterval(void) {
+    return MAX(0.2, MIN(1.0,
+        STFloatValue(ST_VOLUME_DOUBLE_INTERVAL_KEY, 0.35)));
+}
+// 0=音量+（默认） 1=音量-，长按与双击共用同一颗键。
+static inline NSInteger STVolumeTriggerButton(void) {
+    NSInteger button = (NSInteger)STFloatValue(ST_VOLUME_TRIGGER_BUTTON_KEY, 0);
+    return button == 1 ? 1 : 0;
 }
 static inline UIColor *STOverlayButtonBackgroundColor(void) {
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_BG_KEY, ST_DOMAIN));

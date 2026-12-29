@@ -2426,7 +2426,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) NSMutableArray<UIButton *> *toolButtons;
 @property(nonatomic,strong) NSArray<NSValue *> *appliedToolFrames; // 已落位的工具槽位 frame（选中加宽/邻居让位后的目标值）
 @property(nonatomic,strong) UIView *stylePanel;
-@property(nonatomic,strong) UILabel *toastLabel;
 @property(nonatomic) BOOL didAnimateIn;
 @property(nonatomic,strong) UIButton *sequenceButton;
 @property(nonatomic) CGFloat stylePanelWidth;
@@ -2607,37 +2606,30 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
+// 结果/提示全走系统弹窗（UIAlertController），不再用自绘胶囊。
 - (void)showToast:(NSString *)message {
     if (!message.length) return;
-    if (!self.toastLabel) {
-        UILabel *label = [[UILabel alloc] init];
-        label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        label.textColor = UIColor.labelColor;
-        label.backgroundColor = UIColor.secondarySystemBackgroundColor;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.layer.cornerRadius = 17;
-        label.layer.masksToBounds = YES;
-        label.alpha = 0;
-        label.userInteractionEnabled = NO;
-        [self.view addSubview:label];
-        self.toastLabel = label;
+    __block UIViewController *presenter = self;
+    while (presenter.presentedViewController)
+        presenter = presenter.presentedViewController;
+    void (^present)(void) = ^{
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:message.length <= 24 ? message : @"截图工具"
+                             message:message.length <= 24 ? nil : message
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确定"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+    };
+    if ([presenter isKindOfClass:UIAlertController.class] &&
+        ((UIAlertController *)presenter).actions.count == 1 &&
+        presenter.presentingViewController) {
+        presenter = presenter.presentingViewController;
+        [presenter dismissViewControllerAnimated:NO completion:present];
+    } else {
+        present();
     }
-    self.toastLabel.text = message;
-    CGSize size = [message sizeWithAttributes:@{NSFontAttributeName: self.toastLabel.font}];
-    CGFloat width = MIN(self.view.bounds.size.width - 32, size.width + 32);
-    CGFloat y = CGRectGetMinY(self.toolBar.frame) - 52;
-    self.toastLabel.frame = CGRectMake((self.view.bounds.size.width - width) / 2.0, y, width, 34);
-    self.toastLabel.transform = CGAffineTransformMakeTranslation(0, 8);
-    [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.5
-                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
-        self.toastLabel.alpha = 1;
-        self.toastLabel.transform = CGAffineTransformIdentity;
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.22 delay:1.15 options:UIViewAnimationOptionAllowUserInteraction animations:^{
-            self.toastLabel.alpha = 0;
-            self.toastLabel.transform = CGAffineTransformMakeTranslation(0, -6);
-        } completion:nil];
-    }];
 }
 
 - (void)applyCanvasStyle {

@@ -46,6 +46,9 @@ void STRegisterHelloKbAIButtons(void);
 + (void)openLastSnap;
 // 打开历史贴图面板（网格缩略图，点按重新贴图，长按删除）。
 + (void)showHistory;
+// URL翻译：抓当前整屏直接全屏翻译原位覆盖（同底部翻译键；
+// 覆盖层已在时再触发=关闭）。仅 SpringBoard 主线程调用。
++ (void)showFullscreenTranslate;
 @end
 
 NS_ASSUME_NONNULL_END

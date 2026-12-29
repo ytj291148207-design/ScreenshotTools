@@ -55,6 +55,14 @@
 static STOverlayWindow *window;
 static STOverlayController *controller;
 
+// 结果提示全走系统弹窗（UIAlertController）：套壳成功
+// 经 ST_URL_FRAME 进来的 URL 套壳）/失败/自动删除结果都一样，不再用
+// 自绘状态胶囊。状态胶囊只保留「处理中…」这类进行中 HUD。
+static BOOL gSTResultAlertUp;
+static CFTimeInterval gSTResultAlertTime;
+static BOOL gSTPendingFrameDeletePrompt;
+static void STShowFrameDeletePrompt(void);
+
 // iOS 18+ CALayer private bitmask: bit 1 hides from snapshots (screenshots),
 // bit 4 hides from cloned captures (screen recording/mirroring). Use only the
 // snapshot bit so buttons stay visible in screen recordings for demos.
@@ -427,49 +435,46 @@ static void STDismissSystemScreenshotPreviewWindow(void) {
         if (self.busy && self.operation == op) [self receive:@"截图服务未响应，请检查相册"];
     });
 }
+- (void)showSystemResult:(NSString *)message ok:(BOOL)ok {
+    if (!message.length) return;
+    [self clearStatus];
+    UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
+    [feedback notificationOccurred:ok ? UINotificationFeedbackTypeSuccess
+                                      : UINotificationFeedbackTypeError];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:message
+                         message:nil
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        gSTResultAlertUp = NO;
+        STDismissSystemAlert();
+        // 套壳成功弹窗后紧跟的「是否删除原图」询问排队到点确定之后，
+        // 免得询问弹窗把成功弹窗顶掉、成功文字看不见。
+        if (gSTPendingFrameDeletePrompt) {
+            gSTPendingFrameDeletePrompt = NO;
+            STShowFrameDeletePrompt();
+        }
+    }]];
+    gSTResultAlertUp = YES;
+    gSTResultAlertTime = CACurrentMediaTime();
+    STPresentSystemAlert(alert);
+    [self update];
+}
 - (void)receive:(NSString *)message {
     if (!self.busy) return;
     self.busy = NO;
-    NSUInteger op = self.operation;
-    NSUInteger gen = ++self.toastGeneration;
-    BOOL success = [message containsString:@"已"];
-    [self showStatusText:message
-                    icon:success ? @"check" : @"warning"
-                    tint:success ? UIColor.systemGreenColor : UIColor.systemOrangeColor
-                    busy:NO];
-    UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
-    [feedback notificationOccurred:success ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
-    [self update];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (self.operation == op && self.toastGeneration == gen && !self.busy) {
-            self.statusPill.hidden = YES;
-            self.statusPill.alpha = 0;
-            [self update];
-        }
-    });
+    ++self.toastGeneration;
+    [self showSystemResult:message ok:[message containsString:@"已"]];
 }
-// Asynchronous follow-up (auto delete result) that arrives after the main
-// "saved" toast has already cleared busy. Shows the same status pill without
-// requiring an in-flight operation.
+// Asynchronous follow-up (auto delete result / URL-CC frame result) that
+// arrives without an in-flight overlay operation. Same system alert.
 - (void)toastResult:(NSString *)message ok:(BOOL)ok {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.busy) return;
-        NSUInteger op = self.operation;
-        NSUInteger gen = ++self.toastGeneration;
-        [self showStatusText:message
-                        icon:ok ? @"check" : @"warning"
-                        tint:ok ? UIColor.systemGreenColor : UIColor.systemOrangeColor
-                        busy:NO];
-        UINotificationFeedbackGenerator *feedback = [[UINotificationFeedbackGenerator alloc] init];
-        [feedback notificationOccurred:ok ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
-        [self update];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((ok ? 2.0 : 4.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.operation == op && self.toastGeneration == gen && !self.busy) {
-                self.statusPill.hidden = YES;
-                self.statusPill.alpha = 0;
-                [self update];
-            }
-        });
+        ++self.toastGeneration;
+        [self showSystemResult:message ok:ok];
     });
 }
 @end
@@ -867,6 +872,13 @@ static void STHandleMultiSaved(BOOL pair, NSInteger count) {
 static void STHandleFrameSaved(void) {
     if (!STMasterEnabled()) return;
     if (STAskDeleteOption(ST_ASK_DELETE_FRAME_KEY)) {
+        // 成功系统弹窗刚弹（同一次保存事件）：询问排队到点确定之后。
+        if (gSTResultAlertUp &&
+            CACurrentMediaTime() - gSTResultAlertTime < 1.0) {
+            gSTPendingFrameDeletePrompt = YES;
+            return;
+        }
+        gSTResultAlertUp = NO;
         STShowFrameDeletePrompt();
         return;
     }
@@ -1179,6 +1191,558 @@ static BOOL STHandleScreenshotIntercept(void) {
     return YES;
 }
 
+// ---------------------------------------------------------------- 自定义触发
+// 手势（左/右下角上滑）/ 锁屏键长按 / 音量键长按·双击，全部默认关。
+// 触发动作与截屏入口拦截一致：按当前触发模式进框选（原生模式时用
+// 标准模式），会话中再触发 = 取消框选；锁屏时不触发。实体键路径与
+// 滚动长截图/自救神器同款真机验证值：音量+ 102、音量- 103、锁屏 104，
+// 音量走 SBVolumeControl handleVolumeButtonWithType:down:，锁屏走
+// SpringBoard _handlePhysicalButtonEvent: 的 press phase（force 恒 0）。
+static CFTimeInterval gSTCustomTriggerLast = 0;
+
+static BOOL STCustomTriggerDeviceLocked(void) {
+    Class lockClass = objc_getClass("SBLockScreenManager");
+    if (!lockClass) return NO;
+    id manager = nil;
+    SEL sharedIfExists = sel_registerName("sharedInstanceIfExists");
+    SEL shared = sel_registerName("sharedInstance");
+    if ([(id)lockClass respondsToSelector:sharedIfExists])
+        manager = ((id (*)(id, SEL))objc_msgSend)((id)lockClass, sharedIfExists);
+    else if ([(id)lockClass respondsToSelector:shared])
+        manager = ((id (*)(id, SEL))objc_msgSend)((id)lockClass, shared);
+    if (!manager) return NO;
+    SEL lockedSel = sel_registerName("isUILocked");
+    if (![manager respondsToSelector:lockedSel])
+        lockedSel = sel_registerName("isLocked");
+    if ([manager respondsToSelector:lockedSel])
+        return ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSel);
+    return NO;
+}
+
+static void STTriggerCustomScreenshot(NSString *source) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        if (!STMasterEnabled() || STCustomTriggerDeviceLocked()) return;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - gSTCustomTriggerLast < 0.8) return; // 多路同按去重
+        gSTCustomTriggerLast = now;
+        if ([STFreezeSelectController isCropActive]) {
+            [STFreezeSelectController cancelCrop]; // 会话中再触发 = 取消
+            return;
+        }
+        NSInteger mode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
+        if (mode < 1 || mode > 3) mode = 1; // 原生模式下自定义触发用标准模式
+        NSLog(@"[ScreenshotTools] custom trigger: %@", source);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIImage *shot = STURLCreateScreenImage();
+            if (shot && shot.CGImage)
+                [STFreezeSelectController beginWithImage:shot mode:mode];
+            else
+                STShowURLToast(@"无法获取当前画面", NO);
+        });
+    });
+}
+
+// ---- 手势：左/右下角上滑到自定义高度震动，松手仍在位置点才触发 ----
+// 位置点 = 上滑距离落在目标高度 ±18pt 内；震动后继续上滑或下滑离开
+// 位置点再松手不触发（回到位置点松手仍可触发）。角落热区 56×48pt
+// 会占用该角落的点按（窗口只命中两角、其余触摸穿透）。
+@interface STCornerTriggerWindow : UIWindow
+@property(nonatomic, strong) UIView *leftZone;
+@property(nonatomic, strong) UIView *rightZone;
+@end
+@implementation STCornerTriggerWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.leftZone && CGRectContainsPoint(self.leftZone.frame, point))
+        return self.leftZone;
+    if (self.rightZone && CGRectContainsPoint(self.rightZone.frame, point))
+        return self.rightZone;
+    return nil; // 角落以外全部穿透到下面 App
+}
+@end
+
+@interface STCornerTriggerTarget : NSObject
+@property(nonatomic, weak) UIPanGestureRecognizer *activePan;
+@property(nonatomic) CGFloat targetHeight;
+@property(nonatomic) BOOL inZone;
+- (void)handlePan:(UIPanGestureRecognizer *)pan;
+@end
+@implementation STCornerTriggerTarget
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    if (!STMasterEnabled() || !STGestureTriggerEnabled()) {
+        self.activePan = nil;
+        self.inZone = NO;
+        return;
+    }
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan:
+            self.activePan = pan;
+            self.targetHeight = STGestureTriggerHeight();
+            self.inZone = NO;
+            break;
+        case UIGestureRecognizerStateChanged: {
+            if (self.activePan != pan) return;
+            CGPoint translation = [pan translationInView:pan.view.window];
+            CGFloat distance = -translation.y; // 上滑距离
+            BOOL zone = fabs(translation.x) <= 80.0 &&
+                distance >= self.targetHeight - 18.0 &&
+                distance <= self.targetHeight + 18.0;
+            if (zone && !self.inZone) {
+                UIImpactFeedbackGenerator *feedback =
+                    [[UIImpactFeedbackGenerator alloc]
+                        initWithStyle:UIImpactFeedbackStyleMedium];
+                [feedback prepare];
+                [feedback impactOccurred]; // 到位置点震动
+            }
+            self.inZone = zone;
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+            if (self.activePan == pan && self.inZone)
+                STTriggerCustomScreenshot(@"corner swipe");
+            self.activePan = nil;
+            self.inZone = NO;
+            break;
+        default: // Cancelled / Failed：不触发
+            self.activePan = nil;
+            self.inZone = NO;
+            break;
+    }
+}
+@end
+
+static STCornerTriggerWindow *gSTCornerWindow = nil;
+static STCornerTriggerTarget *gSTCornerTarget = nil;
+
+static void STUpdateCornerTriggerWindow(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    if (!STMasterEnabled() || !STGestureTriggerEnabled()) {
+        gSTCornerWindow.hidden = YES;
+        return;
+    }
+    UIWindowScene *scene = nil;
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *s = (UIWindowScene *)candidate;
+        if (s.screen != UIScreen.mainScreen ||
+            s.activationState != UISceneActivationStateForegroundActive) continue;
+        scene = s;
+        if (s.keyWindow) break;
+    }
+    if (gSTCornerWindow &&
+        (!gSTCornerWindow.windowScene ||
+         gSTCornerWindow.windowScene.activationState ==
+             UISceneActivationStateUnattached)) {
+        gSTCornerWindow.hidden = YES;
+        gSTCornerWindow = nil;
+    }
+    if (!gSTCornerWindow) {
+        gSTCornerWindow = scene
+            ? [[STCornerTriggerWindow alloc] initWithWindowScene:scene]
+            : [[STCornerTriggerWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+        gSTCornerWindow.backgroundColor = UIColor.clearColor;
+        gSTCornerWindow.opaque = NO;
+        // 低于框选窗（Alert+12000），高于悬浮按键窗（Alert+10000）。
+        gSTCornerWindow.windowLevel = UIWindowLevelAlert + 11000;
+        UIViewController *root = [UIViewController new];
+        root.view.backgroundColor = UIColor.clearColor;
+        gSTCornerWindow.rootViewController = root;
+        if (!gSTCornerTarget) gSTCornerTarget = [STCornerTriggerTarget new];
+        for (NSInteger side = 0; side < 2; side++) {
+            UIView *zone = [UIView new];
+            zone.backgroundColor = UIColor.clearColor;
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+                initWithTarget:gSTCornerTarget
+                        action:@selector(handlePan:)];
+            pan.maximumNumberOfTouches = 1;
+            [zone addGestureRecognizer:pan];
+            [root.view addSubview:zone];
+            if (side == 0) gSTCornerWindow.leftZone = zone;
+            else gSTCornerWindow.rightZone = zone;
+        }
+    }
+    CGRect bounds = scene ? scene.coordinateSpace.bounds
+                          : UIScreen.mainScreen.bounds;
+    gSTCornerWindow.frame = bounds;
+    CGFloat zoneW = 56.0, zoneH = 48.0;
+    gSTCornerWindow.leftZone.frame =
+        CGRectMake(0, bounds.size.height - zoneH, zoneW, zoneH);
+    gSTCornerWindow.rightZone.frame =
+        CGRectMake(bounds.size.width - zoneW,
+                   bounds.size.height - zoneH, zoneW, zoneH);
+    gSTCornerWindow.leftZone.autoresizingMask =
+        UIViewAutoresizingFlexibleTopMargin |
+        UIViewAutoresizingFlexibleRightMargin;
+    gSTCornerWindow.rightZone.autoresizingMask =
+        UIViewAutoresizingFlexibleTopMargin |
+        UIViewAutoresizingFlexibleLeftMargin;
+    STExcludeFromSnapshotRecursive(gSTCornerWindow);
+    gSTCornerWindow.hidden = NO;
+}
+
+// ---- 实体键：锁屏长按 / 音量长按·双击 ----
+static const long long kSTVolumeUpType = 102;
+static const long long kSTVolumeDownType = 103;
+static const long long kSTPowerButtonType = 104;
+
+typedef void (*STVolumeButtonIMP)(id, SEL, long long, BOOL);
+typedef BOOL (*STPhysicalButtonIMP)(id, SEL, id);
+static STVolumeButtonIMP gSTOrigVolumeButton = NULL;
+static STPhysicalButtonIMP gSTOrigPhysicalButton = NULL;
+static BOOL gSTVolumeHookInstalled = NO;
+static BOOL gSTPhysicalHookInstalled = NO;
+
+// 锁屏键状态
+static BOOL gSTLockDown = NO;
+static BOOL gSTLockLongArmed = NO;
+static NSUInteger gSTLockGeneration = 0;
+// 音量键状态（SBVolumeControl 主路径：待判定按压先扣住不调音量，
+// 判定为普通单按才回放 down/up；长按/双击命中则吞掉不调音量）
+static __weak id gSTVolumeControlSelf = nil;
+static BOOL gSTVolumeHeld[2] = {NO, NO}; // 102/103 物理按下中
+static BOOL gSTVolPending = NO;          // 有一按待判定
+static long long gSTVolPendingType = 0;  // 待判定按压的键（改选后回放不串键）
+static BOOL gSTVolFirstUpSeen = NO;      // 待判定按压已松开（等双击）
+static BOOL gSTVolTriggered = NO;        // 已触发长按/双击，吞松开
+static BOOL gSTVolReplayedDown = NO;     // 已回放 down，松开要放行
+static CFTimeInterval gSTVolFirstDownTime = 0;
+static NSUInteger gSTVolGeneration = 0;
+// 音量 fallback（SBVolumeControl hook 不可用时只检测不吞键，音量照常变）
+static BOOL gSTFallbackVolPending = NO;
+static BOOL gSTFallbackVolDown = NO;
+static BOOL gSTFallbackVolFirstUpSeen = NO;
+static BOOL gSTFallbackVolTriggered = NO;
+static CFTimeInterval gSTFallbackVolFirstDownTime = 0;
+static NSUInteger gSTFallbackVolGeneration = 0;
+
+static long long STSelectedVolumeType(void) {
+    return STVolumeTriggerButton() == 1 ? kSTVolumeDownType
+                                         : kSTVolumeUpType;
+}
+static BOOL STVolumeTriggerActive(void) {
+    return STMasterEnabled() &&
+        (STVolumeLongTriggerEnabled() || STVolumeDoubleTriggerEnabled());
+}
+
+// 结束待判定按压：replay=YES 且未触发时把扣住的 down（及已见的 up）
+// 回放给系统，普通单按音量照常走一格；仍按住时回放 down 后松开放行。
+static void STFlushVolumePending(BOOL replay) {
+    if (!gSTVolPending) return;
+    BOOL shouldReplay = replay && !gSTVolTriggered &&
+        gSTOrigVolumeButton && gSTVolumeControlSelf;
+    BOOL upSeen = gSTVolFirstUpSeen;
+    long long type = gSTVolPendingType;
+    gSTVolPending = NO;
+    gSTVolPendingType = 0;
+    gSTVolFirstUpSeen = NO;
+    gSTVolTriggered = NO;
+    gSTVolGeneration++;
+    if (shouldReplay) {
+        gSTOrigVolumeButton(gSTVolumeControlSelf,
+            sel_registerName("handleVolumeButtonWithType:down:"),
+            type, YES);
+        if (upSeen)
+            gSTOrigVolumeButton(gSTVolumeControlSelf,
+                sel_registerName("handleVolumeButtonWithType:down:"),
+                type, NO);
+        else
+            gSTVolReplayedDown = YES;
+    }
+}
+
+static void STCancelLockLong(void) {
+    gSTLockLongArmed = NO;
+    gSTLockGeneration++;
+}
+
+// 设置变化：手势窗显隐刷新；待判定音量按压回放防吞键；锁屏计时作废。
+static void STCustomTriggersSettingsChanged(void) {
+    STFlushVolumePending(YES);
+    STCancelLockLong();
+    STUpdateCornerTriggerWindow();
+}
+
+static void STVolumeButtonHook(id self, SEL _cmd, long long type, BOOL isDown) {
+    STVolumeButtonIMP orig = gSTOrigVolumeButton;
+    if (!orig) return;
+    gSTVolumeControlSelf = self;
+    if (type != kSTVolumeUpType && type != kSTVolumeDownType) {
+        orig(self, _cmd, type, isDown);
+        return;
+    }
+    NSInteger idx = type == kSTVolumeUpType ? 0 : 1;
+    BOOL wasHeld = gSTVolumeHeld[idx];
+    gSTVolumeHeld[idx] = isDown;
+    if (isDown && gSTLockDown) STCancelLockLong(); // 电源+音量截图组合不误触
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    if (type != STSelectedVolumeType() || !STVolumeTriggerActive()) {
+        if (isDown) STFlushVolumePending(YES); // 另一颗键/已关闭：先放行待判定
+        else if (type == STSelectedVolumeType()) gSTVolReplayedDown = NO;
+        orig(self, _cmd, type, isDown);
+        return;
+    }
+    // 以下为选中的音量键且长按/双击至少开一项：按压先扣住判定。
+    if (isDown) {
+        if (wasHeld) return; // 重复 down（连发）吞掉，判定只看首按
+        CFTimeInterval now = CACurrentMediaTime();
+        if (gSTVolPending && gSTVolFirstUpSeen) {
+            if (STVolumeDoubleTriggerEnabled() &&
+                now - gSTVolFirstDownTime <= STVolumeDoubleInterval()) {
+                gSTVolTriggered = YES;
+                gSTVolFirstUpSeen = NO;
+                gSTVolGeneration++;
+                STTriggerCustomScreenshot(@"volume double");
+                return; // 第二按吞掉，不调音量
+            }
+            STFlushVolumePending(YES); // 超间隔：上一按按普通单按回放
+        }
+        gSTVolPending = YES;
+        gSTVolPendingType = type;
+        gSTVolFirstUpSeen = NO;
+        gSTVolTriggered = NO;
+        gSTVolReplayedDown = NO;
+        gSTVolFirstDownTime = now;
+        NSUInteger generation = ++gSTVolGeneration;
+        if (STVolumeDoubleTriggerEnabled()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(STVolumeDoubleInterval() * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (!gSTVolPending || gSTVolGeneration != generation ||
+                    gSTVolTriggered) return;
+                if (gSTVolFirstUpSeen) {
+                    STFlushVolumePending(YES); // 单按确认，回放一格音量
+                } else if (!STVolumeLongTriggerEnabled()) {
+                    STFlushVolumePending(YES); // 只开双击：按住超间隔放行连发
+                }
+                // 双开且仍按住：等长按计时或松开再判定
+            });
+        }
+        if (STVolumeLongTriggerEnabled()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(STVolumeLongDuration() * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (!gSTVolPending || gSTVolGeneration != generation ||
+                    gSTVolTriggered || gSTVolFirstUpSeen) return;
+                gSTVolTriggered = YES;
+                gSTVolGeneration++;
+                STTriggerCustomScreenshot(@"volume long press");
+            });
+        }
+        return; // down 扣住
+    }
+    // 松开
+    if (gSTVolTriggered) {
+        gSTVolPending = NO;
+        gSTVolPendingType = 0;
+        gSTVolTriggered = NO;
+        gSTVolFirstUpSeen = NO;
+        gSTVolGeneration++;
+        return; // 已触发，吞松开不调音量
+    }
+    if (gSTVolPending) {
+        gSTVolFirstUpSeen = YES;
+        if (!STVolumeDoubleTriggerEnabled() ||
+            CACurrentMediaTime() - gSTVolFirstDownTime >
+                STVolumeDoubleInterval())
+            STFlushVolumePending(YES); // 不等双击/已超间隔：普通单按回放
+        // 否则等双击间隔到期或第二按
+        return;
+    }
+    if (gSTVolReplayedDown) gSTVolReplayedDown = NO;
+    orig(self, _cmd, type, isDown);
+}
+
+// fallback 音量检测（无 SBVolumeControl hook 时）：不吞键，只认长按/双击。
+static void STFallbackVolumeEvent(long long type, BOOL isDown) {
+    if (type != STSelectedVolumeType() || !STVolumeTriggerActive()) {
+        if (isDown) {
+            gSTFallbackVolPending = NO;
+            gSTFallbackVolGeneration++;
+        }
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    if (isDown) {
+        if (gSTFallbackVolDown) return;
+        gSTFallbackVolDown = YES;
+        if (gSTFallbackVolPending && gSTFallbackVolFirstUpSeen &&
+            STVolumeDoubleTriggerEnabled() &&
+            now - gSTFallbackVolFirstDownTime <= STVolumeDoubleInterval()) {
+            gSTFallbackVolTriggered = YES;
+            gSTFallbackVolFirstUpSeen = NO;
+            gSTFallbackVolGeneration++;
+            STTriggerCustomScreenshot(@"volume double (fallback)");
+            return;
+        }
+        gSTFallbackVolPending = YES;
+        gSTFallbackVolFirstUpSeen = NO;
+        gSTFallbackVolTriggered = NO;
+        gSTFallbackVolFirstDownTime = now;
+        NSUInteger generation = ++gSTFallbackVolGeneration;
+        if (STVolumeLongTriggerEnabled()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(STVolumeLongDuration() * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (!gSTFallbackVolPending ||
+                    gSTFallbackVolGeneration != generation ||
+                    gSTFallbackVolTriggered || !gSTFallbackVolDown) return;
+                gSTFallbackVolTriggered = YES;
+                STTriggerCustomScreenshot(@"volume long press (fallback)");
+            });
+        }
+    } else {
+        gSTFallbackVolDown = NO;
+        if (gSTFallbackVolTriggered) {
+            gSTFallbackVolPending = NO;
+            gSTFallbackVolTriggered = NO;
+            gSTFallbackVolGeneration++;
+        } else if (gSTFallbackVolPending) {
+            gSTFallbackVolFirstUpSeen = YES;
+            if (!STVolumeDoubleTriggerEnabled())
+                gSTFallbackVolPending = NO;
+        }
+    }
+}
+
+static BOOL STPhysicalButtonHook(id self, SEL _cmd, id event) {
+    @try {
+        if ([event respondsToSelector:@selector(allPresses)]) {
+            NSSet *presses = ((NSSet *(*)(id, SEL))objc_msgSend)(
+                event, sel_registerName("allPresses"));
+            for (id press in presses) {
+                NSInteger pressType = ((NSInteger (*)(id, SEL))objc_msgSend)(
+                    press, sel_registerName("type"));
+                // 实体键 press.force 恒 0，phase 才是按下/松开：
+                // 0 Began 按下，3 Ended / 4 Cancelled 松开，
+                // 1 Changed / 2 Stationary 重复事件忽略防状态复活。
+                NSInteger phase = ((NSInteger (*)(id, SEL))objc_msgSend)(
+                    press, sel_registerName("phase"));
+                if (phase != 0 && phase < 3) continue;
+                BOOL isDown = phase == 0;
+                if (pressType == kSTPowerButtonType) {
+                    if (isDown) {
+                        if (gSTLockDown) continue;
+                        gSTLockDown = YES;
+                        CFPreferencesAppSynchronize(ST_DOMAIN);
+                        // 音量键同按（系统截图组合）不启动锁屏长按计时。
+                        if (STMasterEnabled() &&
+                            STLockLongTriggerEnabled() &&
+                            !gSTVolumeHeld[0] && !gSTVolumeHeld[1]) {
+                            gSTLockLongArmed = YES;
+                            NSUInteger generation = ++gSTLockGeneration;
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                (int64_t)(STLockLongDuration() * NSEC_PER_SEC)),
+                                dispatch_get_main_queue(), ^{
+                                if (!gSTLockDown || !gSTLockLongArmed ||
+                                    gSTLockGeneration != generation) return;
+                                gSTLockLongArmed = NO;
+                                STTriggerCustomScreenshot(@"lock long press");
+                            });
+                        }
+                    } else {
+                        gSTLockDown = NO;
+                        STCancelLockLong();
+                    }
+                } else if (pressType == kSTVolumeUpType ||
+                           pressType == kSTVolumeDownType) {
+                    NSInteger idx = pressType == kSTVolumeUpType ? 0 : 1;
+                    gSTVolumeHeld[idx] = isDown;
+                    if (isDown && gSTLockDown) STCancelLockLong();
+                    if (!gSTVolumeHookInstalled)
+                        STFallbackVolumeEvent(pressType, isDown);
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    // 原实现照常放行：短按锁屏/Siri/音量行为不变（音量主路径的吞键
+    // 只发生在 SBVolumeControl 层，这里不拦）。
+    if (gSTOrigPhysicalButton)
+        return gSTOrigPhysicalButton(self, _cmd, event);
+    return NO;
+}
+
+static BOOL STCustomTriggerSignatureOK(Method method, BOOL volume) {
+    if (!method) return NO;
+    const char *encoding = method_getTypeEncoding(method);
+    if (!encoding) return NO;
+    unsigned args = method_getNumberOfArguments(method);
+    char argType[8] = {0};
+    if (volume) {
+        if (encoding[0] != 'v' || args != 4) return NO;
+        method_getArgumentType(method, 2, argType, sizeof(argType));
+        if (!strchr("qQlLiI", argType[0])) return NO;
+        method_getArgumentType(method, 3, argType, sizeof(argType));
+        return argType[0] == 'B' || argType[0] == 'c';
+    }
+    if (!strchr("vBc", encoding[0]) || args != 3) return NO;
+    method_getArgumentType(method, 2, argType, sizeof(argType));
+    return argType[0] == '@';
+}
+
+static void STInstallCustomTriggerHooks(void) {
+    if (!gSTVolumeHookInstalled) {
+        Class volumeClass = objc_getClass("SBVolumeControl");
+        Method method = volumeClass ? class_getInstanceMethod(volumeClass,
+            sel_registerName("handleVolumeButtonWithType:down:")) : NULL;
+        if (STCustomTriggerSignatureOK(method, YES)) {
+            gSTOrigVolumeButton =
+                (STVolumeButtonIMP)method_getImplementation(method);
+            method_setImplementation(method, (IMP)STVolumeButtonHook);
+            gSTVolumeHookInstalled = YES;
+            NSLog(@"[ScreenshotTools] volume trigger hook installed");
+        }
+    }
+    if (!gSTPhysicalHookInstalled) {
+        Class sbClass = objc_getClass("SpringBoard");
+        Method method = sbClass ? class_getInstanceMethod(sbClass,
+            sel_registerName("_handlePhysicalButtonEvent:")) : NULL;
+        if (STCustomTriggerSignatureOK(method, NO)) {
+            gSTOrigPhysicalButton =
+                (STPhysicalButtonIMP)method_getImplementation(method);
+            method_setImplementation(method, (IMP)STPhysicalButtonHook);
+            gSTPhysicalHookInstalled = YES;
+            NSLog(@"[ScreenshotTools] physical button trigger hook installed");
+        }
+    }
+    if (!gSTVolumeHookInstalled || !gSTPhysicalHookInstalled) {
+        // 类未注册/签名不符：延迟重试几次，仍不行就降级（手势照常，
+        // 音量走 physical fallback 或不可用），绝不崩 SpringBoard。
+        static NSInteger attempts = 0;
+        if (attempts < 3) {
+            attempts++;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                STInstallCustomTriggerHooks();
+            });
+        } else {
+            NSLog(@"[ScreenshotTools] custom trigger hooks incomplete "
+                  @"volume=%d physical=%d",
+                  gSTVolumeHookInstalled, gSTPhysicalHookInstalled);
+        }
+    }
+}
+
+static void STInstallCustomTriggers(void) {
+    STInstallCustomTriggerHooks();
+    STUpdateCornerTriggerWindow();
+    static BOOL observing = NO;
+    if (!observing) {
+        observing = YES;
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+            object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) {
+                STUpdateCornerTriggerWindow();
+            }];
+    }
+}
+
 static void STHookTakeScreenshot(id self, SEL _cmd) {
     if (STHandleScreenshotIntercept()) return;
     if (STOrigTakeScreenshot) STOrigTakeScreenshot(self, _cmd);
@@ -1309,6 +1873,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_CHANGED)) {
             CFPreferencesAppSynchronize(ST_DOMAIN);
             STWriteSharedFlagsMirror();
+            STCustomTriggersSettingsChanged();
             [controller update];
         }
         else if (CFEqual(key, ST_EDIT_SHOW)) {
@@ -1372,16 +1937,23 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             CFPreferencesAppSynchronize(ST_DOMAIN);
             if (STMasterEnabled() && STFlag(ST_URL_EDIT_KEY, NO)) STRunURLEditAction();
         }
-        else if (CFEqual(key, ST_SCROLL_START)) {
+        else if (CFEqual(key, ST_URL_HISTORY)) {
             CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled()) STScrollCaptureStart();
+            if (STMasterEnabled() && STFlag(ST_URL_HISTORY_KEY, NO))
+                [STFreezeSelectController showHistory];
+        }
+        else if (CFEqual(key, ST_URL_TRANSLATE)) {
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            if (STMasterEnabled() && STFlag(ST_URL_TRANSLATE_KEY, NO))
+                [STPinView showFullscreenTranslate];
         }
     });
 }
 void STInstallScreenshotOverlayObservers(void) {
     STInstallScreenshotInterceptHooks(); // 仅 SpringBoard 调用本函数
+    STInstallCustomTriggers(); // 手势/锁屏长按/音量长按·双击（默认全关）
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
-    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED, ST_URL_FRAME, ST_URL_EDIT, ST_SCROLL_START};
+    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_ASK_DELETE, ST_ASK_DELETE_FRAME, ST_AUTO_DELETE, ST_PREPARE_AUTO_DELETE, ST_CAPTURE, ST_SHOW, ST_HIDE, ST_CHANGED, ST_EDIT_SHOW, ST_SAVED, ST_LONG_SAVED, ST_NO_OVERLAP, ST_NEED_TWO, ST_NO_IMAGE, ST_NO_ACCESS, ST_BUSY, ST_FAILED, ST_BAD_FRAME, ST_NO_FRAME, ST_FRAME_DENIED, ST_CUSTOM_SAVED, ST_BUILTIN_SAVED, ST_PAIR_SAVED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
     // 拼接/长截图 张数事件（2..12 张）
     static NSMutableArray<NSString *> *countEventNames = nil;

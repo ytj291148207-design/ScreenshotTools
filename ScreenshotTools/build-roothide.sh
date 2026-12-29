@@ -15,11 +15,8 @@ chmod -R a+rX,u+w "$PAYLOAD"; chmod 0755 "$PAYLOAD/DEBIAN"
 # Keep one executable-matched filter plist; it targets SpringBoard and ScreenshotServicesService.
 DYLIB="$PAYLOAD/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib"
 PREFS="$PAYLOAD/Library/PreferenceBundles/ScreenshotToolsSettings.bundle/ScreenshotToolsSettings"
-CCF="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle/ScreenshotToolsCCFrame"
-CCE="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle/ScreenshotToolsCCEdit"
-CCL="$PAYLOAD/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle/ScreenshotToolsCCLong"
 OCRTOOL="$PAYLOAD/usr/bin/stocrtool"
-[ -f "$DYLIB" ] && [ -f "$PREFS" ] && [ -f "$CCF" ] && [ -f "$CCE" ] && [ -f "$CCL" ] && [ -f "$OCRTOOL" ] || { echo "missing tweak/settings/Control Center/OCR tool binary"; exit 1; }
+[ -f "$DYLIB" ] && [ -f "$PREFS" ] && [ -f "$OCRTOOL" ] || { echo "missing tweak/settings/OCR tool binary"; exit 1; }
 rewrite_deps() {
   local bin="$1" dep
   while IFS= read -r dep; do
@@ -32,7 +29,7 @@ rewrite_deps() {
     esac
   done < <(otool -L "$bin" | tail -n +2 | awk '{print $1}')
 }
-rewrite_deps "$DYLIB"; rewrite_deps "$PREFS"; rewrite_deps "$CCF"; rewrite_deps "$CCE"; rewrite_deps "$CCL"; rewrite_deps "$OCRTOOL"
+rewrite_deps "$DYLIB"; rewrite_deps "$PREFS"; rewrite_deps "$OCRTOOL"
 chmod 0755 "$OCRTOOL"
 # roothide 包内 LaunchDaemon plist 的 Program 去掉 rootless 的
 # /var/jb 前缀占位（postinst 探测实际 .jbroot-* 后重写实际路径）。
@@ -48,18 +45,14 @@ DYLIB_ID="$(otool -D "$DYLIB" | tail -n +2 | head -n 1 || true)"
 if [ -n "$DYLIB_ID" ]; then install_name_tool -id '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib' "$DYLIB"; fi
 PREFS_ID="$(otool -D "$PREFS" | tail -n +2 | head -n 1 || true)"
 if [ -n "$PREFS_ID" ]; then install_name_tool -id '/Library/PreferenceBundles/ScreenshotToolsSettings.bundle/ScreenshotToolsSettings' "$PREFS"; fi
-CCF_ID="$(otool -D "$CCF" | tail -n +2 | head -n 1 || true)"
-if [ -n "$CCF_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle/ScreenshotToolsCCFrame' "$CCF"; fi
-CCE_ID="$(otool -D "$CCE" | tail -n +2 | head -n 1 || true)"
-if [ -n "$CCE_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle/ScreenshotToolsCCEdit' "$CCE"; fi
-CCL_ID="$(otool -D "$CCL" | tail -n +2 | head -n 1 || true)"
-if [ -n "$CCL_ID" ]; then install_name_tool -id '/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle/ScreenshotToolsCCLong' "$CCL"; fi
-"$LDID" -S "$DYLIB"; "$LDID" -S "$PREFS"; "$LDID" -S "$CCF"; "$LDID" -S "$CCE"; "$LDID" -S "$CCL"; "$LDID" -S"$ROOT/stocrtool-entitlements.plist" "$OCRTOOL"
+"$LDID" -S "$DYLIB"; "$LDID" -S "$PREFS"; "$LDID" -S"$ROOT/stocrtool-entitlements.plist" "$OCRTOOL"
 python3 - "$PAYLOAD/DEBIAN/control" <<'PY'
 import pathlib,re,sys
 p=pathlib.Path(sys.argv[1]); s=p.read_text()
 s=re.sub(r'(?m)^Architecture:.*$','Architecture: iphoneos-arm64e',s)
 s=re.sub(r'(?m)^Version: (\S+).*$',r'Version: \1+roothide',s)
+# Sileo 本地图标：rootless control 带 /var/jb，隐根包内路径无此前缀。
+s=re.sub(r'(?m)^Icon: file:///var/jb/','Icon: file:///',s)
 p.write_text(s)
 PY
 mkdir -p "$(dirname "$DST")"

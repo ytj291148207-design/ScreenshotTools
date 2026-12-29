@@ -39,6 +39,10 @@ UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *ti
 // 自定义按键图标优先（原色显示，不染色不炫光）；无自定义走内置
 // Solar 线条 template（前景色/炫光照常）。同一 key 全界面同步。
 static const char STCustomIconMarkerKey;
+// 全屏翻译段：原文/译文/当前是否显示原文（点按切换）。
+static const char STTranslateOriginalKey;
+static const char STTranslateTranslatedKey;
+static const char STTranslateShowingOriginalKey;
 static UIImage *STResolvedButtonIcon(NSString *key, BOOL *customOut) {
     UIImage *custom = STCustomButtonIcon(key);
     if (customOut) *customOut = custom != nil;
@@ -202,6 +206,8 @@ static const NSUInteger STHistoryLimit = 50;
 static const char STOCRTextKey;
 static const char STHistoryThumbTokenKey; // cell 复用防错位：缩略图归属文件名
 static const char STOCRTranslatedKey;
+static const char STOCRSelectModeKey;   // OCR 卡片选择模式 0整段 1逐行 2逐词
+static const char STOCRHighlightRangeKey; // 逐行/逐词已选范围（蓝色背景）
 
 // ------------------------------------------------ 工具函数
 
@@ -1887,6 +1893,7 @@ static const char STGlowOriginalImageKey;
 - (void)closeAllPins;
 - (void)openLastSnap;
 - (void)showHistory;
+- (void)showFullscreenTranslate;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind
                 pngData:(NSData *)pngData;
@@ -1993,7 +2000,8 @@ static BOOL STEditorIsOpen(void) {
     __weak UILabel *_translateAnchorLabel; // 长按拖选的起始译文段
     __weak UILabel *_translateEndLabel;    // 拖选当前末端译文段
     NSMutableArray<UILabel *> *_translateSelectedLabels; // 已选译文段
-    NSTimeInterval _translateLongPressTime; // 防长按松手误触发点按关闭
+    NSTimeInterval _translateLongPressTime; // 防长按松手误取消选中
+    BOOL _translateLongPressActive; // 长按进行中（Began→Ended），点按不许清选中
     // 会话预热防重复 + 套壳素材缓存（预热填充、applyFrameAndSave 复用，
     // 免每次读文件/解码壳图；identifier 变化即失效）。
     BOOL _prewarmInFlight;
@@ -2402,9 +2410,24 @@ static BOOL STEditorIsOpen(void) {
             [self showToast:@"未设置URL链接"];
             return; // 留在框选会话，不退出、不触发任何动作
         }
+        // 与设置校验一致：只要「开头://后面有内容」即可，不强制
+        // https。开头含中文等非常规字符时 NSURL 可能为 nil，
+        // 百分号编码后仍尝试打开，失败走打开失败提示，不报格式错。
+        NSRange sep = [customLink rangeOfString:@"://"];
+        if (sep.location == NSNotFound || sep.location == 0 ||
+            customLink.length <= sep.location + 3) {
+            [self showToast:@"URL链接格式不正确，请在设置→URL链接修改"];
+            return;
+        }
         NSURL *url = [NSURL URLWithString:customLink];
-        if (!url || !url.scheme.length) {
-            [self showToast:@"URL链接格式不正确，请在设置→URL按键修改"];
+        if (!url) {
+            NSString *encoded = [customLink
+                stringByAddingPercentEncodingWithAllowedCharacters:
+                    NSCharacterSet.URLQueryAllowedCharacterSet];
+            url = encoded.length ? [NSURL URLWithString:encoded] : nil;
+        }
+        if (!url) {
+            [self showToast:@"打开URL失败：没有应用处理该链接"];
             return;
         }
         [self cancelCropNotifying:YES];
@@ -3332,8 +3355,56 @@ static BOOL STEditorIsOpen(void) {
     });
 }
 
-// 窗口内小胶囊 toast（不依赖旧 overlay 窗口）
+// 结果/错误提示全走系统弹窗（UIAlertController）：已复制/已保存/
+// 失败原因等都一样，不再用自绘胶囊。卡片面板（OCR/历史/动作条）保留。
 - (void)showToast:(NSString *)text {
+    if (!text.length) return;
+    if ([text hasSuffix:@"…"]) { [self showProgressToast:text]; return; }
+    if (![self ensureWindow]) return;
+    [_toastLabel removeFromSuperview];
+    _toastLabel = nil;
+    ++_toastToken;
+    _window.hidden = NO;
+    UIViewController *root = _window.rootViewController;
+    if (!root) return;
+    __block UIViewController *presenter = root;
+    while (presenter.presentedViewController)
+        presenter = presenter.presentedViewController;
+    __weak typeof(self) weakSelf = self;
+    void (^present)(void) = ^{
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:text.length <= 24 ? text : @"截图工具"
+                             message:text.length <= 24 ? nil : text
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:@"确定"
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.35 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf refreshWindowVisibility];
+            });
+        }]];
+        [presenter presentViewController:alert animated:YES completion:^{
+            [weakSelf refreshWindowVisibility];
+        }];
+    };
+    // 上一个单键提示弹窗还在：先收掉再弹新的，不叠两层。
+    if ([presenter isKindOfClass:UIAlertController.class] &&
+        ((UIAlertController *)presenter).actions.count == 1 &&
+        presenter.presentingViewController) {
+        presenter = presenter.presentingViewController;
+        [presenter dismissViewControllerAnimated:NO completion:present];
+    } else {
+        present();
+    }
+    [self refreshWindowVisibility];
+}
+
+// 进行中提示（识别中…/翻译中…）是 HUD 不是弹窗：保留小胶囊，
+// 免得系统弹窗挡住随后打开的 OCR/翻译卡片面板（面板保留自绘）。
+- (void)showProgressToast:(NSString *)text {
     if (!text.length || ![self ensureWindow]) return;
     [_toastLabel removeFromSuperview];
     UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -3377,6 +3448,7 @@ static BOOL STEditorIsOpen(void) {
         }];
     });
 }
+
 
 // ---------- 历史 ----------
 
@@ -4291,6 +4363,8 @@ static BOOL STEditorIsOpen(void) {
             UIView *card = strong2->_panelView.subviews.lastObject;
             UITextView *tv = (UITextView *)[card viewWithTag:9101];
             if ([tv isKindOfClass:[UITextView class]]) {
+                objc_setAssociatedObject(tv, &STOCRHighlightRangeKey, nil,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 tv.attributedText = [strong2 stOCRAttributedText:
                     [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
                      text, result]];
@@ -4311,15 +4385,15 @@ static BOOL STEditorIsOpen(void) {
 // 全屏 OCR 带坐标行段 → 逐段判是否需译（已是目标语言/纯数字
 // 符号跳过）→ 全部段合并成一次翻译请求（换行分隔，省逐段
 // 请求往返；回行数对不上才逐段补译）→ 译文标签盖回原位置，
-// 背景采样原图该区域平均色、字色按亮度黑白。覆盖方式跟随设置
-// 全屏翻译：盖住原文（不透明）/ 译文半透明（整层 alpha 滑杆值，
-// 原文透出来）。点覆盖层任意处
-// 或右上关闭键消失；再触发底部翻译同样先消失（toggle）。
+// 背景采样原图该区域平均色、字色按亮度黑白。译文恒盖住原文
+// （整层不透明）。只点右上关闭键消失，点任意处不关；
+// 再触发底部翻译同样先消失（toggle）。
+// 点某段在译文/原文间切换（底色同色不变，原文也是贴片显示）；
 // 长按某段译文选中该段（蓝框），不松手上下拖动可多选多段
 // （起始段到当前段之间全部高亮，往回拖缩小范围），松手后
 // 浮动「复制」键出现在末端段旁，点复制把选中段按原顺序
-// 换行拼起一起复制、覆盖层不关；选中状态下点任意处先取消
-// 选中，再点才关闭。系统编辑菜单被高层级窗口压住，故不用
+// 换行拼起一起复制、覆盖层不关；选中状态下点任意处仅取消
+// 选中，不关闭。系统编辑菜单被高层级窗口压住，故不用
 // 系统菜单（同 OCR 面板浮动复制键）。
 
 - (void)hideTranslateOverlay {
@@ -4328,6 +4402,7 @@ static BOOL STEditorIsOpen(void) {
     _translateOverlayView = nil;
     _translateAnchorLabel = nil;
     _translateEndLabel = nil;
+    _translateLongPressActive = NO;
     [_translateSelectedLabels removeAllObjects];
     [self refreshWindowVisibility];
 }
@@ -4344,13 +4419,48 @@ static BOOL STEditorIsOpen(void) {
 
 - (void)translateOverlayTapped:(UITapGestureRecognizer *)tap {
     (void)tap;
-    // 长按松手可能顺带触发覆盖层点按，0.6 秒内忽略，免误关。
+    // 点任意处不关闭覆盖层（只右上关闭键关）；选中状态下
+    // 点按仅取消选中。长按松手可能顺带触发覆盖层点按，
+    // 0.6 秒内忽略，免误取消选中。取消选中时记时间戳，
+    // 同一次点按冒泡到段标签时不误切换原文/译文。长按进行中
+    // （含静止长按单段：时间戳只在 Began 更新，松手时早已过
+    // 0.6 秒守卫）点按一律忽略，免把刚选中的单段清掉、松手
+    // 出不了复制键；滑动多选靠 Changed 刷新时间戳才没暴露。
+    if (_translateLongPressActive) return;
     if (CACurrentMediaTime() - _translateLongPressTime < 0.6) return;
-    if (_translateSelectedLabels.count) { // 先取消选中，不关闭
+    if (_translateSelectedLabels.count) {
         [self clearTranslateSelection];
+        _translateLongPressTime = CACurrentMediaTime();
+    }
+}
+
+// 点某段切换原文/译文：底色、字色、字号不变（背景同色），
+// 只换文字；再点切回。选中状态下点按仅取消选中不切换；
+// 长按松手 0.6 秒内不切换，免拖选结束误切。
+- (void)translateLabelTapped:(UITapGestureRecognizer *)tap {
+    UILabel *label = (UILabel *)tap.view;
+    if (![label isKindOfClass:[UILabel class]]) return;
+    if (_translateLongPressActive) return; // 同覆盖层点按，防清掉单段选中
+    if (CACurrentMediaTime() - _translateLongPressTime < 0.6) return;
+    if (_translateSelectedLabels.count) {
+        [self clearTranslateSelection];
+        _translateLongPressTime = CACurrentMediaTime();
         return;
     }
-    [self hideTranslateOverlay];
+    NSString *original =
+        objc_getAssociatedObject(label, &STTranslateOriginalKey);
+    NSString *translated =
+        objc_getAssociatedObject(label, &STTranslateTranslatedKey);
+    if (!original.length || !translated.length ||
+        [original isEqualToString:translated]) return;
+    BOOL showingOriginal =
+        [objc_getAssociatedObject(label,
+            &STTranslateShowingOriginalKey) boolValue];
+    showingOriginal = !showingOriginal;
+    objc_setAssociatedObject(label, &STTranslateShowingOriginalKey,
+                             @(showingOriginal),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    label.text = showingOriginal ? original : translated;
 }
 
 // 覆盖层内全部译文段（添加顺序即段顺序，复制按此拼）。
@@ -4433,6 +4543,7 @@ static BOOL STEditorIsOpen(void) {
         if (![label isKindOfClass:[UILabel class]] || !label.text.length)
             return;
         [self clearTranslateSelection];
+        _translateLongPressActive = YES;
         _translateAnchorLabel = label;
         [self updateTranslateSelectionToLabel:label];
     } else if (press.state == UIGestureRecognizerStateChanged) {
@@ -4443,7 +4554,13 @@ static BOOL STEditorIsOpen(void) {
         if (label && label != _translateEndLabel)
             [self updateTranslateSelectionToLabel:label];
     } else if (press.state == UIGestureRecognizerStateEnded ||
-               press.state == UIGestureRecognizerStateCancelled) {
+               press.state == UIGestureRecognizerStateCancelled ||
+               press.state == UIGestureRecognizerStateFailed) {
+        // 静止长按单段松手即出复制键；选中若被异常清掉但起始段
+        // 还在，补选起始段再出键，不要求先滑动多选。
+        _translateLongPressActive = NO;
+        if (!_translateSelectedLabels.count && _translateAnchorLabel)
+            [self updateTranslateSelectionToLabel:_translateAnchorLabel];
         if (_translateSelectedLabels.count)
             [self showTranslateCopyButton];
     }
@@ -4495,33 +4612,87 @@ static BOOL STSegmentNeedsTranslate(NSString *text) {
     return YES;
 }
 
-// 采样原图归一化区域（Vision 坐标原点左下）平均色作标签底。
-static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
-    if (!image.CGImage) return UIColor.systemBackgroundColor;
-    CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
-    CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
-    CGRect px = CGRectMake(norm.origin.x * pw,
-                           (1.0 - norm.origin.y - norm.size.height) * ph,
-                           MAX(1, norm.size.width * pw),
-                           MAX(1, norm.size.height * ph));
-    px = CGRectIntersection(px, CGRectMake(0, 0, pw, ph));
-    if (CGRectIsEmpty(px)) return UIColor.systemBackgroundColor;
-    CGImageRef part = CGImageCreateWithImageInRect(image.CGImage, px);
-    if (!part) return UIColor.systemBackgroundColor;
-    uint8_t rgba[4] = {0};
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(rgba, 1, 1, 8, 4, cs,
-        (CGBitmapInfo)(kCGImageAlphaPremultipliedLast |
-                       kCGBitmapByteOrder32Big));
-    if (cs) CGColorSpaceRelease(cs);
-    if (ctx) {
-        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
-        CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), part);
-        CGContextRelease(ctx);
+// 采样原图归一化区域（Vision 坐标原点左下）的底色与字色：
+// 区域上下外扩一圈取边缘行平均作底色（整段平均会被字迹拉暗，
+// 贴片就跟周围底色对不上、遮不住还显一块）；内层取离底色最远
+// 的像素作字色，贴近原文颜色。底色恒不透明，完全遮住原文。
+static void STSampleSegmentColors(UIImage *image, CGRect norm,
+                                  UIColor **bgOut, UIColor **fgOut) {
+    UIColor *bg = UIColor.systemBackgroundColor;
+    UIColor *fg = UIColor.labelColor;
+    if (image.CGImage) {
+        CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
+        CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
+        CGRect px = CGRectMake(norm.origin.x * pw,
+                               (1.0 - norm.origin.y - norm.size.height) * ph,
+                               MAX(1, norm.size.width * pw),
+                               MAX(1, norm.size.height * ph));
+        CGFloat padY = MAX(2.0, px.size.height * 0.35);
+        CGRect grown = CGRectInset(px, -2, -padY);
+        grown = CGRectIntersection(grown, CGRectMake(0, 0, pw, ph));
+        CGImageRef part = CGRectIsEmpty(grown) ? NULL
+            : CGImageCreateWithImageInRect(image.CGImage, grown);
+        if (part) {
+            enum { STGrid = 24 };
+            uint8_t rgba[STGrid * STGrid * 4] = {0};
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                rgba, STGrid, STGrid, 8, STGrid * 4, cs,
+                (CGBitmapInfo)(kCGImageAlphaPremultipliedLast |
+                               kCGBitmapByteOrder32Big));
+            if (cs) CGColorSpaceRelease(cs);
+            if (ctx) {
+                CGContextSetInterpolationQuality(ctx,
+                                                kCGInterpolationMedium);
+                CGContextDrawImage(ctx,
+                    CGRectMake(0, 0, STGrid, STGrid), part);
+                CGContextRelease(ctx);
+                // 上下边缘两行平均 = 底色（字迹不在边缘行）。
+                double sr = 0, sg = 0, sb = 0;
+                NSUInteger n = 0;
+                for (int y = 0; y < STGrid; y++) {
+                    if (y >= 2 && y < STGrid - 2) continue;
+                    for (int x = 0; x < STGrid; x++) {
+                        uint8_t *p = rgba + (y * STGrid + x) * 4;
+                        sr += p[0]; sg += p[1]; sb += p[2]; n++;
+                    }
+                }
+                if (n) {
+                    double br = sr / n, bgc = sg / n, bb = sb / n;
+                    bg = [UIColor colorWithRed:br / 255.0
+                                         green:bgc / 255.0
+                                          blue:bb / 255.0 alpha:1.0];
+                    // 内层离底色最远的像素 = 原文字色；距离太小
+                    // （采样不到字迹）退回按底色亮度黑白。
+                    double best = 0;
+                    uint8_t *bestPx = NULL;
+                    for (int y = 2; y < STGrid - 2; y++) {
+                        for (int x = 0; x < STGrid; x++) {
+                            uint8_t *p = rgba + (y * STGrid + x) * 4;
+                            double dr = p[0] - br, dg = p[1] - bgc,
+                                   db = p[2] - bb;
+                            double d = dr * dr + dg * dg + db * db;
+                            if (d > best) { best = d; bestPx = p; }
+                        }
+                    }
+                    if (bestPx && best > 60.0 * 60.0) {
+                        fg = [UIColor colorWithRed:bestPx[0] / 255.0
+                                             green:bestPx[1] / 255.0
+                                              blue:bestPx[2] / 255.0
+                                             alpha:1.0];
+                    } else {
+                        CGFloat lum = (br * 0.299 + bgc * 0.587 +
+                                       bb * 0.114) / 255.0;
+                        fg = lum > 0.55 ? UIColor.blackColor
+                                        : UIColor.whiteColor;
+                    }
+                }
+            }
+            CGImageRelease(part);
+        }
     }
-    CGImageRelease(part);
-    return [UIColor colorWithRed:rgba[0] / 255.0 green:rgba[1] / 255.0
-                            blue:rgba[2] / 255.0 alpha:1.0];
+    if (bgOut) *bgOut = bg;
+    if (fgOut) *fgOut = fg;
 }
 
 - (void)showTranslateOverlaySegments:(NSArray<NSDictionary *> *)segments
@@ -4556,44 +4727,59 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
                 rect.size.height,
             norm.size.width * rect.size.width,
             norm.size.height * rect.size.height);
-        frame = CGRectInset(frame, -3, -2);
-        frame.size.width = MIN(frame.size.width,
-            _window.bounds.size.width - frame.origin.x - 2);
+        // 字号跟随原文：Vision 段高约等于原字号，取段高 0.92
+        // 倍（英文升降部占高、汉字字面近满格），同参考视频
+        // 译文字大小与原文一致；译文更长时单行自动缩字塞进
+        // 原段宽，不换行、不溢出原位置。
+        CGFloat fontSize = MAX(8.0, MIN(48.0,
+                                        frame.size.height * 0.92));
+        // 贴片外扩盖严原文（含抗锯齿边缘），钳回窗口内。
+        frame = CGRectInset(frame, -4, -3);
+        frame = CGRectIntersection(frame, _window.bounds);
         if (frame.size.width < 8 || frame.size.height < 6) continue;
-        UIColor *bg = STSampleAverageColor(image, norm);
-        CGFloat r = 0, g = 0, b = 0, a = 0;
-        [bg getRed:&r green:&g blue:&b alpha:&a];
-        CGFloat lum = r * 0.299 + g * 0.587 + b * 0.114;
+        UIColor *bg = nil, *fg = nil;
+        STSampleSegmentColors(image, norm, &bg, &fg);
         UILabel *label = [[UILabel alloc] initWithFrame:frame];
         label.text = translated;
-        label.numberOfLines = 2;
+        label.numberOfLines = 1;
         label.adjustsFontSizeToFitWidth = YES;
-        label.minimumScaleFactor = 0.45;
-        label.font = [UIFont systemFontOfSize:
-            MAX(9.0, MIN(34.0, frame.size.height * 0.78))];
+        label.minimumScaleFactor = 0.4;
+        label.baselineAdjustment = UIBaselineAdjustmentAlignCenters;
+        label.textAlignment = NSTextAlignmentLeft; // 左边缘对齐原文
+        label.font = [UIFont systemFontOfSize:fontSize];
         label.backgroundColor = bg;
-        label.textColor = lum > 0.55 ? UIColor.blackColor
-                                     : UIColor.whiteColor;
-        // 盖住原文：整层不透明；译文半透明：整层 alpha 跟随滑杆，
-        // 原文从译文层下透出来。
-        label.alpha = STFullscreenTranslateModeValue() ==
-                STFullscreenTranslateTranslucent
-            ? STFullscreenTranslateAlphaValue() : 1.0;
-        label.layer.cornerRadius = 3;
+        label.textColor = fg;
+        // 恒盖住原文：整层不透明，底色采样自原文周围。
+        label.alpha = 1.0;
+        label.opaque = YES;
+        label.layer.cornerRadius = 1;
         label.layer.masksToBounds = YES;
-        // 长按选中此段译文、不松手上下拖动多选复制（短点仍
-        // 冒泡到覆盖层点按关闭）。
+        // 存原文/译文供点按切换（初始显示译文）。
+        objc_setAssociatedObject(label, &STTranslateOriginalKey,
+                                 seg[@"t"] ?: @"",
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        objc_setAssociatedObject(label, &STTranslateTranslatedKey,
+                                 translated,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        objc_setAssociatedObject(label,
+                                 &STTranslateShowingOriginalKey, @NO,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // 点按切换原文/译文；长按选中此段、不松手上下拖动
+        // 多选复制。短点同时冒泡到覆盖层点按（不关闭）。
         label.userInteractionEnabled = YES;
+        [label addGestureRecognizer:[[UITapGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(translateLabelTapped:)]];
         UILongPressGestureRecognizer *longPress =
             [[UILongPressGestureRecognizer alloc]
                 initWithTarget:self
                         action:@selector(translateLabelLongPressed:)];
-        longPress.minimumPressDuration = 0.45;
+        longPress.minimumPressDuration = 0.35; // 静止长按单段也灵敏触发
         longPress.allowableMovement = 30; // 识别前容差，拖选起步不误判失败
         [label addGestureRecognizer:longPress];
         [overlay addSubview:label];
     }
-    // 关闭键（右上，语义底）；点任意处同样消失。
+    // 关闭键（右上，语义底）；只此键关闭覆盖层。
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     CGFloat top = MAX(_window.safeAreaInsets.top, 12);
     close.frame = CGRectMake(_window.bounds.size.width - 52, top, 40, 40);
@@ -4608,7 +4794,7 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
         forControlEvents:UIControlEventTouchUpInside];
     [overlay addSubview:close];
     // 长按选中译文的浮动复制键（默认隐藏，样式同 OCR 面板选区
-    // 复制键）；半透明模式下也不跟随 alpha，始终清晰可点。
+    // 复制键），始终清晰可点。
     UIButton *selCopy = [UIButton buttonWithType:UIButtonTypeSystem];
     selCopy.tag = 9106;
     selCopy.hidden = YES;
@@ -4629,6 +4815,44 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
     [[self rootView] addSubview:overlay];
     _translateOverlayView = overlay;
     [self refreshWindowVisibility];
+}
+
+// URL翻译入口：无框选会话直接全屏翻译当前画面。覆盖层已在
+// 时再触发=关闭（同底部翻译 toggle）；框选/面板先干净退出
+// （贴图保留），隐藏整窗抓屏免贴图/面板进识别图，状态栏
+// 安全区裁切与底部全屏翻译一致，之后走同一覆盖层路径。
+- (void)showFullscreenTranslate {
+    if (![self ensureWindow]) return;
+    if (_translateOverlayView) { [self hideTranslateOverlay]; return; }
+    if (_ocrInFlight) return;
+    [self dismissPanel];
+    if (_cropView) [self exitCropAnimated:NO];
+    CGRect bounds = _window.bounds;
+    CGRect rect = bounds;
+    CGFloat topInset = _window.safeAreaInsets.top;
+    if (topInset > 0 && topInset < rect.size.height - 40) {
+        rect.origin.y += topInset;
+        rect.size.height -= topInset;
+    }
+    _window.hidden = YES;
+    [CATransaction flush];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.16 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        UIImage *shot = STNormalizedScreenImage(STCaptureScreenNow(),
+                                                bounds.size);
+        UIImage *crop = shot.CGImage
+            ? STCropImage(shot, rect, bounds.size) : nil;
+        if (!crop || STImageIsMostlyBlack(crop)) {
+            [strong refreshWindowVisibility];
+            [strong showToast:@"无法获取当前画面"];
+            return;
+        }
+        [strong runFullscreenTranslate:crop inRect:rect];
+    });
 }
 
 - (void)runFullscreenTranslate:(UIImage *)image inRect:(CGRect)rect {
@@ -4785,6 +5009,173 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
     return attr;
 }
 
+// OCR 卡片选择模式切换（参考视频工具键切粒度）：整段=长按自由选字
+// （原样，链接/数字点按照常）；逐行=点哪行选哪行；逐词=点哪个词
+// 选哪个词（中文逐字、英文/数字整词）。逐行/逐词点选即复制，
+// 选中范围蓝色背景+白字，点空白处取消选中。模式存偏好下次记住。
+- (NSInteger)stOCRSelectMode {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSNumber *stored = CFBridgingRelease(CFPreferencesCopyAppValue(
+        CFSTR("STOCRSelectMode"), ST_DOMAIN));
+    NSInteger mode = [stored isKindOfClass:[NSNumber class]]
+        ? stored.integerValue : 0;
+    return MIN(2, MAX(0, mode));
+}
+
+// 按当前高亮范围重建文本标注（蓝底白字），保留滚动位置。
+// range 为 NSNotFound/空 = 无选中，清掉蓝底恢复原标注。
+- (void)stOCRApplyHighlight:(NSRange)range toTextView:(UITextView *)tv {
+    if (![tv isKindOfClass:[UITextView class]]) return;
+    BOOL valid = range.location != NSNotFound && range.length &&
+                 NSMaxRange(range) <= tv.text.length;
+    objc_setAssociatedObject(tv, &STOCRHighlightRangeKey,
+        valid ? [NSValue valueWithRange:range] : nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSMutableAttributedString *attr =
+        [[self stOCRAttributedText:tv.text] mutableCopy];
+    if (valid) {
+        [attr addAttributes:@{
+            NSBackgroundColorAttributeName: UIColor.systemBlueColor,
+            NSForegroundColorAttributeName: UIColor.whiteColor,
+        } range:range];
+    }
+    CGPoint offset = tv.contentOffset;
+    tv.attributedText = attr;
+    tv.contentOffset = offset;
+}
+
+- (void)ocrSelectModeChanged:(UISegmentedControl *)sender {
+    NSInteger mode = MIN(2, MAX(0, sender.selectedSegmentIndex));
+    CFPreferencesSetAppValue(CFSTR("STOCRSelectMode"),
+        (__bridge CFPropertyListRef)@(mode), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    UIView *card = sender.superview;
+    UITextView *tv = (UITextView *)[card viewWithTag:9101];
+    if (![tv isKindOfClass:[UITextView class]]) return;
+    objc_setAssociatedObject(tv, &STOCRSelectModeKey, @(mode),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // 点选复制手势只在逐行/逐词启用；整段关掉，链接/数字点按
+    // 与长按选字完全走原路径不被手势吞掉。
+    for (UIGestureRecognizer *g in tv.gestureRecognizers)
+        if ([g.name isEqualToString:@"stOCRSelectTap"])
+            g.enabled = mode != 0;
+    // 切模式清掉旧选中（蓝底+自由选区+浮动复制键）。
+    [self stOCRApplyHighlight:NSMakeRange(NSNotFound, 0) toTextView:tv];
+    tv.selectedRange = NSMakeRange(0, 0);
+    UIButton *selCopy = (UIButton *)[card viewWithTag:9105];
+    if ([selCopy isKindOfClass:[UIButton class]]) selCopy.hidden = YES;
+}
+
+// 点中位置对应的选择单元范围：逐行=整行（去首尾空白），
+// 逐词=汉字/假名逐字、韩文连字、英文数字整词（含词内
+// . , ' - @ 连接符与 % 后缀、电话 + 前缀），其余符号单个。
+- (NSRange)stOCRUnitRangeInText:(NSString *)text
+                        atIndex:(NSUInteger)index mode:(NSInteger)mode {
+    if (!text.length || index >= text.length)
+        return NSMakeRange(NSNotFound, 0);
+    if (mode == 1) {
+        NSRange line = [text lineRangeForRange:NSMakeRange(index, 0)];
+        NSCharacterSet *ws =
+            NSCharacterSet.whitespaceAndNewlineCharacterSet;
+        while (line.length &&
+               [ws characterIsMember:[text characterAtIndex:line.location]]) {
+            line.location++;
+            line.length--;
+        }
+        while (line.length &&
+               [ws characterIsMember:
+                   [text characterAtIndex:NSMaxRange(line) - 1]])
+            line.length--;
+        return line.length ? line : NSMakeRange(NSNotFound, 0);
+    }
+    unichar c = [text characterAtIndex:index];
+    if ([NSCharacterSet.whitespaceAndNewlineCharacterSet
+            characterIsMember:c])
+        return NSMakeRange(NSNotFound, 0);
+    // 汉字/假名逐字选（视频里「广」「电」分开点）。
+    if ((c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) ||
+        (c >= 0x3040 && c <= 0x30FF))
+        return NSMakeRange(index, 1);
+    NSCharacterSet *alnum = NSCharacterSet.alphanumericCharacterSet;
+    BOOL hangul = c >= 0xAC00 && c <= 0xD7AF;
+    if (!hangul && ![alnum characterIsMember:c])
+        return [text rangeOfComposedCharacterSequenceAtIndex:index];
+    // 词体：字母数字（韩文只连韩文）；连接符两侧都是词体才并入，
+    // 句末标点、斜杠（29/192）不粘连。
+    NSCharacterSet *connectors = [NSCharacterSet
+        characterSetWithCharactersInString:@".,'’-_@"];
+    BOOL (^isBody)(unichar) = ^BOOL(unichar ch) {
+        return hangul ? (ch >= 0xAC00 && ch <= 0xD7AF)
+                      : [alnum characterIsMember:ch];
+    };
+    NSUInteger start = index, end = index + 1;
+    while (start > 0) {
+        unichar prev = [text characterAtIndex:start - 1];
+        if (isBody(prev)) { start--; continue; }
+        if (!hangul && start >= 2 &&
+            [connectors characterIsMember:prev] &&
+            isBody([text characterAtIndex:start - 2])) {
+            start -= 2;
+            continue;
+        }
+        break;
+    }
+    while (end < text.length) {
+        unichar next = [text characterAtIndex:end];
+        if (isBody(next)) { end++; continue; }
+        if (!hangul && end + 1 < text.length &&
+            [connectors characterIsMember:next] &&
+            isBody([text characterAtIndex:end + 1])) {
+            end += 2;
+            continue;
+        }
+        break;
+    }
+    if (!hangul && end < text.length &&
+        [text characterAtIndex:end] == '%')
+        end++; // 百分号跟数字走
+    if (!hangul && start > 0 &&
+        [text characterAtIndex:start - 1] == '+' &&
+        [NSCharacterSet.decimalDigitCharacterSet
+            characterIsMember:[text characterAtIndex:start]])
+        start--; // 国际电话 + 前缀
+    return NSMakeRange(start, end - start);
+}
+
+// 逐行/逐词点选：命中单元蓝底高亮并立即复制（小胶囊提示，
+// 不弹系统弹窗免得连点选每次都要点确定）；点空白取消选中。
+- (void)ocrTextTapped:(UITapGestureRecognizer *)gesture {
+    UITextView *tv = (UITextView *)gesture.view;
+    if (![tv isKindOfClass:[UITextView class]]) return;
+    NSInteger mode = [objc_getAssociatedObject(tv, &STOCRSelectModeKey)
+        integerValue];
+    if (mode == 0 || !tv.text.length) return;
+    // locationInView 为内容坐标（bounds 原点即滚动偏移），
+    // 减 textContainerInset 换到 layoutManager 容器坐标。
+    CGPoint point = [gesture locationInView:tv];
+    point.x -= tv.textContainerInset.left;
+    point.y -= tv.textContainerInset.top;
+    NSUInteger index = [tv.layoutManager
+        characterIndexForPoint:point inTextContainer:tv.textContainer
+        fractionOfDistanceBetweenInsertionPoints:NULL];
+    NSRange unit = NSMakeRange(NSNotFound, 0);
+    if (index < tv.text.length) {
+        // characterIndex 返回最近字，点空白太远不误选邻字。
+        CGRect glyph = [tv.layoutManager
+            boundingRectForGlyphRange:NSMakeRange(index, 1)
+                      inTextContainer:tv.textContainer];
+        if (CGRectContainsPoint(CGRectInset(glyph, -14, -8), point))
+            unit = [self stOCRUnitRangeInText:tv.text
+                                      atIndex:index mode:mode];
+    }
+    [self stOCRApplyHighlight:unit toTextView:tv];
+    if (unit.location == NSNotFound || !unit.length) return;
+    tv.selectedRange = NSMakeRange(unit.location, 0);
+    UIPasteboard.generalPasteboard.string =
+        [tv.text substringWithRange:unit];
+    [self showProgressToast:@"已复制"];
+}
+
 // 点普通数字复制它（不关面板）；链接/手机号点按先关面板+结束
 // 框选会话再手动跳转（返回 NO 阻止系统默认，避免窗口还盖着就跳）；
 // 长按预览/选字不跳转不关闭。
@@ -4840,8 +5231,8 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
     CGFloat bx = MIN(MAX(8, x + r.size.width / 2 - bw / 2),
                      card.bounds.size.width - bw - 8);
     CGFloat by = y - bh - 8; // 选区上方，太靠顶改下方
-    if (by < 52) by = y + r.size.height + 8;
-    by = MIN(MAX(52, by), card.bounds.size.height - bh - 64);
+    if (by < 88) by = y + r.size.height + 8;
+    by = MIN(MAX(88, by), card.bounds.size.height - bh - 64);
     btn.frame = CGRectMake(bx, by, bw, bh);
     [card bringSubviewToFront:btn];
     btn.hidden = NO;
@@ -4888,7 +5279,12 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
         CGPoint offset = tv.contentOffset;
         NSRange selection = tv.selectedRange;
         tv.font = [UIFont systemFontOfSize:size];
-        tv.attributedText = [self stOCRAttributedText:tv.text];
+        // 重标注后恢复逐行/逐词蓝底选中（无选中即普通重标注）。
+        NSValue *hl = objc_getAssociatedObject(tv,
+                                               &STOCRHighlightRangeKey);
+        [self stOCRApplyHighlight:hl ? hl.rangeValue
+                                     : NSMakeRange(NSNotFound, 0)
+                       toTextView:tv];
         tv.contentOffset = offset;
         if (selection.location != NSNotFound &&
             NSMaxRange(selection) <= tv.text.length)
@@ -4930,9 +5326,30 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
     bigA.textAlignment = NSTextAlignmentCenter;
     bigA.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     [card addSubview:bigA];
+    // 选择模式切换（整段/逐行/逐词，系统分段控件）：逐行/逐词
+    // 点选即复制、选中蓝底；整段保持长按选字+链接/数字点按。
+    UISegmentedControl *modeSeg = [[UISegmentedControl alloc]
+        initWithItems:@[@"整段", @"逐行", @"逐词"]];
+    modeSeg.tag = 9104;
+    modeSeg.frame = CGRectMake(16, 48, cardBounds.size.width - 32, 32);
+    modeSeg.selectedSegmentIndex = [self stOCRSelectMode];
+    modeSeg.selectedSegmentTintColor = UIColor.systemBlueColor;
+    [modeSeg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.whiteColor,
+        NSFontAttributeName: [UIFont systemFontOfSize:14
+                                               weight:UIFontWeightSemibold],
+    } forState:UIControlStateSelected];
+    [modeSeg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.labelColor,
+        NSFontAttributeName: [UIFont systemFontOfSize:14],
+    } forState:UIControlStateNormal];
+    modeSeg.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [modeSeg addTarget:self action:@selector(ocrSelectModeChanged:)
+      forControlEvents:UIControlEventValueChanged];
+    [card addSubview:modeSeg];
     UITextView *tv = [[UITextView alloc]
-        initWithFrame:CGRectMake(16, 52, cardBounds.size.width - 32,
-                                 cardBounds.size.height - 52 - 64)];
+        initWithFrame:CGRectMake(16, 88, cardBounds.size.width - 32,
+                                 cardBounds.size.height - 88 - 64)];
     tv.tag = 9101;
     tv.editable = NO;
     tv.selectable = YES;
@@ -4949,6 +5366,15 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
     tv.delegate = self; // 普通数字 stnum 拦截复制，链接/电话先关会话再跳转
     tv.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     tv.attributedText = [self stOCRAttributedText:text];
+    objc_setAssociatedObject(tv, &STOCRSelectModeKey,
+                             @([self stOCRSelectMode]),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UITapGestureRecognizer *selectTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(ocrTextTapped:)];
+    selectTap.name = @"stOCRSelectTap";
+    selectTap.enabled = [self stOCRSelectMode] != 0;
+    selectTap.cancelsTouchesInView = YES; // 逐行/逐词点选不触发链接跳转
+    [tv addGestureRecognizer:selectTap];
     tv.backgroundColor = UIColor.secondarySystemBackgroundColor;
     tv.layer.cornerRadius = 12;
     tv.autoresizingMask =
@@ -5064,6 +5490,8 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
         [button setTitle:@"复制译文" forState:UIControlStateNormal];
         UITextView *tv = (UITextView *)[button.superview viewWithTag:9101];
         if ([tv isKindOfClass:[UITextView class]]) {
+            objc_setAssociatedObject(tv, &STOCRHighlightRangeKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             tv.attributedText = [strong stOCRAttributedText:
                 [NSString stringWithFormat:@"【原文】\n%@\n\n【译文】\n%@",
                  text, result]];
@@ -5396,6 +5824,10 @@ static UIColor *STSampleAverageColor(UIImage *image, CGRect norm) {
 
 + (void)showHistory {
     [[STSnapManager shared] showHistory];
+}
+
++ (void)showFullscreenTranslate {
+    [[STSnapManager shared] showFullscreenTranslate];
 }
 
 @end
