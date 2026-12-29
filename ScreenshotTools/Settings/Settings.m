@@ -1008,15 +1008,6 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 
 // ---------------------------------------------------------------- watermark library
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat w = CGRectGetWidth(self.contentView.bounds), h = CGRectGetHeight(self.contentView.bounds);
-    self.thumb.frame = CGRectMake(6, 6, w - 12, MAX(0, h - 32));
-    self.caption.frame = CGRectMake(2, h - 24, w - 4, 20);
-    self.checkBadge.frame = CGRectMake(w - 24, 6, 18, 18);
-}
-@end
-
 @interface STWatermarkLibraryController ()
 @property(nonatomic,strong) UICollectionView *grid;
 @property(nonatomic,strong) NSArray<NSString *> *files;
