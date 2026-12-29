@@ -2090,8 +2090,8 @@ static BOOL STEditorIsOpen(void) {
     BOOL _scanInFlight;       // 扫码进行中，连点守卫
     UIView *_scanLineView;    // OCR/扫码红色扫描线容器（不挡触摸）
     UIView *_translateOverlayView; // 底部全屏翻译原位覆盖层
-    __weak UILabel *_translateAnchorLabel; // 最近点选的译文段（复制键定位）
-    __weak UILabel *_translateLongPressLabel; // 本次长按的段（防松手误点按它）
+    UILabel *_translateAnchorLabel; // 最近点选的译文段（复制键定位；强引用，关覆盖层时清 nil）
+    UILabel *_translateLongPressLabel; // 本次长按的段（防松手误点按它；强引用，关覆盖层时清 nil）
     NSMutableArray<UILabel *> *_translateSelectedLabels; // 已选译文段（不连续点选）
     BOOL _translateSelectMode; // 长按进入点选模式：点段逐个加/减选，不再切换原文
     NSTimeInterval _translateLongPressTime; // 防长按松手误取消选中
