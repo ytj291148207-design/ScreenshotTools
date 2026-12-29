@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 // 常驻窗口 toast（编辑器复制退出后提示等）。
 + (void)showToast:(NSString *)text;
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
+// 打开历史贴图面板（URL历史入口；同 STPinView showHistory）。
++ (void)showHistory;
 @end
 
 // 键盘侠 HelloKbAI 联动：向其截图工具栏注册贴图/编辑/套壳/复制四按钮（全屏+选区）。

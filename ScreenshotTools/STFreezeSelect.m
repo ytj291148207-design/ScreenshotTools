@@ -5798,6 +5798,10 @@ static void STSampleSegmentColors(UIImage *image, CGRect norm,
     [[STSnapManager shared] addHistoryImage:image rect:rect kind:kind];
 }
 
++ (void)showHistory {
+    [[STSnapManager shared] showHistory];
+}
+
 @end
 
 @implementation STPinView
