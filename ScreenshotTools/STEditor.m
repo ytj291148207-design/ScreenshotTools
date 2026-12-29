@@ -112,10 +112,8 @@ static void STEditorRemoveTempFile(NSString *path) {
 }
 
 // ---------------------------------------------------------------- 套壳素材缓存
-// 自定义素材每次 applyOnce 都要重读 PNG+CFG 并解码壳图；这里按素材 identifier
-// 缓存解码后的壳图+quad（内置素材本就常驻，同样走此路统一合成），套壳与预热
-// 共用。identifier 变化（换素材）立即失效；同 id 重新导入靠 60 秒 TTL 兜底，
-// 预热/套壳时过期自动重读。合成仍走 STComposite/STCompositeRegion，与
+// 壳图+quad 由 STFrame 多条 LRU 缓存预解码持有（切换素材来回不重复
+// 解码），套壳与预热共用。合成仍走 STComposite/STCompositeRegion，与
 // applyOnce 完全同一路径（区域居中 aspect-fit / 整屏 cfg 合成不变）。
 static NSLock *STEditorShellCacheLock(void) {
     static NSLock *lock;
@@ -123,49 +121,34 @@ static NSLock *STEditorShellCacheLock(void) {
     dispatch_once(&once, ^{ lock = [NSLock new]; });
     return lock;
 }
-static NSString *gSTEditorShellIdentifier;
-static UIImage *gSTEditorShellImage;
-static STQuad gSTEditorShellQuad;
-static NSDate *gSTEditorShellDate;
-static const NSTimeInterval kSTEditorShellCacheTTL = 60.0;
-
+// 壳图本体由 STFrame 多条 LRU 缓存持有（预解码，切换素材不重复解码）；
+// 这里只记上次 prepare 过的指针：readOverlayImage 命中缓存仅 open+fstat+
+// 查表，指针不变即已解码图直接用，换素材/同 id 重导入指针变化才重新
+// prepare。不再用 identifier+TTL 猜新鲜度（旧版 60 秒过期必重读、
+// 同 id 重导入 60 秒内还可能用旧壳）。
+static UIImage *gSTEditorPreparedShell;
 static BOOL STEditorCachedShell(STActiveFrame *selection, UIImage **outImage, STQuad *outQuad) {
-    NSString *identifier = selection.identifier;
-    if (!identifier.length) return NO;
+    UIImage *shell = nil;
+    STQuad quad;
+    if (![selection readOverlayImage:&shell quad:&quad] || !shell.CGImage) return NO;
     NSLock *lock = STEditorShellCacheLock();
-    [lock lock]; // 持锁解码：预热与套壳并发时只解码一次，后到者直接命中
-    BOOL fresh = gSTEditorShellImage && [gSTEditorShellIdentifier isEqualToString:identifier] &&
-                 gSTEditorShellDate && fabs(gSTEditorShellDate.timeIntervalSinceNow) < kSTEditorShellCacheTTL;
-    if (!fresh) {
-        UIImage *shell = nil;
-        STQuad quad;
-        if ([selection readOverlayImage:&shell quad:&quad] && shell.CGImage) {
-            // 后台线程同步解码，合成时不再等懒解码（预热时这步提前完成）。
-            if ([shell respondsToSelector:@selector(prepareForDisplay)]) shell = [shell performSelector:@selector(prepareForDisplay)] ?: shell;
-            gSTEditorShellIdentifier = [identifier copy];
-            gSTEditorShellImage = shell;
-            gSTEditorShellQuad = quad;
-            gSTEditorShellDate = [NSDate date];
-            fresh = YES;
-        } else if (![gSTEditorShellIdentifier isEqualToString:identifier]) {
-            gSTEditorShellIdentifier = nil;
-            gSTEditorShellImage = nil;
-            gSTEditorShellDate = nil;
-        }
+    [lock lock];
+    if (shell != gSTEditorPreparedShell) {
+        UIImage *prepared = shell;
+        if ([shell respondsToSelector:@selector(prepareForDisplay)])
+            prepared = [shell performSelector:@selector(prepareForDisplay)] ?: shell;
+        gSTEditorPreparedShell = prepared;
     }
-    if (fresh) {
-        if (outImage) *outImage = gSTEditorShellImage;
-        if (outQuad) *outQuad = gSTEditorShellQuad;
-    }
+    shell = gSTEditorPreparedShell;
     [lock unlock];
-    return fresh;
+    if (outImage) *outImage = shell;
+    if (outQuad) *outQuad = quad;
+    return YES;
 }
 static void STEditorClearShellCache(void) {
     NSLock *lock = STEditorShellCacheLock();
     [lock lock];
-    gSTEditorShellIdentifier = nil;
-    gSTEditorShellImage = nil;
-    gSTEditorShellDate = nil;
+    gSTEditorPreparedShell = nil;
     [lock unlock];
 }
 static UIImage *STEditorApplyFrame(STActiveFrame *selection, UIImage *image, BOOL region) {
@@ -396,20 +379,7 @@ static UIColor *STEditorColorHex(uint32_t hex, CGFloat alpha) {
                             blue:(hex & 0xFF) / 255.0 alpha:alpha];
 }
 
-// StayShot palette: cyan, lime, amber, black, accent red (last two reconstructed).
-static UIColor *STEditorPaletteColor(NSInteger index) {
-    static NSArray<NSNumber *> *colors;
-    if (!colors) colors = @[@0x0AC7F2, @0xA3FF00, @0xFFC20A, @0x000000, @0xFA5151];
-    NSInteger i = MAX(0, MIN((NSInteger)colors.count - 1, index));
-    return STEditorColorHex(colors[(NSUInteger)i].unsignedIntValue, 1.0);
-}
-
 static UIColor *STEditorAccentColor(void) { return STEditorColorHex(0xFA5151, 1.0); }
-
-static CGFloat STEditorThicknessScale(NSInteger index) {
-    static const CGFloat scales[3] = {0.7, 1.0, 1.35};
-    return scales[(NSUInteger)MAX(0, MIN(2, index))];
-}
 
 static CGFloat STEditorBaseLineWidth(STTool tool) {
     switch (tool) {
@@ -548,13 +518,19 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
 @property(nonatomic) CGPoint end;   // normalized
 @property(nonatomic) CGRect rect;   // normalized, standardized
 @property(nonatomic,strong) NSMutableArray<NSValue *> *points; // normalized CGPoint
-@property(nonatomic,strong) NSMutableArray<NSValue *> *cellRects; // normalized CGRect
-@property(nonatomic,strong) NSMutableArray<UIColor *> *cellColors;
 @property(nonatomic) NSInteger sequenceNumber;
 @property(nonatomic,copy) NSString *text;
 @property(nonatomic) CGFloat strength; // highlight darkness alpha / magnifier zoom (B 相对 A 的放大倍数)
 @property(nonatomic) CGFloat radius; // magnifier: A 区宽度 pt（创建时）；rect=A 区，end=B 区中心（均归一化）
 @property(nonatomic) CGFloat cornerRadius; // highlight corner radius, normalized
+// 脏区/测量缓存（不参与复制保存语义，copy 时一并带上免重算）
+@property(nonatomic) CGRect cachedPointBounds; // 归一化点集包围盒
+@property(nonatomic) NSUInteger cachedPointCount;
+@property(nonatomic,copy) NSString *cachedTextMeasure;
+@property(nonatomic) CGFloat cachedTextLineWidth;
+@property(nonatomic) CGPoint cachedTextStart;
+@property(nonatomic) CGSize cachedTextCanvasSize;
+@property(nonatomic) CGRect cachedTextCanvasRect;
 @end
 
 @implementation STEditorAnnotation
@@ -562,8 +538,6 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
     if ((self = [super init])) {
         _color = UIColor.systemBlueColor;
         _points = [NSMutableArray array];
-        _cellRects = [NSMutableArray array];
-        _cellColors = [NSMutableArray array];
     }
     return self;
 }
@@ -578,13 +552,18 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
     copy.end = self.end;
     copy.rect = self.rect;
     copy.points = [self.points mutableCopy];
-    copy.cellRects = [self.cellRects mutableCopy];
-    copy.cellColors = [self.cellColors mutableCopy];
     copy.sequenceNumber = self.sequenceNumber;
     copy.text = self.text;
     copy.strength = self.strength;
     copy.radius = self.radius;
     copy.cornerRadius = self.cornerRadius;
+    copy.cachedPointBounds = self.cachedPointBounds;
+    copy.cachedPointCount = self.cachedPointCount;
+    copy.cachedTextMeasure = self.cachedTextMeasure;
+    copy.cachedTextLineWidth = self.cachedTextLineWidth;
+    copy.cachedTextStart = self.cachedTextStart;
+    copy.cachedTextCanvasSize = self.cachedTextCanvasSize;
+    copy.cachedTextCanvasRect = self.cachedTextCanvasRect;
     return copy;
 }
 @end
@@ -712,7 +691,6 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
       withAttributes:attrs];
 }
 
-
 // 放大镜标注式：rect = A 区（归一化），end = B 区中心（归一化），
 // strength = 放大倍数，B 尺寸 = A 尺寸 × 倍数（超画布时等比封顶）。
 static CGSize STMagnifierBSize(CGRect aCanvas, CGFloat zoom, CGSize size) {
@@ -746,7 +724,7 @@ static CGRect STMagnifierBRect(STEditorAnnotation *annotation, CGSize size) {
                       bSize.width, bSize.height);
 }
 
-static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler, UIImage *baseImage) {
+static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler, UIImage *baseImage, CGRect clipRect) {
     if (!ctx || !annotation || size.width <= 0 || size.height <= 0) return;
     if (annotation.kind == STAnnotationKindHighlight) return; // veil handled by caller
     CGContextSaveGState(ctx);
@@ -798,13 +776,25 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGPoint p = STPointToCanvas(annotation.points.firstObject.CGPointValue, size);
             CGContextFillEllipseInRect(ctx, CGRectMake(p.x - w / 2.0, p.y - w / 2.0, w, w));
         } else if (annotation.points.count > 1) {
-            CGPoint p = STPointToCanvas(annotation.points.firstObject.CGPointValue, size);
-            CGContextMoveToPoint(ctx, p.x, p.y);
+            // 脏区裁剪：只建与脏区相交的连续段（长笔画每帧不再整条建路径；
+            // 连续段内连接/半透明叠加与整条描边一致，段界落在脏区外）。
+            CGRect clip = CGRectInset(clipRect, -w, -w);
+            BOOL inRun = NO;
+            CGPoint prev = STPointToCanvas(annotation.points.firstObject.CGPointValue, size);
             for (NSUInteger i = 1; i < annotation.points.count; i++) {
-                p = STPointToCanvas(annotation.points[i].CGPointValue, size);
-                CGContextAddLineToPoint(ctx, p.x, p.y);
+                CGPoint p = STPointToCanvas(annotation.points[i].CGPointValue, size);
+                CGRect seg = CGRectMake(MIN(prev.x, p.x), MIN(prev.y, p.y),
+                                        fabs(p.x - prev.x), fabs(p.y - prev.y));
+                if (CGRectIntersectsRect(seg, clip)) {
+                    if (!inRun) { CGContextMoveToPoint(ctx, prev.x, prev.y); inRun = YES; }
+                    CGContextAddLineToPoint(ctx, p.x, p.y);
+                } else if (inRun) {
+                    CGContextStrokePath(ctx);
+                    inRun = NO;
+                }
+                prev = p;
             }
-            CGContextStrokePath(ctx);
+            if (inRun) CGContextStrokePath(ctx);
         }
         CGContextRestoreGState(ctx);
         return;
@@ -871,6 +861,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                                                                 CGRectGetMinY(rectCanvas) + r * cell,
                                                                 cell, cell), rectCanvas);
                 if (cellRect.size.width < 0.5 || cellRect.size.height < 0.5) continue;
+                if (!CGRectIntersectsRect(cellRect, clipRect)) continue; // 脏区外格子不采样不填
                 CGRect normalized = STRectToNormalized(cellRect, size);
                 UIColor *color = [sampler averageColorInNormalizedRect:normalized] ?: [UIColor colorWithWhite:0.5 alpha:1];
                 CGContextSetFillColorWithColor(ctx, color.CGColor);
@@ -1044,8 +1035,6 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGFloat _editOriginalStrength;
     CGFloat _editOriginalRadius; // magnifier A 区宽度，取消手势时与 rect/end/strength 一并还原
     CGRect _editOriginalCanvasRect;
-    NSMutableSet<NSString *> *_mosaicKeys;
-    CGPoint _lastMosaicCanvas;
     BOOL _textTapPending;
     CGPoint _textTapStartCanvas;
     CGPoint _textTapNormalized;
@@ -1070,8 +1059,84 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         self.multipleTouchEnabled = NO;
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
+        // 底图在 imageView 独立图层缓存，本画布只画标注；脏区重绘时
+        // drawRect 只收到失效区，底图与区外标注都不重绘（长图关键）。
+        self.contentMode = UIViewContentModeRedraw;
     }
     return self;
+}
+
+// 标注在画布上的脏区（含线宽/箭头编号/文字阴影/手柄余量）。
+// 高亮面纱覆盖全图，恒全脏。
+- (CGRect)dirtyRectForAnnotation:(STEditorAnnotation *)annotation {
+    CGSize size = self.bounds.size;
+    if (!annotation || size.width <= 0 || size.height <= 0) return self.bounds;
+    if (annotation.kind == STAnnotationKindHighlight) return self.bounds;
+    CGFloat minSide = MIN(size.width, size.height);
+    CGFloat pad = MAX(28.0, STCanvasLineWidth(annotation.lineWidth, size) * 3.0);
+    CGRect r = CGRectZero;
+    switch (annotation.kind) {
+        case STAnnotationKindArrow: {
+            CGPoint a = STPointToCanvas(annotation.start, size);
+            CGPoint b = STPointToCanvas(annotation.end, size);
+            r = CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
+            if (annotation.sequenceNumber > 0)
+                pad = MAX(pad, MAX(STCanvasLineWidth(annotation.lineWidth, size) * 2.6,
+                                   minSide * 0.023) * 2.0 + 4.0);
+            break;
+        }
+        case STAnnotationKindBrush:
+        case STAnnotationKindShape: {
+            if (annotation.points.count) {
+                // 点集包围盒增量缓存：笔画只追加点，每帧只扩新点，
+                // 不整条重扫（长笔画脏区判定 O(新点)）。
+                if (annotation.cachedPointCount > annotation.points.count ||
+                    annotation.cachedPointCount == 0) {
+                    annotation.cachedPointCount = 0;
+                    annotation.cachedPointBounds = CGRectNull;
+                }
+                CGRect bounds = annotation.cachedPointBounds;
+                for (NSUInteger i = annotation.cachedPointCount;
+                     i < annotation.points.count; i++) {
+                    CGPoint p = annotation.points[i].CGPointValue;
+                    CGRect pointRect = CGRectMake(p.x, p.y, 0, 0);
+                    bounds = CGRectIsNull(bounds) ? pointRect
+                                                  : CGRectUnion(bounds, pointRect);
+                }
+                annotation.cachedPointBounds = bounds;
+                annotation.cachedPointCount = annotation.points.count;
+                r = STRectToCanvas(bounds, size);
+            } else {
+                r = STRectToCanvas(annotation.rect, size);
+            }
+            break;
+        }
+        case STAnnotationKindText:
+            r = [self canvasRectForTextAnnotation:annotation];
+            pad = MAX(pad, MAX(10.0, annotation.lineWidth * minSide) * 0.25);
+            break;
+        case STAnnotationKindMagnifier:
+            r = CGRectUnion(STRectToCanvas(CGRectStandardize(annotation.rect), size),
+                            STMagnifierBRect(annotation, size));
+            pad = MAX(pad, 20.0); // B 区阴影
+            break;
+        default:
+            r = STRectToCanvas(CGRectStandardize(annotation.rect), size);
+            break;
+    }
+    if (CGRectIsEmpty(r) && r.size.width <= 0 && r.size.height <= 0) return self.bounds;
+    return CGRectIntersection(CGRectInset(r, -pad, -pad), self.bounds);
+}
+- (void)invalidateRect:(CGRect)rect {
+    if (CGRectIsEmpty(rect)) return;
+    if (CGRectContainsRect(rect, self.bounds)) [self setNeedsDisplay];
+    else [self setNeedsDisplayInRect:rect];
+}
+- (void)invalidateAnnotation:(STEditorAnnotation *)annotation {
+    [self invalidateRect:[self dirtyRectForAnnotation:annotation]];
+}
+- (void)invalidateFromRect:(CGRect)oldRect toAnnotation:(STEditorAnnotation *)annotation {
+    [self invalidateRect:CGRectUnion(oldRect, [self dirtyRectForAnnotation:annotation])];
 }
 
 - (BOOL)isDrawingTool:(STTool)tool {
@@ -1084,7 +1149,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     [self.annotations addObject:annotation];
     if (STAnnotationIsEditable(annotation)) self.selectedIndex = (NSInteger)self.annotations.count - 1;
     [self.delegate canvasDidChange:self];
-    [self setNeedsDisplay];
+    [self invalidateAnnotation:annotation];
 }
 
 - (CGPoint)clampedCanvasPoint:(CGPoint)p {
@@ -1106,6 +1171,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (CGRect)canvasRectForTextAnnotation:(STEditorAnnotation *)annotation {
     CGSize size = self.bounds.size;
     if (!annotation.text.length || size.width <= 0 || size.height <= 0) return CGRectZero;
+    // 测量缓存：脏区判定每帧调用，未变不重测文字。
+    if ([annotation.cachedTextMeasure isEqualToString:annotation.text] &&
+        annotation.cachedTextLineWidth == annotation.lineWidth &&
+        CGPointEqualToPoint(annotation.cachedTextStart, annotation.start) &&
+        CGSizeEqualToSize(annotation.cachedTextCanvasSize, size))
+        return annotation.cachedTextCanvasRect;
     CGFloat minSide = MIN(size.width, size.height);
     CGFloat fontSize = MAX(10.0, annotation.lineWidth * minSide);
     UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
@@ -1122,9 +1193,15 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                                                      options:NSStringDrawingUsesLineFragmentOrigin
                                                   attributes:attrs context:nil];
     CGPoint center = STPointToCanvas(annotation.start, size);
-    return CGRectMake(center.x - measured.size.width / 2.0,
+    CGRect result = CGRectMake(center.x - measured.size.width / 2.0,
                       center.y - measured.size.height / 2.0,
                       MAX(1.0, measured.size.width), MAX(1.0, measured.size.height));
+    annotation.cachedTextMeasure = annotation.text;
+    annotation.cachedTextLineWidth = annotation.lineWidth;
+    annotation.cachedTextStart = annotation.start;
+    annotation.cachedTextCanvasSize = size;
+    annotation.cachedTextCanvasRect = result;
+    return result;
 }
 
 - (NSArray<NSValue *> *)handlesForAnnotation:(STEditorAnnotation *)annotation {
@@ -1317,15 +1394,17 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     // 3. Empty space: deselect and possibly start a new annotation.
+    STEditorAnnotation *deselected = [self selectedAnnotation];
     self.selectedIndex = -1;
-    if (![self isDrawingTool:self.tool]) { [self setNeedsDisplay]; return; }
+    if (![self isDrawingTool:self.tool]) { [self invalidateAnnotation:deselected]; return; }
     if (self.tool == STToolText) {
         _textTapPending = YES;
         _textTapStartCanvas = p;
         _textTapNormalized = [self normalizedPointForCanvasPoint:p];
-        [self setNeedsDisplay];
+        [self invalidateAnnotation:deselected];
         return;
     }
+    [self invalidateAnnotation:deselected];
     [self beginActiveAtCanvasPoint:p];
 }
 
@@ -1345,7 +1424,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _editOriginalCanvasRect = annotation.kind == STAnnotationKindText
         ? [self canvasRectForTextAnnotation:annotation]
         : STRectToCanvas(annotation.rect, self.bounds.size);
-    [self setNeedsDisplay];
+    [self invalidateAnnotation:annotation]; // 选中手柄出现
 }
 
 - (void)beginActiveAtCanvasPoint:(CGPoint)p {
@@ -1392,7 +1471,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
     _active = annotation;
     _hasActive = YES;
-    [self setNeedsDisplay];
+    [self invalidateAnnotation:annotation];
 }
 
 - (void)updateActiveToCanvasPoint:(CGPoint)p {
@@ -1421,37 +1500,6 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         if (hypot(normalized.x - last.x, normalized.y - last.y) * MIN(self.bounds.size.width, self.bounds.size.height) >= 1.2) {
             [annotation.points addObject:[NSValue valueWithCGPoint:normalized]];
         }
-    }
-}
-
-- (void)collectMosaicCellsInto:(STEditorAnnotation *)annotation fromCanvasPoint:(CGPoint)from toCanvasPoint:(CGPoint)to {
-    if (!annotation) return;
-    CGSize size = self.bounds.size;
-    if (size.width <= 0 || size.height <= 0) return;
-    if (!_mosaicKeys) _mosaicKeys = [NSMutableSet set];
-    const CGFloat cell = 13.0;
-    CGFloat distance = hypot(to.x - from.x, to.y - from.y);
-    NSInteger steps = MAX(1, (NSInteger)ceil(distance / (cell * 0.42)));
-    for (NSInteger i = 0; i <= steps; i++) {
-        CGFloat t = steps > 0 ? (CGFloat)i / steps : 1.0;
-        CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
-        NSInteger col = (NSInteger)floor(p.x / cell);
-        NSInteger row = (NSInteger)floor(p.y / cell);
-        CGFloat maxCol = ceil(size.width / cell) - 1.0;
-        CGFloat maxRow = ceil(size.height / cell) - 1.0;
-        if (col < 0) col = 0;
-        if (row < 0) row = 0;
-        if (col > (NSInteger)maxCol) col = (NSInteger)maxCol;
-        if (row > (NSInteger)maxRow) row = (NSInteger)maxRow;
-        NSString *key = [NSString stringWithFormat:@"%ld:%ld", (long)col, (long)row];
-        if ([_mosaicKeys containsObject:key]) continue;
-        [_mosaicKeys addObject:key];
-        CGRect cellRect = CGRectIntersection(CGRectMake(col * cell, row * cell, cell, cell), self.bounds);
-        if (cellRect.size.width <= 0 || cellRect.size.height <= 0) continue;
-        CGRect normalizedRect = STRectToNormalized(cellRect, size);
-        UIColor *sampled = [self.sampler averageColorInNormalizedRect:normalizedRect];
-        [annotation.cellRects addObject:[NSValue valueWithCGRect:normalizedRect]];
-        [annotation.cellColors addObject:(sampled ?: [UIColor colorWithWhite:0.5 alpha:1])];
     }
 }
 
@@ -1618,17 +1666,29 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             _editChanged = YES;
             [self.delegate canvasWillChange:self];
         }
+        STEditorAnnotation *editing = self.annotations[(NSUInteger)_editIndex];
+        CGRect oldRect = [self dirtyRectForAnnotation:editing];
         [self applyHandleDragToPoint:p];
         // 实时同步滑杆（字号/放大镜大小倍数随手势立即跟随）
-        [self.delegate canvas:self didLiveEditAnnotation:
-            self.annotations[(NSUInteger)_editIndex]];
-        [self setNeedsDisplay];
+        [self.delegate canvas:self didLiveEditAnnotation:editing];
+        [self invalidateFromRect:oldRect toAnnotation:editing];
         return;
     }
 
     if (_hasActive) {
-        [self updateActiveToCanvasPoint:p];
-        [self setNeedsDisplay];
+        if (_active.kind == STAnnotationKindBrush && _active.points.count) {
+            // 涂鸦只脏新线段，不随笔画变长整条失效。
+            CGPoint prev = STPointToCanvas(_active.points.lastObject.CGPointValue, self.bounds.size);
+            [self updateActiveToCanvasPoint:p];
+            CGFloat pad = MAX(16.0, STCanvasLineWidth(_active.lineWidth, self.bounds.size) * 2.0);
+            CGRect seg = CGRectMake(MIN(prev.x, p.x), MIN(prev.y, p.y),
+                                    fabs(p.x - prev.x), fabs(p.y - prev.y));
+            [self invalidateRect:CGRectIntersection(CGRectInset(seg, -pad, -pad), self.bounds)];
+        } else {
+            CGRect oldRect = [self dirtyRectForAnnotation:_active];
+            [self updateActiveToCanvasPoint:p];
+            [self invalidateFromRect:oldRect toAnnotation:_active];
+        }
     }
 }
 
@@ -1723,11 +1783,13 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     if (_draggingExisting) {
-        if (_editChanged && _editIndex >= 0 &&
-            _editIndex < (NSInteger)self.annotations.count) {
+        STEditorAnnotation *editing = (_editIndex >= 0 &&
+            _editIndex < (NSInteger)self.annotations.count)
+            ? self.annotations[(NSUInteger)_editIndex] : nil;
+        CGRect oldRect = [self dirtyRectForAnnotation:editing];
+        if (_editChanged && editing) {
             [self applyHandleDragToPoint:p];
-            [self.delegate canvas:self didLiveEditAnnotation:
-                self.annotations[(NSUInteger)_editIndex]];
+            [self.delegate canvas:self didLiveEditAnnotation:editing];
             [self.delegate canvasDidChange:self];
         }
         _draggingExisting = NO;
@@ -1736,28 +1798,34 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         _editHandle = -1;
         _editMagnifierPart = 0;
         _editOriginalRadius = 0;
-        [self setNeedsDisplay];
+        [self invalidateFromRect:oldRect toAnnotation:editing];
         return;
     }
 
     if (_hasActive) {
+        CGRect oldRect = [self dirtyRectForAnnotation:_active];
         [self updateActiveToCanvasPoint:p];
         STEditorAnnotation *finished = [self finalizeActiveAnnotation];
         _active = nil;
         _hasActive = NO;
-        _mosaicKeys = nil;
         if (finished) {
             [self.delegate canvasWillChange:self];
             [self.annotations addObject:finished];
             if (STAnnotationIsEditable(finished)) self.selectedIndex = (NSInteger)self.annotations.count - 1;
             [self.delegate canvasDidChange:self];
         }
-        [self setNeedsDisplay];
+        // 形状识别/放大镜默认区可能改变几何，新旧脏区并集失效。
+        [self invalidateRect:CGRectUnion(oldRect,
+            finished ? [self dirtyRectForAnnotation:finished] : oldRect)];
     }
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesCancelled:touches withEvent:event];
+    CGRect cancelRect = _hasActive ? [self dirtyRectForAnnotation:_active]
+        : ((_editIndex >= 0 && _editIndex < (NSInteger)self.annotations.count)
+            ? [self dirtyRectForAnnotation:self.annotations[(NSUInteger)_editIndex]]
+            : CGRectZero);
     if (_draggingExisting && _editChanged && _editIndex >= 0 &&
         _editIndex < (NSInteger)self.annotations.count) {
         STEditorAnnotation *annotation = self.annotations[(NSUInteger)_editIndex];
@@ -1780,9 +1848,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _editHandle = -1;
     _editMagnifierPart = 0;
     _editOriginalRadius = 0;
-    _mosaicKeys = nil;
     _textTapPending = NO;
-    [self setNeedsDisplay];
+    [self invalidateRect:CGRectIsEmpty(cancelRect) ? self.bounds : cancelRect];
 }
 
 #pragma mark drawing
@@ -1819,7 +1886,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGFloat minSide = MIN(size.width, size.height);
         CGContextSaveGState(ctx);
         CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:veil].CGColor);
-        CGContextFillRect(ctx, self.bounds);
+        CGContextFillRect(ctx, rect); // 面纱只填脏区
         CGContextSetBlendMode(ctx, kCGBlendModeClear);
         CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:1].CGColor); // 全 alpha 挖空，洞内与复制/保存一致
         for (STEditorAnnotation *highlight in highlights) {
@@ -1835,10 +1902,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     for (STEditorAnnotation *annotation in annotations) {
-        STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage);
+        if (!CGRectIntersectsRect([self dirtyRectForAnnotation:annotation], rect)) continue;
+        STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect);
     }
-    if (_hasActive && _active.kind != STAnnotationKindHighlight) {
-        STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage);
+    if (_hasActive && _active.kind != STAnnotationKindHighlight &&
+        CGRectIntersectsRect([self dirtyRectForAnnotation:_active], rect)) {
+        STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect);
     }
 
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
@@ -1911,7 +1980,7 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
             }
         }
         for (STEditorAnnotation *annotation in annotations) {
-            STDrawAnnotation(ctx, annotation, size, renderSampler, image);
+            STDrawAnnotation(ctx, annotation, size, renderSampler, image, full);
         }
     }];
 }
@@ -2021,7 +2090,29 @@ static UIImage *STEditorNormalize(UIImage *image) {
 // it as a layer during gestures, avoiding per-frame CGImage crop/copy allocations.
 @interface STZoomImageView : UIImageView
 @end
-@implementation STZoomImageView
+@implementation STZoomImageView {
+    UIImage *_pendingImage;
+}
+- (void)setImage:(UIImage *)image {
+    // layout 每轮重复赋同一底图：同指针直接跳过，不重置图层内容。
+    if (image == super.image || image == _pendingImage) return;
+    _pendingImage = image;
+    if (!image) { [super setImage:nil]; return; }
+    // 底图后台预解码后上屏，首帧/换图（套壳/裁切/撤销）不卡主线程解码；
+    // 完成时若已换图则丢弃。已解码图 completion 立即回。
+    if ([image respondsToSelector:@selector(prepareForDisplayWithCompletionHandler:)]) {
+        __weak STZoomImageView *weakSelf = self;
+        [image prepareForDisplayWithCompletionHandler:^(UIImage *prepared) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                STZoomImageView *strong = weakSelf;
+                if (!strong || strong->_pendingImage != image) return;
+                [super setImage:prepared ?: image];
+            });
+        }];
+    } else {
+        [super setImage:image];
+    }
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self=[super initWithFrame:frame])) {
         self.contentMode=UIViewContentModeScaleToFill;
@@ -4244,7 +4335,6 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             CFAbsoluteTime tShell = CFAbsoluteTimeGetCurrent();
             UIImage *preview = nil;
             STEditorImageSampler *sampler = nil;
-            BOOL builtin = selection.kind == STFrameBuiltin;
             BOOL bakedNow = alreadyBaked;
             if (selection) {
                 UIImage *smallInput = STEditorDownscaleImage(
@@ -4341,7 +4431,6 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 [strong.view setNeedsLayout];
                 [strong.canvas setNeedsDisplay];
                 [strong refreshBusyState];
-                [strong showToast:builtin ? @"已应用内置套壳" : @"已应用自定义套壳"];
                 [strong runFrameFullJob:job version:framedVersion];
             });
         }
@@ -4783,26 +4872,8 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
         }];
         return;
     }
-    // The editor has its own save prompt; when the global ask switch is off,
-    // keep the original silently. Do not create a dead-end alert.
-    if (!STAskDeleteOption(ST_ASK_DELETE_EDIT_KEY)) { [self finishEditor]; return; }
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"图片已保存" message:@"是否删除原图？" preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-        [weakSelf finishEditor];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [weakSelf deleteOriginalScreenshotWithCompletion:^(BOOL ok, NSString *message) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (ok) { [weakSelf finishEditor]; return; }
-                UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
-                [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf finishEditor]; }]];
-                [weakSelf presentViewController:fail animated:YES completion:nil];
-            });
-        }];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self finishEditor];
 }
-
 - (void)deleteOriginalScreenshotWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
     // Do not depend on the cross-process exchange file here. The editor keeps
     // the exact original screenshot pixels, so calculate a fresh fingerprint
@@ -4940,7 +5011,6 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
             gEditorPreviousKeyWindow = nil;
             if (gEditorWindow == closing) { gEditorWindow = nil; gEditorVC = nil; }
             STPost(ST_EDIT_CLOSED);
-            STPost(ST_SHOW);
         }];
     }];
     if (capturedScreen) gEditorVC.capturedScreen = YES;

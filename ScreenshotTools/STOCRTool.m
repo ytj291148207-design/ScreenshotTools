@@ -305,7 +305,6 @@ static CGImageRef STToolLoadImage(NSString *path, BOOL invert) {
     return STToolLoadImageScaled(path, invert, 0);
 }
 
-
 // ------------------------------------------------ Vision 单路输入
 // 内存上限抬到 256MB 后回到 Clippa clippad 同款单路：CGImage +
 // accurate + usesCPUOnly=YES。多路重试（自建像素缓冲/CIImage/
@@ -626,6 +625,69 @@ static NSString *STToolFilteredOCRString(NSString *raw, float confidence) {
     return text;
 }
 
+// 同句折行合并：聊天气泡/正文一句话被宽度折成两行时，Vision
+// 给两个观测行，旧版逐行 \n 拼，复制下来一句话中间带换行。
+// 按几何判折行：行距近（无空行分隔）、字高相近、续行左缘与
+// 上行对齐、上行是长行且右缘不短于续行（填满栏宽）、上行
+// 没句末标点、续行不是列表项。列表短行（套壳功能等）上行
+// 宽度不足六个字高，不并；真段落有空行/句号，不并。
+static BOOL STToolLineEndsSentence(NSString *t) {
+    NSString *x = [t stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    while (x.length) {
+        unichar c = [x characterAtIndex:x.length - 1];
+        if (c == '"' || c == '\'' || c == 0x201D || c == 0x2019 ||
+            c == ')' || c == 0xFF09 || c == ']' || c == 0x300D ||
+            c == 0x300F) { x = [x substringToIndex:x.length - 1]; continue; }
+        return c == 0x3002 || c == 0xFF01 || c == 0xFF1F ||
+               c == '!' || c == '?' || c == 0xFF1B || c == ';' ||
+               c == 0x2026 || c == '.';
+    }
+    return YES;
+}
+static BOOL STToolLineStartsListItem(NSString *t) {
+    NSString *x = [t stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    if (!x.length) return YES;
+    unichar c = [x characterAtIndex:0];
+    if (c == 0x2022 || c == 0x00B7 || c == '-' || c == '*' ||
+        c == 0x25AA || c == 0x2013) return YES;
+    if (c >= '0' && c <= '9') {
+        NSUInteger i = 0;
+        while (i < x.length) {
+            unichar d = [x characterAtIndex:i];
+            if (d < '0' || d > '9') break;
+            i++;
+        }
+        if (i < x.length) {
+            unichar d = [x characterAtIndex:i];
+            if (d == '.' || d == 0x3001 || d == ')' || d == 0xFF09)
+                return YES;
+        }
+    }
+    return NO;
+}
+static NSString *STToolJoinWrapped(NSString *a, NSString *b) {
+    if ([a hasSuffix:@"-"] && a.length > 1) {
+        unichar p = [a characterAtIndex:a.length - 2];
+        unichar n = b.length ? [b characterAtIndex:0] : 0;
+        BOOL pl = (p >= 'a' && p <= 'z') || (p >= 'A' && p <= 'Z');
+        BOOL nl = (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z');
+        if (pl && nl)
+            return [[a substringToIndex:a.length - 1]
+                    stringByAppendingString:b];
+    }
+    unichar last = a.length ? [a characterAtIndex:a.length - 1] : 0;
+    unichar first = b.length ? [b characterAtIndex:0] : 0;
+    BOOL lastLatin = (last >= '0' && last <= '9') ||
+        (last >= 'A' && last <= 'Z') || (last >= 'a' && last <= 'z');
+    BOOL firstLatin = (first >= '0' && first <= '9') ||
+        (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z');
+    if (lastLatin && firstLatin)
+        return [a stringByAppendingFormat:@" %@", b];
+    return [a stringByAppendingString:b];
+}
+
 // boxes=YES 时结果为 JSON 数组 [{t,x,y,w,h}]（Vision 归一化
 // 坐标，原点左下），供底部全屏翻译原位覆盖；NO 时纯文本。
 static void STToolOCR(NSString *imagePath, NSString *language,
@@ -795,6 +857,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         return ay > by ? NSOrderedAscending : NSOrderedDescending;
     }];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *boxLines = [NSMutableArray array];
     CGRect prevLineBox = CGRectNull;
     for (NSNumber *index in lineOrder) {
@@ -823,22 +886,63 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         }
         if (!line.length) continue;
         CGRect lineBox = lineBoxes[index.unsignedIntegerValue].CGRectValue;
+        BOOL blankBefore = NO;
         if (!CGRectIsNull(prevLineBox)) {
             CGFloat gap = CGRectGetMinY(prevLineBox) -
                           CGRectGetMaxY(lineBox);
             CGFloat lineH = MIN(prevLineBox.size.height,
                                 lineBox.size.height);
-            if (lineH > 0 && gap > lineH * 0.9)
+            if (lineH > 0 && gap > lineH * 0.9) {
                 [lines addObject:@""];
+                blankBefore = YES;
+            }
         }
         [lines addObject:line];
+        [entries addObject:@{@"t": line,
+            @"box": [NSValue valueWithCGRect:lineBox],
+            @"blank": @(blankBefore)}];
         [boxLines addObject:@{@"t": line,
             @"x": @(lineBox.origin.x), @"y": @(lineBox.origin.y),
             @"w": @(lineBox.size.width), @"h": @(lineBox.size.height)}];
         prevLineBox = lineBox;
     }
     CGImageRelease(cgImage);
-    NSString *text = [lines componentsJoinedByString:@"\n"];
+    // 段落合并：同句折行并成一句（复制不带换行），真换行/
+    // 空行分段保留。boxes 模式仍逐行原样（全屏翻译原位覆盖）。
+    NSMutableString *paragraphs = [NSMutableString string];
+    NSDictionary *prevEntry = nil;
+    for (NSDictionary *entry in entries) {
+        NSString *line = entry[@"t"];
+        CGRect box = [entry[@"box"] CGRectValue];
+        BOOL merge = NO;
+        if (prevEntry && ![entry[@"blank"] boolValue]) {
+            NSString *prevText = prevEntry[@"t"];
+            CGRect prevBox = [prevEntry[@"box"] CGRectValue];
+            CGFloat hRatio = prevBox.size.height > 0
+                ? box.size.height / prevBox.size.height : 0;
+            CGFloat leftDiff = fabs(box.origin.x - prevBox.origin.x);
+            merge = hRatio > 0.65 && hRatio < 1.55 &&
+                leftDiff <= MAX(0.02, prevBox.size.height * 1.2) &&
+                prevBox.size.width >= prevBox.size.height * 6 &&
+                prevBox.size.width >= box.size.width * 0.85 &&
+                CGRectGetMaxX(prevBox) >= CGRectGetMaxX(box) - 0.02 &&
+                !STToolLineEndsSentence(prevText) &&
+                !STToolLineStartsListItem(line);
+        }
+        if (!paragraphs.length) {
+            [paragraphs appendString:line];
+        } else if (merge) {
+            NSString *joined = STToolJoinWrapped(paragraphs, line);
+            [paragraphs setString:joined];
+        } else {
+            [paragraphs appendString:[entry[@"blank"] boolValue]
+                ? @"\n\n" : @"\n"];
+            [paragraphs appendString:line];
+        }
+        prevEntry = entry;
+    }
+    NSString *text = paragraphs.length ? paragraphs
+        : [lines componentsJoinedByString:@"\n"];
     if (boxes) {
         NSData *json = [NSJSONSerialization dataWithJSONObject:boxLines
             options:0 error:nil];
@@ -1073,7 +1177,6 @@ static NSString *STToolExtractTranslation(id result) {
     return nil;
 }
 
-
 // 目标 locale 归一到语言/脚本级一组（en->zh-Hans）：地区后缀
 // （zh-CN/en-US）真机实证被框架 code=11 拒，8 组轮试已删——
 // 全组合失败最可能是离线语言包未下载，换写法救不了。
@@ -1149,7 +1252,7 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
                     NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (trimmed.length) translated = t;
                 else {
-                    failure = @"系统翻译未返回译文";
+                    failure = [NSString stringWithFormat:@"系统翻译未返回译文(%@)", result ? NSStringFromClass([result class]) : @"nil"];
                     // 空结果定案日志：结果类名/描述，区分框架回空
                     // 与提取键不对（下次看 stocrtool.log 即知）。
                     NSString *desc = result ? [result description] : @"(nil)";
@@ -1274,21 +1377,33 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     // 系统翻译一直不通的漏试通道。身份补齐（内嵌 Info.plist +
     // application-identifier）后 dedicated 不再是旧 code=11
     // 环境，两路各等 5 秒，任一出译文即成功。
+    // 深修轮试：dedicated/plain × locale 写法（语言级/地区级）。
+    // #350 两通道同 locale 都回空，locale 写法与通道都未定案，
+    // 逐组试到出译文为止，每组日志 try 行可定案哪组通。
     NSString *failure = nil;
     NSInteger failureCode = 0;
-    NSString *translated = STToolTranslateAttempt(
-        translatorClass, requestClass, text, sourceId, targetId,
-        5.0, YES, &failure, &failureCode);
-    if (!translated.length) {
-        NSString *plainFailure = nil;
-        NSInteger plainCode = 0;
-        translated = STToolTranslateAttempt(
-            translatorClass, requestClass, text, sourceId, targetId,
-            5.0, NO, &plainFailure, &plainCode);
-        if (!translated.length && plainFailure.length) {
-            failure = plainFailure;
-            failureCode = plainCode;
+    NSString *translated = nil;
+    NSMutableArray<NSArray<NSString *> *> *variants = [NSMutableArray array];
+    [variants addObject:@[sourceId, targetId]];
+    NSString *srcRegion = [sourceId isEqualToString:@"en"] ? @"en-US" :
+        ([sourceId isEqualToString:@"zh-Hans"] ? @"zh-CN" :
+         ([sourceId isEqualToString:@"zh-Hant"] ? @"zh-TW" : sourceId));
+    NSString *tgtRegion = [targetId isEqualToString:@"en"] ? @"en-US" :
+        ([targetId isEqualToString:@"zh-Hans"] ? @"zh-CN" :
+         ([targetId isEqualToString:@"zh-Hant"] ? @"zh-TW" : targetId));
+    if (![srcRegion isEqualToString:sourceId] ||
+        ![tgtRegion isEqualToString:targetId])
+        [variants addObject:@[srcRegion, tgtRegion]];
+    for (NSArray<NSString *> *pair in variants) {
+        for (NSNumber *ded in @[@YES, @NO]) {
+            NSString *f = nil; NSInteger c = 0;
+            translated = STToolTranslateAttempt(
+                translatorClass, requestClass, text, pair[0], pair[1],
+                4.0, ded.boolValue, &f, &c);
+            if (translated.length) break;
+            if (f.length) { failure = f; failureCode = c; }
         }
+        if (translated.length) break;
     }
     if (translated.length) {
         STToolLog(@"translate ok %@->%@ chars=%lu", sourceId, targetId,

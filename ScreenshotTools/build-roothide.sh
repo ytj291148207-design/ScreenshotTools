@@ -12,7 +12,7 @@ PAYLOAD="$WORK/payload"
 dpkg-deb -R "$SRC" "$PAYLOAD"
 if [ -d "$PAYLOAD/var/jb" ]; then cp -a "$PAYLOAD/var/jb/." "$PAYLOAD/"; rm -rf "$PAYLOAD/var"; fi
 chmod -R a+rX,u+w "$PAYLOAD"; chmod 0755 "$PAYLOAD/DEBIAN"
-# Keep one executable-matched filter plist; it targets SpringBoard and ScreenshotServicesService.
+# Keep one executable-matched filter plist; it targets SpringBoard and UIKit apps.
 DYLIB="$PAYLOAD/Library/MobileSubstrate/DynamicLibraries/ScreenshotTools.dylib"
 PREFS="$PAYLOAD/Library/PreferenceBundles/ScreenshotToolsSettings.bundle/ScreenshotToolsSettings"
 OCRTOOL="$PAYLOAD/usr/bin/stocrtool"

@@ -1,12 +1,12 @@
 ARCHS = arm64 arm64e
 TARGET = iphone:clang:latest:15.0
 THEOS_PACKAGE_SCHEME ?= rootless
-INSTALL_TARGET_PROCESSES = ScreenshotServicesService SpringBoard
+INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ScreenshotTools
-ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STLongStitch.m STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m STScrollCapture.m STLongScrollStitcher.mm STFreezeSelect.m STTextServices.m
+ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m STFreezeSelect.m STTextServices.m
 ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
 # SB 内零 Vision/LT：OCR/扫码/系统翻译全走 stocrtool 守护进程
@@ -53,7 +53,7 @@ before-package::
 	chmod 0644 $(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
 	chmod 0644 $(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
 	@# 插件图标 B：推送工具只支持文本，
-	@# 各尺寸以 icon-<px>.b64 入仓，打包时解码到对应图标位。
+	@# 六种尺寸合一 icons.b64 入仓（[像素] 分节），打包时按节解码。
 	@# 必须精确像素（listicon 29/58/87、icon 60/120/180）：
 	@# iOS 按后缀+像素算逻辑尺寸，大图原样复制会显示过大。
 	@# rootless 带 var/jb 前缀、roothide 无前缀。Sileo 的
@@ -61,7 +61,7 @@ before-package::
 	@#（file:// 本地图，不依赖远程仓库图）；图标缺失必须挂打包，
 	@# 不能再静默出无图标包。
 	@icon_dir=$$(mktemp -d); \
-	for s in 29 58 87 60 120 180; do base64 -d icon-$$s.b64 > $$icon_dir/$$s.png || base64 -D icon-$$s.b64 > $$icon_dir/$$s.png; test -s $$icon_dir/$$s.png; done; \
+	for s in 29 58 87 60 120 180; do awk -v s="$$s" '$$0=="["s"]"{f=1;next} /^\[/{f=0} f' icons.b64 | base64 -d > $$icon_dir/$$s.png 2>/dev/null || awk -v s="$$s" '$$0=="["s"]"{f=1;next} /^\[/{f=0} f' icons.b64 | base64 -D > $$icon_dir/$$s.png; test -s $$icon_dir/$$s.png; done; \
 	for prefix in "" "/var/jb"; do \
 	  base="$(THEOS_STAGING_DIR)$$prefix"; \
 	  if [ -d "$$base/Library/PreferenceBundles" ] || [ -d "$$base/Library/PreferenceLoader" ]; then \

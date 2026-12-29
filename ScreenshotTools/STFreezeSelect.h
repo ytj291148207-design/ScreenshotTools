@@ -12,7 +12,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^onFinish)(UIImage *crop, CGRect rectInPoints);
 @property(nonatomic, copy, nullable) void (^onCancel)(void);
 - (void)present;
-- (void)dismiss;
 + (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin;
 + (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode;
 // 框选会话是否进行中（截屏入口拦截时判断：会话中再触发=取消）。
@@ -36,14 +35,6 @@ void STRegisterHelloKbAIButtons(void);
 // 拖动移动、捏合缩放、双击关闭、三击保存并关闭、长按菜单、甩出关闭。
 @interface STPinView : NSObject
 + (void)pinImage:(UIImage *)image fromRect:(CGRect)rectInWindow;
-// 长图悬浮贴图预览：整图等比适配（宽≤屏宽 62%、高≤屏高 72%，居中略偏上）、
-// 弹簧弹出、带「长」角标区分（角标仅显示、不进图），记历史 longpin；
-// 拖动/捏合/双击关闭/三击保存并关闭/长按菜单与普通贴图一致。
-+ (void)pinLongImage:(UIImage *)image;
-// 长图套壳：壳身纵向拉长拼接（cfg 屏幕区上下段原样、中段边框平铺），
-// 去向/水印/历史与普通套壳一致；透视素材退化区域套壳。
-+ (void)frameLongImage:(UIImage *)image;
-+ (void)closeAll;
 // 重新贴出最近一张历史贴图（无历史时 toast 提示）。
 + (void)openLastSnap;
 // 打开历史贴图面板（网格缩略图，点按重新贴图，长按删除）。

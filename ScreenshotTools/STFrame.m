@@ -57,7 +57,8 @@ NSString *STSharedSupportFolder(void) {
 }
 
 // ------------------------------------------------ 自定义素材缓存
-// active.stf 同时只有一套素材，缓存只留一条：壳图 + quad。
+// 多条 LRU（最多 4 套）：壳图预解码后常驻，来回切换素材直接命中，
+// 不重复读 PNG/CFG/解码；超限淘汰最久未用，内存警告只留最近一套。
 // 键 = 路径 + mtime(秒+纳秒) + size，再加 inode/uuid/png+cfg 长度
 // 防同尺寸同 mtime 换素材串话。身份在 open 时对已钉住的 fd fstat
 // 取得：open 后用户换了素材，本次仍用 open 时那套（fd 语义不变），
@@ -74,16 +75,31 @@ typedef struct {
     char uuid[37];
 } STFrameCacheKey;
 
-static NSString *gSTFrameCachePath;
-static STFrameCacheKey gSTFrameCacheKey;
-static UIImage *gSTFrameCacheShell;
-static STQuad gSTFrameCacheQuad;
-static BOOL gSTFrameCacheValid;
+static NSMutableDictionary<NSString *, NSDictionary *> *gSTFrameCacheEntries;
+static NSMutableArray<NSString *> *gSTFrameCacheOrder; // 旧 -> 新
+static const NSUInteger kSTFrameCacheMaxEntries = 4;
 
 static NSLock *STFrameCacheLock(void) {
     static NSLock *lock;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    dispatch_once(&once, ^{
+        lock = [NSLock new];
+        gSTFrameCacheEntries = [NSMutableDictionary dictionary];
+        gSTFrameCacheOrder = [NSMutableArray array];
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                        object:nil queue:nil
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            [lock lock];
+            while (gSTFrameCacheOrder.count > 1) {
+                NSString *oldest = gSTFrameCacheOrder.firstObject;
+                [gSTFrameCacheOrder removeObjectAtIndex:0];
+                [gSTFrameCacheEntries removeObjectForKey:oldest];
+            }
+            [lock unlock];
+        }];
+    });
     return lock;
 }
 static BOOL STFrameKeyFromStat(const struct stat *st, const STFrameHeader *header,
@@ -100,36 +116,42 @@ static BOOL STFrameKeyFromStat(const struct stat *st, const STFrameHeader *heade
     memcpy(key->uuid, header->uuid, sizeof(key->uuid));
     return YES;
 }
-static BOOL STFrameKeyEqual(const STFrameCacheKey *a, const STFrameCacheKey *b) {
-    return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
-           a->mtimeSec == b->mtimeSec && a->mtimeNsec == b->mtimeNsec &&
-           a->pngLength == b->pngLength && a->cfgLength == b->cfgLength &&
-           !memcmp(a->uuid, b->uuid, sizeof(a->uuid));
+static NSString *STFrameCacheKeyString(NSString *path, const STFrameCacheKey *key) {
+    return [NSString stringWithFormat:@"%@|%llu|%llu|%lld|%lld|%ld|%u|%u|%s",
+        path, (unsigned long long)key->dev, (unsigned long long)key->ino,
+        (long long)key->size, (long long)key->mtimeSec, key->mtimeNsec,
+        key->pngLength, key->cfgLength, key->uuid];
 }
 // 以下两个函数调用方须已持 STFrameCacheLock。
 static BOOL STFrameCacheLookup(NSString *path, const STFrameCacheKey *key,
                                UIImage **outShell, STQuad *outQuad) {
-    if (!gSTFrameCacheValid || !gSTFrameCacheShell ||
-        ![gSTFrameCachePath isEqualToString:path] ||
-        !STFrameKeyEqual(&gSTFrameCacheKey, key)) return NO;
-    if (outShell) *outShell = gSTFrameCacheShell;
-    if (outQuad) *outQuad = gSTFrameCacheQuad;
+    NSString *keyString = STFrameCacheKeyString(path, key);
+    NSDictionary *entry = gSTFrameCacheEntries[keyString];
+    if (!entry) return NO;
+    [gSTFrameCacheOrder removeObject:keyString];
+    [gSTFrameCacheOrder addObject:keyString]; // LRU 提升
+    if (outShell) *outShell = entry[@"shell"];
+    if (outQuad) [entry[@"quad"] getValue:outQuad];
     return YES;
 }
 static void STFrameCacheStore(NSString *path, const STFrameCacheKey *key,
                               UIImage *shell, STQuad quad) {
-    gSTFrameCachePath = [path copy];
-    gSTFrameCacheKey = *key;
-    gSTFrameCacheShell = shell;
-    gSTFrameCacheQuad = quad;
-    gSTFrameCacheValid = shell != nil;
-}
-static void STFrameCacheClear(void) {
-    [STFrameCacheLock() lock];
-    gSTFrameCachePath = nil;
-    gSTFrameCacheShell = nil;
-    gSTFrameCacheValid = NO;
-    [STFrameCacheLock() unlock];
+    if (!shell) return;
+    // 入缓存即同步预解码：之后切换命中/合成不再等懒解码。
+    if ([shell respondsToSelector:@selector(prepareForDisplay)])
+        shell = [shell performSelector:@selector(prepareForDisplay)] ?: shell;
+    NSString *keyString = STFrameCacheKeyString(path, key);
+    gSTFrameCacheEntries[keyString] = @{
+        @"shell": shell,
+        @"quad": [NSValue valueWithBytes:&quad objCType:@encode(STQuad)],
+    };
+    [gSTFrameCacheOrder removeObject:keyString];
+    [gSTFrameCacheOrder addObject:keyString];
+    while (gSTFrameCacheOrder.count > kSTFrameCacheMaxEntries) {
+        NSString *oldest = gSTFrameCacheOrder.firstObject;
+        [gSTFrameCacheOrder removeObjectAtIndex:0];
+        [gSTFrameCacheEntries removeObjectForKey:oldest];
+    }
 }
 
 @interface STActiveFrame ()
@@ -315,11 +337,9 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
     }
     if (![STSelectedFrame() isEqualToString:identifier])
         return STSelectError(error,3,@"无法确认已选素材，请重新点选。");
-    // 校验时已解码好的壳图直接进缓存，选完第一次套壳即命中；
-    // 切回内置则清掉自定义缓存释放壳图。
-    if (builtin) {
-        STFrameCacheClear();
-    } else if (shell) {
+    // 校验时已解码好的壳图直接进缓存（入缓存预解码），选完第一次
+    // 套壳即命中；切回内置不清自定义缓存，切回来仍命中不重解码。
+    if (!builtin && shell) {
         struct stat st;
         STFrameHeader header={0};
         header.kind=STFrameCustom;
@@ -733,6 +753,8 @@ BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad) {
         UIImage *shell = (png.length && cfg.length) ? STReadPNG(png, 0) : nil;
         STQuad quad;
         if (shell && STDecodeConfig(cfg, shell.size.width, shell.size.height, &quad, NULL, NULL)) {
+            if ([shell respondsToSelector:@selector(prepareForDisplay)])
+                shell = [shell performSelector:@selector(prepareForDisplay)] ?: shell;
             gSTBuiltinShell = shell;
             gSTBuiltinQuad = quad;
             gSTBuiltinReady = YES;

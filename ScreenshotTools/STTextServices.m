@@ -16,7 +16,6 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
-
 static const NSTimeInterval STTextServiceTimeout = 15.0;
 
 // ------------------------------------------------ 通用工具
@@ -493,70 +492,6 @@ void STScanBarcodes(UIImage *image, STScanCompletion completion) {
     });
 }
 
-// ------------------------------------------------ 链路诊断（设置页测试）
-static NSString *STLogTail(NSString *path, NSUInteger maxLines) {
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data.length) return @"（无）";
-    if (data.length > 32768)
-        data = [data subdataWithRange:
-            NSMakeRange(data.length - 32768, 32768)];
-    NSString *text = [[NSString alloc] initWithData:data
-        encoding:NSUTF8StringEncoding] ?: @"";
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    if (lines.count > maxLines)
-        lines = [lines subarrayWithRange:
-            NSMakeRange(lines.count - maxLines, maxLines)];
-    NSString *joined = [lines componentsJoinedByString:@"\n"];
-    return joined.length ? joined : @"（空）";
-}
-
-NSString *STDaemonDiagnostics(void) {
-    NSString *dir = STDaemonSharedDir();
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"共享目录：%@\n", dir];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL isDir = NO;
-    BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
-    [out appendFormat:@"目录状态：%@\n",
-        exists && isDir ? @"存在" : @"不存在"];
-    // 可写探针：写一个临时文件再删，验证本进程（设置 App）能
-    // 把请求写进共享目录（沙盒拦截时这里先暴露）。
-    NSString *probe = [dir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@".st_probe_%d", (int)getpid()]];
-    BOOL writable = [@"probe" writeToFile:probe atomically:NO
-        encoding:NSUTF8StringEncoding error:nil];
-    if (writable) [fm removeItemAtPath:probe error:nil];
-    [out appendFormat:@"目录可写：%@\n", writable ? @"是" : @"否（沙盒/权限拦截）"];
-    NSString *heartbeat = [dir stringByAppendingPathComponent:
-        @"ocr_daemon.alive"];
-    struct stat st = {0};
-    if (stat(heartbeat.fileSystemRepresentation, &st) == 0) {
-        long age = (long)(time(NULL) - st.st_mtime);
-        NSString *pidText = [[NSString stringWithContentsOfFile:heartbeat
-            encoding:NSUTF8StringEncoding error:nil]
-            stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        [out appendFormat:@"守护心跳：%@（%ld 秒前，pid=%@）\n",
-            age <= 6 ? @"存活" : @"过期（守护未运行）",
-            age, pidText.length ? pidText : @"?"];
-    } else {
-        [out appendString:@"守护心跳：缺失（守护未运行）\n"];
-    }
-    // 残留请求文件：有残留说明守护没在消费请求。
-    NSUInteger pending = 0;
-    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil])
-        if ([name hasPrefix:@"ocr_req_"] && [name hasSuffix:@".req"])
-            pending++;
-    [out appendFormat:@"待处理请求：%lu 个\n", (unsigned long)pending];
-    [out appendFormat:@"\n— stocrtool.log 尾部 —\n%@\n",
-        STLogTail([dir stringByAppendingPathComponent:@"stocrtool.log"], 25)];
-    [out appendFormat:@"\n— postinst-ocrd.log 尾部 —\n%@\n",
-        STLogTail([dir stringByAppendingPathComponent:@"postinst-ocrd.log"], 15)];
-    [out appendFormat:@"\n— diag 日志尾部 —\n%@\n",
-        STLogTail(STDiagLogFilePath(), 15)];
-    return out;
-}
-
 // ------------------------------------------------ 百度 OCR
 
 static id STBaiduTokenLock(void) {
@@ -610,11 +545,80 @@ static void STBaiduOCRToken(NSString *apiKey, NSString *secretKey,
     });
 }
 
+// 同句折行合并（无几何的百度/腾讯路；守护 Vision 路按几何判，不走这里，免得把几何判开的两个气泡又并回去）：上一行
+// 是长行（>=14 字）且没句末标点、下一行不是列表项/空行分隔，
+// 判为宽度折行并成一句，复制不带换行。短行列表、标题、句号
+// 结尾、空行分段都不并。英文折行两词间补空格，中文直接连，
+// 英文连字符断词去掉连字符。
+static NSString *STOCRMergeWrappedLines(NSString *text) {
+    if (![text containsString:@"\n"]) return text;
+    NSArray<NSString *> *rows = [text componentsSeparatedByString:@"\n"];
+    NSMutableString *out = [NSMutableString string];
+    NSString *prev = nil;
+    BOOL prevBlank = YES;
+    for (NSString *row in rows) {
+        NSString *line = [row stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceCharacterSet]];
+        if (!line.length) { prevBlank = YES; prev = nil; continue; }
+        BOOL merge = NO;
+        if (prev && !prevBlank && prev.length >= 14) {
+            unichar last = [prev characterAtIndex:prev.length - 1];
+            BOOL terminal = last == 0x3002 || last == 0xFF01 ||
+                last == 0xFF1F || last == '!' || last == '?' ||
+                last == 0xFF1B || last == ';' || last == 0x2026 ||
+                last == '.';
+            unichar first = [line characterAtIndex:0];
+            BOOL listItem = first == 0x2022 || first == 0x00B7 ||
+                first == '-' || first == '*';
+            if (!listItem && first >= '0' && first <= '9') {
+                NSUInteger i = 0;
+                while (i < line.length) {
+                    unichar d = [line characterAtIndex:i];
+                    if (d < '0' || d > '9') break;
+                    i++;
+                }
+                if (i < line.length) {
+                    unichar d = [line characterAtIndex:i];
+                    listItem = d == '.' || d == 0x3001 || d == ')';
+                }
+            }
+            merge = !terminal && !listItem;
+        }
+        if (!out.length) {
+            [out appendString:line];
+        } else if (merge) {
+            if ([out hasSuffix:@"-"]) {
+                [out deleteCharactersInRange:
+                    NSMakeRange(out.length - 1, 1)];
+                [out appendString:line];
+            } else {
+                unichar last = [out characterAtIndex:out.length - 1];
+                unichar first = [line characterAtIndex:0];
+                BOOL ll = (last >= '0' && last <= '9') ||
+                    (last >= 'A' && last <= 'Z') ||
+                    (last >= 'a' && last <= 'z');
+                BOOL fl = (first >= '0' && first <= '9') ||
+                    (first >= 'A' && first <= 'Z') ||
+                    (first >= 'a' && first <= 'z');
+                if (ll && fl) [out appendString:@" "];
+                [out appendString:line];
+            }
+        } else {
+            [out appendString:prevBlank && prev == nil && out.length
+                ? @"\n\n" : @"\n"];
+            [out appendString:line];
+        }
+        prev = line;
+        prevBlank = NO;
+    }
+    return out.length ? out : text;
+}
+
 static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
     NSString *apiKey = STPrefString(ST_OCR_BAIDU_API_KEY);
     NSString *secretKey = STPrefString(ST_OCR_BAIDU_SECRET_KEY);
     if (!apiKey.length || !secretKey.length) {
-        STDaemonFallback(image, @"百度 OCR 未填密钥，请在设置→OCR 服务填写", completion);
+        STDaemonFallback(image, @"百度 OCR 未填密钥，请在设置→OCR服务填写", completion);
         return;
     }
     NSString *base64 = STImageBase64(image);
@@ -671,7 +675,7 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
                     if (word.length) [lines addObject:word];
                 }
             }
-            NSString *text = [lines componentsJoinedByString:@"\n"];
+            NSString *text = STOCRMergeWrappedLines([lines componentsJoinedByString:@"\n"]);
             if (text.length) {
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(text, nil); });
             } else {
@@ -687,7 +691,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     NSString *secretId = STPrefString(ST_OCR_TENCENT_SECRET_ID_KEY);
     NSString *secretKey = STPrefString(ST_OCR_TENCENT_SECRET_KEY_KEY);
     if (!secretId.length || !secretKey.length) {
-        STDaemonFallback(image, @"腾讯 OCR 未填密钥，请在设置→OCR 服务填写", completion);
+        STDaemonFallback(image, @"腾讯 OCR 未填密钥，请在设置→OCR服务填写", completion);
         return;
     }
     NSString *base64 = STImageBase64(image);
@@ -770,7 +774,7 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
                 if (word.length) [lines addObject:word];
             }
         }
-        NSString *text = [lines componentsJoinedByString:@"\n"];
+        NSString *text = STOCRMergeWrappedLines([lines componentsJoinedByString:@"\n"]);
         if (text.length) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(text, nil); });
         } else {

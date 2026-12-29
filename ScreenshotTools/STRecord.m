@@ -204,46 +204,6 @@ void STDeleteSourceFingerprintsExcluding(NSArray<NSData *> *fingerprints, NSArra
     }
 }
 
-void STResolveSourceAssetIdentifiersFromFingerprints(NSInteger retries) {
-    NSArray<NSData *> *fingerprints=STReadSourceFingerprints();
-    if(!fingerprints.count){ NSLog(@"[ScreenshotTools] prepare delete: no source fingerprints"); return; }
-    NSArray<NSValue *> *sizes=@[[NSValue valueWithCGSize:CGSizeMake(256,256)],
-                                [NSValue valueWithCGSize:CGSizeMake(512,512)],
-                                [NSValue valueWithCGSize:CGSizeMake(1024,1024)]];
-    PHFetchOptions *options=[PHFetchOptions new];
-    options.sortDescriptors=@[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
-    options.fetchLimit=16;
-    PHFetchResult<PHAsset *> *assets=[PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:options];
-    NSDate *cutoff=[NSDate dateWithTimeIntervalSinceNow:-300.0];
-    NSMutableArray<NSData *> *remaining=[NSMutableArray arrayWithArray:fingerprints];
-    NSMutableArray<NSString *> *ids=[NSMutableArray array];
-    for(PHAsset *asset in assets){
-        if(!remaining.count) break;
-        if(asset.creationDate && [asset.creationDate compare:cutoff]==NSOrderedAscending) break;
-        BOOL matched=NO;
-        for(NSValue *v in sizes){
-            PHImageRequestOptions *ro=[PHImageRequestOptions new];
-            ro.networkAccessAllowed=NO; ro.synchronous=YES; ro.deliveryMode=PHImageRequestOptionsDeliveryModeHighQualityFormat; ro.resizeMode=PHImageRequestOptionsResizeModeExact;
-            __block UIImage *thumb=nil;
-            [[PHImageManager defaultManager] requestImageForAsset:asset targetSize:v.CGSizeValue contentMode:PHImageContentModeAspectFit options:ro resultHandler:^(UIImage *image,NSDictionary *info){
-                if([info[PHImageResultIsDegradedKey] boolValue]) return; thumb=image;
-            }];
-            if(!thumb.CGImage) continue;
-            NSData *candidate=STSourceFingerprint(thumb);
-            for(NSUInteger i=0;i<remaining.count;i++) if(STFingerprintsMatch(candidate,remaining[i])) { [remaining removeObjectAtIndex:i]; matched=YES; break; }
-            if(matched) break;
-        }
-        if(matched && asset.localIdentifier.length) [ids addObject:asset.localIdentifier];
-    }
-    if(ids.count==fingerprints.count){
-        STWriteSourceAssetIdentifiers(ids);
-        NSLog(@"[ScreenshotTools] resolved source asset IDs=%lu",(unsigned long)ids.count);
-        return;
-    }
-    NSLog(@"[ScreenshotTools] source resolver matched=%lu/%lu retry=%ld",(unsigned long)ids.count,(unsigned long)fingerprints.count,(long)retries);
-    if(retries>0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ STResolveSourceAssetIdentifiersFromFingerprints(retries-1); });
-}
-
 void STDeleteNewestScreenshotWithin(NSTimeInterval seconds, void (^completion)(BOOL ok, NSString *message)) {
     STDeleteNewestScreenshotWithinExcluding(seconds, nil, completion);
 }
@@ -277,43 +237,6 @@ void STDeleteNewestScreenshotWithinExcluding(NSTimeInterval seconds, NSArray<NSS
     } @catch (NSException *e) {
         if(completion)completion(NO,@"删除请求失败，原图仍保留。");
     }
-}
-
-void STAskDeleteScreenshotsWithInfo(NSUInteger count, NSArray<NSData *> *fingerprints) {
-    // 是否允许询问已由调用方（各功能的独立开关）决定，这里不再用旧统一开关拦截。
-    // Prefer the set we were given; otherwise read the shared exchange file the
-    // screenshot service wrote before saving.
-    NSArray<NSData *> *fps = fingerprints.count ? [fingerprints copy] : STReadSourceFingerprints();
-    NSUInteger sourceCount = fps.count;
-    if (sourceCount < 1) {
-        NSLog(@"[ScreenshotTools] delete prompt skipped: no fingerprints (count=%lu)", (unsigned long)count);
-        return;
-    }
-    NSString *message = sourceCount == 1 ? @"是否删除这张原截图？"
-        : [NSString stringWithFormat:@"是否删除本次使用的 %lu 张原截图？", (unsigned long)sourceCount];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图已保存"
-                                                                           message:message
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"保留原图" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-                STDismissSystemAlert();
-                STClearSourceFingerprints();
-            }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"删除原图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-                STDismissSystemAlert();
-                STDeleteSourceFingerprints(fps, ^(BOOL ok, NSString *msg) {
-                    if (!ok) STShowResultAlert(@"无法删除原图", msg);
-                });
-            }]];
-            STPresentSystemAlert(alert);
-        } @catch (__unused NSException *e) {
-            NSLog(@"[ScreenshotTools] delete prompt failed: %@", e.reason);
-        }
-    });
-}
-void STAskDeleteScreenshots(NSUInteger count) {
-    STAskDeleteScreenshotsWithInfo(count, STReadSourceFingerprints());
 }
 
 @interface STHUDWindow : UIWindow
@@ -672,17 +595,7 @@ static void STShowHUD(void) {
     STExcludeFromSnapshotRecursive(gHUDWindow);
 }
 
-// ---------------------------------------------------------------- frame window
-@interface STRecFrameWindow : UIWindow
-@end
-@implementation STRecFrameWindow
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
-@end
-
-static UIWindow *gFrameWindow;
-
 // ---------------------------------------------------------------- manager
-
 
 // Recorder-side method declarations (implemented inside the class below).
 @interface STRecordManager (STRecordPipeline)
@@ -694,7 +607,6 @@ static UIWindow *gFrameWindow;
 - (void)processAssetURL:(NSURL *)fileURL useBGM:(BOOL)useBGM;
 - (void)processAsset:(AVAsset *)asset useBGM:(BOOL)useBGM;
 - (BOOL)hasUsableFrame:(NSString **)message;
-- (BOOL)bgmChoiceMade;
 - (void)promptAudioBeforeScan;
 - (void)resumeAfterBGMChoice;
 - (void)failWithMessage:(NSString *)message;
@@ -727,51 +639,11 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 
 @implementation STRecordManager
 
-
 + (instancetype)shared {
     static STRecordManager *manager;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ manager = [STRecordManager new]; });
     return manager;
-}
-
-- (void)hideFrameWindow {
-    gFrameWindow.hidden = YES;
-    gFrameWindow = nil;
-}
-
-- (void)showFrameWindow {
-    STActiveFrame *active = [STActiveFrame openWithError:NULL];
-    UIImage *shell = nil;
-    STQuad quad;
-    if (!active || ![active readOverlayImage:&shell quad:&quad]) return;
-    UIWindowScene *scene = STActiveScene();
-    STRecFrameWindow *window = scene ? [[STRecFrameWindow alloc] initWithWindowScene:scene] : [[STRecFrameWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    window.frame = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-    window.backgroundColor = UIColor.clearColor;
-    window.windowLevel = UIWindowLevelAlert + 5000;
-    UIViewController *root = [UIViewController new];
-    root.view.backgroundColor = UIColor.clearColor;
-    // Use the CFG quad's bounding box to align the shell's screen hole to the display.
-    CGFloat minX = quad.p[0].x, maxX = quad.p[0].x, minY = quad.p[0].y, maxY = quad.p[0].y;
-    for (int i = 1; i < 4; i++) {
-        minX = MIN(minX, quad.p[i].x); maxX = MAX(maxX, quad.p[i].x);
-        minY = MIN(minY, quad.p[i].y); maxY = MAX(maxY, quad.p[i].y);
-    }
-    CGFloat quadW = MAX(maxX - minX, 1.0), quadH = MAX(maxY - minY, 1.0);
-    CGFloat shellW = shell.size.width, shellH = shell.size.height;
-    CGRect bounds = window.bounds;
-    CGFloat sx = bounds.size.width / quadW, sy = bounds.size.height / quadH;
-    root.view.clipsToBounds = YES;
-    UIImageView *imageView = [[UIImageView alloc] initWithImage:shell];
-    imageView.contentMode = UIViewContentModeScaleToFill;
-    imageView.frame = CGRectMake(-minX * sx, -minY * sy, shellW * sx, shellH * sy);
-    [root.view addSubview:imageView];
-    window.rootViewController = root;
-    window.hidden = NO;
-    // Hide from screenshots but keep visible in screen recordings.
-    STExcludeFromSnapshotRecursive(window);
-    gFrameWindow = window;
 }
 
 // ---------------------------------------------------------------- record pipeline
@@ -827,7 +699,6 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)finishRecordingAndBeginProcessing {
-    [self hideFrameWindow];
     BOOL liveFramed = NO;
     for (NSString *marker in STLiveMarkerPaths()) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:marker]) {
@@ -1143,12 +1014,6 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     }
     // DCIM gave nothing: quickly check the Photos library, otherwise give up silently.
     [self findRecentVideoWithAttempts:10];
-}
-
-- (BOOL)bgmChoiceMade {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_REC_BGM_CHOICE_KEY, ST_DOMAIN));
-    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : NO;
 }
 
 - (void)startExportWithURL:(NSURL *)url {

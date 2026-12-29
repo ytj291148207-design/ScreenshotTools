@@ -16,39 +16,6 @@ static inline NSString *STFrameLibraryFolder(void) {
 }
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
-#define ST_FRAME_KEY CFSTR("STDeviceFrameEnabled")
-#define ST_PAIR_KEY CFSTR("STSideBySideEnabled")
-#define ST_LONG_KEY CFSTR("STLongScreenshotEnabled")
-#define ST_EDIT_KEY CFSTR("STImageEditEnabled")
-#define ST_PAIR_FRAME_KEY CFSTR("STPairFrameEnabled")
-#define ST_BUTTON_ORDER_KEY CFSTR("STButtonOrder")
-#define ST_OVERLAY_X_KEY CFSTR("STOverlayXPosition")
-#define ST_OVERLAY_Y_KEY CFSTR("STOverlayYPosition")
-#define ST_OVERLAY_BG_KEY CFSTR("STOverlayBackgroundColor")
-#define ST_OVERLAY_ALPHA_KEY CFSTR("STOverlayBackgroundOpacity")
-#define ST_OVERLAY_SCALE_KEY CFSTR("STOverlayButtonScale")
-#define ST_OVERLAY_TEXT_COLOR_KEY CFSTR("STOverlayTextColor")
-#define ST_OVERLAY_TEXT_SCALE_KEY CFSTR("STOverlayTextScale")
-#define ST_OVERLAY_ANIM_KEY CFSTR("STOverlayAnimationStyle")
-typedef NS_ENUM(NSInteger, STOverlayAnimationStyle) {
-    STOverlayAnimationSpringRight = 0,
-    STOverlayAnimationFadeUp = 1,
-    STOverlayAnimationScalePop = 2,
-    STOverlayAnimationWave = 3
-};
-static inline NSInteger STOverlayAnimationStyleValue(void) {
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_ANIM_KEY, ST_DOMAIN));
-    NSInteger style = [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value integerValue] : STOverlayAnimationSpringRight;
-    return MAX(STOverlayAnimationSpringRight, MIN(STOverlayAnimationWave, style));
-}
-static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
-    switch (style) {
-        case STOverlayAnimationFadeUp: return @"淡入上浮";
-        case STOverlayAnimationScalePop: return @"缩放弹出";
-        case STOverlayAnimationWave: return @"波浪依次";
-        default: return @"右侧 Q 弹";
-    }
-}
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
@@ -61,10 +28,14 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 #define ST_URL_HISTORY_LINK_KEY CFSTR("STURLHistoryLink")
 #define ST_URL_TRANSLATE_KEY CFSTR("STURLTranslateEnabled")
 #define ST_URL_TRANSLATE_LINK_KEY CFSTR("STURLTranslateLink")
-// URL 按键自定义链接：填了则点按/长按打开该 URL（呼出别的插件/URL 互动），未填默认为空、无动作。
+#define ST_URL_STANDARD_KEY CFSTR("STURLStandardEnabled")
+#define ST_URL_STANDARD_LINK_KEY CFSTR("STURLStandardLink")
+#define ST_URL_FREEZE_KEY CFSTR("STURLFreezeEnabled")
+#define ST_URL_FREEZE_LINK_KEY CFSTR("STURLFreezeLink")
+// 动作按键 URL 键的点按/长按链接：与首页「URL链接」六条触发链接
+// 完全独立、互不联动；默认空，空链接按键无动作。
 #define ST_URL_BUTTON_TAP_LINK_KEY CFSTR("STURLButtonTapLink")
 #define ST_URL_BUTTON_LONG_LINK_KEY CFSTR("STURLButtonLongLink")
-#define ST_LONG_COUNT_KEY CFSTR("STLastLongShotCount")
 #define ST_SOURCE_COUNT_KEY CFSTR("STSourceScreenshotCount")
 #define ST_SOURCE_ASSET_IDS_KEY CFSTR("STSourceAssetIdentifiers")
 #define ST_SOURCE_FINGERPRINTS_KEY CFSTR("STSourceFingerprints")
@@ -72,38 +43,24 @@ static inline NSString *STOverlayAnimationStyleTitle(NSInteger style) {
 // tag so a stale or foreign dump can never trigger the delete-original prompt.
 static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_PREFIX "com.netskao.screenshottools."
-#define ST_SHOW CFSTR(ST_PREFIX "overlay.show")
-#define ST_HIDE CFSTR(ST_PREFIX "overlay.hide")
-#define ST_CAPTURE CFSTR(ST_PREFIX "overlay.capture")
-#define ST_FRAME CFSTR(ST_PREFIX "action.deviceframe.v2")
 #define ST_URL_FRAME CFSTR(ST_PREFIX "urlframe")   // URL 套壳触发（URL 处理 App 发出）
 #define ST_URL_EDIT CFSTR(ST_PREFIX "urledit")     // URL 编辑触发（URL 处理 App 发出）
 #define ST_URL_HISTORY CFSTR(ST_PREFIX "urlhistory") // URL 历史触发（URL 处理 App 发出）
 #define ST_URL_TRANSLATE CFSTR(ST_PREFIX "urltranslate") // URL 翻译触发（URL 处理 App 发出）
+#define ST_URL_STANDARD CFSTR(ST_PREFIX "urlstandard") // URL 标准模式框选触发
+#define ST_URL_FREEZE CFSTR(ST_PREFIX "urlfreeze")     // URL 冻结模式框选触发
 // 滚动长截图真联动协议（Darwin 通知，非 URL 跳转）：
 // 长截图键发 ping 预检，滚动长截图回 alive 应答，确认在场后发 start 触发。
 #define ST_SCROLLSHOT_PING CFSTR("com.netskao.scrollshot.ping")
 #define ST_SCROLLSHOT_ALIVE CFSTR("com.netskao.scrollshot.alive")
 #define ST_SCROLLSHOT_START CFSTR("com.netskao.scrollshot.start")
-#define ST_TEXTINPUT_REQUEST CFSTR(ST_PREFIX "textinput.request")  // SpringBoard 请求前台 App 帮忙弹文字输入
-#define ST_TEXTINPUT_PRESENTED CFSTR(ST_PREFIX "textinput.presented") // 前台宿主的输入弹窗已真正显示（不代表键盘已显示）
-#define ST_TEXTINPUT_SHOWN   CFSTR(ST_PREFIX "textinput.shown")    // 系统键盘已实际显示
-#define ST_TEXTINPUT_RESULT  CFSTR(ST_PREFIX "textinput.result")   // 前台 App 输入完成（文字写入剪贴板）
-#define ST_TEXTINPUT_CANCEL  CFSTR(ST_PREFIX "textinput.cancel")   // 前台 App 取消输入
 #define ST_TRIGGER_MODE_KEY CFSTR("STTriggerMode")
-// 自定义触发（触发模式页）：全部默认关，开启后才占用对应手势/实体键。
-// 手势：左/右下角上滑到自定义高度（pt）震动，松手仍在位置点才触发。
-#define ST_GESTURE_TRIGGER_ENABLED_KEY CFSTR("STGestureTriggerEnabled")
-#define ST_GESTURE_TRIGGER_HEIGHT_KEY CFSTR("STGestureTriggerHeight")
-// 锁屏键长按秒数 0.5–3.0。
+// 自定义触发（触发模式页）：锁屏键长按，默认关，秒数 0.1–1.0；
+// 长按进哪种框选模式独立选择（1 标准 / 2 即时 / 3 冻结，默认标准），
+// 不跟随触发模式——触发模式选 iOS 原生时锁屏长按照样按所选模式框选。
 #define ST_LOCK_LONG_TRIGGER_ENABLED_KEY CFSTR("STLockLongTriggerEnabled")
 #define ST_LOCK_LONG_DURATION_KEY CFSTR("STLockLongDuration")
-// 音量键长按秒数 0.5–3.0、双击间隔 0.2–1.0；按键选择 0=音量+ 1=音量-。
-#define ST_VOLUME_LONG_TRIGGER_ENABLED_KEY CFSTR("STVolumeLongTriggerEnabled")
-#define ST_VOLUME_LONG_DURATION_KEY CFSTR("STVolumeLongDuration")
-#define ST_VOLUME_DOUBLE_TRIGGER_ENABLED_KEY CFSTR("STVolumeDoubleTriggerEnabled")
-#define ST_VOLUME_DOUBLE_INTERVAL_KEY CFSTR("STVolumeDoubleInterval")
-#define ST_VOLUME_TRIGGER_BUTTON_KEY CFSTR("STVolumeTriggerButton")
+#define ST_LOCK_LONG_MODE_KEY CFSTR("STLockLongMode")
 // 按键条选择（动作条/底部条共用）：bit i = 1 表示隐藏第 i 个按键，默认全部显示；
 // 顺序偏好存按键 id 的排列数组，设置页拖动排序后写入。
 static inline NSUInteger STBarHiddenMask(CFStringRef key, NSInteger count) {
@@ -138,10 +95,11 @@ static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)order, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动，新键补末尾兼容旧顺序）。
+// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动）。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
 #define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
 #define ST_ACTION_BAR_COUNT 16
+#define ST_ACTION_BAR_URL_ID 10 // 动作 URL 键 id（点按/长按链接独立于首页 URL链接）
 static inline NSUInteger STActionBarHiddenMask(void) {
     return STBarHiddenMask(ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_COUNT);
 }
@@ -152,7 +110,7 @@ static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
 }
 // 底部常驻条按键：0截图 1套壳 2长截图 3OCR 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）
-// （新键补末尾，旧顺序兼容）。原 4URL 已删除（动作条 URL 保留）：id 4
+// （新键补末尾，旧顺序兼容）。原 4URL 已删除：id 4
 // 保留占位兼容旧顺序/隐藏位，STBottomBarOrder/HiddenMask 统一过滤，
 // 设置页与底部条都不再出现。关闭（5）固定在底部条最后：不可隐藏、
 // 不可排序，设置页不列出；其余 10 键可开关+排序。底部按键全部按
@@ -182,6 +140,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 #define ST_CARD_BG_ALPHA_KEY CFSTR("STActionCardBackgroundAlpha")
 #define ST_SELECTION_ALPHA_KEY CFSTR("STSelectionFrameAlpha")
 #define ST_SELECTION_GLOW_KEY CFSTR("STSelectionFrameGlow")
+#define ST_SELECTION_STYLE_KEY CFSTR("STSelectionFrameStyle")
 #define ST_BUTTON_GLOW_KEY CFSTR("STButtonTextGlow")
 #define ST_BUTTON_GLOW_TIER_KEY CFSTR("STButtonGlowTier")
 #define ST_BUTTON_ICON_COLOR_KEY CFSTR("STButtonIconCustomColor")
@@ -257,9 +216,6 @@ static inline NSInteger STButtonGlowTier(void) {
         return MAX(0, MIN(9, [stored integerValue]));
     id legacy = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_GLOW_KEY, ST_DOMAIN));
     return ([legacy isKindOfClass:NSNumber.class] && [legacy boolValue]) ? 8 : 0;
-}
-static inline BOOL STButtonTextGlowEnabled(void) {
-    return STButtonGlowTier() > 0;
 }
 // 动作/底部图标自定义颜色：未设置返回 nil = 跟随炫光档位；
 // 设置后图标主体染该色（双调次层半透明保留），流光带照常扫过。
@@ -513,6 +469,24 @@ static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"雪白", @"翠绿", @"冰蓝", @"芋紫", @"焰红", @"纯金",
              @"双色", @"彩色", @"亮彩"];
 }
+// 选区框样式：0 经典实线（整框实线+八圆点，默认），
+// 1 四角边框（只画四角 L 形拐角，无整框边线、无圆点，
+// 拐角在选区外侧，颜色/发光仍跟随框色与发光开关），
+// 2 四角直线（同四角布局，但直角直线、方头尖角，无圆角）。
+typedef NS_ENUM(NSInteger, STSelectionFrameStyle) {
+    STSelectionFrameStyleClassic = 0,
+    STSelectionFrameStyleCorners = 1,
+    STSelectionFrameStyleCornerLines = 2
+};
+static inline NSInteger STSelectionFrameStyleValue(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_SELECTION_STYLE_KEY, ST_DOMAIN));
+    NSInteger v = [stored isKindOfClass:NSNumber.class] ? [stored integerValue] : 0;
+    return MAX(0, MIN(2, v));
+}
+static inline NSString *STSelectionFrameStyleTitle(NSInteger v) {
+    return v == STSelectionFrameStyleCornerLines ? @"四角直线" : (v == STSelectionFrameStyleCorners ? @"四角边框" : @"经典实线");
+}
 // 选区框发光开关，默认开（辉光跟随框色）。
 static inline BOOL STSelectionFrameGlowEnabled(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -614,40 +588,11 @@ static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
              @"ไทย", @"العربية", @"Português", @"Italiano", @"Bahasa Indonesia",
              @"Nederlands", @"Polski", @"Türkçe", @"Українська"];
 }
-#define ST_PAIR CFSTR(ST_PREFIX "action.sidebyside")
-#define ST_LONG CFSTR(ST_PREFIX "action.longscreenshot")
-#define ST_EDIT CFSTR(ST_PREFIX "action.imageedit")
-#define ST_EDIT_SHOW CFSTR(ST_PREFIX "overlay.editshow")
 #define ST_EDIT_CLOSED CFSTR(ST_PREFIX "overlay.editclosed")
-#define ST_SAVED CFSTR(ST_PREFIX "result.saved")
-#define ST_PAIR_SAVED CFSTR(ST_PREFIX "result.pairsaved")
-#define ST_NEED_TWO CFSTR(ST_PREFIX "result.needtwo")
-#define ST_NO_IMAGE CFSTR(ST_PREFIX "result.noimage")
-#define ST_NO_ACCESS CFSTR(ST_PREFIX "result.noaccess")
-#define ST_FAILED CFSTR(ST_PREFIX "result.failed")
-#define ST_NO_FRAME CFSTR(ST_PREFIX "result.noframe")
-#define ST_FRAME_DENIED CFSTR(ST_PREFIX "result.framedenied")
-#define ST_CUSTOM_SAVED CFSTR(ST_PREFIX "result.customsaved")
-#define ST_BUILTIN_SAVED CFSTR(ST_PREFIX "result.builtinsaved")
-#define ST_BAD_FRAME CFSTR(ST_PREFIX "result.badframe")
-#define ST_LONG_SAVED CFSTR(ST_PREFIX "result.longsaved")
-#define ST_NO_OVERLAP CFSTR(ST_PREFIX "result.nooverlap")
-#define ST_BUSY CFSTR(ST_PREFIX "result.busy")
-#define ST_ASK_DELETE CFSTR(ST_PREFIX "ask.deleteoriginals")
-#define ST_AUTO_DELETE CFSTR(ST_PREFIX "auto.deleteoriginals")
-// 套壳保存成功 → 由 SpringBoard 弹「是否删除这张原截图？」询问（截图服务内的
-// UIWindow 在本进程无法显示，改为完全由 SpringBoard 负责弹窗与删除）。
-#define ST_ASK_DELETE_FRAME CFSTR(ST_PREFIX "ask.deleteframe")
-#define ST_PREPARE_AUTO_DELETE CFSTR(ST_PREFIX "prepare.deleteoriginals")
 #define ST_REC_STATUS CFSTR(ST_PREFIX "rec.status")
 #define ST_REC_STATUS_CLEAR CFSTR(ST_PREFIX "rec.status.clear")
 #define ST_REC_BGM_CHOICE_KEY CFSTR("STRecBGMChoiceMade")
 
-static inline CGFloat STOverlayButtonScale(void) {
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_SCALE_KEY, ST_DOMAIN));
-    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
-    return MAX(0.75, MIN(1.40, scale));
-}
 // ScreenshotServicesService 的沙盒读不到 CFPreferences 时，回退到 SpringBoard
 // 通过 ST_CHANGED 时同步到共享支持目录的开关镜像（该目录截图服务可读）。
 FOUNDATION_EXPORT NSString *STSharedSupportFolder(void);
@@ -671,24 +616,6 @@ static inline BOOL STPreferenceBool(CFStringRef key, BOOL *found) {
     if ([value isKindOfClass:NSNumber.class]) { if (found) *found = YES; return [value boolValue]; }
     if (found) *found = NO;
     return NO;
-}
-static inline UIColor *STOverlayButtonTextColor(void) {
-    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_TEXT_COLOR_KEY, ST_DOMAIN));
-    if ([stored isKindOfClass:NSString.class] && [stored length] == 6) {
-        unsigned int rgb = 0;
-        NSScanner *scanner = [NSScanner scannerWithString:stored];
-        if ([scanner scanHexInt:&rgb]) {
-            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
-                                   green:((rgb >> 8) & 0xFF) / 255.0
-                                    blue:(rgb & 0xFF) / 255.0 alpha:1.0];
-        }
-    }
-    return UIColor.labelColor;
-}
-static inline CGFloat STOverlayButtonTextScale(void) {
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_TEXT_SCALE_KEY, ST_DOMAIN));
-    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 1.0;
-    return MAX(0.75, MIN(1.40, scale));
 }
 static inline id STPreferenceNumber(CFStringRef key) {
     id mirrored = [STSharedFlagsMirror() objectForKey:(__bridge NSString *)key];
@@ -721,8 +648,16 @@ static inline NSString *STURLFrameLink(void) { return STURLPreferenceLink(ST_URL
 static inline NSString *STURLEditLink(void) { return STURLPreferenceLink(ST_URL_EDIT_LINK_KEY, @"ntonia://bj"); }
 static inline NSString *STURLHistoryLink(void) { return STURLPreferenceLink(ST_URL_HISTORY_LINK_KEY, @"ntonia://ls"); }
 static inline NSString *STURLTranslateLink(void) { return STURLPreferenceLink(ST_URL_TRANSLATE_LINK_KEY, @"ntonia://fy"); }
+static inline NSString *STURLStandardLink(void) { return STURLPreferenceLink(ST_URL_STANDARD_LINK_KEY, @"ntonia://bzms"); }
+static inline NSString *STURLFreezeLink(void) { return STURLPreferenceLink(ST_URL_FREEZE_LINK_KEY, @"ntonia://djms"); }
+// 动作 URL 键链接（默认空）：不读首页 URL链接的任何偏好，不联动。
 static inline NSString *STURLButtonTapLink(void) { return STPrefString(ST_URL_BUTTON_TAP_LINK_KEY); }
 static inline NSString *STURLButtonLongLink(void) { return STPrefString(ST_URL_BUTTON_LONG_LINK_KEY); }
+static inline BOOL STURLButtonLinkIsValid(NSString *link) {
+    NSRange sep = [link rangeOfString:@"://"];
+    return sep.location != NSNotFound && sep.location > 0 &&
+        link.length > sep.location + 3;
+}
 static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
     BOOL found = NO;
     BOOL value = STPreferenceBool(key, &found);
@@ -748,58 +683,17 @@ static inline CGFloat STFloatValue(CFStringRef key, CGFloat defaultValue) {
     return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : defaultValue;
 }
 // 自定义触发参数（读出统一钳制，设置滑杆与 SpringBoard 触发共用）。
-static inline BOOL STGestureTriggerEnabled(void) {
-    return STFlag(ST_GESTURE_TRIGGER_ENABLED_KEY, NO);
-}
-static inline CGFloat STGestureTriggerHeight(void) {
-    return MAX(60.0, MIN(360.0,
-        STFloatValue(ST_GESTURE_TRIGGER_HEIGHT_KEY, 160.0)));
-}
 static inline BOOL STLockLongTriggerEnabled(void) {
     return STFlag(ST_LOCK_LONG_TRIGGER_ENABLED_KEY, NO);
 }
 static inline CGFloat STLockLongDuration(void) {
-    return MAX(0.5, MIN(3.0,
+    return MAX(0.1, MIN(1.0,
         STFloatValue(ST_LOCK_LONG_DURATION_KEY, 0.8)));
 }
-static inline BOOL STVolumeLongTriggerEnabled(void) {
-    return STFlag(ST_VOLUME_LONG_TRIGGER_ENABLED_KEY, NO);
-}
-static inline CGFloat STVolumeLongDuration(void) {
-    return MAX(0.5, MIN(3.0,
-        STFloatValue(ST_VOLUME_LONG_DURATION_KEY, 1.0)));
-}
-static inline BOOL STVolumeDoubleTriggerEnabled(void) {
-    return STFlag(ST_VOLUME_DOUBLE_TRIGGER_ENABLED_KEY, NO);
-}
-static inline CGFloat STVolumeDoubleInterval(void) {
-    return MAX(0.2, MIN(1.0,
-        STFloatValue(ST_VOLUME_DOUBLE_INTERVAL_KEY, 0.35)));
-}
-// 0=音量+（默认） 1=音量-，长按与双击共用同一颗键。
-static inline NSInteger STVolumeTriggerButton(void) {
-    NSInteger button = (NSInteger)STFloatValue(ST_VOLUME_TRIGGER_BUTTON_KEY, 0);
-    return button == 1 ? 1 : 0;
-}
-static inline UIColor *STOverlayButtonBackgroundColor(void) {
-    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_OVERLAY_BG_KEY, ST_DOMAIN));
-    CGFloat alpha = STFloatValue(ST_OVERLAY_ALPHA_KEY, 0.84);
-    alpha = MAX(0.0, MIN(1.0, alpha));
-    if ([stored isKindOfClass:NSString.class] && [stored length] == 6) {
-        unsigned int rgb = 0;
-        NSScanner *scanner = [NSScanner scannerWithString:stored];
-        if ([scanner scanHexInt:&rgb]) {
-            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
-                                   green:((rgb >> 8) & 0xFF) / 255.0
-                                    blue:(rgb & 0xFF) / 255.0 alpha:alpha];
-        }
-    }
-    // 未自选颜色：系统原生次级背景语义色（深浅自动），alpha 滑杆照旧。
-    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return [[UIColor.secondarySystemBackgroundColor
-                    resolvedColorWithTraitCollection:trait]
-                    colorWithAlphaComponent:alpha];
-    }];
+// 锁屏长按模式：1 标准 / 2 即时 / 3 冻结，默认标准，越界回标准。
+static inline NSInteger STLockLongMode(void) {
+    NSInteger mode = (NSInteger)STFloatValue(ST_LOCK_LONG_MODE_KEY, 1);
+    return (mode >= 1 && mode <= 3) ? mode : 1;
 }
 static inline BOOL STEnabled(CFStringRef key) {
     if (CFEqual(key, ST_MASTER_KEY)) return STMasterEnabled();
@@ -882,12 +776,6 @@ static inline void STRemoveAllCustomButtonIcons(void) {
 static inline NSArray<NSString *> *STLiveMarkerPaths(void) {
     return @[@"/var/tmp/STLiveFramed", @"/private/var/tmp/STLiveFramed",
              @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/liveframed"];
-}
-static inline NSArray<NSString *> *STEditorTransferPaths(void) {
-    return @[@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/edit_input.png",
-             @"/var/jb/Library/Application Support/ScreenshotTools/edit_input.png",
-             @"/private/var/tmp/STEdit_input.png",
-             @"/var/tmp/STEdit_input.png"];
 }
 static inline NSData *STTaggedFingerprint(NSData *raw) {
     if (raw.length != 4096) return nil;
@@ -1149,7 +1037,6 @@ static inline NSURL *STBGMFileURL(void) {
 // Keep original screenshot after a single-screenshot 套壳.
 // Default OFF = keep original; ON = delete the exact source screenshot silently.
 #define ST_FRAME_NO_KEEP_ORIGINAL_KEY CFSTR("STFrameNoKeepOriginal")
-#define ST_PAIR_NO_KEEP_ORIGINAL_KEY CFSTR("STPairNoKeepOriginal")
 #define ST_REC_NO_KEEP_VIDEO_KEY CFSTR("STRecNoKeepOriginalVideo")
 
 // 轻量跨进程诊断日志：放在 active.stf 同一共享目录（App/SpringBoard/ScreenshotServicesService 均可读写），
@@ -1162,33 +1049,6 @@ static inline NSArray<NSString *> *STDiagLogCandidatePaths(void) {
     if (dir.length) [paths addObject:[dir stringByAppendingPathComponent:@"screenshottools_diag.log"]];
     [paths addObject:@"/var/tmp/screenshottools_diag.log"];
     return paths;
-}
-static inline NSString *STDiagLogFilePath(void) {
-    return STDiagLogCandidatePaths().firstObject;
-}
-static inline void STDiagLogClear(void) {
-    for (NSString *path in STDiagLogCandidatePaths()) {
-        @try {
-            int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0666);
-            if (fd >= 0) { flock(fd, LOCK_EX); fsync(fd); flock(fd, LOCK_UN); close(fd); }
-        } @catch (__unused NSException *e) {}
-    }
-}
-static inline NSString *STDiagReadAllLogs(void) {
-    NSMutableString *out = [NSMutableString string];
-    NSMutableArray<NSString *> *sections = [NSMutableArray array];
-    for (NSString *path in STDiagLogCandidatePaths()) {
-        @try {
-            NSData *data = [NSData dataWithContentsOfFile:path options:0 error:nil];
-            if (!data.length) continue;
-            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            if (!text.length) continue;
-            [sections addObject:[NSString stringWithFormat:@"===== %@ =====\n%@", path, text]];
-        } @catch (__unused NSException *e) {}
-    }
-    if (sections.count == 1) return sections.firstObject;
-    [out appendString:[sections componentsJoinedByString:@"\n"]];
-    return out;
 }
 static inline void STDiagLog(NSString *message) {
     @try {
@@ -1222,7 +1082,6 @@ static inline void STDiagLog(NSString *message) {
 #define ST_WATERMARK_ENABLED_KEY CFSTR("STWatermarkEnabled")
 #define ST_WATERMARK_MODE_KEY CFSTR("STWatermarkMode")
 #define ST_WATERMARK_OPACITY_KEY CFSTR("STWatermarkOpacity")
-#define ST_WATERMARK_SCALE_KEY CFSTR("STWatermarkScale")
 typedef NS_ENUM(NSInteger, STWatermarkMode) {
     STWatermarkModeBeforeFrame = 0,   // watermark the source photo/video first, then frame it
     STWatermarkModeAfterFrame = 1     // frame first, then overlay the watermark over the whole output
@@ -1293,7 +1152,6 @@ static inline BOOL STWatermarkEnabled(void) {
 // 分功能水印开关（未设置过的沿用旧「启用水印」开关的值）
 #define ST_WATERMARK_SHOT_KEY CFSTR("STWatermarkShotEnabled")
 #define ST_WATERMARK_FRAME_KEY CFSTR("STWatermarkFrameEnabled")
-#define ST_WATERMARK_PAIR_KEY CFSTR("STWatermarkPairEnabled")
 #define ST_WATERMARK_LONG_KEY CFSTR("STWatermarkLongEnabled")
 #define ST_WATERMARK_REC_KEY CFSTR("STWatermarkRecEnabled")
 // 共享目录里的开关标记文件（截图服务一定能读到；由 SpringBoard/设置写入）
@@ -1301,7 +1159,6 @@ static inline NSString *STWatermarkMarkerPath(CFStringRef key) {
     NSString *name = nil;
     if (CFEqual(key, ST_WATERMARK_SHOT_KEY)) name = @"wm.shot";
     else if (CFEqual(key, ST_WATERMARK_FRAME_KEY)) name = @"wm.frame";
-    else if (CFEqual(key, ST_WATERMARK_PAIR_KEY)) name = @"wm.pair";
     else if (CFEqual(key, ST_WATERMARK_LONG_KEY)) name = @"wm.long";
     else if (CFEqual(key, ST_WATERMARK_REC_KEY)) name = @"wm.rec";
     if (!name) return nil;
@@ -1341,7 +1198,6 @@ static inline BOOL STWatermarkFeatureEnabled(CFStringRef key) {
     // Settings 写入的 wm.cfg 快照（截图服务可读）：开关关掉时标记会被删，这里能读到 0。
     NSString *name = CFEqual(key, ST_WATERMARK_SHOT_KEY) ? @"shot" :
                      CFEqual(key, ST_WATERMARK_FRAME_KEY) ? @"frame" :
-                     CFEqual(key, ST_WATERMARK_PAIR_KEY) ? @"pair" :
                      CFEqual(key, ST_WATERMARK_LONG_KEY) ? @"long" :
                      CFEqual(key, ST_WATERMARK_REC_KEY) ? @"rec" : nil;
     id cfgValue = name.length ? STWatermarkConfigValue(name) : nil;
@@ -1383,7 +1239,7 @@ static inline void STWatermarkSyncAllMarkers(void) {
     id legacyValue = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ENABLED_KEY, ST_DOMAIN));
     BOOL legacy = NO;
     if ([legacyValue isKindOfClass:NSNumber.class]) { legacyFound = YES; legacy = [legacyValue boolValue]; }
-    CFStringRef keys[] = {ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY};
+    CFStringRef keys[] = {ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         id value = CFBridgingRelease(CFPreferencesCopyAppValue(keys[i], ST_DOMAIN));
         BOOL on = NO;
@@ -1402,8 +1258,8 @@ static inline void STWatermarkSyncAllMarkers(void) {
             id v = CFBridgingRelease(CFPreferencesCopyAppValue(prefKeys[i], ST_DOMAIN));
             if ([v isKindOfClass:NSNumber.class]) cfg[@(names[i])] = v;
         }
-        NSString *namesBool[] = {@"shot", @"frame", @"pair", @"long", @"rec"};
-        for (size_t i = 0; i < 5; i++) {
+        NSString *namesBool[] = {@"shot", @"frame", @"long", @"rec"};
+        for (size_t i = 0; i < 4; i++) {
             id value = CFBridgingRelease(CFPreferencesCopyAppValue(keys[i], ST_DOMAIN));
             BOOL on = NO;
             if ([value isKindOfClass:NSNumber.class]) on = [value boolValue];
@@ -1423,7 +1279,6 @@ static inline void STWatermarkSyncAllMarkers(void) {
 }
 static inline BOOL STWatermarkShotEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_SHOT_KEY); }
 static inline BOOL STWatermarkFrameEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_FRAME_KEY); }
-static inline BOOL STWatermarkPairEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_PAIR_KEY); }
 static inline BOOL STWatermarkLongEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_LONG_KEY); }
 static inline BOOL STWatermarkRecEnabled(void) { return STWatermarkFeatureEnabled(ST_WATERMARK_REC_KEY); }
 static inline NSInteger STWatermarkModeValue(void) {
@@ -1432,25 +1287,15 @@ static inline NSInteger STWatermarkModeValue(void) {
     NSInteger mode = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkModeBeforeFrame;
     return mode == STWatermarkModeAfterFrame ? STWatermarkModeAfterFrame : STWatermarkModeBeforeFrame;
 }
-static inline NSString *STWatermarkModeTitle(NSInteger mode) {
-    return mode == STWatermarkModeAfterFrame ? @"壳外（先套壳，后加水印）" : @"壳内（先加水印，再套壳）";
-}
 static inline CGFloat STWatermarkOpacityValue(void) {
     id value = STPreferenceNumber(ST_WATERMARK_OPACITY_KEY);
     if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"opacity");
     CGFloat opacity = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.70;
     return MAX(0.0, MIN(1.0, opacity));
 }
-static inline CGFloat STWatermarkScaleValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_SCALE_KEY, ST_DOMAIN));
-    CGFloat scale = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.45;
-    return MAX(0.10, MIN(1.0, scale));
-}
-// ---- watermark extras merged from SnapFrame-Lite: blend modes, blur strength, position
+// ---- watermark extras: blend modes, blur strength
 #define ST_WATERMARK_BLEND_KEY CFSTR("STWatermarkBlendMode")
 #define ST_WATERMARK_BLUR_KEY CFSTR("STWatermarkBlurRadius")
-#define ST_WATERMARK_POSITION_KEY CFSTR("STWatermarkPosition")
 typedef NS_ENUM(NSInteger, STWatermarkBlendMode) {
     STWatermarkBlendNormal = 0,     // 正常
     STWatermarkBlendOverlay = 1,    // 叠加
@@ -1478,41 +1323,6 @@ static inline CGFloat STWatermarkBlurValue(void) {
     if (![value isKindOfClass:NSNumber.class]) value = STWatermarkConfigValue(@"blur");
     CGFloat radius = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 30.0;
     return MAX(0.0, MIN(100.0, radius));
-}
-typedef NS_ENUM(NSInteger, STWatermarkPosition) {
-    STWatermarkPositionCenter = 0,
-    STWatermarkPositionTopLeft = 1,
-    STWatermarkPositionTopRight = 2,
-    STWatermarkPositionBottomLeft = 3,
-    STWatermarkPositionBottomRight = 4
-};
-static inline NSInteger STWatermarkPositionValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_POSITION_KEY, ST_DOMAIN));
-    NSInteger pos = [value isKindOfClass:NSNumber.class] ? [value integerValue] : STWatermarkPositionCenter;
-    return MAX(STWatermarkPositionCenter, MIN(STWatermarkPositionBottomRight, pos));
-}
-static inline NSString *STWatermarkPositionTitle(NSInteger pos) {
-    switch (pos) {
-        case STWatermarkPositionTopLeft: return @"左上角";
-        case STWatermarkPositionTopRight: return @"右上角";
-        case STWatermarkPositionBottomLeft: return @"左下角";
-        case STWatermarkPositionBottomRight: return @"右下角";
-        default: return @"居中";
-    }
-}
-// Ask before deleting the source screenshots after each feature's save.
-// ST_ASK_DELETE_ORIGINAL_KEY is the legacy single switch (kept as the default
-// for the per-feature switches below when they were never set).
-#define ST_ASK_DELETE_ORIGINAL_KEY CFSTR("STAskDeleteOriginalEnabled")
-#define ST_ASK_DELETE_FRAME_KEY CFSTR("STAskDeleteFrameOriginal")
-#define ST_ASK_DELETE_PAIR_KEY CFSTR("STAskDeletePairOriginal")
-#define ST_ASK_DELETE_LONG_KEY CFSTR("STAskDeleteLongOriginal")
-#define ST_ASK_DELETE_EDIT_KEY CFSTR("STAskDeleteEditOriginal")
-static inline BOOL STAskDeleteOption(CFStringRef key) {
-    // 「询问功能」已删除：保存后不再询问是否删除原图（旧偏好一律忽略）。
-    (void)key;
-    return NO;
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);

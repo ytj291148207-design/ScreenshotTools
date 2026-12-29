@@ -8,7 +8,7 @@ def check(root):
     def plist(p): return plistlib.loads(p.read_bytes())
     filt = plist(tweak.with_suffix('.plist'))['Filter']
     targets = filt['Bundles']
-    assert set(targets) == {'com.apple.springboard','com.apple.ScreenshotServicesService','com.apple.UIKit'}, targets
+    assert set(targets) == {'com.apple.springboard','com.apple.UIKit'}, targets
     assert 'replayd' in filt.get('Executables', []), filt
     entry = plist(lib/'PreferenceLoader/Preferences/ScreenshotTools.plist')['entry']
     info = plist(prefs/'Info.plist')
@@ -51,13 +51,15 @@ def check(root):
                   '_LTTranslator','_LTParagraphTranslationRequest',
                   'translate:useDedicatedTextMachPort:']:
         assert token.encode() not in tweak_data, ('tweak must not contain', token)
-    for file, tokens in [(tweak,['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','action.deviceframe.v2','action.longscreenshot','result.longsaved','result.nooverlap','disableUpdateMask','deviceFrame:','STActiveFrame','applyOnce:','active.stf','result.customsaved','result.builtinsaved','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','SSSScreenshotsViewController','SSScreenshotsWindowRootViewController','套壳','拼图','长截图','录屏套壳','CIPerspectiveTransform','STScrollStitcher','ocr_req_','ocr_daemon.alive','com.netskao.screenshottools.ocr.request']),
-                         (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频','识别测试','翻译测试','ocr_daemon.alive'])]:
+    for file, tokens in [(tweak,['STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','disableUpdateMask','STActiveFrame','applyOnce:','active.stf','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','套壳','长截图','录屏套壳','ocr_req_','ocr_daemon.alive','com.netskao.screenshottools.ocr.request']),
+                         (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频','识别测试','翻译测试','ocr_daemon.alive'])]:
         data = file.read_bytes()
         for token in tokens:
             assert token.encode() in data or token.encode('utf-16le') in data, (file,token)
         if sys.platform == 'darwin': subprocess.run(['lipo',str(file),'-verify_arch','arm64','arm64e'],check=True)
-    print(root, 'verified: JSON CFG and ZIP, both actions, switches, preference controller, photo writer, host filters, no CC modules')
+    for token in ['STDeviceFrameEnabled','STSideBySideEnabled','STLongScreenshotEnabled','STImageEditEnabled','action.deviceframe.v2','action.longscreenshot','action.imageedit','result.longsaved','result.customsaved','SSSScreenshotsViewController','STScrollCaptureStart','STLongScrollStitcher']:
+        assert token.encode() not in tweak_data, ('removed native-preview token must not ship', token)
+    print(root, 'verified: JSON CFG and ZIP, switches, preference controller, photo writer, host filters, no CC modules, no native-preview three buttons')
 
 if __name__ == '__main__':
     for package in sys.argv[1:]: check(package)

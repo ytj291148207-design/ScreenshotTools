@@ -85,6 +85,23 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 }
 @end
 
+// 所有设置行统一整行点击高亮：底色只放在 cell 本体，contentView
+// 必须透明，否则不透明内容层会盖住 selectedBackgroundView 左半边，
+// 只剩 accessoryView 区域（开关/排序条）发灰，看起来像半条高亮。
+// selectionStyle 一律 Default（开关/滑杆行点行身也整条亮，松手由
+// 各页 didSelect 立即 deselect）；高亮色用语义 secondarySystemFill，
+// 深浅模式自动跟随。
+static void STApplySettingsCellHighlight(UITableViewCell *cell) {
+    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    cell.contentView.backgroundColor = UIColor.clearColor;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (!cell.selectedBackgroundView) {
+        UIView *selected = [UIView new];
+        selected.backgroundColor = UIColor.secondarySystemFillColor;
+        cell.selectedBackgroundView = selected;
+    }
+}
+
 // 设置子页基类：统一语义底色 + 深浅切换强制刷新。
 // 此前各页 cell 未显式设背景、trait 变化无人刷新，切深色后
 // 外观页卡片仍白底、URL 页灰卡（旧 trait 下解析的底色残留）。
@@ -100,11 +117,8 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.separatorColor = UIColor.separatorColor;
-    for (UITableViewCell *cell in self.tableView.visibleCells) {
-        cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-        cell.contentView.backgroundColor =
-            UIColor.secondarySystemGroupedBackgroundColor;
-    }
+    for (UITableViewCell *cell in self.tableView.visibleCells)
+        STApplySettingsCellHighlight(cell);
 }
 - (BOOL)st_isEditingTextFieldInView:(UIView *)view {
     if ([view isKindOfClass:UITextField.class] && view.isFirstResponder)
@@ -146,9 +160,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 - (void)tableView:(UITableView *)tableView
     willDisplayCell:(UITableViewCell *)cell
     forRowAtIndexPath:(NSIndexPath *)indexPath {
-    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-    cell.contentView.backgroundColor =
-        UIColor.secondarySystemGroupedBackgroundColor;
+    STApplySettingsCellHighlight(cell);
 }
 @end
 
@@ -161,11 +173,13 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
 @end
-@interface STURLButtonSettingsController : STSettingsTableController
+@interface STURLLinksSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *urlSwitch;
 @property(nonatomic, strong) UISwitch *urlEditSwitch;
 @property(nonatomic, strong) UISwitch *urlHistorySwitch;
 @property(nonatomic, strong) UISwitch *urlTranslateSwitch;
+@property(nonatomic, strong) UISwitch *urlStandardSwitch;
+@property(nonatomic, strong) UISwitch *urlFreezeSwitch;
 @end
 @interface STCustomIconSettingsController : STSettingsTableController <PHPickerViewControllerDelegate>
 @property(nonatomic, copy) NSString *pendingIconKey;
@@ -191,7 +205,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 - (void)saveOrder:(NSArray<NSNumber *> *)order;
 - (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（底部条不含固定关闭）
 - (NSArray<NSString *> *)actionIconNames; // 与 actionTitles 同序的 MingCute 图标名
-- (NSInteger)urlActionID; // URL 键 id（点行身进 URL链接页）
+- (BOOL)showsActionURLLinks; // 动作按键页第二组点按/长按链接（底部页无）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
 @end
@@ -209,7 +223,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 @interface STWatermarkSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *shotWatermarkSwitch;
 @property(nonatomic, strong) UISwitch *frameWatermarkSwitch;
-@property(nonatomic, strong) UISwitch *pairWatermarkSwitch;
 @property(nonatomic, strong) UISwitch *longWatermarkSwitch;
 @property(nonatomic, strong) UISwitch *recWatermarkSwitch;
 @end
@@ -220,17 +233,9 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 @interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate>
 @property(nonatomic, strong) UITableView *toolsTable;
 @property(nonatomic, strong) UISwitch *masterSwitch;
-@property(nonatomic, strong) UISwitch *frameSwitch;
-@property(nonatomic, strong) UISwitch *pairSwitch;
-@property(nonatomic, strong) UISwitch *longSwitch;
-@property(nonatomic, strong) UISwitch *editSwitch;
-@property(nonatomic, strong) UISwitch *pairFrameSwitch;
 @property(nonatomic, strong) UISwitch *recSwitch;
-@property(nonatomic, strong) UISwitch *askSwitch;
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
-@property(nonatomic, strong) UISwitch *watermarkSwitch;
 @property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
-@property(nonatomic, strong) UISwitch *pairNoKeepSwitch;
 @property(nonatomic, strong) UISwitch *recNoKeepVideoSwitch;
 @property(nonatomic, strong) UIView *brandHeader;
 @end
@@ -390,6 +395,12 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
+- (void)tableView:(UITableView *)table
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)path {
+    // 首页不走 STSettingsTableController，同样整行高亮（含插件开关行）。
+    STApplySettingsCellHighlight(cell);
+}
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     UIViewController *next = nil;
@@ -402,84 +413,10 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         else if (path.row == 3) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 4) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 5) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 6) next = [[STURLButtonSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 6) next = [[STURLLinksSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 7) next = [[STTasteSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     }
     if (next) [self.navigationController pushViewController:next animated:YES];
-}
-- (void)confirmResetSettings {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认设置" message:@"将重置所有开关、按键外观与按键顺序等设置；已导入的套壳素材和 BGM 不会被删除。" preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        CFStringRef keys[] = {
-            ST_MASTER_KEY, ST_FRAME_KEY, ST_PAIR_KEY, ST_LONG_KEY, ST_EDIT_KEY, ST_PAIR_FRAME_KEY,
-            ST_REC_KEY, ST_REC_ASK_KEY, ST_REC_BGM_MUTE_KEY,
-            ST_BUTTON_ORDER_KEY, ST_OVERLAY_X_KEY, ST_OVERLAY_Y_KEY, ST_OVERLAY_BG_KEY, ST_OVERLAY_ALPHA_KEY,
-            ST_OVERLAY_SCALE_KEY, ST_OVERLAY_ANIM_KEY, ST_OVERLAY_TEXT_COLOR_KEY, ST_OVERLAY_TEXT_SCALE_KEY, ST_FRAME_NO_KEEP_ORIGINAL_KEY,
-            ST_WATERMARK_ENABLED_KEY, ST_WATERMARK_MODE_KEY, ST_WATERMARK_OPACITY_KEY, ST_WATERMARK_SCALE_KEY,
-            ST_WATERMARK_BLEND_KEY, ST_WATERMARK_BLUR_KEY, ST_WATERMARK_POSITION_KEY,
-            ST_WATERMARK_SHOT_KEY, ST_WATERMARK_FRAME_KEY, ST_WATERMARK_PAIR_KEY, ST_WATERMARK_LONG_KEY, ST_WATERMARK_REC_KEY, ST_ASK_DELETE_ORIGINAL_KEY,
-            ST_ASK_DELETE_FRAME_KEY, ST_ASK_DELETE_PAIR_KEY, ST_ASK_DELETE_LONG_KEY, ST_ASK_DELETE_EDIT_KEY,
-            ST_PAIR_NO_KEEP_ORIGINAL_KEY, ST_REC_NO_KEEP_VIDEO_KEY,
-            ST_URL_FRAME_KEY, ST_URL_FRAME_LINK_KEY, ST_URL_EDIT_KEY, ST_URL_EDIT_LINK_KEY,
-            ST_URL_HISTORY_KEY, ST_URL_HISTORY_LINK_KEY,
-            ST_URL_TRANSLATE_KEY, ST_URL_TRANSLATE_LINK_KEY,
-            ST_URL_BUTTON_TAP_LINK_KEY, ST_URL_BUTTON_LONG_LINK_KEY,
-            ST_GESTURE_TRIGGER_ENABLED_KEY, ST_GESTURE_TRIGGER_HEIGHT_KEY,
-            ST_LOCK_LONG_TRIGGER_ENABLED_KEY, ST_LOCK_LONG_DURATION_KEY,
-            ST_VOLUME_LONG_TRIGGER_ENABLED_KEY, ST_VOLUME_LONG_DURATION_KEY,
-            ST_VOLUME_DOUBLE_TRIGGER_ENABLED_KEY, ST_VOLUME_DOUBLE_INTERVAL_KEY,
-            ST_VOLUME_TRIGGER_BUTTON_KEY,
-            ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_ORDER_KEY,
-            ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_ORDER_KEY,
-            ST_CARD_BG_COLOR_KEY, ST_SELECTION_COLOR_KEY,
-            ST_CARD_BG_ALPHA_KEY, ST_SELECTION_ALPHA_KEY, ST_SELECTION_GLOW_KEY, ST_BUTTON_GLOW_KEY,
-            ST_BUTTON_ICON_SCALE_KEY,
-            ST_OCR_SERVICE_KEY, ST_OCR_FILTER_SPACES_KEY,
-            ST_OCR_BAIDU_API_KEY, ST_OCR_BAIDU_SECRET_KEY,
-            ST_OCR_TENCENT_SECRET_ID_KEY, ST_OCR_TENCENT_SECRET_KEY_KEY,
-            ST_TRANSLATE_SERVICE_KEY, ST_TRANSLATE_TARGET_KEY,
-            ST_TRANSLATE_YOUDAO_APP_KEY, ST_TRANSLATE_YOUDAO_APP_SECRET_KEY,
-            ST_TRANSLATE_BAIDU_APP_ID_KEY, ST_TRANSLATE_BAIDU_SECRET_KEY
-        };
-        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-            CFPreferencesSetAppValue(keys[i], NULL, ST_DOMAIN);
-        }
-        // 翻译服务已删「关闭」选项，恢复默认直接落 Google（免API），
-        // 不能删键回落到旧的关闭默认值。
-        CFPreferencesSetAppValue(ST_TRANSLATE_SERVICE_KEY,
-            (__bridge CFPropertyListRef)@(STTranslateServiceGoogle), ST_DOMAIN);
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-        STRemoveAllCustomButtonIcons(); // 自定义按键图标一并恢复默认
-        STPost(ST_CHANGED);
-        [self refreshSwitches];
-        [self showMessage:@"已恢复默认设置。"];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-- (NSString *)frameFeatureSummary {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    NSString *uid = STSelectedFrame();
-    BOOL builtin = [uid isEqualToString:ST_BUILTIN_ID];
-    NSString *name = !uid ? @"未选择" : builtin ? @"内置极窄边框" : @"自定义";
-    if (!builtin && uid) {
-        NSString *folderName = STFrameFolder(uid).lastPathComponent;
-        if (folderName.length) name = folderName;   // 套壳素材：文件夹名就是素材名
-    }
-    NSString *rec = STRawEnabled(ST_REC_KEY) ? @"录屏套壳开启" : @"录屏套壳关闭";
-    return [NSString stringWithFormat:@"%@ · %@", name, rec];
-}
-- (NSString *)watermarkFeatureSummary {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    NSMutableArray<NSString *> *on = [NSMutableArray array];
-    if (STWatermarkShotEnabled()) {
-        if (STWatermarkFrameEnabled()) [on addObject:@"套壳"];
-        if (STWatermarkLongEnabled()) [on addObject:@"长截图"];
-    }
-    if (STWatermarkRecEnabled()) [on addObject:@"录屏"];
-    if (!on.count) return @"已关闭";
-    NSString *mode = STWatermarkModeValue() == STWatermarkModeAfterFrame ? @"壳外" : @"壳内";
-    return [NSString stringWithFormat:@"%@ · %@", mode, [on componentsJoinedByString:@"/"]];
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -512,7 +449,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
             content.text = @"翻译服务";
             content.image = STSettingIconNamedTinted(@"translate", 26.0, UIColor.systemGreenColor);
         } else if (path.row == 5) {
-            content.text = @"OCR 服务";
+            content.text = @"OCR服务";
             content.image = STSettingIconNamedTinted(@"ocr", 26.0, UIColor.systemBlueColor);
         } else if (path.row == 6) {
             content.text = @"URL链接";
@@ -527,7 +464,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     return cell;
 }
 @end
-
 
 @implementation STTasteSettingsController
 - (void)viewDidLoad {
@@ -558,7 +494,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     return cell;
 }
 @end
-
 
 @implementation STFrameSettingsController
 - (void)viewDidLoad {
@@ -736,7 +671,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
 }
 @end
-
 
 @interface STWatermarkSegmentedCell : UITableViewCell
 @property(nonatomic,strong) UILabel *titleLabel;
@@ -1017,7 +951,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     if (path.row == 8) {
         STWatermarkLibraryController *library = [[STWatermarkLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
-    } else if (path.row == 8) {
+    } else if (path.row == 9) {
         [self showWatermarkPreview];
     }
 }
@@ -1073,41 +1007,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 @end
 
 // ---------------------------------------------------------------- watermark library
-@interface STWatermarkCell : UICollectionViewCell
-@property(nonatomic,strong) UIImageView *thumb;
-@property(nonatomic,strong) UILabel *caption;
-@property(nonatomic,strong) UILabel *checkBadge;
-@end
 
-@implementation STWatermarkCell
-- (instancetype)initWithFrame:(CGRect)frame {
-    if ((self = [super initWithFrame:frame])) {
-        self.contentView.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-        self.contentView.layer.cornerRadius = 12;
-        self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
-        self.contentView.clipsToBounds = YES;
-        self.thumb = [[UIImageView alloc] init];
-        self.thumb.contentMode = UIViewContentModeScaleAspectFit;
-        self.thumb.backgroundColor = UIColor.clearColor;
-        [self.contentView addSubview:self.thumb];
-        self.caption = [[UILabel alloc] init];
-        self.caption.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        self.caption.textAlignment = NSTextAlignmentCenter;
-        self.caption.textColor = UIColor.labelColor;
-        [self.contentView addSubview:self.caption];
-        self.checkBadge = [[UILabel alloc] init];
-        self.checkBadge.text = @"✓";
-        self.checkBadge.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
-        self.checkBadge.textColor = UIColor.whiteColor;
-        self.checkBadge.backgroundColor = UIColor.systemBlueColor;
-        self.checkBadge.textAlignment = NSTextAlignmentCenter;
-        self.checkBadge.layer.cornerRadius = 9;
-        self.checkBadge.clipsToBounds = YES;
-        self.checkBadge.hidden = YES;
-        [self.contentView addSubview:self.checkBadge];
-    }
-    return self;
-}
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = CGRectGetWidth(self.contentView.bounds), h = CGRectGetHeight(self.contentView.bounds);
@@ -1120,9 +1020,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 @interface STWatermarkLibraryController ()
 @property(nonatomic,strong) UICollectionView *grid;
 @property(nonatomic,strong) NSArray<NSString *> *files;
-@property(nonatomic,strong) UILabel *emptyLabel;
-@property(nonatomic,strong) UIButton *sourceButton;
-@property(nonatomic,strong) UIButton *zipButton;
 @end
 
 @interface STWatermarkPreviewController : UIViewController <UIScrollViewDelegate>
@@ -1532,28 +1429,35 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 }
 @end
 
-
 @implementation STActionBarSettingsController
 - (NSString *)barTitle { return @"动作按键"; }
 - (NSArray<NSString *> *)actionTitles {
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"自定义URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
 }
 - (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
+- (BOOL)showsActionURLLinks { return YES; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
-- (NSArray<NSNumber *> *)savedOrder { return STActionBarOrder(); }
-- (void)saveOrder:(NSArray<NSNumber *> *)order { STActionBarSaveOrder(order); }
+- (NSArray<NSNumber *> *)savedOrder {
+    NSMutableArray<NSNumber *> *order = [STActionBarOrder() mutableCopy];
+    for (NSNumber *num in [self allActionIDs])
+        if (![order containsObject:num]) [order addObject:num];
+    return order;
+}
+- (void)saveOrder:(NSArray<NSNumber *> *)order {
+    STActionBarSaveOrder(order);
+}
 - (NSArray<NSString *> *)actionIconNames {
     // 图标 key（STSettingIconNamedTinted 的 Solar 双调图标）。
     return @[@"pin", @"copy", @"save", @"share", @"edit",
              @"frame", @"ocr", @"qrcode", @"history", @"close",
              @"link", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
 }
-- (NSInteger)urlActionID { return 10; }
 - (NSArray<NSNumber *> *)allActionIDs {
     NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
-    for (NSInteger i = 0; i < [self buttonCount]; i++) [ids addObject:@(i)];
+    for (NSInteger i = 0; i < ST_ACTION_BAR_COUNT; i++)
+        [ids addObject:@(i)];
     return ids;
 }
 - (void)viewDidLoad {
@@ -1568,21 +1472,51 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     if (!self.dragSnapshot) self.order = [[self savedOrder] mutableCopy];
     [self.tableView reloadData];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table {
+    return [self showsActionURLLinks] ? 2 : 1;
+}
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return [self buttonCount];
+    // 第二组：动作 URL 键点按/长按链接（独立于首页 URL链接，不联动）
+    return section == 1 ? 2 : [self buttonCount];
+}
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    return section == 1 ? @"自定义URL链接" : nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 1) {
+        BOOL tap = path.row == 0;
+        NSString *link = tap ? STURLButtonTapLink() : STURLButtonLongLink();
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = tap ? @"点按链接" : @"长按链接";
+        content.image = STSettingIconNamedTinted(@"url", 26.0,
+            tap ? UIColor.systemOrangeColor : UIColor.systemTealColor);
+        content.imageProperties.maximumSize = CGSizeMake(26, 26);
+        content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
+        content.secondaryText = link.length ? link : @"未设置";
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
+        content.secondaryTextProperties.lineBreakMode =
+            NSLineBreakByTruncatingMiddle;
+        content.secondaryTextProperties.alignment =
+            UIListContentTextAlignmentNatural;
+        cell.contentConfiguration = content;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessibilityHint = @"点按修改链接";
+        return cell;
+    }
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = [self actionTitles][(NSUInteger)action];
     // 每行显示对应按键的 Solar 粗体双调彩色图标（底砖+主色）；
     // 预留固定尺寸保证文字左缘对齐。
     NSString *iconName = [self actionIconNames][(NSUInteger)action];
-    NSString *settingIcon = [iconName isEqualToString:@"link"] ? @"url"
-        : [iconName isEqualToString:@"longshot"] ? @"long"
+    NSString *settingIcon = [iconName isEqualToString:@"longshot"] ? @"long"
+        : [iconName isEqualToString:@"link"] ? @"url"
         : [iconName isEqualToString:@"ai"] ? @"magic"
         : [iconName isEqualToString:@"aitext"] ? @"ocr"
         : [iconName isEqualToString:@"aitranslate"] ? @"translate"
@@ -1592,11 +1526,8 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         [self iconTintColorForName:iconName]);
     content.imageProperties.maximumSize = CGSizeMake(26, 26);
     content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
-    BOOL isURL = action == [self urlActionID];
     cell.contentConfiguration = content;
-    // 只有 URL 行可点（进链接编辑页）；其余行不响应点按，开关/≡ 照常。
-    cell.selectionStyle = isURL ? UITableViewCellSelectionStyleDefault
-                                : UITableViewCellSelectionStyleNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     // 右侧：开关 + 拖动排序条（≡），两者触摸区域分开、互不误触。
     UISwitch *toggle = [UISwitch new];
     toggle.tag = action;
@@ -1720,18 +1651,62 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     });
     return tints[name] ?: UIColor.labelColor;
 }
-// 点 URL 行身进自定义链接编辑页（点按/长按链接，复用「URL链接」
-// 设置页与同一组偏好键，默认空链接）；开关与 ≡ 在 accessory 区，
-// 触摸不触发行选择，开关/排序手势不受影响。
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.row < 0 || (NSUInteger)path.row >= self.order.count) return;
-    if (self.order[(NSUInteger)path.row].integerValue != [self urlActionID])
-        return;
-    STURLButtonSettingsController *next =
-        [[STURLButtonSettingsController alloc]
-            initWithStyle:UITableViewStyleInsetGrouped];
-    [self.navigationController pushViewController:next animated:YES];
+    if (path.section == 1)
+        [self editActionURLLinkTap:path.row == 0];
+}
+- (void)showActionURLMessage:(NSString *)text {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"截图工具" message:text
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)editActionURLLinkTap:(BOOL)tap {
+    // 动作 URL 键自己的链接：不读/不写首页 URL链接六条，不联动。
+    CFStringRef key = tap ? ST_URL_BUTTON_TAP_LINK_KEY
+                          : ST_URL_BUTTON_LONG_LINK_KEY;
+    NSString *current = tap ? STURLButtonTapLink() : STURLButtonLongLink();
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:tap ? @"点按链接" : @"长按链接"
+        message:@"填写要打开的URL（开头字母://后面有字）。不填默认为空，按键无动作。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = current;
+        field.placeholder = @"xxx://action";
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.keyboardType = UIKeyboardTypeURL;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length && !STURLButtonLinkIsValid(text)) {
+            [weakSelf showActionURLMessage:
+                @"链接要「开头字母://后面有字」，如 xxx://action。未保存。"];
+            return;
+        }
+        if (text.length)
+            CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)text, ST_DOMAIN);
+        else
+            CFPreferencesSetAppValue(key, NULL, ST_DOMAIN); // 空=无动作
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [alert.textFields.firstObject becomeFirstResponder];
+        });
+    }];
 }
 - (void)toggleChanged:(UISwitch *)sender {
     NSUInteger mask = [self hiddenMask];
@@ -1806,7 +1781,8 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
             self.dragSnapshot.center = center;
             NSIndexPath *target = [table indexPathForRowAtPoint:
                 CGPointMake(CGRectGetMidX(table.bounds), centerY)];
-            if (target && target.row != self.draggingPath.row) {
+            if (target && target.section == 0 &&
+                target.row != self.draggingPath.row) {
                 NSNumber *moved = self.order[(NSUInteger)self.draggingPath.row];
                 [self.order removeObjectAtIndex:(NSUInteger)self.draggingPath.row];
                 [self.order insertObject:moved atIndex:(NSUInteger)target.row];
@@ -1847,17 +1823,17 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 @end
 
 @implementation STBottomBarSettingsController
+- (BOOL)showsActionURLLinks { return NO; } // 点按/长按链接只属动作 URL 键
 - (NSString *)barTitle { return @"底部按键"; }
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（4 URL 已删、5 关闭固定最后，均不在本页列出，4 仅占位保索引）
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
 }
 - (NSArray<NSString *> *)actionIconNames {
     // 按按键 id 索引（4 URL 已删占位、5 关闭不列出），与底部条同一套图标。
-    return @[@"camera", @"frame", @"longshot", @"ocr", @"link",
+    return @[@"camera", @"frame", @"longshot", @"ocr", @"",
              @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
 }
-- (NSInteger)urlActionID { return -1; } // 底部 URL 键已删（动作条保留），本页无 URL 行
 - (NSInteger)buttonCount { return 10; } // 可调 10 键（不含固定关闭、已删 URL）
 - (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11]; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
@@ -2034,13 +2010,13 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 背景组：背景颜色 + 按键图标炫光 + 动作/底部图标颜色 + 图标大小；
-    // 选区框组：框颜色 + 选区框发光。
-    return section == 0 ? 4 : 2;
+    // 动作卡片组：背景颜色 + 按键图标炫光 + 动作/底部图标颜色 + 图标大小；
+    // 选区框组：框颜色 + 选区框样式 + 选区框发光。
+    return section == 0 ? 4 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片背景颜色";
-    if (section == 1) return @"选区框颜色";
+    if (section == 0) return @"动作卡片";
+    if (section == 1) return @"选区框";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -2055,25 +2031,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
 }
 - (CFStringRef)alphaKeyForSection:(NSInteger)section {
     return section == 0 ? ST_CARD_BG_ALPHA_KEY : ST_SELECTION_ALPHA_KEY;
-}
-- (NSString *)hexTextForSection:(NSInteger)section {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    id stored = CFBridgingRelease(CFPreferencesCopyAppValue([self keyForSection:section], ST_DOMAIN));
-    NSString *base = nil;
-    if ([stored isKindOfClass:NSString.class] &&
-        ([stored length] == 6 || [stored length] == 8))
-        base = [@"#" stringByAppendingString:
-            [[(NSString *)stored substringToIndex:6] uppercaseString]];
-    else base = section == 0 ? @"默认系统背景" : @"默认霞红 #F65A5B";
-    CGFloat alpha = STAppearanceAlphaValue([self alphaKeyForSection:section]);
-    if ([stored isKindOfClass:NSString.class] && [stored length] == 8) {
-        unsigned int aa = 0;
-        [[NSScanner scannerWithString:[(NSString *)stored substringFromIndex:6]]
-            scanHexInt:&aa];
-        alpha *= aa / 255.0;
-    }
-    int percent = (int)lround(alpha * 100);
-    return [NSString stringWithFormat:@"%@ · 不透明度 %d%%", base, percent];
 }
 - (void)saveColor:(UIColor *)color forSection:(NSInteger)section {
     // 取色器灰阶色块（白/灰/黑）是 grayscale 色彩空间，getRed 返回 NO，
@@ -2105,12 +2062,6 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [self.tableView reloadData];
-}
-- (void)buttonGlowSwitchChanged:(UISwitch *)toggle {
-    CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY,
-        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
 }
 - (void)glowSwitchChanged:(UISwitch *)toggle {
     CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY,
@@ -2160,7 +2111,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         return cell;
     }
     if (path.row == 1) {
-        // 背景组：按键文字炫彩发光；选区框组：选区框发光。
+        // 动作卡片组：按键图标炫光；选区框组：选区框样式（发光在下一行）。
         if (path.section == 0) {
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
             content.text = @"按键图标炫光";
@@ -2169,6 +2120,20 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"选区框样式";
+        content.secondaryText = STSelectionFrameStyleTitle(STSelectionFrameStyleValue());
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
+        content.image = STSettingIconNamedTinted(@"crop", 26.0, UIColor.systemIndigoColor);
+        cell.contentConfiguration = content;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+    if (path.section == 1 && path.row == 2) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框发光";
         content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPinkColor);
@@ -2247,6 +2212,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         CFPreferencesSetAppValue(ST_CARD_BG_ALPHA_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_ALPHA_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_SELECTION_STYLE_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
@@ -2300,6 +2266,34 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
+    if (path.section == 1 && path.row == 1) {
+        NSInteger current = STSelectionFrameStyleValue();
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"选区框样式"
+            message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        __weak typeof(self) weakSelf = self;
+        for (NSInteger style = 0; style <= 2; style++) {
+            NSString *title = [NSString stringWithFormat:@"%@%@",
+                style == current ? @"✓ " : @"",
+                STSelectionFrameStyleTitle(style)];
+            [sheet addAction:[UIAlertAction actionWithTitle:title
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+                CFPreferencesSetAppValue(ST_SELECTION_STYLE_KEY,
+                    (__bridge CFPropertyListRef)@(style), ST_DOMAIN);
+                CFPreferencesAppSynchronize(ST_DOMAIN);
+                STPost(ST_CHANGED);
+                [weakSelf.tableView reloadData];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+        sheet.popoverPresentationController.sourceView = cell ?: table;
+        sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : table.bounds;
+        [self presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
     if (path.row != 0) return;
     self.colorTarget = path.section;
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
@@ -2327,19 +2321,17 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     [super viewWillAppear:animated];
     [self.tableView reloadData];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 4; // iOS 原生 / 标准 / 即时 / 冻结
-    if (section == 1) return 2; // 手势开关 / 上滑高度
-    if (section == 2) return 2; // 锁屏长按开关 / 秒数
-    return 6; // 音量长按开关/秒数、双击开关/间隔、音量+/音量-
+    return 5; // 锁屏长按开关 / 秒数 / 标准 / 即时 / 冻结
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    NSArray<NSString *> *titles = @[@"触发模式", @"手势触发", @"锁屏键", @"音量键"];
+    NSArray<NSString *> *titles = @[@"触发模式", @"锁屏键"];
     return titles[(NSUInteger)section];
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
-// 开关行：tag 0手势 1锁屏长按 2音量长按 3音量双击。
+// 开关行：锁屏长按。
 - (UITableViewCell *)switchCellTitle:(NSString *)title icon:(NSString *)icon
                                color:(UIColor *)color on:(BOOL)on tag:(NSInteger)tag {
     UITableViewCell *cell = [[UITableViewCell alloc]
@@ -2358,7 +2350,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     cell.accessoryView = toggle;
     return cell;
 }
-// 滑杆行：tag 0上滑高度(pt) 1锁屏秒数 2音量长按秒数 3双击间隔。
+// 滑杆行：锁屏长按秒数。
 - (UITableViewCell *)sliderCellTitle:(NSString *)title icon:(NSString *)icon
                                color:(UIColor *)color min:(CGFloat)min
                                  max:(CGFloat)max value:(CGFloat)value
@@ -2386,9 +2378,7 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         weight:UIFontWeightMedium];
     valueLabel.textColor = UIColor.secondaryLabelColor;
     valueLabel.textAlignment = NSTextAlignmentRight;
-    valueLabel.text = tag == 0
-        ? [NSString stringWithFormat:@"%dpt", (int)lround(value)]
-        : [NSString stringWithFormat:@"%.2fs", value];
+    valueLabel.text = [NSString stringWithFormat:@"%.2fs", value];
     [box addSubview:valueLabel];
     cell.accessoryView = box;
     return cell;
@@ -2414,79 +2404,52 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     }
     if (path.section == 1) {
         if (path.row == 0)
-            return [self switchCellTitle:@"左/右下角上滑" icon:@"movev"
-                color:UIColor.systemTealColor
-                on:STGestureTriggerEnabled() tag:0];
-        return [self sliderCellTitle:@"上滑高度" icon:@"progress"
-            color:UIColor.systemTealColor min:60 max:360
-            value:STGestureTriggerHeight() tag:0];
-    }
-    if (path.section == 2) {
-        if (path.row == 0)
             return [self switchCellTitle:@"锁屏键长按" icon:@"power"
                 color:UIColor.systemIndigoColor
                 on:STLockLongTriggerEnabled() tag:1];
-        return [self sliderCellTitle:@"长按秒数" icon:@"progress"
-            color:UIColor.systemIndigoColor min:0.5 max:3.0
-            value:STLockLongDuration() tag:1];
+        if (path.row == 1)
+            return [self sliderCellTitle:@"长按秒数" icon:@"progress"
+                color:UIColor.systemIndigoColor min:0.1 max:1.0
+                value:STLockLongDuration() tag:1];
+        // 长按秒数下面选长按进哪种模式：标准 / 即时 / 冻结，
+        // 图标配色与上方触发模式同款，勾选当前所选（默认标准）。
+        UITableViewCell *cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        NSArray<NSString *> *titles = @[@"标准模式", @"即时模式", @"冻结模式"];
+        NSArray<NSString *> *icons = @[@"mkEditCrop", @"pin", @"snowflake"];
+        NSArray<UIColor *> *colors = @[UIColor.systemIndigoColor,
+                                       UIColor.systemOrangeColor,
+                                       UIColor.systemTealColor];
+        NSInteger idx = path.row - 2; // 0 标准 / 1 即时 / 2 冻结
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = titles[(NSUInteger)idx];
+        content.image = STSettingIconNamedTinted(icons[(NSUInteger)idx], 26.0,
+                                                 colors[(NSUInteger)idx]);
+        cell.contentConfiguration = content;
+        cell.accessoryType = (idx + 1 == STLockLongMode())
+            ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        return cell;
     }
-    // 音量键：长按/双击各自开关+滑杆，共用音量+/音量- 选择。
-    if (path.row == 0)
-        return [self switchCellTitle:@"音量键长按" icon:@"volumeoff"
-            color:UIColor.systemOrangeColor
-            on:STVolumeLongTriggerEnabled() tag:2];
-    if (path.row == 1)
-        return [self sliderCellTitle:@"长按秒数" icon:@"progress"
-            color:UIColor.systemOrangeColor min:0.5 max:3.0
-            value:STVolumeLongDuration() tag:2];
-    if (path.row == 2)
-        return [self switchCellTitle:@"音量键双击" icon:@"volumeoff"
-            color:UIColor.systemOrangeColor
-            on:STVolumeDoubleTriggerEnabled() tag:3];
-    if (path.row == 3)
-        return [self sliderCellTitle:@"双击间隔" icon:@"progress"
-            color:UIColor.systemOrangeColor min:0.2 max:1.0
-            value:STVolumeDoubleInterval() tag:3];
-    UITableViewCell *cell = [[UITableViewCell alloc]
+    return [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    NSInteger button = path.row - 4; // 0音量+ 1音量-
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = button == 0 ? @"音量+" : @"音量-";
-    content.image = STSettingIconNamedTinted(@"volumeoff", 26.0,
-                                             UIColor.systemOrangeColor);
-    cell.contentConfiguration = content;
-    cell.accessoryType = (button == STVolumeTriggerButton())
-        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-    return cell;
 }
 - (void)triggerSwitchChanged:(UISwitch *)toggle {
-    CFStringRef key = toggle.tag == 0 ? ST_GESTURE_TRIGGER_ENABLED_KEY
-        : toggle.tag == 1 ? ST_LOCK_LONG_TRIGGER_ENABLED_KEY
-        : toggle.tag == 2 ? ST_VOLUME_LONG_TRIGGER_ENABLED_KEY
-        : ST_VOLUME_DOUBLE_TRIGGER_ENABLED_KEY;
-    CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)@(toggle.isOn),
-                             ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_LOCK_LONG_TRIGGER_ENABLED_KEY,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
 - (void)triggerSliderChanged:(UISlider *)slider {
-    // 档位：高度 10pt、长按 0.1s、双击间隔 0.05s，拖动即存。
-    CGFloat step = slider.tag == 0 ? 10.0 : slider.tag == 3 ? 0.05 : 0.1;
-    CGFloat value = lround(slider.value / step) * step;
+    // 档位 0.1s，拖动即存。
+    CGFloat value = lround(slider.value / 0.1) * 0.1;
     value = MAX(slider.minimumValue, MIN(slider.maximumValue, value));
     slider.value = (float)value;
-    CFStringRef key = slider.tag == 0 ? ST_GESTURE_TRIGGER_HEIGHT_KEY
-        : slider.tag == 1 ? ST_LOCK_LONG_DURATION_KEY
-        : slider.tag == 2 ? ST_VOLUME_LONG_DURATION_KEY
-        : ST_VOLUME_DOUBLE_INTERVAL_KEY;
-    CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)@(value),
-                             ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_LOCK_LONG_DURATION_KEY,
+        (__bridge CFPropertyListRef)@(value), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:900];
     if (valueLabel)
-        valueLabel.text = slider.tag == 0
-            ? [NSString stringWithFormat:@"%dpt", (int)lround(value)]
-            : [NSString stringWithFormat:@"%.2fs", value];
+        valueLabel.text = [NSString stringWithFormat:@"%.2fs", value];
     STPost(ST_CHANGED);
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -2495,9 +2458,10 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
         if (path.row < 0 || path.row > 3) return;
         CFPreferencesSetAppValue(ST_TRIGGER_MODE_KEY,
             (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
-    } else if (path.section == 3 && path.row >= 4) {
-        CFPreferencesSetAppValue(ST_VOLUME_TRIGGER_BUTTON_KEY,
-            (__bridge CFPropertyListRef)@(path.row - 4), ST_DOMAIN);
+    } else if (path.section == 1 && path.row >= 2 && path.row <= 4) {
+        // 锁屏长按模式：行 2/3/4 = 标准 1 / 即时 2 / 冻结 3。
+        CFPreferencesSetAppValue(ST_LOCK_LONG_MODE_KEY,
+            (__bridge CFPropertyListRef)@(path.row - 1), ST_DOMAIN);
     } else {
         return; // 开关/滑杆行不走行选择
     }
@@ -2652,7 +2616,6 @@ static void STFocusSecretField(UITableView *table, NSIndexPath *path) {
     [field becomeFirstResponder];
 }
 
-
 // ------------------------------------------------ 识别/翻译测试
 // 设置页内走当前选的服务完整链路跑一遍，成功/失败用系统弹窗
 // （UIAlertController）显示识别文字/译文或失败原因，底部只有一个键。
@@ -2722,7 +2685,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 @implementation STOCRSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"OCR 服务";
+    self.title = @"OCR服务";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.filterSpacesSwitch = [UISwitch new];
@@ -3002,8 +2965,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 }
 @end
 
-// ------------------------------------------------ URL链接（套壳/编辑/历史/翻译/按键点按长按）
-@implementation STURLButtonSettingsController
+// ------------------------------------------------ URL链接（套壳/编辑/历史/翻译/标准模式/冻结模式）
+@implementation STURLLinksSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"URL链接";
@@ -3013,6 +2976,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
     self.urlEditSwitch = [self makeSwitch:@"URL编辑"];
     self.urlHistorySwitch = [self makeSwitch:@"URL历史"];
     self.urlTranslateSwitch = [self makeSwitch:@"URL翻译"];
+    self.urlStandardSwitch = [self makeSwitch:@"URL标准模式"];
+    self.urlFreezeSwitch = [self makeSwitch:@"URL冻结模式"];
     [self refreshSwitches];
 }
 - (UISwitch *)makeSwitch:(NSString *)label {
@@ -3033,9 +2998,13 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
     self.urlEditSwitch.on = STFlag(ST_URL_EDIT_KEY, NO);
     self.urlHistorySwitch.on = STFlag(ST_URL_HISTORY_KEY, NO);
     self.urlTranslateSwitch.on = STFlag(ST_URL_TRANSLATE_KEY, NO);
+    self.urlStandardSwitch.on = STFlag(ST_URL_STANDARD_KEY, NO);
+    self.urlFreezeSwitch.on = STFlag(ST_URL_FREEZE_KEY, NO);
 }
 - (void)toggleChanged:(UISwitch *)sender {
-    CFStringRef key = sender == self.urlTranslateSwitch ? ST_URL_TRANSLATE_KEY
+    CFStringRef key = sender == self.urlFreezeSwitch ? ST_URL_FREEZE_KEY
+        : sender == self.urlStandardSwitch ? ST_URL_STANDARD_KEY
+        : sender == self.urlTranslateSwitch ? ST_URL_TRANSLATE_KEY
         : sender == self.urlHistorySwitch ? ST_URL_HISTORY_KEY
         : sender == self.urlEditSwitch ? ST_URL_EDIT_KEY : ST_URL_FRAME_KEY;
     CFPreferencesSetAppValue(key,
@@ -3052,9 +3021,9 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 4 : 2;
+    return 6;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -3062,23 +3031,31 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (path.section == 0) {
-        NSInteger mode = path.row; // 0套壳 1编辑 2历史 3翻译
-        CFStringRef enableKey = mode == 3 ? ST_URL_TRANSLATE_KEY
+        NSInteger mode = path.row; // 0套壳 1编辑 2历史 3翻译 4标准 5冻结
+        CFStringRef enableKey = mode == 5 ? ST_URL_FREEZE_KEY
+            : mode == 4 ? ST_URL_STANDARD_KEY
+            : mode == 3 ? ST_URL_TRANSLATE_KEY
             : mode == 2 ? ST_URL_HISTORY_KEY
             : mode == 1 ? ST_URL_EDIT_KEY : ST_URL_FRAME_KEY;
         BOOL on = STFlag(enableKey, NO);
-        content.text = mode == 3 ? @"URL翻译"
+        content.text = mode == 5 ? @"URL冻结模式"
+            : mode == 4 ? @"URL标准模式"
+            : mode == 3 ? @"URL翻译"
             : mode == 2 ? @"URL历史"
             : mode == 1 ? @"URL编辑" : @"URL套壳";
         content.image = STSettingIconNamedTinted(@"url", 26.0,
-            mode == 3 ? UIColor.systemTealColor
+            mode == 5 ? UIColor.systemCyanColor
+            : mode == 4 ? UIColor.systemGreenColor
+            : mode == 3 ? UIColor.systemTealColor
             : mode == 2 ? UIColor.systemPurpleColor
             : mode == 1 ? UIColor.systemOrangeColor : UIColor.systemBlueColor);
         content.textProperties.numberOfLines = 1;
         if (on) {
             // 链接本体展示在行右边（开关左侧），不带「链接」二字；
             // 长链接中间截断，点行身进编辑看/改完整链接。
-            content.secondaryText = mode == 3 ? STURLTranslateLink()
+            content.secondaryText = mode == 5 ? STURLFreezeLink()
+                : mode == 4 ? STURLStandardLink()
+                : mode == 3 ? STURLTranslateLink()
                 : mode == 2 ? STURLHistoryLink()
                 : mode == 1 ? STURLEditLink() : STURLFrameLink();
             content.prefersSideBySideTextAndSecondaryText = YES;
@@ -3091,18 +3068,14 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             content.secondaryTextProperties.alignment =
                 UIListContentTextAlignmentNatural;
         }
-        cell.accessoryView = mode == 3 ? self.urlTranslateSwitch
+        cell.accessoryView = mode == 5 ? self.urlFreezeSwitch
+            : mode == 4 ? self.urlStandardSwitch
+            : mode == 3 ? self.urlTranslateSwitch
             : mode == 2 ? self.urlHistorySwitch
             : mode == 1 ? self.urlEditSwitch : self.urlSwitch;
         cell.selectionStyle = on ? UITableViewCellSelectionStyleDefault
                                  : UITableViewCellSelectionStyleNone;
         cell.accessibilityHint = on ? @"点按修改链接" : nil;
-    } else {
-        BOOL tap = path.row == 0;
-        content.text = tap ? @"点按链接" : @"长按链接";
-        content.image = STSettingIconNamedTinted(@"url", 26.0,
-            tap ? UIColor.systemOrangeColor : UIColor.systemTealColor);
-        cell.accessoryView = STDisclosureAccessoryView();
     }
     cell.contentConfiguration = content;
     return cell;
@@ -3119,68 +3092,29 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             [self editURLLinkForKey:ST_URL_HISTORY_LINK_KEY mode:2];
         else if (path.row == 3 && STFlag(ST_URL_TRANSLATE_KEY, NO))
             [self editURLLinkForKey:ST_URL_TRANSLATE_LINK_KEY mode:3];
+        else if (path.row == 4 && STFlag(ST_URL_STANDARD_KEY, NO))
+            [self editURLLinkForKey:ST_URL_STANDARD_LINK_KEY mode:4];
+        else if (path.row == 5 && STFlag(ST_URL_FREEZE_KEY, NO))
+            [self editURLLinkForKey:ST_URL_FREEZE_LINK_KEY mode:5];
         return;
     }
-    BOOL tap = path.row == 0;
-    CFStringRef key = tap ? ST_URL_BUTTON_TAP_LINK_KEY : ST_URL_BUTTON_LONG_LINK_KEY;
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:tap ? @"点按链接" : @"长按链接"
-        message:@"填写要打开的URL（开头字母://后面有字）。不填默认为空，按键无动作。"
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.text = STPrefString(key);
-        field.placeholder = @"xxx://action";
-        field.keyboardType = UIKeyboardTypeURL;
-        field.clearButtonMode = UITextFieldViewModeWhileEditing;
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-            NSString *text = [alert.textFields.firstObject.text
-                stringByTrimmingCharactersInSet:
-                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (text.length) {
-                // 校验放宽：只要「开头://后面有内容」即可，不强制
-                // https、不限开头字符（同 URL套壳/编辑/历史/翻译）。
-                NSRange sep = [text rangeOfString:@"://"];
-                BOOL valid = sep.location != NSNotFound &&
-                    sep.location > 0 && text.length > sep.location + 3;
-                if (!valid) {
-                    UIAlertController *bad = [UIAlertController
-                        alertControllerWithTitle:@"链接格式不正确"
-                        message:@"链接要「开头字母://后面有字」，如 xxx://action。未保存。"
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [bad addAction:[UIAlertAction actionWithTitle:@"好"
-                        style:UIAlertActionStyleDefault handler:nil]];
-                    [weakSelf presentViewController:bad animated:YES completion:nil];
-                    return;
-                }
-                CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)text, ST_DOMAIN);
-            } else {
-                CFPreferencesSetAppValue(key, NULL, ST_DOMAIN);
-            }
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            STPost(ST_CHANGED);
-            [weakSelf.tableView reloadData];
-        }]];
-    [self presentViewController:alert animated:YES completion:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [alert.textFields.firstObject becomeFirstResponder];
-        });
-    }];
 }
 - (void)editURLLinkForKey:(CFStringRef)key mode:(NSInteger)mode {
-    NSString *defaultLink = mode == 3 ? @"ntonia://fy"
+    NSString *defaultLink = mode == 5 ? @"ntonia://djms"
+        : mode == 4 ? @"ntonia://bzms"
+        : mode == 3 ? @"ntonia://fy"
         : mode == 2 ? @"ntonia://ls"
         : mode == 1 ? @"ntonia://bj" : @"ntonia://tk";
-    NSString *title = mode == 3 ? @"URL翻译链接"
+    NSString *title = mode == 5 ? @"URL冻结模式链接"
+        : mode == 4 ? @"URL标准模式链接"
+        : mode == 3 ? @"URL翻译链接"
         : mode == 2 ? @"URL历史链接"
         : mode == 1 ? @"URL编辑链接" : @"URL套壳链接";
-    NSString *hint = mode == 3
+    NSString *hint = mode == 5
+        ? @"打开这个链接会直接进入冻结模式框选（定格当前画面拉框）。默认 ntonia://djms；可清空恢复默认，也可自定义任意链接（如 xxx://freeze）。"
+        : mode == 4
+        ? @"打开这个链接会直接进入标准模式框选（实时画面拉框）。默认 ntonia://bzms；可清空恢复默认，也可自定义任意链接（如 xxx://standard）。"
+        : mode == 3
         ? @"打开这个链接会直接全屏翻译当前画面（译文原位盖住原文，同底部翻译键）。默认 ntonia://fy；可清空恢复默认，也可自定义任意链接（如 xxx://translate）。"
         : mode == 2
         ? @"打开这个链接会直接打开历史记录。默认 ntonia://ls；可清空恢复默认，也可自定义任意链接（如 xxx://history）。"
@@ -3217,13 +3151,15 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             [weakSelf showMessage:@"链接只要「开头://后面有内容」即可，例如 ntonia://tk 或 xxx://tk，不用 https。"];
             return;
         } else {
-            // 不能与另外三条链接相同（否则无法区分套壳/编辑/历史/翻译）
+            // 不能与另外五条链接相同（否则无法区分套壳/编辑/历史/翻译/标准/冻结）
             CFStringRef otherKeys[] = {ST_URL_FRAME_LINK_KEY,
                 ST_URL_EDIT_LINK_KEY, ST_URL_HISTORY_LINK_KEY,
-                ST_URL_TRANSLATE_LINK_KEY};
+                ST_URL_TRANSLATE_LINK_KEY, ST_URL_STANDARD_LINK_KEY,
+                ST_URL_FREEZE_LINK_KEY};
             NSString *otherDefaults[] = {@"ntonia://tk", @"ntonia://bj",
-                @"ntonia://ls", @"ntonia://fy"};
-            for (NSInteger i = 0; i < 4; i++) {
+                @"ntonia://ls", @"ntonia://fy", @"ntonia://bzms",
+                @"ntonia://djms"};
+            for (NSInteger i = 0; i < 6; i++) {
                 if (i == mode) continue;
                 id otherStored = CFBridgingRelease(
                     CFPreferencesCopyAppValue(otherKeys[i], ST_DOMAIN));
@@ -3232,7 +3168,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                     ? otherStored : otherDefaults[i];
                 if ([text.lowercaseString
                         isEqualToString:[otherLink lowercaseString]]) {
-                    [weakSelf showMessage:@"这条链接和另一条（URL套壳/URL编辑/URL历史/URL翻译）相同了，请换一个。"];
+                    [weakSelf showMessage:@"这条链接和另一条（URL套壳/URL编辑/URL历史/URL翻译/URL标准模式/URL冻结模式）相同了，请换一个。"];
                     return;
                 }
             }
@@ -3257,7 +3193,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         @[@[@"贴图", @"pin"], @[@"复制", @"copy"], @[@"保存", @"save"],
           @[@"分享", @"share"], @[@"编辑", @"edit"], @[@"套壳", @"frame"],
           @[@"OCR", @"ocr"], @[@"扫码", @"qrcode"], @[@"历史", @"history"],
-          @[@"关闭", @"close"], @[@"URL", @"link"], @[@"翻译", @"translate"],
+          @[@"关闭", @"close"], @[@"自定义URL", @"link"], @[@"翻译", @"translate"],
           @[@"AI（键盘侠）", @"ai"], @[@"取字（键盘侠）", @"aitext"],
           @[@"翻译（键盘侠）", @"aitranslate"], @[@"截图（键盘侠）", @"kbshot"]],
         @[@[@"截图", @"camera"], @[@"套壳", @"frame"], @[@"长截图", @"longshot"],
@@ -3303,8 +3239,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         UIImage *icon = STIconNamedSized(key, 26.0);
         return [icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     }
-    NSString *settingIcon = [key isEqualToString:@"link"] ? @"url"
-        : [key isEqualToString:@"longshot"] ? @"long"
+    NSString *settingIcon = [key isEqualToString:@"longshot"] ? @"long"
+        : [key isEqualToString:@"link"] ? @"url"
         : [key isEqualToString:@"ai"] ? @"magic"
         : [key isEqualToString:@"aitext"] ? @"ocr"
         : [key isEqualToString:@"aitranslate"] ? @"translate"

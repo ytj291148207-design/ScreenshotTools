@@ -1,5 +1,5 @@
 // OCR / 翻译服务：系统 Vision 本地、百度/腾讯 OCR，谷歌/有道/百度翻译。
-// 服务选择与密钥来自 STShared.h 偏好（设置页「OCR 服务」「翻译服务」）。
+// 服务选择与密钥来自 STShared.h 偏好（设置页「OCR服务」「翻译服务」）。
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -37,6 +37,5 @@ FOUNDATION_EXPORT void STScanBarcodes(UIImage *image, STScanCompletion completio
 // 守护进程链路诊断（设置页识别/翻译测试用）：共享目录、心跳
 // 年龄与 pid、目录可写探针、stocrtool/postinst/diag 日志尾部，
 // 每步状态一行，断点在哪一步一目了然。
-FOUNDATION_EXPORT NSString *STDaemonDiagnostics(void);
 
 NS_ASSUME_NONNULL_END

@@ -1421,13 +1421,6 @@ static NSString *const kSTIconData[] = {
     @"G71zjwAAAABJRU5ErkJggg==",
 };
 
-
-
-
-
-
-
-
 static NSString *const kSTExtraIconNames[] = {
     @"mkCancel", @"mkUndo", @"mkRedo", @"mkCopy", @"mkRect", @"mkHighlight", @"mkArrow", @"mkSave", @"mkMosaic", @"mkDoodle", @"mkText", @"mkMagnifier", @"mkEditCrop", @"chevronRight", @"url", @"magic", @"ocr", @"translate", @"palette", @"glow", @"pin", @"save", @"share", @"qrcode", @"history", @"close", @"camera", @"musicLibrary", @"musicNote", @"snowflake", @"cloud", @"key", @"book", @"mkMove"
 };
@@ -2501,7 +2494,6 @@ UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *ti
 UIImage *STSettingIconNamed(NSString *name, CGFloat pointSize) {
     return STSettingIconNamedTinted(name, pointSize, UIColor.systemBlueColor);
 }
-
 
 // 设置列表右侧「>」：Solar Bold Duotone alt-arrow-right（替代系统 DisclosureIndicator）。
 UIView *STDisclosureAccessoryView(void) {
