@@ -879,7 +879,6 @@ static inline BOOL STSaveCustomButtonIcon(NSString *key, UIImage *image) {
     }];
     NSData *png = UIImagePNGRepresentation(square);
     if (!png.length) return NO;
-    NSFileManager *fm = [NSFileManager defaultManager];
     STEnsureAssetFolders();
     if (![png writeToFile:path atomically:YES]) return NO;
     chmod(path.fileSystemRepresentation, 0644);
