@@ -2096,13 +2096,13 @@ static void STAppleInProcessAttempt(NSString *text, NSString *sourceId,
             completion(nil, @"系统翻译框架不可用");
             return;
         }
-        translatorName = NSStringFromClass(translatorClass);
-        requestName = NSStringFromClass(requestClass);
         __block BOOL finished = NO;
         __block id request = nil;
         __block id translator = nil;
-        __block NSString *translatorName = @"-";
-        __block NSString *requestName = @"-";
+        __block NSString *translatorName =
+            NSStringFromClass(translatorClass) ?: @"-";
+        __block NSString *requestName =
+            NSStringFromClass(requestClass) ?: @"-";
         void (^finish)(NSString *, NSString *, NSString *) =
             ^(NSString *translated, NSString *reason, NSString *detail) {
             if (finished) return;
