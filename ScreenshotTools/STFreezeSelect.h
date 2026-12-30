@@ -45,3 +45,7 @@ void STRegisterHelloKbAIButtons(void);
 @end
 
 NS_ASSUME_NONNULL_END
+
+// SpringBoard 界面方向变化对账（StayShot 式）：取消框选、
+// 贴图换算保留、面板重排。仅 SpringBoard 主线程调用。
+void STSnapHandleInterfaceOrientationChanged(void);

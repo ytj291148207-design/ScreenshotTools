@@ -1,8 +1,13 @@
-// OCR / 翻译服务实现。本地识别（OCR/扫码）与系统翻译全部走
-// stocrtool 守护进程（Clippa clippad 模式）：SpringBoard 内零
-// 本地识别框架——真机 .ips 实证 SB 内 perform 中模型 dealloc 会
-// 崩进安全模式，CPU-only 也未阻止。SB 侧只写请求文件 + Darwin
-// 通知 + 等结果文件，守护不在/超时只 toast 不崩。网络请求异步、
+// OCR / 翻译服务实现。本地识别（OCR/扫码）走 stocrtool 守护
+// 进程：SpringBoard 内零 Vision——真机 .ips 实证 SB 内 perform
+// 中模型 dealloc 会崩进安全模式，CPU-only 也未阻止。系统翻译
+// 改宿主进程内先跑（StayShot/HammerIt 实查：StayShot 本身无
+// 翻译实现，processImage 转交 HammerItSnapperInterface
+// hammerImage:isTranslate:，HammerIt 全程在宿主进程内跑翻译、
+// 无守护进程；咱们守护进程身份调 _LTTranslator 多版不通，
+// 宿主进程身份（SpringBoard/设置）与系统翻译菜单同路），失败
+// 再走守护进程同一调用兜底，两路都失败才报错、不回退 Google。
+// 网络请求异步、
 // 超时 15 秒；在线 OCR 未填密钥或失败时回退本地守护进程识别并
 // 把原因交给调用方 toast。CommonCrypto 在 libSystem 中，无需额外
 // 链接库（HMAC/SHA256/MD5 均可用）。
@@ -11,6 +16,8 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <notify.h>
+#import <dlfcn.h>
+#import <objc/message.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
@@ -546,12 +553,13 @@ static void STBaiduOCRToken(NSString *apiKey, NSString *secretKey,
 }
 
 // 同句折行合并（无几何的百度/腾讯路；守护 Vision 路按几何判，不走这里，免得把几何判开的两个气泡又并回去）：上一行
-// 是长行（>=14 字）且没句末标点、下一行不是列表项/空行分隔，
+// 是长行（>=12 字，气泡一行常只有十二三字）且没句末标点、
+// 下一行不是列表项/空行分隔，
 // 判为宽度折行并成一句，复制不带换行。短行列表、标题、句号
 // 结尾、空行分段都不并。英文折行两词间补空格，中文直接连，
 // 英文连字符断词去掉连字符。
 // 英文短语短行（Watermark function 等列表项）：两三个词、
-// 纯拉丁字母，字符数虽过 14 也不是折行，不与下一行并。
+// 纯拉丁字母，字符数虽过 12 也不是折行，不与下一行并。
 // 与守护 Vision 路 STToolLineIsShortPhrase 同口径。
 static BOOL STOCRLineIsShortPhrase(NSString *t) {
     NSUInteger latin = 0, cjk = 0;
@@ -578,7 +586,7 @@ static NSString *STOCRMergeWrappedLines(NSString *text) {
             [NSCharacterSet whitespaceCharacterSet]];
         if (!line.length) { prevBlank = YES; prev = nil; continue; }
         BOOL merge = NO;
-        if (prev && !prevBlank && prev.length >= 14 &&
+        if (prev && !prevBlank && prev.length >= 12 &&
             !STOCRLineIsShortPhrase(prev)) {
             unichar last = [prev characterAtIndex:prev.length - 1];
             BOOL terminal = last == 0x3002 || last == 0xFF01 ||
@@ -1249,12 +1257,21 @@ static void STDeepLTranslateRaw(NSString *text, STTranslateCompletion completion
     });
 }
 
-// 系统翻译走守护进程（Clippa clippad 同款私有框架调用只在守护
-// 主进程内，SB 零本地翻译框架）：发 translate 请求（参数为目标
-// locale，载荷为原文），守护判源语言/源=目标返回原文/超时失败
-// 写 .err；失败直接报错，不回退 Google——用户选系统翻译就是要
-// 看系统翻译本身行不行，回退成功会掩盖系统翻译的问题（翻译
-// 测试尤其要看得出来）。
+// 系统翻译：宿主进程内先跑，守护进程兜底。
+// 实查依据：StayShot 0.5.5 无任何翻译实现（无 _LT/网络翻译
+// 字符串），SSHammerItPlugin processImage: 直接转交
+// HammerItSnapperInterface hammerImage:isTranslate:；HammerIt
+// 1.7.1 翻译全在宿主进程内（内置 DeepL/Google/百度 API，
+// 「禁用系统翻译按钮」管的是系统选词菜单），没有守护进程。
+// 咱们此前只在 stocrtool 守护进程里调 _LTTranslator（裸进程
+// 身份、靠 entitlements+内嵌 Info.plist 冒充），locale/通道
+// 对齐 Clippa 后仍不通；宿主进程（SpringBoard/设置）身份与
+// 系统翻译菜单一致，先在这里跑同一套 Clippa 参数（源
+// en_US 下划线地区级、目标 zh-Hans 脚本级、plain translate:、
+// 主线程），失败再发守护进程请求兜底。两路都失败直接报错，
+// 不回退 Google——用户选系统翻译就是要看系统本身行不行。
+// Vision 仍只在守护进程，SB 内零 Vision 不变；_LTTranslator
+// 只是 translationd 的 XPC 客户端，不在进程内加载模型。
 static NSString *STAppleTargetLocaleId(void) {
     switch (STTranslateTargetValue()) {
         case STTranslateTargetEnglish: return @"en-US";
@@ -1280,29 +1297,266 @@ default: return @"zh-CN";
     }
 }
 
-static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
-    dispatch_async(STLocalQueue(), ^{
-        __block NSString *result = nil;
-        __block NSString *err = nil;
-        STLocalRunSingleFlight(@"translate", &err, ^{
-            NSData *payload = [text dataUsingEncoding:NSUTF8StringEncoding];
-            NSString *raw = STDaemonRequestSync(@"translate",
-                STAppleTargetLocaleId(), payload, @"txt", 34.0, &err);
-            result = [raw stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (raw && !result.length && !err)
-                err = @"系统翻译未返回译文";
-        });
-        if (result.length) {
-            STTranslateFinish(completion, result, nil);
+// 目标归一（同守护进程）：中文脚本级 zh-Hans/zh-Hant，非中文
+// 下划线地区级 en_US/ja_JP。
+static NSString *STAppleNormalizedTarget(NSString *targetId) {
+    if ([targetId hasPrefix:@"zh"]) {
+        if ([targetId containsString:@"Hant"] ||
+            [targetId isEqualToString:@"zh-TW"] ||
+            [targetId isEqualToString:@"zh-HK"])
+            return @"zh-Hant";
+        return @"zh-Hans";
+    }
+    return [targetId stringByReplacingOccurrencesOfString:@"-"
+                                               withString:@"_"];
+}
+
+// 源语言检测+映射（同守护进程 Clippa 口径）。
+static NSString *STAppleSourceLocaleId(NSString *text,
+                                       NSString *targetId) {
+    dlopen("/System/Library/Frameworks/NaturalLanguage.framework/NaturalLanguage",
+           RTLD_LAZY);
+    Class recognizerClass = NSClassFromString(@"NLLanguageRecognizer");
+    NSString *dominant = nil;
+    if ([recognizerClass respondsToSelector:
+            @selector(dominantLanguageForString:)]) {
+        dominant = ((id (*)(id, SEL, id))objc_msgSend)(recognizerClass,
+            @selector(dominantLanguageForString:), text);
+    }
+    NSDictionary<NSString *, NSString *> *map = @{
+        @"zh-Hans": @"zh_CN", @"zh-Hant": @"zh_TW",
+        @"en": @"en_US", @"ja": @"ja_JP", @"ko": @"ko_KR",
+        @"fr": @"fr_FR", @"de": @"de_DE", @"es": @"es_ES",
+        @"it": @"it_IT", @"pt": @"pt_BR", @"ru": @"ru_RU",
+        @"ar": @"ar_AE", @"hi": @"hi_IN", @"id": @"id_ID",
+        @"nl": @"nl_NL", @"pl": @"pl_PL", @"th": @"th_TH",
+        @"tr": @"tr_TR", @"uk": @"uk_UA", @"vi": @"vi_VN",
+    };
+    NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
+    if (!source.length) {
+        BOOL hasLatin = [text rangeOfCharacterFromSet:
+            [NSCharacterSet characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+            ].location != NSNotFound;
+        BOOL hasCJK = NO;
+        for (NSUInteger i = 0; i < text.length; i++) {
+            unichar c = [text characterAtIndex:i];
+            if (c >= 0x4E00 && c <= 0x9FFF) { hasCJK = YES; break; }
+        }
+        if (hasCJK && ![targetId hasPrefix:@"zh"])
+            source = @"zh_CN";
+        else if (hasLatin && ![targetId hasPrefix:@"en"])
+            source = @"en_US";
+    }
+    return source;
+}
+
+static NSString *STAppleExtractTranslation(id result) {
+    if ([result isKindOfClass:NSString.class]) return result;
+    if ([result isKindOfClass:NSAttributedString.class])
+        return [(NSAttributedString *)result string];
+    if ([result isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)result) {
+            NSString *t = STAppleExtractTranslation(item);
+            if (t.length) return t;
+        }
+        return nil;
+    }
+    if (result) {
+        for (NSString *key in @[@"formattedString", @"translatedText",
+                                @"targetText", @"translation",
+                                @"attributedString", @"text", @"string"]) {
+            id value = nil;
+            @try { value = [result valueForKey:key]; }
+            @catch (__unused NSException *e) {}
+            if ([value isKindOfClass:NSAttributedString.class])
+                value = [(NSAttributedString *)value string];
+            if ([value isKindOfClass:NSString.class] &&
+                [(NSString *)value length])
+                return value;
+        }
+    }
+    return nil;
+}
+
+// request/translator 只保留最近几份防 dealloc 时机问题，又不
+// 永久累积（同守护进程 KeepAlive 口径）。
+static void STAppleKeepAlive(id object) {
+    static NSMutableArray *kept = nil;
+    if (!object) return;
+    if (!kept) kept = [[NSMutableArray alloc] init];
+    [kept addObject:object];
+    while (kept.count > 8) [kept removeObjectAtIndex:0];
+}
+
+// 宿主进程内系统翻译：主线程 plain translate:（Clippa 普通
+// 翻译口径），15 秒超时。completion 主线程回调，成功给译文、
+// 失败给原因（调用方再走守护兜底）。
+static void STAppleInProcessTranslate(NSString *text,
+                                      STTranslateCompletion completion) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *targetId =
+            STAppleNormalizedTarget(STAppleTargetLocaleId());
+        NSString *sourceId = STAppleSourceLocaleId(text, targetId);
+        if (!sourceId.length) {
+            completion(nil, @"无法判断源语言");
             return;
         }
-        // 系统翻译失败直接报错，不回退 Google（见上方注释）。
-        NSString *reason = err.length ? err : @"未返回译文";
-        if (![reason hasPrefix:@"系统翻译"])
-            reason = [NSString stringWithFormat:@"系统翻译失败：%@",
-                      reason];
-        STTranslateFinish(completion, nil, reason);
+        BOOL sameChinese =
+            ([sourceId isEqualToString:@"zh_CN"] &&
+             [targetId isEqualToString:@"zh-Hans"]) ||
+            ([sourceId isEqualToString:@"zh_TW"] &&
+             [targetId isEqualToString:@"zh-Hant"]);
+        if ([sourceId isEqualToString:targetId] || sameChinese) {
+            completion(text, nil);
+            return;
+        }
+        if (!dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
+                    RTLD_LAZY))
+            dlopen("/System/Library/Frameworks/Translation.framework/Translation",
+                   RTLD_LAZY);
+        Class translatorClass = NSClassFromString(@"_LTTranslator") ?:
+            NSClassFromString(@"LTTranslator");
+        Class requestClass =
+            NSClassFromString(@"_LTParagraphTranslationRequest") ?:
+            (NSClassFromString(@"LTParagraphTranslationRequest") ?:
+             NSClassFromString(@"LTTextTranslationRequest"));
+        if (!translatorClass || !requestClass) {
+            completion(nil, @"系统翻译框架不可用");
+            return;
+        }
+        __block BOOL finished = NO;
+        __block id request = nil;
+        __block id translator = nil;
+        void (^finish)(NSString *, NSString *) =
+            ^(NSString *translated, NSString *reason) {
+            if (finished) return;
+            finished = YES;
+            @try {
+                if ([request respondsToSelector:
+                        @selector(setCompletionHandler:)])
+                    ((void (*)(id, SEL, id))objc_msgSend)(request,
+                        @selector(setCompletionHandler:), nil);
+                if ([translator respondsToSelector:@selector(cleanup)])
+                    ((void (*)(id, SEL))objc_msgSend)(translator,
+                        @selector(cleanup));
+            } @catch (__unused NSException *e) {}
+            STDiagLog([NSString stringWithFormat:
+                @"apple in-process %@->%@ %@",
+                sourceId, targetId,
+                translated.length ? @"ok" : (reason ?: @"fail")]);
+            completion(translated, reason);
+        };
+        @try {
+            NSLocale *source =
+                [NSLocale localeWithLocaleIdentifier:sourceId];
+            NSLocale *target =
+                [NSLocale localeWithLocaleIdentifier:targetId];
+            SEL reqInit = @selector(initWithSourceLocale:targetLocale:);
+            if ([requestClass instancesRespondToSelector:reqInit]) {
+                request = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                    [requestClass alloc], reqInit, source, target);
+            } else {
+                request = [[requestClass alloc] init];
+                @try {
+                    [request setValue:source forKey:@"sourceLocale"];
+                    [request setValue:target forKey:@"targetLocale"];
+                } @catch (__unused NSException *e) {}
+            }
+            translator = [[translatorClass alloc] init];
+            STAppleKeepAlive(request);
+            STAppleKeepAlive(translator);
+            if (!request || !translator) {
+                finish(nil, @"系统翻译入口不可用");
+                return;
+            }
+            ((void (*)(id, SEL, id))objc_msgSend)(request,
+                @selector(setText:), text);
+            void (^handler)(id, NSError *) =
+                ^(id result, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (error) {
+                        finish(nil, [NSString stringWithFormat:
+                            @"%@ code=%ld",
+                            error.domain ?: @"系统翻译失败",
+                            (long)error.code]);
+                        return;
+                    }
+                    NSString *t = STAppleExtractTranslation(result);
+                    NSString *trimmed = [t
+                        stringByTrimmingCharactersInSet:
+                            NSCharacterSet
+                                .whitespaceAndNewlineCharacterSet];
+                    if (trimmed.length) finish(t, nil);
+                    else finish(nil, [NSString stringWithFormat:
+                        @"未返回译文(%@)",
+                        result ? NSStringFromClass([result class])
+                               : @"nil"]);
+                });
+            };
+            ((void (*)(id, SEL, id))objc_msgSend)(request,
+                @selector(setCompletionHandler:), handler);
+            if ([translator respondsToSelector:@selector(translate:)]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    translator, @selector(translate:), request);
+            } else if ([translator respondsToSelector:
+                           @selector(translate:useDedicatedTextMachPort:)]) {
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                    translator,
+                    @selector(translate:useDedicatedTextMachPort:),
+                    request, YES);
+            } else {
+                finish(nil, @"系统翻译入口不可用");
+                return;
+            }
+        } @catch (NSException *exception) {
+            finish(nil, [NSString stringWithFormat:@"系统翻译异常 %@",
+                         exception.name ?: @"?"]);
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(15.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            finish(nil, @"进程内超时");
+        });
+    });
+}
+
+static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
+    // 先宿主进程内（StayShot/HammerIt 同路身份），失败再守护
+    // 进程兜底；两路都失败报两路原因，不回退 Google。
+    STAppleInProcessTranslate(text,
+        ^(NSString *translated, NSString *inProcessReason) {
+        NSString *trimmed = [translated
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length) {
+            STTranslateFinish(completion, translated, nil);
+            return;
+        }
+        dispatch_async(STLocalQueue(), ^{
+            __block NSString *result = nil;
+            __block NSString *err = nil;
+            STLocalRunSingleFlight(@"translate", &err, ^{
+                NSData *payload =
+                    [text dataUsingEncoding:NSUTF8StringEncoding];
+                NSString *raw = STDaemonRequestSync(@"translate",
+                    STAppleTargetLocaleId(), payload, @"txt", 34.0, &err);
+                result = [raw stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (raw && !result.length && !err)
+                    err = @"未返回译文";
+            });
+            if (result.length) {
+                STTranslateFinish(completion, result, nil);
+                return;
+            }
+            NSString *reason = [NSString stringWithFormat:
+                @"系统翻译失败：进程内 %@；守护 %@",
+                inProcessReason ?: @"未返回译文",
+                err ?: @"未返回译文"];
+            STTranslateFinish(completion, nil, reason);
+        });
     });
 }
 

@@ -469,14 +469,14 @@ static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"雪白", @"翠绿", @"冰蓝", @"芋紫", @"焰红", @"纯金",
              @"双色", @"彩色", @"亮彩"];
 }
-// 选区框样式：0 经典实线（整框实线+八圆点，默认），
-// 1 四角边框（只画四角粗线圆弧拐角，臂长 36pt、圆弧半径约 16pt，
-// 无整框边线、无圆点，拐角在选区外侧，颜色/发光跟随框色与发光开关），
+// 选区框样式：0 经典实线（整框细实线 1pt+八圆点，默认），
+// 1 四边实线（四边整框实线 1.2pt、无圆点，贴选区边缘，
+// 颜色/发光跟随框色与发光开关；样式值 1 不变，兼容此前已选该项的用户），
 // 2 四角直线（四角直角 L 形直线，臂长 28pt、方头尖角、无圆点）。
-// 两者靠路径几何+线宽区分，不只靠线帽。
+// 三者靠路径几何+线宽+圆点区分，不只靠线帽。
 typedef NS_ENUM(NSInteger, STSelectionFrameStyle) {
     STSelectionFrameStyleClassic = 0,
-    STSelectionFrameStyleCorners = 1,
+    STSelectionFrameStyleFourSides = 1,
     STSelectionFrameStyleCornerLines = 2
 };
 static inline NSInteger STSelectionFrameStyleValue(void) {
@@ -486,7 +486,7 @@ static inline NSInteger STSelectionFrameStyleValue(void) {
     return MAX(0, MIN(2, v));
 }
 static inline NSString *STSelectionFrameStyleTitle(NSInteger v) {
-    return v == STSelectionFrameStyleCornerLines ? @"四角直线" : (v == STSelectionFrameStyleCorners ? @"四角边框" : @"经典实线");
+    return v == STSelectionFrameStyleCornerLines ? @"四角直线" : (v == STSelectionFrameStyleFourSides ? @"四边实线" : @"经典实线");
 }
 // 选区框发光开关，默认开（辉光跟随框色）。
 static inline BOOL STSelectionFrameGlowEnabled(void) {
@@ -521,6 +521,7 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 #define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
 #define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
 #define ST_TRANSLATE_BAIDU_SECRET_KEY CFSTR("STTranslateBaiduSecret")
+#define ST_SILEO_TRANSLATE_KEY CFSTR("STSileoSailyTranslate")
 typedef NS_ENUM(NSInteger, STOCRService) {
     STOCRServiceVision = 0,   // 系统 Vision 本地（默认）
     STOCRServiceBaidu = 1,    // 百度 OCR
@@ -678,6 +679,11 @@ static inline BOOL STRawEnabled(CFStringRef key) {
 // 面板显示/复制/翻译/识别测试拿到的都是过滤后文本。
 static inline BOOL STOCRFilterSpacesEnabled(void) {
     return STFlag(ST_OCR_FILTER_SPACES_KEY, NO);
+}
+// Sileo/Saily 长按插件描述/更新日志翻译（抄 HammerIt 触发方式，
+// 默认开，翻译服务页可关）。
+static inline BOOL STSileoSailyTranslateEnabled(void) {
+    return STFlag(ST_SILEO_TRANSLATE_KEY, YES);
 }
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。

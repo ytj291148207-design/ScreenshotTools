@@ -9,7 +9,7 @@ TWEAK_NAME = ScreenshotTools
 ScreenshotTools_FILES = Tweak.xm Overlay.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STRecord.m STEditor.m STLiveRecord.m STIcons.m STWatermark.m STBuiltinFrame.m STAlbumSaver.m STFreezeSelect.m STTextServices.m
 ScreenshotTools_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 ScreenshotTools_LIBRARIES = z
-# SB 内零 Vision/LT：OCR/扫码/系统翻译全走 stocrtool 守护进程
+# SB 内零 Vision：OCR/扫码走 stocrtool 守护进程；系统翻译宿主进程内先跑、守护兜底
 # （真机 .ips 实证 SB 内 perform 中 ANE 模型 dealloc 崩溃、
 # usesCPUOnly=YES 未阻止），tweak 不链接 Vision。
 ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal

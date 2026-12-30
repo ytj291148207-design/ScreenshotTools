@@ -1,8 +1,22 @@
 #import "STShared.h"
+#import "STFreezeSelect.h"
 #import "STRecord.h"
 #import <objc/message.h>
 
 static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 SpringBoard 表现为 Active（键盘需要）
+
+// StayShot 式方向对账：hook SpringBoard 界面方向变化，
+// 框选取消/贴图换算保留/面板重排（实现在 STFreezeSelect）。
+%group STInterfaceOrientationHooks
+%hook SpringBoard
+- (void)noteInterfaceOrientationChanged:(NSInteger)orientation
+                               duration:(double)duration
+                             logMessage:(id)logMessage {
+    %orig;
+    STSnapHandleInterfaceOrientationChanged();
+}
+%end
+%end
 
 %group STForcedActiveStateHooks
 %hook UIApplication
@@ -103,6 +117,231 @@ static BOOL STURLIsOurs(NSURL *url) {
 %end
 %end
 
+// ---------------------------------------------------------------- Sileo/Saily 长按描述翻译
+// 抄 HammerIt 触发方式：Sileo/Saily 里长按插件的描述内容或更新
+// 日志触发翻译。tweak 本就注入所有 UIKit App，这里只在 bundle id
+// 含 sileo/saily 的进程装长按手势，其余 App 零影响。开关在
+// 设置→翻译服务→SILEO/SAILY，默认开，每次触发实时读偏好。
+#import "STTextServices.h"
+
+@interface STSileoTranslateController : UIViewController
+@property(nonatomic, copy) NSString *bodyText;
+@end
+@implementation STSileoTranslateController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"翻译";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+        target:self action:@selector(closeTapped)];
+    UITextView *textView = [[UITextView alloc] initWithFrame:self.view.bounds];
+    textView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    textView.editable = NO;
+    textView.selectable = YES;
+    textView.font = [UIFont systemFontOfSize:16];
+    textView.textColor = UIColor.labelColor;
+    textView.backgroundColor = UIColor.clearColor;
+    textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
+    textView.text = self.bodyText;
+    [self.view addSubview:textView];
+}
+- (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
+@end
+
+@interface STSileoLongPressHandler : NSObject <UIGestureRecognizerDelegate>
+@end
+@implementation STSileoLongPressHandler
++ (instancetype)shared {
+    static STSileoLongPressHandler *handler;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ handler = [STSileoLongPressHandler new]; });
+    return handler;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)other {
+    return YES; // 不抢 Sileo/Saily 自己的长按/滚动
+}
+// 收集一棵子树里可见的 UILabel/UITextView 文字（按纵坐标排序、去重）。
+- (void)collectTextInView:(UIView *)view into:(NSMutableArray *)items
+                     seen:(NSMutableSet *)seen {
+    if (!view || view.hidden || view.alpha < 0.05) return;
+    NSString *text = nil;
+    if ([view isKindOfClass:UILabel.class])
+        text = [(UILabel *)view text];
+    else if ([view isKindOfClass:UITextView.class] &&
+             ![(UITextView *)view isEditable])
+        text = [(UITextView *)view text];
+    text = [text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length >= 2 && ![seen containsObject:text]) {
+        [seen addObject:text];
+        CGRect frame = [view convertRect:view.bounds toView:nil];
+        [items addObject:@{@"y": @(CGRectGetMinY(frame)),
+                           @"x": @(CGRectGetMinX(frame)),
+                           @"t": text}];
+    }
+    for (UIView *sub in view.subviews)
+        [self collectTextInView:sub into:items seen:seen];
+}
+- (NSString *)joinedTextInView:(UIView *)view {
+    NSMutableArray *items = [NSMutableArray array];
+    [self collectTextInView:view into:items seen:[NSMutableSet set]];
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                   NSDictionary *b) {
+        NSComparisonResult byY = [a[@"y"] compare:b[@"y"]];
+        return byY != NSOrderedSame ? byY : [a[@"x"] compare:b[@"x"]];
+    }];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSDictionary *item in items) [lines addObject:item[@"t"]];
+    return [lines componentsJoinedByString:@"\n"];
+}
+- (UIViewController *)topViewController {
+    UIWindow *window = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *candidate in [(UIWindowScene *)scene windows])
+            if (candidate.isKeyWindow) window = candidate;
+    }
+    if (!window) window = UIApplication.sharedApplication.windows.firstObject;
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    return top;
+}
+- (void)presentText:(NSString *)text {
+    if (!text.length) return;
+    UIViewController *top = [self topViewController];
+    if (!top || top.presentedViewController) return;
+    STSileoTranslateController *page = [STSileoTranslateController new];
+    page.bodyText = text;
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:page];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        nav.sheetPresentationController.detents = @[
+            UISheetPresentationControllerDetent.mediumDetent,
+            UISheetPresentationControllerDetent.largeDetent];
+        nav.sheetPresentationController.prefersGrabberVisible = YES;
+    }
+    [top presentViewController:nav animated:YES completion:nil];
+}
+- (void)translateText:(NSString *)text {
+    text = [text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length < 2) return;
+    if (text.length > 6000) text = [text substringToIndex:6000];
+    [self presentText:@"翻译中…"];
+    __weak typeof(self) weakSelf = self;
+    STTranslateText(text, ^(NSString *translated, NSString *error) {
+        STSileoLongPressHandler *strong = weakSelf;
+        if (!strong) return;
+        UIViewController *top = [strong topViewController];
+        // 顶部正是咱们的翻译页时原地换译文，否则重新弹出。
+        if ([top isKindOfClass:UINavigationController.class] &&
+            [((UINavigationController *)top).topViewController
+                isKindOfClass:STSileoTranslateController.class]) {
+            STSileoTranslateController *page =
+                (STSileoTranslateController *)
+                    ((UINavigationController *)top).topViewController;
+            page.bodyText = translated.length ? translated
+                : [NSString stringWithFormat:@"翻译失败：%@",
+                   error.length ? error : @"未返回译文"];
+            for (UIView *sub in page.view.subviews)
+                if ([sub isKindOfClass:UITextView.class])
+                    [(UITextView *)sub setText:page.bodyText];
+        } else if (translated.length) {
+            [strong presentText:translated];
+        }
+    });
+}
+- (void)longPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (!STMasterEnabled() || !STSileoSailyTranslateEnabled()) return;
+    UIView *hit = [gesture.view hitTest:[gesture locationInView:gesture.view]
+                              withEvent:nil];
+    if (!hit) return;
+    // 导航栏/标签栏/按钮上长按不触发，只认内容区。
+    for (UIView *view = hit; view; view = view.superview) {
+        if ([view isKindOfClass:UINavigationBar.class] ||
+            [view isKindOfClass:UITabBar.class] ||
+            [view isKindOfClass:UIButton.class])
+            return;
+        // 描述是网页时（WKWebView）取选中文字，没有选中取整页文字。
+        if ([NSStringFromClass(view.class) isEqualToString:@"WKWebView"] &&
+            [view respondsToSelector:
+                @selector(evaluateJavaScript:completionHandler:)]) {
+            __weak typeof(self) weakSelf = self;
+            void (^completion)(id, NSError *) = ^(id result, NSError *error) {
+                if ([result isKindOfClass:NSString.class])
+                    [weakSelf translateText:(NSString *)result];
+            };
+            ((void (*)(id, SEL, NSString *, id))objc_msgSend)(
+                view, @selector(evaluateJavaScript:completionHandler:),
+                @"(window.getSelection&&window.getSelection().toString())"
+                @"||document.body.innerText", completion);
+            return;
+        }
+    }
+    // 原生描述/更新日志：从长按点往上找第一层够长的文字块，
+    // 层太小（单个短标签）继续往上，整页过大则用上一层结果。
+    NSString *best = nil;
+    NSInteger level = 0;
+    for (UIView *view = hit; view && level < 6;
+         view = view.superview, level++) {
+        NSString *text = [self joinedTextInView:view];
+        if (text.length >= 30 && text.length <= 6000) { best = text; break; }
+        if (text.length > 6000) break;
+        if (text.length > best.length) best = text;
+    }
+    if (best.length >= 2) [self translateText:best];
+}
+- (void)install {
+    UIWindow *window = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *candidate in [(UIWindowScene *)scene windows])
+            if (candidate.isKeyWindow) window = candidate;
+    }
+    if (!window) window = UIApplication.sharedApplication.windows.firstObject;
+    if (!window) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self install]; });
+        return;
+    }
+    for (UIGestureRecognizer *existing in window.gestureRecognizers)
+        if ([existing isKindOfClass:UILongPressGestureRecognizer.class] &&
+            existing.delegate == self)
+            return; // 已装过
+    UILongPressGestureRecognizer *longPress =
+        [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self action:@selector(longPressed:)];
+    longPress.minimumPressDuration = 0.5;
+    longPress.cancelsTouchesInView = NO;
+    longPress.delegate = self;
+    [window addGestureRecognizer:longPress];
+}
+@end
+
+static void STInstallSileoSailyTranslateIfNeeded(void) {
+    NSString *bundleID =
+        NSBundle.mainBundle.bundleIdentifier.lowercaseString ?: @"";
+    if (![bundleID containsString:@"sileo"] &&
+        ![bundleID containsString:@"saily"])
+        return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[STSileoLongPressHandler shared] install];
+    });
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+        object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(__unused NSNotification *note) {
+            [[STSileoLongPressHandler shared] install];
+        }];
+}
+
 %ctor {
     @autoreleasepool {
         if (NSClassFromString(@"UIApplication")) {
@@ -110,7 +349,10 @@ static BOOL STURLIsOurs(NSURL *url) {
             %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
         }
         if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
+        STInstallSileoSailyTranslateIfNeeded();
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
+            if (NSClassFromString(@"SpringBoard"))
+                %init(STInterfaceOrientationHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
         }

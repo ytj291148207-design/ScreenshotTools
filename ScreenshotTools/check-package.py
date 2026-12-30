@@ -43,13 +43,13 @@ def check(root):
     assert not d.get('Disabled') and d.get('RunAtLoad') and d.get('KeepAlive'), d
     assert d.get('UserName') == 'mobile', d
     assert str(d.get('Program', '')).endswith('/usr/bin/stocrtool'), d
-    # SB 侧零 Vision/LT：tweak 二进制不得含识别/翻译框架符号，
-    # 它们只许出现在 stocrtool 里。
+    # SB 侧零 Vision：tweak 二进制不得含识别框架符号，只许在
+    # stocrtool 里。系统翻译 _LTTranslator 改宿主进程内先跑
+    # （StayShot/HammerIt 在宿主进程跑翻译、无守护；守护身份
+    # 多版不通），LT 符号允许出现在 tweak 里。
     tweak_data = tweak.read_bytes()
     for token in ['VNRecognizeTextRequest','VNDetectBarcodesRequest',
-                  'VNImageRequestHandler','setUsesCPUOnly:',
-                  '_LTTranslator','_LTParagraphTranslationRequest',
-                  'translate:useDedicatedTextMachPort:']:
+                  'VNImageRequestHandler','setUsesCPUOnly:']:
         assert token.encode() not in tweak_data, ('tweak must not contain', token)
     for file, tokens in [(tweak,['STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','disableUpdateMask','STActiveFrame','applyOnce:','active.stf','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','套壳','长截图','录屏套壳','ocr_req_','ocr_daemon.alive','com.netskao.screenshottools.ocr.request']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频','识别测试','翻译测试','ocr_daemon.alive'])]:

@@ -172,6 +172,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @end
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
+@property(nonatomic, strong) UISwitch *sileoSwitch;
 @end
 @interface STURLLinksSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *urlSwitch;
@@ -2907,8 +2908,18 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
     self.title = @"翻译服务";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
+    self.sileoSwitch = [UISwitch new];
+    self.sileoSwitch.accessibilityLabel = @"Sileo/Saily长按翻译";
+    [self.sileoSwitch addTarget:self action:@selector(sileoToggleChanged:)
+        forControlEvents:UIControlEventValueChanged];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
+- (void)sileoToggleChanged:(UISwitch *)sender {
+    CFPreferencesSetAppValue(ST_SILEO_TRANSLATE_KEY,
+        sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/DeepL/Google，
@@ -2916,6 +2927,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 0: return (NSInteger)STTranslateServiceTitles().count - 1;
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
+        case 5: return 1; // Sileo/Saily 长按翻译开关
         default: return 2;
     }
 }
@@ -2925,10 +2937,16 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 1: return @"翻译测试";
         case 2: return @"目标语言";
         case 3: return @"有道翻译密钥";
-        default: return @"百度翻译密钥";
+        case 4: return @"百度翻译密钥";
+        default: return @"SILEO/SAILY";
     }
 }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    // 抄 HammerIt 说明：长按插件的描述内容或更新日志触发。
+    return section == 5
+        ? @"Sileo/Saily：长按插件的描述内容或更新日志触发翻译"
+        : nil;
+}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
@@ -2966,6 +2984,19 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             return path.row == 0
                 ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
                 : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
+        case 5: {
+            UITableViewCell *cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            UIListContentConfiguration *content = [cell defaultContentConfiguration];
+            content.text = @"长按描述翻译";
+            content.image = STSettingIconNamedTinted(@"translate", 26.0,
+                                                     UIColor.systemBlueColor);
+            cell.contentConfiguration = content;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            self.sileoSwitch.on = STSileoSailyTranslateEnabled();
+            cell.accessoryView = self.sileoSwitch;
+            return cell;
+        }
         default:
             return path.row == 0
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
@@ -3039,6 +3070,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             [self presentViewController:sheet animated:YES completion:nil];
             return;
         }
+        case 5:
+            return; // 开关行，点行不动作
         default:
             STFocusSecretField(table, path);
             return;

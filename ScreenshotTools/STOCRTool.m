@@ -707,6 +707,76 @@ static NSString *STToolJoinWrapped(NSString *a, NSString *b) {
     return [a stringByAppendingString:b];
 }
 
+// 识别结果质量统计：观测数/平均置信/谚文假名字数/非空总字数。
+// 主路中文排第一，苹果文档明说中文只能再配英文，韩/日/泰等
+// 排在中文后面的语种实际进不了脚本模型（韩文整屏报未识别到
+// 文字实证），故主路空结果或低置信时要补跑探针路（见 STToolOCR）。
+static void STToolOCRStats(VNRecognizeTextRequest *request,
+                           NSUInteger *obsCount, float *avgConf,
+                           NSUInteger *scriptChars,
+                           NSUInteger *totalChars) {
+    NSUInteger obs = 0, script = 0, total = 0;
+    double confSum = 0;
+    for (VNRecognizedTextObservation *o in request.results ?: @[]) {
+        VNRecognizedText *top = [o topCandidates:1].firstObject;
+        if (!top.string.length || top.confidence < 0.05f) continue;
+        NSString *cleaned = STToolFilteredOCRString(top.string,
+                                                    top.confidence);
+        if (!cleaned.length) continue;
+        obs++;
+        confSum += top.confidence;
+        for (NSUInteger i = 0; i < cleaned.length; i++) {
+            unichar c = [cleaned characterAtIndex:i];
+            if (c == ' ' || c == '\n' || c == '\t') continue;
+            total++;
+            // 谚文音节 + 平假名/片假名：探针路认对脚本的硬证据。
+            if ((c >= 0xAC00 && c <= 0xD7A3) ||
+                (c >= 0x3040 && c <= 0x30FF))
+                script++;
+        }
+    }
+    *obsCount = obs;
+    *avgConf = obs ? (float)(confSum / obs) : 0;
+    *scriptChars = script;
+    *totalChars = total;
+}
+
+// 探针路：目标语种排第一（脚本模型由首位语种决定）+ 英文兜底。
+// 该语种在当前 revision 不支持（如 iOS 15 rev2 无韩/日）返回 nil。
+static VNRecognizeTextRequest *STToolOCRProbe(CGImageRef cgImage,
+                                              NSString *spec,
+                                              NSString *wantPrefix,
+                                              NSUInteger revision,
+                                              BOOL rev3) {
+    NSArray<NSString *> *langs =
+        STToolSupportedLanguages(spec, revision);
+    if (!langs.count ||
+        ![langs.firstObject hasPrefix:wantPrefix])
+        return nil;
+    VNRecognizeTextRequest *probe =
+        [[VNRecognizeTextRequest alloc] init];
+    STToolKeepAlive(probe);
+    probe.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    probe.revision = revision;
+    probe.recognitionLanguages = langs;
+    probe.usesLanguageCorrection = NO;
+    if ([probe respondsToSelector:@selector(setMinimumTextHeight:)])
+        ((void (*)(id, SEL, float))objc_msgSend)(probe,
+            @selector(setMinimumTextHeight:), 0.01f);
+    if ([probe respondsToSelector:@selector(setUsesCPUOnly:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(probe,
+            @selector(setUsesCPUOnly:), NO);
+    if (rev3 && [probe respondsToSelector:
+            @selector(setAutomaticallyDetectsLanguage:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(probe,
+            @selector(setAutomaticallyDetectsLanguage:), NO);
+    NSString *label = [NSString stringWithFormat:@"ocr probe %@",
+        langs.firstObject];
+    if (!STToolPerform(label, STToolHandler(cgImage), probe))
+        return nil;
+    return probe;
+}
+
 // boxes=YES 时结果为 JSON 数组 [{t,x,y,w,h}]（Vision 归一化
 // 坐标，原点左下），供底部全屏翻译原位覆盖；NO 时纯文本。
 static void STToolOCR(NSString *imagePath, NSString *language,
@@ -792,6 +862,72 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                                      STToolHandler(cgImage), retry);
         if (retryOK && (retry.results ?: @[]).count)
             request = retry;
+    }
+    // 探针路：主路中文首位，韩/日等排后面的语种进不了脚本模型，
+    // 整屏韩文会被中文模型吞成零观测或低置信乱字。主路空结果或
+    // 平均置信 <0.60 且无谚文/假名时，补跑目标语种首位的探针路；
+    // 正常中文截图置信高，不触发，速度不受影响。探针认出谚文/
+    // 假名且占比过三成才替换主路，防探针把中文误读成日韩字。
+    // 空结果时同理补泰/俄/阿拉伯（同为中文后排不进模型的一类）。
+    {
+        NSUInteger obs = 0, script = 0, total = 0;
+        float avgConf = 0;
+        STToolOCRStats(request, &obs, &avgConf, &script, &total);
+        BOOL empty = (obs == 0 || total == 0);
+        if (empty || (avgConf < 0.60f && script == 0)) {
+            NSArray<NSArray<NSString *> *> *probes = empty
+                ? @[@[@"ko-KR,en-US", @"ko"],
+                    @[@"ja-JP,en-US", @"ja"],
+                    @[@"th-TH,en-US", @"th"],
+                    @[@"ru-RU,en-US", @"ru"],
+                    @[@"ar-SA,en-US", @"ar"]]
+                : @[@[@"ko-KR,en-US", @"ko"],
+                    @[@"ja-JP,en-US", @"ja"]];
+            VNRecognizeTextRequest *best = nil;
+            NSUInteger bestScript = 0, bestTotal = 0;
+            float bestConf = 0;
+            for (NSArray<NSString *> *spec in probes) {
+                VNRecognizeTextRequest *probe = STToolOCRProbe(
+                    cgImage, spec[0], spec[1], revision, rev3);
+                if (!probe) continue;
+                NSUInteger pObs = 0, pScript = 0, pTotal = 0;
+                float pConf = 0;
+                STToolOCRStats(probe, &pObs, &pConf,
+                               &pScript, &pTotal);
+                STToolLog(@"ocr probe %@ obs=%lu conf=%.2f "
+                          @"script=%lu total=%lu",
+                          spec[1], (unsigned long)pObs, pConf,
+                          (unsigned long)pScript,
+                          (unsigned long)pTotal);
+                if (!pObs || !pTotal) continue;
+                // 韩/日探针须有谚文/假名硬证据；泰/俄/阿探针
+                // 只在主路为空时跑，有结果即可候选。
+                BOOL scriptProbe = [spec[1] isEqualToString:@"ko"] ||
+                                   [spec[1] isEqualToString:@"ja"];
+                if (scriptProbe &&
+                    (pScript < 2 || pScript * 10 < pTotal * 3))
+                    continue;
+                if (!best || pScript > bestScript ||
+                    (pScript == bestScript && pConf > bestConf)) {
+                    best = probe;
+                    bestScript = pScript;
+                    bestTotal = pTotal;
+                    bestConf = pConf;
+                }
+                // 已认出占优脚本就停，免白跑后面几路。
+                if (bestScript >= 2 &&
+                    bestScript * 10 >= bestTotal * 3)
+                    break;
+            }
+            if (best) {
+                STToolLog(@"ocr probe adopted script=%lu total=%lu "
+                          @"conf=%.2f (primary obs=%lu conf=%.2f)",
+                          (unsigned long)bestScript,
+                          (unsigned long)bestTotal, bestConf,
+                          (unsigned long)obs, avgConf);
+                request = best;
+            }
+        }
     }
     NSDate *assembleStarted = [NSDate date];
     NSMutableArray<VNRecognizedTextObservation *> *obsList =
@@ -923,7 +1059,11 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                           CGRectGetMaxY(lineBox);
             CGFloat lineH = MIN(prevLineBox.size.height,
                                 lineBox.size.height);
-            if (lineH > 0 && gap > lineH * 0.75) {
+            // 空行门槛 1.15 字高：气泡内正常行距的间隙可达
+            // 约 1 字高（行高 1.4em、字形盒约 0.85em），旧
+            // 0.75 会把气泡折行误判成段落空行、连带禁合并；
+            // 气泡与气泡之间隔着上下内边距+间距，间隙远大于此。
+            if (lineH > 0 && gap > lineH * 1.15) {
                 [lines addObject:@""];
                 blankBefore = YES;
             }
@@ -943,20 +1083,21 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     // 保持原文布局，回车是布局标记、视觉折行不产生回车。
     // 咱们在此基础上多判一步同句折行合并（复制不带假换行），
     // 判据全几何：行距是正常行距（非段落空行）、字高相近、
-    // 上行右缘贴齐全栏右界（填满栏宽才会被折）、续行左缘在
-    // 栏左界附近（容许段落缩进/悬挂缩进）、上行没句末标点、
-    // 续行不是列表项、英文短语短行不并。真换行（列表/标题/
-    // 句末/段落间距）一律保留 \n，空行分段 \n\n。
+    // 上行右缘贴齐所在块右界（填满块宽才会被折）、续行左缘
+    // 与上行左缘相近（容许段落缩进/悬挂缩进）、上行没句末
+    // 标点、续行不是列表项、英文短语短行不并。真换行（列表/
+    // 标题/句末/段落间距）一律保留 \n，空行分段 \n\n。
+    // 栏界必须按局部块算、不能按全图：聊天界面左右气泡错位，
+    // 全图右界是对方/自己最宽气泡的右缘，单个气泡的上行永远
+    // 「填不满全图栏宽」、续行左缘也离全图左界很远，旧判据
+    // 在气泡场景必然误判成真换行（夕熙实测经常多出换行）。
+    // 局部块 = 与本对行左缘相近、行距正常、字高相近的上下
+    // 连续行（同一气泡/同一栏）；块右界取块内最长行右缘。
     // boxes 模式仍逐行原样（全屏翻译原位覆盖）。
-    CGFloat columnLeft = 1, columnRight = 0;
-    for (NSDictionary *entry in entries) {
-        CGRect b = [entry[@"box"] CGRectValue];
-        columnLeft = MIN(columnLeft, b.origin.x);
-        columnRight = MAX(columnRight, CGRectGetMaxX(b));
-    }
     NSMutableString *paragraphs = [NSMutableString string];
     NSDictionary *prevEntry = nil;
-    for (NSDictionary *entry in entries) {
+    for (NSUInteger ei = 0; ei < entries.count; ei++) {
+        NSDictionary *entry = entries[ei];
         NSString *line = entry[@"t"];
         CGRect box = [entry[@"box"] CGRectValue];
         BOOL merge = NO;
@@ -968,18 +1109,60 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             CGFloat lineGap = CGRectGetMinY(prevBox) -
                               CGRectGetMaxY(box);
             CGFloat refH = MIN(prevBox.size.height, box.size.height);
-            // 上行填满栏宽：右缘离栏右界不超过约 1.5 个字高；
-            // 单栏文本栏右界即最长行右缘，列表短行右缘远离
-            // 栏界不并（英文短语另有短行守卫双保险）。
-            BOOL prevFillsColumn =
+            // 局部块右界：从本对行向上下扩，左缘偏离上行超过
+            // 2.2 字高、行距超 1.15 字高或字高悬殊即出块
+            // （换了气泡/栏/标题），不计入块宽。
+            CGFloat blockRight = MAX(CGRectGetMaxX(prevBox),
+                                     CGRectGetMaxX(box));
+            if (refH > 0) {
+                CGRect curBox = prevBox;
+                for (NSInteger j = (NSInteger)ei - 2; j >= 0; j--) {
+                    CGRect b = [entries[(NSUInteger)j][@"box"]
+                        CGRectValue];
+                    CGFloat g = CGRectGetMinY(b) -
+                                CGRectGetMaxY(curBox);
+                    CGFloat mh = MIN(b.size.height,
+                                     curBox.size.height);
+                    if (mh <= 0 || g > mh * 1.15 ||
+                        fabs(b.origin.x - prevBox.origin.x) >
+                            refH * 2.2 ||
+                        b.size.height < refH * 0.65 ||
+                        b.size.height > refH * 1.55)
+                        break;
+                    blockRight = MAX(blockRight, CGRectGetMaxX(b));
+                    curBox = b;
+                }
+                curBox = box;
+                for (NSUInteger j = ei + 1; j < entries.count; j++) {
+                    CGRect b = [entries[j][@"box"] CGRectValue];
+                    CGFloat g = CGRectGetMinY(curBox) -
+                                CGRectGetMaxY(b);
+                    CGFloat mh = MIN(b.size.height,
+                                     curBox.size.height);
+                    if (mh <= 0 || g > mh * 1.15 ||
+                        fabs(b.origin.x - prevBox.origin.x) >
+                            refH * 2.2 ||
+                        b.size.height < refH * 0.65 ||
+                        b.size.height > refH * 1.55)
+                        break;
+                    blockRight = MAX(blockRight, CGRectGetMaxX(b));
+                    curBox = b;
+                }
+            }
+            // 上行填满块宽：右缘离块右界不超过约 1.5 个字高；
+            // 手动换行的短上行右缘远离块界不并（英文短语另有
+            // 短行守卫双保险）。
+            BOOL prevFillsBlock =
                 CGRectGetMaxX(prevBox) >=
-                    columnRight - prevBox.size.height * 1.5;
-            BOOL nextAtColumnLeft =
-                box.origin.x <= columnLeft + box.size.height * 2.2;
+                    blockRight - prevBox.size.height * 1.5;
+            // 续行左缘与上行对齐（气泡内左对齐；段落首行缩进
+            // 时续行比上行左约 2 字，悬挂缩进时右约 2 字）。
+            BOOL nextAlignedLeft = refH > 0 &&
+                fabs(box.origin.x - prevBox.origin.x) <= refH * 2.2;
             merge = hRatio > 0.65 && hRatio < 1.55 &&
-                refH > 0 && lineGap <= refH * 0.75 &&
-                prevFillsColumn && nextAtColumnLeft &&
-                prevBox.size.width >= prevBox.size.height * 6 &&
+                refH > 0 && lineGap <= refH * 1.0 &&
+                prevFillsBlock && nextAlignedLeft &&
+                prevBox.size.width >= prevBox.size.height * 5 &&
                 !STToolLineEndsSentence(prevText) &&
                 !STToolLineIsShortPhrase(prevText) &&
                 !STToolLineStartsListItem(line);
