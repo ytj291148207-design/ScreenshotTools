@@ -28,6 +28,14 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
+// 逐行解析自动中英：入参是换行分隔的多行文本时逐行定有效
+// 目标，中文行译英文、英文/其它行译简中。Sileo/Saily 长按
+// 收集的是整页 UI 标签（中文按钮/栏目名与英文描述混排），
+// 整段判定会被中文标签带偏翻成英文、英文描述原样回卡片，
+// 故 Sileo 走逐行；选固定语言时与 STTranslateText 一致。
+FOUNDATION_EXPORT void STTranslateTextPerLine(
+    NSString *text, STTranslateCompletion completion);
+
 // 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选
 // 服务并报错；普通翻译用 STTranslateText 保留缓存。
 FOUNDATION_EXPORT void STTranslateTextForTest(

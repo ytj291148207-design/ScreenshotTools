@@ -201,7 +201,15 @@ else
   log "ERROR stocrtool binary missing at $TOOL"
 fi
 
-# 清残留请求与旧心跳：拉起后心跳新鲜才算真的活了。
+# 清残留请求与旧心跳：拉起后心跳新鲜才算真的活了。删心跳前
+# 先记旧守护 pid：旧进程心跳线程每秒重写心跳，bootout 失败时
+# 心跳照样新鲜、只看文件存在会误判已换新进程。拉起后必须比对
+# pid 变了才算换掉（心跳内容「<pid> <版本号>」，取第一段）。
+OLD_PID=""
+if [ -f "$SHARED/ocr_daemon.alive" ]; then
+  OLD_PID="$(awk '{print $1}' "$SHARED/ocr_daemon.alive" 2>/dev/null | tr -dc '0-9')"
+fi
+log "old daemon pid=${OLD_PID:-none} heartbeat=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
 rm -f "$SHARED/ocr_daemon.alive" "$SHARED"/ocr_req_*.req \
       "$SHARED"/ocr_payload_* "$SHARED"/ocr_result_* 2>/dev/null
 
@@ -262,29 +270,68 @@ run_lc() {
   log "launchctl $* rc=$RC $OUT"
   return $RC
 }
+heartbeat_pid() {
+  if [ -f "$SHARED/ocr_daemon.alive" ]; then
+    awk '{print $1}' "$SHARED/ocr_daemon.alive" 2>/dev/null | tr -dc '0-9'
+  fi
+}
+NEW_PID=""
+# 等新进程：心跳 pid 存在且与旧 pid 不同才算换掉（无旧 pid 时
+# 任意 pid 算数）。$1 = 最多等几秒。旧进程没死时心跳每秒重写、
+# pid 恒等于旧 pid，这里会等满并返回失败，逼下一步强杀。
+wait_new_daemon() {
+  I=0
+  while [ "$I" -lt "$1" ]; do
+    sleep 1
+    NEW_PID="$(heartbeat_pid)"
+    if [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ]; then
+      return 0
+    fi
+    I=$((I + 1))
+  done
+  NEW_PID="$(heartbeat_pid)"
+  [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ]
+}
 # 全试：先 bootout 旧实例（升级换新二进制），enable 解禁用，
-# bootstrap 拉起，kickstart 兜底（-k 强杀重拉），旧式 load 最后。
+# bootstrap 拉起；pid 没换就 kickstart -k 强杀重拉，还没换就
+# kill -9 旧 pid 后再 bootstrap/kickstart/load，旧式 load 最后。
 run_lc bootout "system/$LABEL"
 run_lc enable "system/$LABEL"
 if ! run_lc bootstrap system "$PLIST"; then
-  run_lc kickstart "system/$LABEL" || run_lc kickstart -k "system/$LABEL"
+  run_lc kickstart -k "system/$LABEL"
 fi
-sleep 1
-if [ -f "$SHARED/ocr_daemon.alive" ]; then
-  log "daemon alive heartbeat pid=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+if wait_new_daemon 4; then
+  log "daemon replaced old pid=${OLD_PID:-none} new heartbeat=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
 else
-  log "no heartbeat after bootstrap, trying kickstart/load"
-  run_lc kickstart "system/$LABEL" || run_lc kickstart -k "system/$LABEL"
-  sleep 1
-  if [ ! -f "$SHARED/ocr_daemon.alive" ]; then
-    run_lc load -w "$PLIST"
-    sleep 1
-  fi
-  if [ -f "$SHARED/ocr_daemon.alive" ]; then
-    log "daemon alive heartbeat pid=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+  log "daemon pid not replaced old=${OLD_PID:-none} current=${NEW_PID:-none}, kickstart -k"
+  run_lc kickstart -k "system/$LABEL"
+  if wait_new_daemon 4; then
+    log "daemon replaced after kickstart -k old pid=${OLD_PID:-none} new heartbeat=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
   else
-    log "ERROR daemon not alive after bootout/bootstrap/kickstart/load"
-    run_lc print "system/$LABEL"
+    # 心跳已删过又被写回且 pid 仍是旧 pid，证明旧进程还活着
+    # 且在写心跳，不是 pid 复用的无关进程，可强杀。杀后
+    # KeepAlive 若仍注册会自动拉起新进程，再 bootstrap 兜底。
+    CUR_PID="$(heartbeat_pid)"
+    if [ -n "$OLD_PID" ] && [ "$CUR_PID" = "$OLD_PID" ]; then
+      log "killing old daemon pid=$OLD_PID"
+      kill -9 "$OLD_PID" 2>>"$LOG"
+      log "kill -9 old daemon rc=$?"
+      sleep 1
+    fi
+    if ! run_lc bootstrap system "$PLIST"; then
+      run_lc kickstart -k "system/$LABEL"
+    fi
+    if wait_new_daemon 4; then
+      log "daemon replaced after kill old pid=${OLD_PID:-none} new heartbeat=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+    else
+      run_lc load -w "$PLIST"
+      if wait_new_daemon 3; then
+        log "daemon replaced after load old pid=${OLD_PID:-none} new heartbeat=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+      else
+        log "ERROR daemon not replaced old pid=${OLD_PID:-none} current pid=${NEW_PID:-none} heartbeat=$(cat "$SHARED/ocr_daemon.alive" 2>/dev/null)"
+        run_lc print "system/$LABEL"
+      fi
+    fi
   fi
 fi
 chown mobile:mobile "$SHARED/ocr_daemon.alive" "$LOG" 2>/dev/null

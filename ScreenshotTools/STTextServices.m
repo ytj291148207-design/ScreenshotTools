@@ -149,7 +149,9 @@ static NSString *STImageBase64(UIImage *image) {
 // ocr_req_<id>.req（四行：类型 ocr|scan|translate / 参数 / 载荷
 // 路径 / 结果路径），Darwin 通知唤醒；守护主进程内串行处理，
 // 结果落 <result>、失败落 <result>.err（内容为可 toast 的原因）；
-// 心跳 ocr_daemon.alive 每秒更新 mtime 且内容为守护 pid。守护不
+// 心跳 ocr_daemon.alive 每秒更新 mtime 且内容为「<pid> <版本号>」
+// （旧守护只有 pid，无版本号即旧进程）。空结果文件不立即定案：
+// 继续轮询 .err 一段宽限，.err 原因优先于空结果，不吞原因。守护不
 // 在（心跳缺失/过期）只返回失败原因给调用方 toast，绝不在 SB
 // 内兜底直跑识别。全部请求走一条串行队列 + 单飞守卫。
 
@@ -212,13 +214,29 @@ static BOOL STDaemonAlive(void) {
     return (time(NULL) - st.st_mtime) <= 6;
 }
 
-// 心跳文件里的守护 pid（读不到/解析失败返回 0）。
+// 心跳文件里的守护 pid（读不到/解析失败返回 0）。内容
+// 「<pid> <版本号>」，intValue 只解析首个整数，兼容旧格式。
 static int STDaemonHeartbeatPid(void) {
     NSString *heartbeat = [STDaemonSharedDir()
         stringByAppendingPathComponent:@"ocr_daemon.alive"];
     NSString *text = [NSString stringWithContentsOfFile:heartbeat
         encoding:NSUTF8StringEncoding error:nil];
     return text.length ? text.intValue : 0;
+}
+
+// 心跳文件里的守护版本号（第二段）；旧守护心跳只有 pid、
+// 无版本号，返回 nil，日志里标旧进程便于定案进程没换掉。
+static NSString *STDaemonHeartbeatVersion(void) {
+    NSString *heartbeat = [STDaemonSharedDir()
+        stringByAppendingPathComponent:@"ocr_daemon.alive"];
+    NSString *text = [NSString stringWithContentsOfFile:heartbeat
+        encoding:NSUTF8StringEncoding error:nil];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in [text
+            componentsSeparatedByCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet])
+        if (part.length) [parts addObject:part];
+    return parts.count > 1 ? parts[1] : nil;
 }
 
 // 原子落盘：临时文件 → rename，守护读到的永远是完整文件。
@@ -285,20 +303,57 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
             // KeepAlive 拉起）或心跳超 3 秒未更新，立即失败，
             // 不让用户等满超时。
             int daemonPid = STDaemonHeartbeatPid();
+            STDiagLog([NSString stringWithFormat:
+                @"daemon %@ request pid=%d version=%@", type, daemonPid,
+                STDaemonHeartbeatVersion() ?: @"(none, old daemon)"]);
             notify_post("com.netskao.screenshottools.ocr.request");
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+            // 空结果/空 .err 不立即定案（旧守护可能先落空文件、
+            // 随后才写 .err 原因；看门狗 .err 也是先截断后写）：
+            // 继续轮询 3 秒宽限，期间 .err 有内容优先于空结果、
+            // 结果有内容优先于空 .err，不把原因吞成「未返回」。
+            // 宽限过后仍只有空结果才按空结果返回（OCR 未识别/
+            // 扫码无码的合法空），只有空 .err 才报通用失败。
+            NSDate *emptySince = nil;
+            BOOL sawEmptyResult = NO;
+            BOOL sawEmptyErr = NO;
             while (deadline.timeIntervalSinceNow > 0) {
-                if ([[NSFileManager defaultManager]
-                        fileExistsAtPath:resultPath]) {
-                    result = [NSString stringWithContentsOfFile:resultPath
-                        encoding:NSUTF8StringEncoding error:nil] ?: @"";
-                    break;
-                }
-                if ([[NSFileManager defaultManager]
-                        fileExistsAtPath:errPath]) {
-                    failure = [NSString stringWithContentsOfFile:errPath
+                NSFileManager *pollFm = [NSFileManager defaultManager];
+                if ([pollFm fileExistsAtPath:errPath]) {
+                    NSString *errText = [NSString
+                        stringWithContentsOfFile:errPath
                         encoding:NSUTF8StringEncoding error:nil];
-                    if (!failure.length) failure = @"识别失败，请重试";
+                    NSString *errTrimmed = [errText
+                        stringByTrimmingCharactersInSet:
+                            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                    if (errTrimmed.length) {
+                        failure = errTrimmed;
+                        break;
+                    }
+                    sawEmptyErr = YES;
+                    if (!emptySince) emptySince = [NSDate date];
+                }
+                if ([pollFm fileExistsAtPath:resultPath]) {
+                    NSString *resultText = [NSString
+                        stringWithContentsOfFile:resultPath
+                        encoding:NSUTF8StringEncoding error:nil] ?: @"";
+                    if (resultText.length) {
+                        result = resultText;
+                        break;
+                    }
+                    sawEmptyResult = YES;
+                    if (!emptySince) emptySince = [NSDate date];
+                }
+                if (emptySince) {
+                    if (-emptySince.timeIntervalSinceNow < 3.0) {
+                        [NSThread sleepForTimeInterval:0.01];
+                        continue;
+                    }
+                    STDiagLog([NSString stringWithFormat:
+                        @"daemon %@ empty result=%d err=%d after grace, no err content",
+                        type, (int)sawEmptyResult, (int)sawEmptyErr]);
+                    if (sawEmptyResult) result = @"";
+                    else failure = @"识别失败，请重试";
                     break;
                 }
                 int currentPid = STDaemonHeartbeatPid();
@@ -311,19 +366,36 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
                 if ((daemonPid > 0 && currentPid > 0 &&
                      currentPid != daemonPid) || heartbeatStale) {
                     STDiagLog([NSString stringWithFormat:
-                        @"daemon %@ restarted pid %d->%d stale=%d",
-                        type, daemonPid, currentPid, (int)heartbeatStale]);
+                        @"daemon %@ restarted pid %d->%d stale=%d version=%@",
+                        type, daemonPid, currentPid, (int)heartbeatStale,
+                        STDaemonHeartbeatVersion() ?: @"(none, old daemon)"]);
                     failure = @"识别组件重启，请重试";
                     break;
                 }
                 [NSThread sleepForTimeInterval:0.01];
             }
             if (!result && !failure) {
-                STDiagLog([NSString stringWithFormat:
-                    @"daemon %@ timeout %.0fs alive=%d", type, timeout,
-                    (int)STDaemonAlive()]);
-                failure = STDaemonAlive() ? @"识别超时，请重试"
-                    : @"识别组件未运行，请重启设备或重新安装插件";
+                // 超时定案前最后查一次 .err：宽限/截止边缘落的
+                // 原因不能吞；只有空结果则按空结果返回不报超时。
+                NSString *errText = [NSString
+                    stringWithContentsOfFile:errPath
+                    encoding:NSUTF8StringEncoding error:nil];
+                NSString *errTrimmed = [errText
+                    stringByTrimmingCharactersInSet:
+                        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (errTrimmed.length) {
+                    failure = errTrimmed;
+                } else if (sawEmptyResult) {
+                    result = @"";
+                } else {
+                    STDiagLog([NSString stringWithFormat:
+                        @"daemon %@ timeout %.0fs alive=%d pid=%d version=%@",
+                        type, timeout, (int)STDaemonAlive(),
+                        STDaemonHeartbeatPid(),
+                        STDaemonHeartbeatVersion() ?: @"(none, old daemon)"]);
+                    failure = STDaemonAlive() ? @"识别超时，请重试"
+                        : @"识别组件未运行，请重启设备或重新安装插件";
+                }
             }
         }
     }
@@ -1871,6 +1943,57 @@ static void STTranslateRaw(STTranslateService service, NSString *text,
     }
 }
 
+// 服务把原文原样当译文回（原生守护源=目标误判、网络服务
+// 源语言误判时都会）：目标简/繁中而原文是英文句子、或目标
+// 英文而原文含汉字，回原文不算成功，交兜底链换下一家，
+// 全回原文则报失败原因，不再把英文原文当译文上卡片。
+// 专有名词/版本号/包名这类本就可能原样保留的不拦：目标
+// 中文时要求原文含小写起头的普通词（version、software），
+// Minis Root / OpenMinis / com.xxx 不触发整条链空转。
+static BOOL STTranslateResultIsUntranslatedOriginal(
+        NSString *text, NSString *translated,
+        STTranslateTarget target) {
+    NSString *src = [text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *dst = [translated stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!src.length || ![src isEqualToString:dst]) return NO;
+    BOOL hasCJK = NO;
+    for (NSUInteger i = 0; i < src.length; i++) {
+        unichar c = [src characterAtIndex:i];
+        if ((c >= 0x3400 && c <= 0x4DBF) ||
+            (c >= 0x4E00 && c <= 0x9FFF) ||
+            (c >= 0xF900 && c <= 0xFAFF)) { hasCJK = YES; break; }
+    }
+    if (target == STTranslateTargetEnglish) return hasCJK;
+    if (target != STTranslateTargetZhHans &&
+        target != STTranslateTargetZhHant) return NO;
+    if (hasCJK) return NO;
+    // 包名/网址/邮箱（无空格带点或 @）本就原样保留，不拦。
+    if ([src rangeOfCharacterFromSet:
+            NSCharacterSet.whitespaceCharacterSet].location ==
+            NSNotFound &&
+        ([src containsString:@"."] || [src containsString:@"@"]))
+        return NO;
+    // 英文普通词：小写字母起头、长度>=3 的词。
+    NSUInteger wordLen = 0;
+    BOOL wordLowerStart = NO;
+    for (NSUInteger i = 0; i <= src.length; i++) {
+        unichar c = i < src.length ? [src characterAtIndex:i] : 0;
+        BOOL letter = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z');
+        if (letter) {
+            if (!wordLen) wordLowerStart = (c >= 'a' && c <= 'z');
+            wordLen++;
+        } else {
+            if (wordLowerStart && wordLen >= 3) return YES;
+            wordLen = 0;
+            wordLowerStart = NO;
+        }
+    }
+    return NO;
+}
+
 static void STTranslateNonSystem(NSString *text,
                                  STTranslateService primary,
                                  STTranslateTarget target,
@@ -1931,6 +2054,19 @@ static void STTranslateNonSystem(NSString *text,
                 (long)target, (unsigned long)text.length,
                 translated.length ? @"ok"
                     : (errorMessage ?: @"fail")]);
+            if (translated.length &&
+                STTranslateResultIsUntranslatedOriginal(
+                    text, translated, target)) {
+                // 回原文冒充成功：按失败走兜底链（下方统一
+                // 记失败缓存与原因），不把原文当译文交付。
+                STDiagLog([NSString stringWithFormat:
+                    @"translate %@ returned original, fallback",
+                    STTranslateServiceName(service)]);
+                translated = nil;
+                errorMessage = [NSString stringWithFormat:
+                    @"%@返回原文未翻译",
+                    STTranslateServiceName(service)];
+            }
             if (translated.length) {
                 [gSTTranslateServiceFailedAt
                     removeObjectForKey:@(service)];
@@ -2099,7 +2235,7 @@ static void STTranslateTextSingle(NSString *text,
 // autoPerLine：自动中英的解析粒度。YES=全屏原位翻译，入参
 // 是段间换行拼成的多段文本，逐段（逐行）解析有效目标，
 // 中文段译英文、英文/其它段译简中，同屏混排各译各的；
-// NO=卡片/选区/测试/Sileo，整段文本解析一次，全文一个
+// NO=卡片/选区/测试，整段文本解析一次，全文一个
 // 有效目标，分块与逐行重试不中途翻转。选固定语言时两路
 // 有效目标恒为所选语言，粒度不影响结果。
 static void STTranslateTextInternal(NSString *text,
@@ -2298,6 +2434,14 @@ static void STTranslateTextInternal(NSString *text,
 void STTranslateText(NSString *text, STTranslateCompletion completion) {
     // 卡片/选区整段解析自动中英。
     STTranslateTextInternal(text, NO, NO, NO, completion);
+}
+
+void STTranslateTextPerLine(NSString *text,
+                            STTranslateCompletion completion) {
+    // Sileo/Saily 整页标签混排逐行解析自动中英（见头文件）；
+    // 服务选择与兜底链同 STTranslateText，弹窗服务已在
+    // 入口单独走系统弹窗、不经这里。
+    STTranslateTextInternal(text, NO, NO, YES, completion);
 }
 
 // 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选

@@ -248,7 +248,7 @@ static BOOL STURLIsOurs(NSURL *url) {
     for (NSDictionary *item in items) [lines addObject:item[@"t"]];
     return [lines componentsJoinedByString:@"\n"];
 }
-- (UIViewController *)topViewController {
+- (UIViewController *)rootViewController {
     UIWindow *window = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
@@ -256,12 +256,36 @@ static BOOL STURLIsOurs(NSURL *url) {
             if (candidate.isKeyWindow) window = candidate;
     }
     if (!window) window = UIApplication.sharedApplication.windows.firstObject;
-    UIViewController *top = window.rootViewController;
+    return window.rootViewController;
+}
+- (UIViewController *)topViewController {
+    UIViewController *top = [self rootViewController];
     while (top.presentedViewController) top = top.presentedViewController;
     return top;
 }
+// 咱们的翻译卡是否已在呈现链上（不只看最顶层：卡上再叠了
+// 系统弹窗等时也算开着）。topViewController 本就走到最顶层，
+// 旧防叠检查看它的 presentedViewController 恒为空，卡开着再
+// 长按会把第二张直接 present 在旧卡上面。
+- (STSileoTranslateController *)presentedSileoTranslatePage {
+    for (UIViewController *vc = [self rootViewController]; vc;
+         vc = vc.presentedViewController) {
+        if ([vc isKindOfClass:STSileoTranslateController.class])
+            return (STSileoTranslateController *)vc;
+        if ([vc isKindOfClass:UINavigationController.class])
+            for (UIViewController *child in
+                 ((UINavigationController *)vc).viewControllers)
+                if ([child isKindOfClass:STSileoTranslateController.class])
+                    return (STSileoTranslateController *)child;
+    }
+    return nil;
+}
+- (BOOL)sileoTranslateCardIsPresented {
+    return [self presentedSileoTranslatePage] != nil;
+}
 - (void)presentText:(NSString *)text {
     if (!text.length) return;
+    if ([self sileoTranslateCardIsPresented]) return; // 防叠第二张
     UIViewController *top = [self topViewController];
     if (!top || top.presentedViewController) return;
     STSileoTranslateController *page = [STSileoTranslateController new];
@@ -281,6 +305,10 @@ static BOOL STURLIsOurs(NSURL *url) {
     text = [text stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (text.length < 2) return;
+    // 卡开着（含翻译中）再长按不重复触发；WKWebView 异步回调
+    // 回来时卡已打开也在这里拦下。手动关卡后 completion 重新
+    // 弹出走 presentText，不受此拦。
+    if ([self sileoTranslateCardIsPresented]) return;
     if (text.length > 6000) text = [text substringToIndex:6000];
     if (STTranslateServiceValue() == STTranslateServiceSystem) {
         // 系统翻译走系统弹窗（不回传译文）：直接在 Sileo/
@@ -294,31 +322,41 @@ static BOOL STURLIsOurs(NSURL *url) {
     }
     [self presentText:@"翻译中…"];
     __weak typeof(self) weakSelf = self;
-    STTranslateText(text, ^(NSString *translated, NSString *error) {
+    // 收集的是整页 UI 标签：中文按钮/栏目名与英文描述混排。
+    // 自动中英必须逐行解析——整段判定会被中文标签加权带偏
+    // 定成译英文，英文描述行原样回卡片看着像没翻译。
+    STTranslateTextPerLine(text, ^(NSString *translated, NSString *error) {
         STSileoLongPressHandler *strong = weakSelf;
         if (!strong) return;
-        UIViewController *top = [strong topViewController];
-        // 顶部正是咱们的翻译页时原地换译文，否则重新弹出。
-        if ([top isKindOfClass:UINavigationController.class] &&
-            [((UINavigationController *)top).topViewController
-                isKindOfClass:STSileoTranslateController.class]) {
-            STSileoTranslateController *page =
-                (STSileoTranslateController *)
-                    ((UINavigationController *)top).topViewController;
-            page.bodyText = translated.length ? translated
+        // 咱们的翻译页还在呈现链上就原地换译文（哪怕被别的
+        // 弹窗盖住也不叠新卡），已被手动关掉才重新弹出。
+        STSileoTranslateController *page =
+            [strong presentedSileoTranslatePage];
+        if (page) {
+            // 兜底成功也带失败原因（「xxx，已用 DeepL」），
+            // 不静默掩盖所选服务失败。
+            page.bodyText = translated.length
+                ? (error.length
+                    ? [NSString stringWithFormat:@"%@\n\n（%@）",
+                       translated, error]
+                    : translated)
                 : [NSString stringWithFormat:@"翻译失败：%@",
                    error.length ? error : @"未返回译文"];
             for (UIView *sub in page.view.subviews)
                 if ([sub isKindOfClass:UITextView.class])
                     [(UITextView *)sub setText:page.bodyText];
         } else if (translated.length) {
-            [strong presentText:translated];
+            [strong presentText:error.length
+                ? [NSString stringWithFormat:@"%@\n\n（%@）",
+                   translated, error]
+                : translated];
         }
     });
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     if (!STMasterEnabled() || !STSileoSailyTranslateEnabled()) return;
+    if ([self sileoTranslateCardIsPresented]) return; // 卡开着不叠
     UIView *hit = [gesture.view hitTest:[gesture locationInView:gesture.view]
                               withEvent:nil];
     if (!hit) return;

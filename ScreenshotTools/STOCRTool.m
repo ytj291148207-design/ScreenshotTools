@@ -14,7 +14,8 @@
 //
 // 协议：轮询共享目录 ocr_req_*.req（四行：类型 ocr|scan|translate /
 // 参数 / 载荷路径 / 结果路径），Darwin 通知唤醒、轮询兜底；心跳
-// 线程每秒更新心跳文件 mtime 供 SB 侧判断存活。请求在守护主进程
+// 线程每秒更新心跳文件（内容「<pid> <版本号>」）供 SB 侧判断
+// 存活与进程新旧。请求在守护主进程
 // 内串行处理（对齐 Clippa clippad 不 fork）。-6662 真因：守护没抬
 // jetsam 内存上限，launchd 默认小上限下 CVPixelBuffer/IOSurface
 // 分配失败、模型加载被 jetsam 杀；main 最前面 memorystatus_control
@@ -2219,14 +2220,22 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
 
 // ------------------------------------------------ 守护进程主循环
 
+// 守护版本号：与 control / stocrtool-Info.plist 同步改。心跳
+// 内容「<pid> <版本号>」，客户端 STDaemonHeartbeatPid 只解析
+// 首个整数、STDaemonHeartbeatVersion 取第二段；旧守护只有 pid
+// 一段，客户端读到无版本号即知是旧进程。注意版本号在多次
+// 编译间不变，区分新旧进程仍以 pid 变化为准（postinst 比对）。
+static const char *STToolVersion = "1.0.2";
+
 static void STToolHeartbeat(void) {
     NSString *heartbeat = [STToolSharedDir()
         stringByAppendingPathComponent:@"ocr_daemon.alive"];
     int hb = open(heartbeat.fileSystemRepresentation,
                   O_CREAT | O_WRONLY | O_TRUNC, 0666);
     if (hb < 0) return;
-    char buf[32];
-    int len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+    char buf[64];
+    int len = snprintf(buf, sizeof(buf), "%d %s\n",
+                       (int)getpid(), STToolVersion);
     if (len > 0) {
         ssize_t written = write(hb, buf, (size_t)len);
         (void)written;
@@ -2384,7 +2393,8 @@ int main(int argc, const char *argv[]) {
         setenv("HOME", "/var/mobile", 1);
         setenv("CFFIXED_USER_HOME", "/var/mobile", 1);
         setenv("TMPDIR", dir.fileSystemRepresentation, 1);
-        STToolLog(@"daemon start uid=%d (in-process, no fork)", (int)getuid());
+        STToolLog(@"daemon start uid=%d version=%s (in-process, no fork)",
+                  (int)getuid(), STToolVersion);
         STToolLog(@"%@", memlimitLog);
         STToolStartupProbe();
         pthread_t heartbeatThread;

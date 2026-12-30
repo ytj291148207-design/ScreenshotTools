@@ -46,6 +46,106 @@ static const char STTranslateTranslatedKey;
 static const char STTranslateShowingOriginalKey;
 static const char STTranslateEraseViewKey; // 段下擦原文的底色片
 static const char STTranslateTextColorKey; // 译文字色（切原文藏字后恢复）
+static const char STTranslateHeadIndentKey; // 列表段悬挂缩进（点按切回译文恢复）
+
+// 全屏翻译列表段：原文序号/项目符号（1. / 2) / • / 一、）
+// 的结束下标（无则 0）。译文常把序号后空格吞掉（「1.前往」
+// 「•未收集」挤在一起），且段内折行回左缘、丢悬挂缩进；
+// 下面两函数补空格 + 段落 headIndent 对齐原文正文左缘。
+static NSUInteger STTranslateListMarkerEnd(NSString *text) {
+    NSUInteger len = text.length, i = 0;
+    while (i < len) {
+        unichar c = [text characterAtIndex:i];
+        if (c != ' ' && c != '\t') break;
+        i++;
+    }
+    if (i >= len) return 0;
+    unichar c = [text characterAtIndex:i];
+    // 项目符号：单个符号即标记（后须有正文，免误判破折号句）。
+    if (c == 0x2022 || c == 0x00B7 || c == 0x2023 ||
+        c == 0x25AA || c == 0x25E6 || c == '*')
+        return i + 1 < len ? i + 1 : 0;
+    // 数字序号：1-3 位（半/全角）+ . ) 、 ． 。 ） : ：
+    NSUInteger j = i;
+    while (j < len && j - i < 3) {
+        unichar d = [text characterAtIndex:j];
+        if ((d >= '0' && d <= '9') || (d >= 0xFF10 && d <= 0xFF19)) j++;
+        else break;
+    }
+    if (j > i && j < len) {
+        unichar d = [text characterAtIndex:j];
+        if (d == '.' || d == ')' || d == 0x3001 || d == 0xFF0E ||
+            d == 0x3002 || d == 0xFF09 || d == ':' || d == 0xFF1A)
+            return j + 1;
+    }
+    // 中文序号：一、二、…十、（一至两字 + 、或 .）
+    if (c == 0x4E00 || c == 0x4E8C || c == 0x4E09 || c == 0x56DB ||
+        c == 0x4E94 || c == 0x516D || c == 0x4E03 || c == 0x516B ||
+        c == 0x4E5D || c == 0x5341) {
+        NSUInteger k = i + 1;
+        if (k < len && [text characterAtIndex:k] == 0x5341) k++;
+        if (k < len) {
+            unichar d = [text characterAtIndex:k];
+            if (d == 0x3001 || d == '.' || d == 0xFF0E) return k + 1;
+        }
+    }
+    // 字母序号：a. / b)
+    if (((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) &&
+        i + 1 < len) {
+        unichar d = [text characterAtIndex:i + 1];
+        if (d == '.' || d == ')') return i + 2;
+    }
+    return 0;
+}
+
+// 原文是列表段时保证译文序号后有空格；译文把序号吞了就
+// 把原文序号补回段首（序号不译、位置对齐原文）。
+static NSString *STTranslateTextWithMarkerSpace(NSString *original,
+                                                NSString *translated) {
+    NSUInteger origEnd = STTranslateListMarkerEnd(original);
+    if (!origEnd || !translated.length) return translated;
+    NSUInteger end = STTranslateListMarkerEnd(translated);
+    if (end) {
+        if (end < translated.length) {
+            unichar c = [translated characterAtIndex:end];
+            if (c != ' ' && c != '\t' && c != '\n')
+                return [NSString stringWithFormat:@"%@ %@",
+                    [translated substringToIndex:end],
+                    [translated substringFromIndex:end]];
+        }
+        return translated;
+    }
+    NSString *marker = [[original substringToIndex:origEnd]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet];
+    NSString *body = [translated
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet];
+    return marker.length && body.length
+        ? [NSString stringWithFormat:@"%@ %@", marker, body]
+        : translated;
+}
+
+// 列表段显示文本：首行序号顶格、折行按 headIndent 悬挂
+// 缩进对齐原文正文左缘（headIndent 由调用方按原文续行
+// 左缘差或序号宽算）。无缩进走纯文本，不带段落样式。
+static NSAttributedString *STTranslateDisplayText(NSString *text,
+                                                  UIFont *font,
+                                                  CGFloat headIndent,
+                                                  UIColor *color) {
+    if (headIndent <= 0.5 || !font) return nil;
+    NSMutableParagraphStyle *style =
+        [[NSMutableParagraphStyle alloc] init];
+    style.firstLineHeadIndent = 0;
+    style.headIndent = headIndent;
+    style.lineBreakMode = NSLineBreakByWordWrapping;
+    NSMutableDictionary *attrs = [@{
+        NSFontAttributeName: font,
+        NSParagraphStyleAttributeName: style} mutableCopy];
+    if (color) attrs[NSForegroundColorAttributeName] = color;
+    return [[NSAttributedString alloc] initWithString:text
+                                           attributes:attrs];
+}
 // 全屏翻译覆盖层在场标记（refreshWindowVisibility 单点维护）：
 // 上滑回后台/横滑切 App 放行，但起手关译文——Tweak.xm 的
 // home 手势判定 hook 读此标记，在场就先销毁覆盖层再放行；
@@ -84,17 +184,12 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 同风格）：Solar Bold Duotone 带底砖、AlwaysOriginal 不染色，
 // 配色同设置图标映射（复制蓝/翻译绿/关闭红/看原文蓝）。
 // 用户自定义图标优先原色显示，不被双调盖掉。
-// OCR 卡片背景：整卡一层 UIVisualEffectView 毛玻璃
-// （照 HammerIt blurEffectView 全卡 frame、最先
-// addSubview；其余区域用最毛的 SystemThickMaterial
-// 满强度，见 stOCRMakeSheetCardWithFrame）。图标键
-// 透明直接露毛玻璃，不叠白（夕熙定撤叠白）；选中
-// 预览/看原文预览区单独一层 Prominent 满强度
-// （alpha 1.0，同 HammerIt Prominent 档程度），
-// 整卡 Thick 层在预览区 mask 挖洞、
-// Prominent 直接采卡下原始底图真分区（叠在 Thick 上
-// 采的是已毛底图，观感与整卡无异，真机实证），
-// 词块实色浮在正文上。
+// OCR 卡片背景：整张卡一层 Prominent 毛玻璃满强度
+// （alpha 1.0，同 HammerIt Prominent 档程度；夕熙定
+// 整卡 Prominent，不再 Thick 分区挖洞）。图标键透明
+// 直接露毛玻璃，不叠白；选中预览与原文/译文正文区
+// 在整卡 Prominent 上各叠一层半透灰区分，词块实色
+// 浮在正文上。
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
 // 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
 // 反过来比黑叠底更亮一档。选中词由深蓝词块覆盖，不走此色。
@@ -103,6 +198,17 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 自定义属性 + 专用 LayoutManager 画圆角块，并给每个词尾加
 // 真实字距（kern）把相邻词物理隔开，块与块之间留空白缝；
 // 原文字符串/选中范围/复制内容全不动。
+// 选中预览/原文正文区灰叠层（夕熙定：整卡 Prominent，
+// 两预览叠一层灰点区分，不挖洞）：浅色压一层淡灰、
+// 深色提一层淡灰，深浅都与整卡毛玻璃分得开。
+static UIColor *STOCRPreviewGrayColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.10]
+            : [UIColor colorWithWhite:0.0 alpha:0.06];
+    }];
+}
 static NSString * const STOCRWordChipAttributeName =
     @"STOCRWordChipBackground";
 static NSString * const STOCRWordSelectedAttributeName =
@@ -112,7 +218,7 @@ static UIColor *STOCRWordChipColor(void) {
         ^UIColor *(UITraitCollection *traits) {
         // 浅色纯白已是最白（alpha 1）；深色由 HammerIt
         // 0.392 灰提亮到 0.55（夕熙定逐词背景更白点），
-        // 正文区改 Prominent 后浅色白块与底的明暗差也拉开。
+        // 正文区灰叠层上浅色白块与底的明暗差也拉开。
         return traits.userInterfaceStyle == UIUserInterfaceStyleDark
             ? [UIColor colorWithWhite:0.55 alpha:1.0]
             : UIColor.whiteColor;
@@ -252,6 +358,84 @@ static UIColor *STOCRWordChipColor(void) {
         }
     }
     [super drawBackgroundForGlyphRange:glyphsToShow atPoint:origin];
+}
+
+// 空格不带下划线（夕熙定）：两条漏划路径都在绘制层裁掉，
+// 系统下划线画法本身不动。①链接/电话范围含空格、且整段
+// 模式 linkTextAttributes 会给链接范围（含空格）重加下划线，
+// 属性层摘不干净；②逐词词尾 kern 是前一字 advance 的一部分，
+// 数字词下划线会顺 kern 间隔拖进词间空白（真机图空格下
+// 一截蓝线）。做法：空格字形矩形与 kern 尾段矩形作挖洞
+// 区域，even-odd 裁剪后交回 super 画，只剩实字下划线。
+- (void)drawUnderlineForGlyphRange:(NSRange)glyphRange
+                     underlineType:(NSUnderlineStyle)underlineType
+                    baselineOffset:(CGFloat)baselineOffset
+                  lineFragmentRect:(CGRect)lineFragmentRect
+            lineFragmentGlyphRange:(NSRange)lineFragmentGlyphRange
+                   containerOrigin:(CGPoint)containerOrigin {
+    NSTextStorage *storage = self.textStorage;
+    NSMutableArray<NSValue *> *cuts = [NSMutableArray array];
+    if (storage.length) {
+        for (NSUInteger g = glyphRange.location;
+             g < NSMaxRange(glyphRange); g++) {
+            NSUInteger charIndex =
+                [self characterIndexForGlyphAtIndex:g];
+            if (charIndex >= storage.length) continue;
+            unichar c = [storage.string characterAtIndex:charIndex];
+            BOOL isSpace = (c == ' ' || c == '\t' || c == 0x00A0);
+            NSNumber *kernValue = [storage
+                attribute:NSKernAttributeName
+                  atIndex:charIndex effectiveRange:NULL];
+            CGFloat kern = [kernValue isKindOfClass:[NSNumber class]]
+                ? MAX(0.0, kernValue.doubleValue) : 0;
+            if (!isSpace && kern <= 0) continue;
+            NSTextContainer *container =
+                [self textContainerForGlyphAtIndex:g
+                                    effectiveRange:NULL];
+            if (!container) continue;
+            CGRect glyphRect = [self
+                boundingRectForGlyphRange:NSMakeRange(g, 1)
+                          inTextContainer:container];
+            CGFloat cutY = containerOrigin.y +
+                lineFragmentRect.origin.y;
+            CGFloat cutH = lineFragmentRect.size.height;
+            CGRect cut = isSpace
+                ? CGRectMake(containerOrigin.x + glyphRect.origin.x,
+                             cutY, glyphRect.size.width, cutH)
+                : CGRectMake(containerOrigin.x +
+                                 CGRectGetMaxX(glyphRect) - kern,
+                             cutY, kern, cutH);
+            if (cut.size.width > 0)
+                [cuts addObject:[NSValue valueWithCGRect:cut]];
+        }
+    }
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!cuts.count || !ctx) {
+        [super drawUnderlineForGlyphRange:glyphRange
+                            underlineType:underlineType
+                           baselineOffset:baselineOffset
+                         lineFragmentRect:lineFragmentRect
+                   lineFragmentGlyphRange:lineFragmentGlyphRange
+                          containerOrigin:containerOrigin];
+        return;
+    }
+    CGContextSaveGState(ctx);
+    CGRect clipRect = CGRectInset(
+        CGRectOffset(lineFragmentRect,
+                     containerOrigin.x, containerOrigin.y),
+        -2.0, -2.0);
+    CGContextBeginPath(ctx);
+    CGContextAddRect(ctx, clipRect);
+    for (NSValue *v in cuts)
+        CGContextAddRect(ctx, v.CGRectValue);
+    CGContextEOClip(ctx);
+    [super drawUnderlineForGlyphRange:glyphRange
+                        underlineType:underlineType
+                       baselineOffset:baselineOffset
+                     lineFragmentRect:lineFragmentRect
+               lineFragmentGlyphRange:lineFragmentGlyphRange
+                      containerOrigin:containerOrigin];
+    CGContextRestoreGState(ctx);
 }
 
 @end
@@ -543,7 +727,6 @@ static const char STOCRFreeSelPaintKey; // 整段自由选区已涂深蓝底白�
 static const char STOCRPreviewExpandedKey; // 选中预览展开态（点按预览切换）
 static const char STOCRPreviewLayoutTimerKey; // 整段选区变化防抖：拖把手期间冻结预览高，稳定后自适应
 static const char STOCRTextStackKey; // 正文 TextKit 栈保活（storage+layoutManager 挂 tv 上，免释放后正文空白）
-static const char STOCRBlurHoleKey; // 整卡毛玻璃挖洞几何缓存（卡尺寸+预览框），几何不变不重建 mask
 
 // ------------------------------------------------ 工具函数
 
@@ -5563,7 +5746,14 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         } else {
             // 70% 档再往下拖 = 下拉关闭跟手：卡高保持 70%，
             // 整卡随手指下移（照系统 sheet，不压缩内容）。
+            // 必须先清 transform 再排版设 frame：transform
+            // 非 identity 时设 frame 会反算 center 把位移吃掉，
+            // 下一次 Changed 再设新 transform 只剩相邻两帧的
+            // 位移差，卡片原地卡住不跟手、松手才直接消失
+            // （2026-12-31 真机录屏实证）。清掉再排版、最后
+            // 设回全量 excess，卡片才逐帧跟手指下移。
             _ocrSheetFraction = 0.70;
+            card.transform = CGAffineTransformIdentity;
             [self stOCRLayoutSheetCard:card fraction:0.70];
             CGFloat excess = (0.70 - raw) * panelH;
             card.transform =
@@ -5614,8 +5804,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：整卡一层 SystemThickMaterial 最毛毛玻璃背景满强度、
-// 无边线、无关闭键（下拉关闭）。
+// 卡）：整卡一层 Prominent 毛玻璃满强度、无边线、无关闭键
+// （下拉关闭）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
 - (UIView *)stOCRMakeSheetCardWithFrame:(CGRect)frame
@@ -5630,21 +5820,16 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         card.layer.maskedCorners = kCALayerMinXMinYCorner |
                                    kCALayerMaxXMinYCorner;
     }
-    // 整卡背景一层（夕熙定）：宿主真 sheet 与本地兜底都
-    // 自绘毛玻璃作整卡那一层。HammerIt 设置三档无/
-    // Regular/Prominent（Localizable 实证），默认档位反
-    // 汇编未实证到传值。档位来回史：#371 Prominent 嫌
-    // 不够毛升 Thick，#372 嫌太毛降 UltraThin，#374 整
-    // 卡 UltraThin 一半强度又太透、正文与底字叠一起读
-    // 不清——夕熙定：其余区域用最毛的 Thick 满强度，
-    // 预览区 Prominent 满强度（alpha 1.0，同 HammerIt
-    // Prominent 档程度，见 selPreview
-    // 处）。不叠白。系统 sheet 本身不给材质——宿主 VC
-    // 与卡片都是透明底时底下内容会锐利透出来（#367
-    // 真机图实证），不能指望系统 sheet 垫底。
+    // 整卡背景一层（夕熙定）：整张卡 Prominent 满强度
+    // （alpha 1.0，同 HammerIt Prominent 档程度），不再
+    // Thick 分区 mask 挖洞。选中预览与原文/译文正文区
+    // 在此层上叠半透灰区分（tag 9141/9142）。不叠白。
+    // 系统 sheet 本身不给材质——宿主 VC 与卡片都是透明
+    // 底时底下内容会锐利透出来（#367 真机图实证），
+    // 不能指望系统 sheet 垫底。
     UIVisualEffectView *blur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
+            effectWithStyle:UIBlurEffectStyleProminent]];
     blur.alpha = 1.0;
     blur.frame = card.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
@@ -5652,10 +5837,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     blur.tag = 9002;
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
-    // 卡内图标键/正文区透明直接露整卡最毛毛玻璃，不叠白；
-    // 预览区自带 Prominent 满强度毛玻璃层（见 selPreview
-    // 处），本层在预览框处 mask 挖洞（布局时同步几何，
-    // 见 stOCRLayoutToolbarInCard），Prominent 采原始底图。
+    // 卡内图标键透明直接露整卡 Prominent 毛玻璃，不叠白；
+    // 选中预览/正文区叠半透灰层区分（见 selPreview/tv 处）。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -6007,6 +6190,9 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         // OCR 本地卡片弹性滑下结束（照 HammerIt 系统 sheet：
         // 下拉关闭时续上手指位移整卡滑出屏，阻尼 0.90
         // 柔收尾不回弹过头；复制/点外关闭同样滑下）。
+        // 不叠 panel.alpha 淡出：panel 是卡片父层，整层淡出
+        // 会把滑下动画一起淡没，看着像松手直接消失
+        // （2026-12-31 真机录屏）；只滑卡片，滑出屏再移除。
         CGFloat exitY = card.bounds.size.height + 40;
         [UIView animateWithDuration:0.42
                               delay:0
@@ -6014,7 +6200,6 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
               initialSpringVelocity:0.4
                             options:UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            panel.alpha = 0;
             card.transform =
                 CGAffineTransformMakeTranslation(0, exitY);
         } completion:^(BOOL finished) {
@@ -6892,12 +7077,19 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // label.text 恒为译文（复制/长按判定读它），切原文
     // 只把字色变透明+藏擦除片，露下层原本原文，不重绘；
-    // 切回译文恢复字色+擦除片重新盖住原文。
-    label.text = translated;
+    // 切回译文恢复字色+擦除片重新盖住原文。列表段带
+    // 悬挂缩进段落样式，恢复时重建免折行缩进丢失。
+    CGFloat headIndent = [objc_getAssociatedObject(label,
+        &STTranslateHeadIndentKey) doubleValue];
     UIColor *fg = objc_getAssociatedObject(label,
                                            &STTranslateTextColorKey);
-    label.textColor = showingOriginal ? UIColor.clearColor
-                                      : (fg ?: UIColor.labelColor);
+    UIColor *shownColor = showingOriginal ? UIColor.clearColor
+                                          : (fg ?: UIColor.labelColor);
+    NSAttributedString *display = STTranslateDisplayText(
+        translated, label.font, headIndent, shownColor);
+    if (display) label.attributedText = display;
+    else label.text = translated;
+    label.textColor = shownColor;
     UIView *erase = objc_getAssociatedObject(label,
                                              &STTranslateEraseViewKey);
     erase.hidden = showingOriginal;
@@ -7444,11 +7636,161 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 不装边缘 pan、不延后系统手势：底边上滑回后台、横滑
     // 切 App 照常放行，起手由 home 手势判定 hook 关译文；
     // 覆盖层内普通滑动仍被 blockPan 吞掉，下层不滚动。
+    // 字号先分组统一算：原文同大小的段，Vision 字形框高
+    // 因升/降部不同略有差异，逐段按框高定字号再逐段塞
+    // 不下各自缩小，会出现同大小原文译文一大一小（1. 小
+    // 2. 大实证）。按原文行高聚类（差 ≤18% 或 ≤1.5pt
+    // 同组），组内同一字号（中位行高×0.80，框高含外扩
+    // 4pt、约合原文视觉字号）；塞不下整组一起 0.5 一档
+    // 缩，不单段缩。单段折行先吃行距空隙（标签向下
+    // 扩高到排版高），不为一段长译文拖小整组。
+    NSMutableDictionary *fontByIndex = [NSMutableDictionary dictionary];
+    NSMutableDictionary *fitHeightByIndex =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary *headIndentByIndex =
+        [NSMutableDictionary dictionary];
+    {
+        NSMutableArray<NSMutableDictionary *> *entries =
+            [NSMutableArray array];
+        for (NSUInteger i = 0; i < segments.count &&
+             i < translations.count; i++) {
+            NSDictionary *seg = segments[i];
+            NSString *text = STTranslateTextWithMarkerSpace(
+                seg[@"t"] ?: @"", translations[i]);
+            if (!text.length) continue;
+            CGRect norm = CGRectMake([seg[@"x"] doubleValue],
+                                     [seg[@"y"] doubleValue],
+                                     [seg[@"w"] doubleValue],
+                                     [seg[@"h"] doubleValue]);
+            if (norm.size.width <= 0 || norm.size.height <= 0)
+                continue;
+            CGFloat frameW = norm.size.width * rect.size.width + 4;
+            CGFloat frameH = norm.size.height * rect.size.height + 4;
+            if (frameW < 8 || frameH < 6) continue;
+            NSString *origText = seg[@"t"] ?: @"";
+            NSUInteger origLines =
+                [origText componentsSeparatedByString:@"\n"].count;
+            CGFloat lineH = frameH / MAX(1, (NSInteger)origLines);
+            // 可用高：到下一段顶的行距空隙可吃，封顶 1.6 倍
+            // 段高；下一段同行/太远则只给 1.35 倍。
+            CGFloat availH = frameH * 1.35;
+            if (i + 1 < segments.count) {
+                NSDictionary *next = segments[i + 1];
+                CGFloat curTop = 1.0 - norm.origin.y -
+                    norm.size.height;
+                CGFloat nextTop = 1.0 - [next[@"y"] doubleValue] -
+                    [next[@"h"] doubleValue];
+                CGFloat dy = (nextTop - curTop) * rect.size.height;
+                if (dy > frameH * 0.8 && dy < frameH * 2.2)
+                    availH = MIN(dy - 2, frameH * 1.6);
+            }
+            NSUInteger markerEnd = STTranslateListMarkerEnd(text);
+            CGFloat bodyIndent = 0;
+            if (markerEnd && i + 1 < segments.count) {
+                NSDictionary *next = segments[i + 1];
+                CGFloat dx = ([next[@"x"] doubleValue] -
+                    norm.origin.x) * rect.size.width;
+                CGFloat curTop = 1.0 - norm.origin.y -
+                    norm.size.height;
+                CGFloat nextTop = 1.0 - [next[@"y"] doubleValue] -
+                    [next[@"h"] doubleValue];
+                CGFloat dy = (nextTop - curTop) * rect.size.height;
+                if (dx > 4 && dx < frameW * 0.5 &&
+                    dy > 0 && dy < frameH * 3)
+                    bodyIndent = dx;
+            }
+            [entries addObject:[@{
+                @"i": @(i), @"text": text, @"lineH": @(lineH),
+                @"frameW": @(frameW), @"frameH": @(frameH),
+                @"availH": @(availH), @"markerEnd": @(markerEnd),
+                @"bodyIndent": @(bodyIndent)} mutableCopy]];
+        }
+        NSArray<NSMutableDictionary *> *sorted = [entries
+            sortedArrayUsingComparator:
+                ^NSComparisonResult(id a, id b) {
+                    return [a[@"lineH"] compare:b[@"lineH"]];
+                }];
+        NSUInteger pos = 0;
+        while (pos < sorted.count) {
+            CGFloat firstH = [sorted[pos][@"lineH"] doubleValue];
+            NSUInteger end = pos + 1;
+            while (end < sorted.count) {
+                CGFloat h = [sorted[end][@"lineH"] doubleValue];
+                if (h - firstH > 1.5 && h > firstH * 1.18) break;
+                end++;
+            }
+            NSArray<NSMutableDictionary *> *group =
+                [sorted subarrayWithRange:NSMakeRange(pos, end - pos)];
+            CGFloat medianH =
+                [group[group.count / 2][@"lineH"] doubleValue];
+            CGFloat fontSize = round(medianH * 0.80 * 2) / 2;
+            fontSize = MAX(10.0, MIN(48.0, fontSize));
+            while (YES) {
+                UIFont *font = [UIFont
+                    systemFontOfSize:fontSize
+                              weight:UIFontWeightRegular];
+                BOOL allFit = YES;
+                for (NSMutableDictionary *e in group) {
+                    NSString *text = e[@"text"];
+                    CGFloat frameW = [e[@"frameW"] doubleValue];
+                    NSUInteger markerEnd =
+                        [e[@"markerEnd"] unsignedIntegerValue];
+                    CGFloat headIndent = 0;
+                    if (markerEnd) {
+                        NSString *prefix = [text substringToIndex:
+                            MIN(text.length, markerEnd + 1)];
+                        CGFloat markerWidth = [prefix
+                            sizeWithAttributes:
+                                @{NSFontAttributeName: font}].width;
+                        CGFloat bodyIndent =
+                            [e[@"bodyIndent"] doubleValue];
+                        headIndent = bodyIndent > markerWidth * 0.5
+                            ? bodyIndent : markerWidth;
+                        headIndent = MIN(headIndent, frameW * 0.45);
+                    }
+                    e[@"headIndent"] = @(headIndent);
+                    NSAttributedString *attr = STTranslateDisplayText(
+                        text, font, headIndent, nil);
+                    if (!attr) {
+                        NSMutableParagraphStyle *style =
+                            [[NSMutableParagraphStyle alloc] init];
+                        style.lineBreakMode =
+                            NSLineBreakByWordWrapping;
+                        attr = [[NSAttributedString alloc]
+                            initWithString:text attributes:@{
+                                NSFontAttributeName: font,
+                                NSParagraphStyleAttributeName: style}];
+                    }
+                    CGSize fit = [attr boundingRectWithSize:
+                        CGSizeMake(frameW - 2, CGFLOAT_MAX)
+                        options:NSStringDrawingUsesLineFragmentOrigin |
+                                NSStringDrawingUsesFontLeading
+                        context:nil].size;
+                    e[@"fitH"] = @(ceil(fit.height));
+                    if (fit.height > [e[@"availH"] doubleValue] + 0.5)
+                        allFit = NO;
+                }
+                if (allFit || fontSize <= 8.0) break;
+                fontSize -= 0.5;
+            }
+            for (NSMutableDictionary *e in group) {
+                fontByIndex[e[@"i"]] = @(fontSize);
+                fitHeightByIndex[e[@"i"]] = e[@"fitH"] ?: @0;
+                headIndentByIndex[e[@"i"]] =
+                    e[@"headIndent"] ?: @0;
+            }
+            pos = end;
+        }
+    }
     for (NSUInteger i = 0; i < segments.count &&
          i < translations.count; i++) {
-        NSString *translated = translations[i];
-        if (!translated.length) continue;
         NSDictionary *seg = segments[i];
+        // 列表段序号后补空格（译文常吞掉，1.前往挤一起）；
+        // 序号被吞则补回原文序号。存档/复制同此口径。
+        NSString *translated =
+            STTranslateTextWithMarkerSpace(seg[@"t"] ?: @"",
+                                           translations[i]);
+        if (!translated.length) continue;
         CGRect norm = CGRectMake([seg[@"x"] doubleValue],
                                  [seg[@"y"] doubleValue],
                                  [seg[@"w"] doubleValue],
@@ -7491,23 +7833,27 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         label.opaque = NO;
         label.layer.cornerRadius = 0;
         label.layer.masksToBounds = NO;
-        // 字号照 Clippa：段高比例起步、0.5 取整、钳 10..48，
-        // 再 0.5 一档缩到 sizeThatFits 宽高都塞进标签为止，
-        // 最小 8；不用 adjustsFontSizeToFitWidth 单行硬压，
-        // 也不加字形光晕——原文已由实色擦除片整段盖掉。
-        CGFloat fontSize = frame.size.height * 0.92;
-        fontSize = round(fontSize * 2) / 2;
-        fontSize = MAX(10.0, MIN(48.0, fontSize));
-        while (YES) {
-            label.font = [UIFont systemFontOfSize:fontSize
-                                           weight:UIFontWeightRegular];
-            CGSize fit = [label sizeThatFits:CGSizeMake(
-                label.bounds.size.width, CGFLOAT_MAX)];
-            if (fontSize <= 8.0 ||
-                (fit.width <= label.bounds.size.width &&
-                 fit.height <= label.bounds.size.height))
-                break;
-            fontSize -= 0.5;
+        // 字号/悬挂缩进/排版高取分组统一算的结果（见上
+        // 预计算）：同原文行高段同字号，不逐段缩小；
+        // 折行排版高超段高时标签向下扩高吃行距空隙，
+        // 擦除片仍按原文段框铺满不扩。
+        CGFloat fontSize = [fontByIndex[@(i)] doubleValue];
+        if (fontSize <= 0) {
+            fontSize = round(frame.size.height * 0.80 * 2) / 2;
+            fontSize = MAX(10.0, MIN(48.0, fontSize));
+        }
+        CGFloat headIndent = [headIndentByIndex[@(i)] doubleValue];
+        CGFloat fitHeight = [fitHeightByIndex[@(i)] doubleValue];
+        UIFont *font = [UIFont systemFontOfSize:fontSize
+                                       weight:UIFontWeightRegular];
+        label.font = font;
+        if (headIndent > 0.5)
+            label.attributedText = STTranslateDisplayText(
+                translated, font, headIndent, fg);
+        if (fitHeight > label.frame.size.height) {
+            CGRect lf = label.frame;
+            lf.size.height = fitHeight;
+            label.frame = lf;
         }
         // 擦除片必须按原文段宽铺满（frame 已外扩 2pt 并像素
         // 对齐）：译文常比原文短，若按译文实际排版宽收窄
@@ -7533,6 +7879,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &STTranslateTextColorKey,
                                  fg ?: UIColor.labelColor,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(label, &STTranslateHeadIndentKey,
+                                 @(headIndent),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // 点按切换原文/译文；长按进入点选模式，之后逐个
         // 点段加/减选不连续复制。短点冒泡到覆盖层（不关闭）。
@@ -8057,6 +8406,21 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
         } range:m.range];
     }];
+    // 空格不带下划线（夕熙定）：电话/链接检测范围常含空格
+    // （如 21,2025 01 : 40），整段标注会把空格也划上；
+    // 逐个空白字符摘掉下划线样式/颜色，只划实字。逐词
+    // 词尾 kern 间隔拖出的下划线尾巴在 LayoutManager
+    // drawUnderline 里另行裁掉（kern 属前一字 advance，
+    // 改空格属性拦不住）。
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c == ' ' || c == '\t' || c == 0x00A0) {
+            [attr removeAttribute:NSUnderlineStyleAttributeName
+                            range:NSMakeRange(i, 1)];
+            [attr removeAttribute:NSUnderlineColorAttributeName
+                            range:NSMakeRange(i, 1)];
+        }
+    }
     return attr;
 }
 
@@ -8177,11 +8541,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         preview.scrollEnabled = YES;
         preview.alwaysBounceVertical = YES;
     }
-    // 预览区 Prominent 毛玻璃层与预览框同 frame 同步
-    // （展开/收回/字号变化都走这里），不叠白。
-    UIView *previewBlur = [bar viewWithTag:9141];
-    if (previewBlur)
-        previewBlur.frame = CGRectMake(0, 0, previewW, barH);
+    // 选中预览灰叠层与预览框同 frame 同步
+    // （展开/收回/字号变化都走这里）。
+    UIView *previewGray = [bar viewWithTag:9141];
+    if (previewGray)
+        previewGray.frame = CGRectMake(0, 0, previewW, barH);
     // 标题行在预览下方、模式分段上方（整行可上下拉卡片）。
     CGFloat titleY = CGRectGetMaxY(bar.frame) + 8;
     CGFloat iconX = 12;
@@ -8242,45 +8606,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         tv.frame = CGRectMake(16, tvY, cardW - 32,
             MAX(30, cardH - 16 - tvY));
     }
-    // 原文/译文正文区 Prominent 毛玻璃层与正文框同 frame
-    // 同步（夕熙定：选中预览与原文预览两个都 Prominent，
-    // 其余区域最毛 Thick；此前只选中预览挖洞，正文区露
-    // Thick 与整卡同观感）。
-    UIView *bodyBlur = [card viewWithTag:9142];
-    if (bodyBlur && [tv isKindOfClass:[UITextView class]])
-        bodyBlur.frame = tv.frame;
-    // 真分区双挖洞：整卡 Thick 毛玻璃层（tag 9002）在选中
-    // 预览框与原文/译文正文框两处 mask 挖圆角洞，两区
-    // Prominent 层直接采卡下原始底图，不叠采已毛底图。
-    // even-odd 路径：整卡矩形 + 两圆角矩形。几何不变不
-    // 重建，免布局频繁调用反复换 mask 闪烁。
-    UIView *cardBlur = [card viewWithTag:9002];
-    if (cardBlur && [tv isKindOfClass:[UITextView class]]) {
-        NSString *holeGeo = [NSString stringWithFormat:@"%@|%@|%@",
-            NSStringFromCGRect(card.bounds),
-            NSStringFromCGRect(bar.frame),
-            NSStringFromCGRect(tv.frame)];
-        if (![objc_getAssociatedObject(cardBlur, &STOCRBlurHoleKey)
-                isEqualToString:holeGeo]) {
-            objc_setAssociatedObject(cardBlur, &STOCRBlurHoleKey,
-                holeGeo, OBJC_ASSOCIATION_COPY_NONATOMIC);
-            UIBezierPath *holePath = [UIBezierPath
-                bezierPathWithRect:card.bounds];
-            [holePath appendPath:[UIBezierPath
-                bezierPathWithRoundedRect:bar.frame cornerRadius:10]];
-            [holePath appendPath:[UIBezierPath
-                bezierPathWithRoundedRect:tv.frame cornerRadius:12]];
-            holePath.usesEvenOddFillRule = YES;
-            CAShapeLayer *holeMask = [CAShapeLayer layer];
-            holeMask.frame = card.bounds;
-            holeMask.path = holePath.CGPath;
-            holeMask.fillRule = kCAFillRuleEvenOdd;
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            cardBlur.layer.mask = holeMask;
-            [CATransaction commit];
-        }
-    }
+    // 原文/译文正文区灰叠层与正文框同 frame 同步。
+    UIView *bodyGray = [card viewWithTag:9142];
+    if (bodyGray && [tv isKindOfClass:[UITextView class]])
+        bodyGray.frame = tv.frame;
 }
 
 // 复制选中键（tag 9105，标题行复制所见键右边，与整段长按选字共用）：
@@ -8799,6 +9128,17 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 门槛/右边缘/按住 0.25 秒/滑选锁滚动全是自创分工，
     // 录屏实证滚动难受，已删。起手/滑过空白吸附最近
     // 行/词不要求触字，点选精准口径不变。
+    // 唯一例外（下拉关闭让路）：正文已滚到顶、竖直向下
+    // 占优拖 = 关卡片意图，滑选 pan 不起手，免它与系统
+    // sheet 下拉 pan（宿主真 sheet）/本地 sheetPan 互斥
+    // 把下拉判失败、卡片卡住不跟手。横向/斜向滑选、
+    // 正文未到顶的上下滑选不受影响。
+    UIPanGestureRecognizer *selectPan = (UIPanGestureRecognizer *)g;
+    CGPoint translation = [selectPan translationInView:g.view];
+    if (translation.y > 0 &&
+        translation.y > fabs(translation.x) * 1.2 &&
+        tv.contentOffset.y <= 0)
+        return NO;
     CGPoint start = [g locationInView:tv];
     NSRange unit = [self stOCRUnitRangeAtPoint:start
                                     inTextView:tv mode:mode precise:NO];
@@ -9526,7 +9866,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     if (sheetController) {
         sheetController.delegate = sheet;
         sheetController.prefersGrabberVisible = YES;
-        sheetController.prefersScrollingExpandsWhenScrolledToEdge = NO;
+        // 滚动到边交还 sheet（系统默认 YES）：预览/正文是
+        // scroll view，设 NO 时在它们上面下拉被滚动 pan
+        // 吃掉，sheet 不跟手；YES 时滚到顶再下拉由系统
+        // sheet 接管跟手下拉关闭、上拉扩档。
+        sheetController.prefersScrollingExpandsWhenScrolledToEdge = YES;
         // 自定义 detent 是 iOS 16 API，部署目标 15.0：运行时
         // 查类方法再用，不写 @available(iOS 16) 免链接失败。
         Class detentClass = NSClassFromString(
@@ -9714,8 +10058,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selectPan.delegate = self; // 只做收触摸范围/模式门控
     [card addGestureRecognizer:selectPan];
     tv.selectable = [self stOCRSelectMode] == 0;
-    // 正文区不叠白（夕熙定撤叠白）：透明底露下面 Prominent
-    // 毛玻璃层（tag 9142）；逐词纯白词块浮在上面分得开。
+    // 正文区不叠白：透明底露下面灰叠层（tag 9142）+
+    // 整卡 Prominent；逐词纯白词块浮在上面分得开。
     tv.backgroundColor = UIColor.clearColor;
     // 长文本滚动条常开、指示条贴右缘不压文字；打开卡片
     // 闪一下提示能滚。直接上下滑即滚，不用找滚动条。
@@ -9729,25 +10073,19 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     tv.layer.borderWidth = 0;
     tv.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    // 原文/译文正文区毛玻璃（夕熙定：与选中预览同为
-    // Prominent alpha 1.0 满强度同 HammerIt 程度，
-    // 其余区域最毛 Thick 满强度）：
-    // 正文框下单独垫一层，整卡 Thick 在此框处 mask 挖洞
-    // （见布局双挖洞），本层直接采卡下原始底图。frame
-    // 由 stOCRLayoutToolbarInCard 与正文框同步。
-    UIVisualEffectView *bodyBlur = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleProminent]];
-    bodyBlur.tag = 9142;
-    bodyBlur.alpha = 1.0;
-    bodyBlur.frame = tv.frame;
-    bodyBlur.userInteractionEnabled = NO;
-    bodyBlur.clipsToBounds = YES;
-    bodyBlur.layer.cornerRadius = 12;
-    bodyBlur.layer.cornerCurve = kCACornerCurveContinuous;
-    bodyBlur.autoresizingMask =
+    // 原文/译文正文区灰叠层（夕熙定：整卡 Prominent，
+    // 正文区叠一层灰点区分，不挖洞）：正文框下垫一层
+    // 半透灰，frame 由 stOCRLayoutToolbarInCard 同步。
+    UIView *bodyGray = [[UIView alloc] initWithFrame:tv.frame];
+    bodyGray.tag = 9142;
+    bodyGray.backgroundColor = STOCRPreviewGrayColor();
+    bodyGray.userInteractionEnabled = NO;
+    bodyGray.clipsToBounds = YES;
+    bodyGray.layer.cornerRadius = 12;
+    bodyGray.layer.cornerCurve = kCACornerCurveContinuous;
+    bodyGray.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [card addSubview:bodyBlur];
+    [card addSubview:bodyGray];
     [card addSubview:tv];
     // 成为 first responder，系统复制菜单尽量也能正常出；
     // 长文本闪一下滚动条，让用户知道右边能拖、能甩动滚动。
@@ -9835,33 +10173,25 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 无选中显示占位「选中文字在此处预览」，有选中实时显示
     // 将要复制的全部文字；拖动滚动看全，点按展开/收回，
     // 不再两行截断看不全。
-    // 预览区毛玻璃（夕熙定：不叠白，选字预览跟原文预览
-    // 区域用 Prominent 满强度，其余区域用最毛的 Thick
-    // 满强度）：预览框下单独垫一层 Prominent（HammerIt
-    // 三档之一）alpha 1.0 同 HammerIt 程度；整卡 Thick
-    // 层在此框处 mask
-    // 挖洞（见布局），本层直接采卡下原始底图，不再叠在
-    // 已毛的 Thick 上与整卡同观感。选中预览与看原文/
-    // 看译文共用此框此层；原文/译文正文区另有一层同档
-    // Prominent（tag 9142），布局里双挖洞。
-    // frame 由 stOCRLayoutToolbarInCard 与预览框同步。
-    UIVisualEffectView *previewBlur = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleProminent]];
-    previewBlur.tag = 9141;
-    previewBlur.alpha = 1.0;
-    previewBlur.userInteractionEnabled = NO;
-    previewBlur.clipsToBounds = YES;
-    previewBlur.layer.cornerRadius = 10;
-    previewBlur.layer.cornerCurve = kCACornerCurveContinuous;
-    [bar addSubview:previewBlur];
+    // 选中预览灰叠层（夕熙定：整卡 Prominent，预览区
+    // 叠一层灰点区分，不挖洞）：预览框下垫一层半透灰，
+    // 与看原文/看译文共用此框此层；frame 由
+    // stOCRLayoutToolbarInCard 与预览框同步。
+    UIView *previewGray = [[UIView alloc] initWithFrame:CGRectZero];
+    previewGray.tag = 9141;
+    previewGray.backgroundColor = STOCRPreviewGrayColor();
+    previewGray.userInteractionEnabled = NO;
+    previewGray.clipsToBounds = YES;
+    previewGray.layer.cornerRadius = 10;
+    previewGray.layer.cornerCurve = kCACornerCurveContinuous;
+    [bar addSubview:previewGray];
     UITextView *selPreview = [[UITextView alloc] initWithFrame:CGRectZero];
     selPreview.tag = 9113;
     selPreview.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     selPreview.text = @"选中文字在此处预览";
     selPreview.textColor = UIColor.secondaryLabelColor;
-    // 预览无边框线条、不叠白，透明底露下面 Prominent 毛玻璃，
-    // 圆角 10 与毛玻璃层同形定界。
+    // 预览无边框线条、不叠白，透明底露下面灰叠层，
+    // 圆角 10 与灰叠层同形定界。
     selPreview.backgroundColor = UIColor.clearColor;
     selPreview.layer.cornerRadius = 10;
     selPreview.layer.cornerCurve = kCACornerCurveContinuous;
