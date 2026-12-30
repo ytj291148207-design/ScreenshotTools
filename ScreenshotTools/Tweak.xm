@@ -18,6 +18,55 @@ static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 Spring
 %end
 %end
 
+// 全屏翻译上滑回后台拦截：根 VC 系统手势延后在 SpringBoard
+// 窗口上没被采纳（真机实测上滑照样退出），改 hook SpringBoard
+// home/fluid switcher 手势判定——覆盖层在场时判定直接返回
+// NO，手势起手即失败，不进 switcher、不回主屏，只能点右上
+// 关闭键关；覆盖层撤掉标记清零，判定原样放行。另有
+// STFreezeSelect 的 SBSystemGestureManager 禁用断言双拦。
+// 候选类逐个成组、%ctor 里查类存在且实现该方法才 %init，
+// 系统改名/删类时静默跳过，不给不存在的方法硬加 hook。
+%group STHomeGestureFluidManagerHooks
+%hook SBFluidSwitcherGestureManager
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (STFullscreenTranslateActive()) return NO;
+    return %orig;
+}
+%end
+%end
+
+%group STHomeGestureFluidVCHooks
+%hook SBFluidSwitcherViewController
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (STFullscreenTranslateActive()) return NO;
+    return %orig;
+}
+%end
+%end
+
+%group STHomeGestureControllerHooks
+%hook SBHomeGestureController
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (STFullscreenTranslateActive()) return NO;
+    return %orig;
+}
+%end
+%end
+
+%group STSystemGestureManagerHooks
+%hook SBSystemGestureManager
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (STFullscreenTranslateActive()) return NO;
+    return %orig;
+}
+%end
+%end
+
+static BOOL STClassImplementsSelector(NSString *className, SEL selector) {
+    Class cls = NSClassFromString(className);
+    return cls && [cls instancesRespondToSelector:selector];
+}
+
 %group STForcedActiveStateHooks
 %hook UIApplication
 - (UIApplicationState)applicationState {
@@ -46,7 +95,7 @@ static NSString *STURLConfiguredLink(CFStringRef key, NSString *fallback) {
     } @catch (__unused NSException *e) {}
     return fallback;
 }
-// 0 = 不是我们的链接；1 = URL套壳；2 = URL编辑；3 = URL历史；4 = URL翻译；5 = URL标准模式；6 = URL冻结模式
+// 0 = 不是我们的链接；1 = URL套壳；2 = URL编辑；3 = URL历史；4 = URL翻译；5 = URL标准模式；6 = URL即时模式；7 = URL冻结模式
 static NSInteger STURLMatchKind(NSURL *url) {
     if (![url isKindOfClass:NSURL.class]) return 0;
     NSString *text = url.absoluteString.lowercaseString;
@@ -56,10 +105,12 @@ static NSInteger STURLMatchKind(NSURL *url) {
     NSString *historyLink = STURLConfiguredLink(ST_URL_HISTORY_LINK_KEY, @"ntonia://ls");
     NSString *translateLink = STURLConfiguredLink(ST_URL_TRANSLATE_LINK_KEY, @"ntonia://fy");
     NSString *standardLink = STURLConfiguredLink(ST_URL_STANDARD_LINK_KEY, @"ntonia://bzms");
+    NSString *instantLink = STURLConfiguredLink(ST_URL_INSTANT_LINK_KEY, @"ntonia://jsms");
     NSString *freezeLink = STURLConfiguredLink(ST_URL_FREEZE_LINK_KEY, @"ntonia://djms");
     // 只做完整精确匹配：自定义 URL 只要有一个字母/数字/符号不对就不触发。
     // （不再接受尾部路径，也不再用 ntoria:// 前缀做兜底匹配）
-    if (freezeLink.length && [text isEqualToString:freezeLink]) return 6;
+    if (freezeLink.length && [text isEqualToString:freezeLink]) return 7;
+    if (instantLink.length && [text isEqualToString:instantLink]) return 6;
     if (standardLink.length && [text isEqualToString:standardLink]) return 5;
     if (translateLink.length && [text isEqualToString:translateLink]) return 4;
     if (historyLink.length && [text isEqualToString:historyLink]) return 3;
@@ -71,7 +122,8 @@ static BOOL STURLHandleIfNeeded(NSURL *url) {
     NSInteger kind = STURLMatchKind(url);
     if (kind == 0) return NO;
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-        kind == 6 ? CFSTR("com.netskao.screenshottools.urlfreeze")
+        kind == 7 ? CFSTR("com.netskao.screenshottools.urlfreeze")
+        : kind == 6 ? CFSTR("com.netskao.screenshottools.urlinstant")
         : kind == 5 ? CFSTR("com.netskao.screenshottools.urlstandard")
         : kind == 4 ? CFSTR("com.netskao.screenshottools.urltranslate")
         : kind == 3 ? CFSTR("com.netskao.screenshottools.urlhistory")
@@ -353,6 +405,23 @@ static void STInstallSileoSailyTranslateIfNeeded(void) {
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
             if (NSClassFromString(@"SpringBoard"))
                 %init(STInterfaceOrientationHooks);
+            // home 手势判定 hook：类存在且实现判定方法才装。
+            if (STClassImplementsSelector(
+                    @"SBFluidSwitcherGestureManager",
+                    @selector(gestureRecognizerShouldBegin:)))
+                %init(STHomeGestureFluidManagerHooks);
+            if (STClassImplementsSelector(
+                    @"SBFluidSwitcherViewController",
+                    @selector(gestureRecognizerShouldBegin:)))
+                %init(STHomeGestureFluidVCHooks);
+            if (STClassImplementsSelector(
+                    @"SBHomeGestureController",
+                    @selector(gestureRecognizerShouldBegin:)))
+                %init(STHomeGestureControllerHooks);
+            if (STClassImplementsSelector(
+                    @"SBSystemGestureManager",
+                    @selector(gestureRecognizerShouldBegin:)))
+                %init(STSystemGestureManagerHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
         }

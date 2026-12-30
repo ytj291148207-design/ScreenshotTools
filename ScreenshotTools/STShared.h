@@ -30,9 +30,11 @@ static inline NSString *STFrameLibraryFolder(void) {
 #define ST_URL_TRANSLATE_LINK_KEY CFSTR("STURLTranslateLink")
 #define ST_URL_STANDARD_KEY CFSTR("STURLStandardEnabled")
 #define ST_URL_STANDARD_LINK_KEY CFSTR("STURLStandardLink")
+#define ST_URL_INSTANT_KEY CFSTR("STURLInstantEnabled")
+#define ST_URL_INSTANT_LINK_KEY CFSTR("STURLInstantLink")
 #define ST_URL_FREEZE_KEY CFSTR("STURLFreezeEnabled")
 #define ST_URL_FREEZE_LINK_KEY CFSTR("STURLFreezeLink")
-// 动作按键 URL 键的点按/长按链接：与首页「URL链接」六条触发链接
+// 动作按键 URL 键的点按/长按链接：与首页「URL链接」七条触发链接
 // 完全独立、互不联动；默认空，空链接按键无动作。
 #define ST_URL_BUTTON_TAP_LINK_KEY CFSTR("STURLButtonTapLink")
 #define ST_URL_BUTTON_LONG_LINK_KEY CFSTR("STURLButtonLongLink")
@@ -48,6 +50,7 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_URL_HISTORY CFSTR(ST_PREFIX "urlhistory") // URL 历史触发（URL 处理 App 发出）
 #define ST_URL_TRANSLATE CFSTR(ST_PREFIX "urltranslate") // URL 翻译触发（URL 处理 App 发出）
 #define ST_URL_STANDARD CFSTR(ST_PREFIX "urlstandard") // URL 标准模式框选触发
+#define ST_URL_INSTANT CFSTR(ST_PREFIX "urlinstant")   // URL 即时模式框选触发
 #define ST_URL_FREEZE CFSTR(ST_PREFIX "urlfreeze")     // URL 冻结模式框选触发
 // 滚动长截图真联动协议（Darwin 通知，非 URL 跳转）：
 // 长截图键发 ping 预检，滚动长截图回 alive 应答，确认在场后发 start 触发。
@@ -61,6 +64,40 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_LOCK_LONG_TRIGGER_ENABLED_KEY CFSTR("STLockLongTriggerEnabled")
 #define ST_LOCK_LONG_DURATION_KEY CFSTR("STLockLongDuration")
 #define ST_LOCK_LONG_MODE_KEY CFSTR("STLockLongMode")
+// 编辑工具（设置首页「编辑工具」页）：工具栏顺序存 STTool 代码排列
+// （默认 移动/涂鸦/箭头/打码/方框/高亮/文字/放大镜/裁切/撤销/重做/复制）；
+// 涂鸦自动修正默认开，松手后等待设定秒数把近似直线/方框/椭圆的
+// 笔画修正成标准图形（0 秒立即修正，范围 0–1 秒，默认 0.3 秒）。
+#define ST_EDITOR_TOOL_ORDER_KEY CFSTR("STEditorToolOrder")
+#define ST_DOODLE_AUTO_CORRECT_KEY CFSTR("STDoodleAutoCorrectEnabled")
+#define ST_DOODLE_AUTO_CORRECT_DELAY_KEY CFSTR("STDoodleAutoCorrectDelay")
+static inline NSArray<NSNumber *> *STEditorDefaultToolOrder(void) {
+    return @[@11, @1, @0, @2, @3, @4, @5, @6, @10, @7, @8, @9];
+}
+static inline NSArray<NSNumber *> *STEditorToolOrder(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_EDITOR_TOOL_ORDER_KEY, ST_DOMAIN));
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    if ([value isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)value) {
+            if (![item isKindOfClass:NSNumber.class]) continue;
+            NSNumber *code = @([(NSNumber *)item integerValue]);
+            if (![STEditorDefaultToolOrder() containsObject:code] ||
+                [order containsObject:code]) continue;
+            [order addObject:code];
+        }
+    }
+    // 无偏好/损坏/缺项：缺失工具按默认顺序补末尾，保证完整排列。
+    for (NSNumber *code in STEditorDefaultToolOrder())
+        if (![order containsObject:code]) [order addObject:code];
+    return order;
+}
+static inline void STEditorSaveToolOrder(NSArray<NSNumber *> *order) {
+    CFPreferencesSetAppValue(ST_EDITOR_TOOL_ORDER_KEY,
+        (__bridge CFPropertyListRef)order, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
 // 按键条选择（动作条/底部条共用）：bit i = 1 表示隐藏第 i 个按键，默认全部显示；
 // 顺序偏好存按键 id 的排列数组，设置页拖动排序后写入。
 static inline NSUInteger STBarHiddenMask(CFStringRef key, NSInteger count) {
@@ -657,6 +694,7 @@ static inline NSString *STURLEditLink(void) { return STURLPreferenceLink(ST_URL_
 static inline NSString *STURLHistoryLink(void) { return STURLPreferenceLink(ST_URL_HISTORY_LINK_KEY, @"ntonia://ls"); }
 static inline NSString *STURLTranslateLink(void) { return STURLPreferenceLink(ST_URL_TRANSLATE_LINK_KEY, @"ntonia://fy"); }
 static inline NSString *STURLStandardLink(void) { return STURLPreferenceLink(ST_URL_STANDARD_LINK_KEY, @"ntonia://bzms"); }
+static inline NSString *STURLInstantLink(void) { return STURLPreferenceLink(ST_URL_INSTANT_LINK_KEY, @"ntonia://jsms"); }
 static inline NSString *STURLFreezeLink(void) { return STURLPreferenceLink(ST_URL_FREEZE_LINK_KEY, @"ntonia://djms"); }
 // 动作 URL 键链接（默认空）：不读首页 URL链接的任何偏好，不联动。
 static inline NSString *STURLButtonTapLink(void) { return STPrefString(ST_URL_BUTTON_TAP_LINK_KEY); }
@@ -707,6 +745,13 @@ static inline CGFloat STLockLongDuration(void) {
 static inline NSInteger STLockLongMode(void) {
     NSInteger mode = (NSInteger)STFloatValue(ST_LOCK_LONG_MODE_KEY, 1);
     return (mode >= 1 && mode <= 3) ? mode : 1;
+}
+static inline BOOL STDoodleAutoCorrectEnabled(void) {
+    return STFlag(ST_DOODLE_AUTO_CORRECT_KEY, YES);
+}
+static inline CGFloat STDoodleAutoCorrectDelay(void) {
+    return MAX(0.0, MIN(1.0,
+        STFloatValue(ST_DOODLE_AUTO_CORRECT_DELAY_KEY, 0.3)));
 }
 static inline BOOL STEnabled(CFStringRef key) {
     if (CFEqual(key, ST_MASTER_KEY)) return STMasterEnabled();

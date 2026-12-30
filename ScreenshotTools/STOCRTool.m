@@ -464,9 +464,16 @@ static BOOL STToolScalarIsDropped(uint32_t s) {
     if (s >= 0xE000 && s <= 0xF8FF) return YES;           // 私用区
     if (s >= 0xF0000 && s <= 0x10FFFD) return YES;        // 补充私用区
     if (s >= 0x1F000 && s <= 0x1FAFF) return YES;         // 绘文字/ pictograph
+    if (s >= 0x1FB00 && s <= 0x1FBFF) return YES;         // 旧计算符号块
+    if (s >= 0xE0000 && s <= 0xE0FFF) return YES;         // 标签/变体选择补充
+    if (s >= 0x20D0 && s <= 0x20FF) return YES;           // 组合包围记号 1️⃣
+    if (s >= 0x2190 && s <= 0x21FF) return YES;           // 箭头 ←→↑↓⬅
     if (s >= 0x2300 && s <= 0x23FF) return YES;           // 杂项技术符号 ⌚⏰
+    if (s >= 0x2460 && s <= 0x24FF) return YES;           // 带圈字符 ①Ⓐ
     if (s >= 0x2500 && s <= 0x25FF) return YES;           // 制表/方块/几何图形
-    if (s >= 0x2600 && s <= 0x27BF) return YES;           // 杂项符号/装饰符 ★♥✂
+    if (s >= 0x2600 && s <= 0x27BF) return YES;           // 杂项符号/装饰符 ★♥✂❌✔
+    if (s >= 0x27F0 && s <= 0x27FF) return YES;           // 补充箭头
+    if (s >= 0x2900 && s <= 0x297F) return YES;           // 补充箭头-B
     if (s >= 0x2B00 && s <= 0x2BFF) return YES;           // 星/粗箭头 ⭐
     if (s == 0x2139 || s == 0x3030 || s == 0x303D ||
         s == 0x3297 || s == 0x3299)
@@ -490,10 +497,73 @@ static BOOL STToolScalarIsCommonPunct(uint32_t s) {
                   @"。，、；：？！·…—「」『』【】《》〈〉“”‘’"
                   @"＂＇（）［］｛｝＜＞／＼｜＠＃＄％＾＆＊＋＝～｀＿－"
                   @"｡､･«»‹›„‚‛“”„†‡§¶•·‥…‰‱′″‴※‼⁉"
-                  @"¥￥$€£¢°℃℉©®™←→↑↓";
+                  @"¥￥$€£¢°℃℉©®™";
     unichar c = (unichar)s;
     return [common rangeOfString:
         [NSString stringWithCharacters:&c length:1]].location != NSNotFound;
+}
+
+// ❌/✖ 这类图标 Vision 常不返回原符号，而是误读成字母 X/x、
+// 乘号 ×、全角 Ｘ/ｘ、希腊 Χ/χ、西里尔 Х/х（字形同为叉），
+// 字符层过滤拦不住。按位置剥：整段只有一个叉字形、或行首/行尾
+// 空格分隔的孤立叉字形（激活码后跟 ❌ 的实证形态）一律去掉；
+// 贴在长串尾部的 × 也去掉。粘连的字母 X 不剥（码本身可能以 X
+// 结尾），句中 "3 × 4" 的 × 不剥。
+static BOOL STToolTokenIsCrossGlyph(NSString *tok) {
+    if (tok.length != 1) return NO;
+    unichar c = [tok characterAtIndex:0];
+    return c == 'X' || c == 'x' || c == 0x00D7 ||      // X x ×
+           c == 0xFF38 || c == 0xFF58 ||               // Ｘ ｘ
+           c == 0x03A7 || c == 0x03C7 ||               // Χ χ
+           c == 0x0425 || c == 0x0445 ||               // Х х
+           c == 0x2A2F;                                // ⨯
+}
+static BOOL STToolRestIsCodeOrCJK(NSString *rest) {
+    if ([rest rangeOfString:@" "].location == NSNotFound) return YES;
+    for (NSUInteger i = 0; i < rest.length; i++) {
+        unichar c = [rest characterAtIndex:i];
+        if ((c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF))
+            return YES;
+    }
+    return NO;
+}
+static NSString *STToolStripCrossGlyphs(NSString *text) {
+    NSString *t = text;
+    while (t.length) {
+        if (STToolTokenIsCrossGlyph(t)) return @"";
+        NSRange sp = [t rangeOfString:@" "
+                              options:NSBackwardsSearch];
+        if (sp.location != NSNotFound && sp.location >= 4 &&
+            STToolRestIsCodeOrCJK([t substringToIndex:sp.location]) &&
+            STToolTokenIsCrossGlyph(
+                [t substringFromIndex:sp.location + 1])) {
+            t = [[t substringToIndex:sp.location]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceCharacterSet]];
+            continue;
+        }
+        NSRange fp = [t rangeOfString:@" "];
+        if (fp.location != NSNotFound &&
+            t.length - fp.location - 1 >= 4 &&
+            [t rangeOfString:@" " options:0
+                        range:NSMakeRange(fp.location + 1,
+                            t.length - fp.location - 1)]
+                    .location == NSNotFound &&
+            STToolTokenIsCrossGlyph(
+                [t substringToIndex:fp.location])) {
+            t = [[t substringFromIndex:fp.location + 1]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceCharacterSet]];
+            continue;
+        }
+        if (t.length >= 5 &&
+            [t characterAtIndex:t.length - 1] == 0x00D7) {
+            t = [t substringToIndex:t.length - 1];
+            continue;
+        }
+        break;
+    }
+    return t;
 }
 
 // 返回清洗后的文本；整段判定为乱字时返回 nil。
@@ -530,8 +600,9 @@ static NSString *STToolFilteredOCRString(NSString *raw, float confidence) {
             if (first == 0x00A0) [cleaned appendString:@" "];
             else [cleaned appendString:seq];
         }];
-    NSString *text = [cleaned stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *text = STToolStripCrossGlyphs(
+        [cleaned stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]]);
     if (!text.length) return nil;
 
     __block NSUInteger total = 0, core = 0, cjk = 0, digit = 0;
@@ -584,9 +655,25 @@ static NSString *STToolFilteredOCRString(NSString *raw, float confidence) {
             }
         }];
     if (!total) return nil;
-    // 孤立标点串保留（行尾逗号被拆成独立观测）；只有非常规
-    // 符号（weird）孤立串才丢，如图标误识的杂符号。
-    if (!core && weird) return nil;
+    // 孤立标点串只保留句读标点（行尾逗号被拆成独立观测）；
+    // 纯符号串（©®™°•—*** 等图标误识）整段丢。
+    if (!core) {
+        static NSString *sentencePunct = nil;
+        if (!sentencePunct)
+            sentencePunct = @".,!?;:。，、；：？！…";
+        BOOL hasSentencePunct = NO;
+        for (NSUInteger i = 0; i < text.length; i++) {
+            unichar c = [text characterAtIndex:i];
+            if ([sentencePunct rangeOfString:
+                    [NSString stringWithCharacters:&c length:1]]
+                    .location != NSNotFound) {
+                hasSentencePunct = YES;
+                break;
+            }
+        }
+        if (!hasSentencePunct) return nil;
+        if (weird) return nil;
+    }
     // 非常规符号占比过半的短串整段丢；长串只剔非常规字符保正文。
     if (weird * 2 >= total && total <= 6) return nil;
     if (weird && total > 6) {
@@ -686,6 +773,22 @@ static BOOL STToolLineIsShortPhrase(NSString *t) {
     for (NSString *w in words) if (w.length) count++;
     return count <= 3;
 }
+// 韩文靠空格分词（与中文/日文不同）：折行合并、同行碎片拼接、
+// 空格过滤都必须把谚文当拉丁词字处理，否则词间空格全丢、
+// 整句粘成一串。谚文音节+字母+兼容字母+半角字母全算。
+static BOOL STToolIsHangulChar(unichar c) {
+    return (c >= 0xAC00 && c <= 0xD7A3) || // 谚文音节
+           (c >= 0x1100 && c <= 0x11FF) || // 谚文字母
+           (c >= 0x3130 && c <= 0x318F) || // 兼容字母
+           (c >= 0xA960 && c <= 0xA97F) || // 扩展字母 A
+           (c >= 0xD7B0 && c <= 0xD7FF) || // 扩展字母 B
+           (c >= 0xFFA0 && c <= 0xFFDC);   // 半角字母
+}
+static BOOL STToolIsSpacedWordChar(unichar c) {
+    return (c >= '0' && c <= '9') ||
+           (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           STToolIsHangulChar(c);
+}
 static NSString *STToolJoinWrapped(NSString *a, NSString *b) {
     if ([a hasSuffix:@"-"] && a.length > 1) {
         unichar p = [a characterAtIndex:a.length - 2];
@@ -714,8 +817,11 @@ static NSString *STToolJoinWrapped(NSString *a, NSString *b) {
 static void STToolOCRStats(VNRecognizeTextRequest *request,
                            NSUInteger *obsCount, float *avgConf,
                            NSUInteger *scriptChars,
-                           NSUInteger *totalChars) {
+                           NSUInteger *totalChars,
+                           NSUInteger *kanaChars,
+                           NSUInteger *hangulChars) {
     NSUInteger obs = 0, script = 0, total = 0;
+    NSUInteger kana = 0, hangul = 0;
     double confSum = 0;
     for (VNRecognizedTextObservation *o in request.results ?: @[]) {
         VNRecognizedText *top = [o topCandidates:1].firstObject;
@@ -730,15 +836,18 @@ static void STToolOCRStats(VNRecognizeTextRequest *request,
             if (c == ' ' || c == '\n' || c == '\t') continue;
             total++;
             // 谚文音节 + 平假名/片假名：探针路认对脚本的硬证据。
-            if ((c >= 0xAC00 && c <= 0xD7A3) ||
-                (c >= 0x3040 && c <= 0x30FF))
-                script++;
+            // 分开计数：主路只认出零星假名/谚文（占比远低于真
+            // 日/韩文）说明中文模型在硬读外文，须按对应语种探针。
+            if (c >= 0xAC00 && c <= 0xD7A3) { script++; hangul++; }
+            else if (c >= 0x3040 && c <= 0x30FF) { script++; kana++; }
         }
     }
     *obsCount = obs;
     *avgConf = obs ? (float)(confSum / obs) : 0;
     *scriptChars = script;
     *totalChars = total;
+    if (kanaChars) *kanaChars = kana;
+    if (hangulChars) *hangulChars = hangul;
 }
 
 // 探针路：目标语种排第一（脚本模型由首位语种决定）+ 英文兜底。
@@ -864,25 +973,44 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             request = retry;
     }
     // 探针路：主路中文首位，韩/日等排后面的语种进不了脚本模型，
-    // 整屏韩文会被中文模型吞成零观测或低置信乱字。主路空结果或
-    // 平均置信 <0.60 且无谚文/假名时，补跑目标语种首位的探针路；
-    // 正常中文截图置信高，不触发，速度不受影响。探针认出谚文/
-    // 假名且占比过三成才替换主路，防探针把中文误读成日韩字。
+    // 整屏韩文会被中文模型吞成零观测或低置信乱字；日文更隐蔽：
+    // 汉字部分认得对、假名只认出零星几个（如「の」），其余假名
+    // 被硬读成形近汉字，平均置信还不低——真日文假名占比通常
+    // 三成以上，主路假名占比不足三成即是中文模型硬读的证据。
+    // 触发：空结果 / 平均置信 <0.60 / 假名或谚文占比不足三成。
+    // 正常中文无假名谚文且置信高，不触发，速度不受影响；中文
+    // 偶含假名引用时只多跑一趟对应探针，采用门槛守住不误换。
     // 空结果时同理补泰/俄/阿拉伯（同为中文后排不进模型的一类）。
     {
         NSUInteger obs = 0, script = 0, total = 0;
+        NSUInteger kana = 0, hangul = 0;
         float avgConf = 0;
-        STToolOCRStats(request, &obs, &avgConf, &script, &total);
+        STToolOCRStats(request, &obs, &avgConf, &script, &total,
+                       &kana, &hangul);
         BOOL empty = (obs == 0 || total == 0);
-        if (empty || (avgConf < 0.60f && script == 0)) {
-            NSArray<NSArray<NSString *> *> *probes = empty
-                ? @[@[@"ko-KR,en-US", @"ko"],
-                    @[@"ja-JP,en-US", @"ja"],
-                    @[@"th-TH,en-US", @"th"],
-                    @[@"ru-RU,en-US", @"ru"],
-                    @[@"ar-SA,en-US", @"ar"]]
-                : @[@[@"ko-KR,en-US", @"ko"],
-                    @[@"ja-JP,en-US", @"ja"]];
+        BOOL partialKana = kana > 0 && kana * 10 < total * 3;
+        BOOL partialHangul = hangul > 0 && hangul * 10 < total * 3;
+        BOOL partialScript = partialKana || partialHangul;
+        if (empty || avgConf < 0.60f || partialScript) {
+            NSArray<NSArray<NSString *> *> *probes;
+            if (empty)
+                probes = @[@[@"ko-KR,en-US", @"ko"],
+                           @[@"ja-JP,en-US", @"ja"],
+                           @[@"th-TH,en-US", @"th"],
+                           @[@"ru-RU,en-US", @"ru"],
+                           @[@"ar-SA,en-US", @"ar"]];
+            else if (partialKana && !partialHangul)
+                probes = @[@[@"ja-JP,en-US", @"ja"]];
+            else if (partialHangul && !partialKana)
+                probes = @[@[@"ko-KR,en-US", @"ko"]];
+            else
+                probes = @[@[@"ko-KR,en-US", @"ko"],
+                           @[@"ja-JP,en-US", @"ja"]];
+            // 已有零星假名/谚文实证时采用门槛降到 15%（汉字多
+            // 的日文假名占比本就可能低于三成）；无实证靠低置信
+            // 触发的仍须三成，防探针把中文误读成日韩字。
+            NSUInteger adoptNum = 3;
+            NSUInteger adoptDen = partialScript ? 20 : 10;
             VNRecognizeTextRequest *best = nil;
             NSUInteger bestScript = 0, bestTotal = 0;
             float bestConf = 0;
@@ -891,40 +1019,51 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                     cgImage, spec[0], spec[1], revision, rev3);
                 if (!probe) continue;
                 NSUInteger pObs = 0, pScript = 0, pTotal = 0;
+                NSUInteger pKana = 0, pHangul = 0;
                 float pConf = 0;
                 STToolOCRStats(probe, &pObs, &pConf,
-                               &pScript, &pTotal);
+                               &pScript, &pTotal, &pKana, &pHangul);
                 STToolLog(@"ocr probe %@ obs=%lu conf=%.2f "
-                          @"script=%lu total=%lu",
+                          @"script=%lu kana=%lu hangul=%lu total=%lu",
                           spec[1], (unsigned long)pObs, pConf,
                           (unsigned long)pScript,
+                          (unsigned long)pKana,
+                          (unsigned long)pHangul,
                           (unsigned long)pTotal);
                 if (!pObs || !pTotal) continue;
-                // 韩/日探针须有谚文/假名硬证据；泰/俄/阿探针
-                // 只在主路为空时跑，有结果即可候选。
-                BOOL scriptProbe = [spec[1] isEqualToString:@"ko"] ||
-                                   [spec[1] isEqualToString:@"ja"];
-                if (scriptProbe &&
-                    (pScript < 2 || pScript * 10 < pTotal * 3))
+                // 韩/日探针须有对应脚本硬证据（日探针数假名、
+                // 韩探针数谚文，不混算）；泰/俄/阿探针只在主路
+                // 为空时跑，有结果即可候选。
+                BOOL isJa = [spec[1] isEqualToString:@"ja"];
+                BOOL isKo = [spec[1] isEqualToString:@"ko"];
+                NSUInteger matchScript = isJa ? pKana
+                                       : isKo ? pHangul : pScript;
+                if ((isJa || isKo) &&
+                    (matchScript < 2 ||
+                     matchScript * adoptDen < pTotal * adoptNum))
                     continue;
-                if (!best || pScript > bestScript ||
-                    (pScript == bestScript && pConf > bestConf)) {
+                if (!best || matchScript > bestScript ||
+                    (matchScript == bestScript && pConf > bestConf)) {
                     best = probe;
-                    bestScript = pScript;
+                    bestScript = matchScript;
                     bestTotal = pTotal;
                     bestConf = pConf;
                 }
                 // 已认出占优脚本就停，免白跑后面几路。
                 if (bestScript >= 2 &&
-                    bestScript * 10 >= bestTotal * 3)
+                    bestScript * adoptDen >= bestTotal * adoptNum)
                     break;
             }
             if (best) {
                 STToolLog(@"ocr probe adopted script=%lu total=%lu "
-                          @"conf=%.2f (primary obs=%lu conf=%.2f)",
+                          @"conf=%.2f (primary obs=%lu conf=%.2f "
+                          @"kana=%lu hangul=%lu total=%lu)",
                           (unsigned long)bestScript,
                           (unsigned long)bestTotal, bestConf,
-                          (unsigned long)obs, avgConf);
+                          (unsigned long)obs, avgConf,
+                          (unsigned long)kana,
+                          (unsigned long)hangul,
+                          (unsigned long)total);
                 request = best;
             }
         }
@@ -1072,9 +1211,63 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         [entries addObject:@{@"t": line,
             @"box": [NSValue valueWithCGRect:lineBox],
             @"blank": @(blankBefore)}];
-        [boxLines addObject:@{@"t": line,
-            @"x": @(lineBox.origin.x), @"y": @(lineBox.origin.y),
-            @"w": @(lineBox.size.width), @"h": @(lineBox.size.height)}];
+        // boxes（全屏翻译原位覆盖）按栏拆段：同行左右两栏
+        // （如副标题+右侧 GET 按钮）间隙远超词距时拆成两个
+        // 紧贴文字的块，照 Clippa 每块一贴片；整行并集框会
+        // 让擦除片横跨中间空白拖成长色带。文本行 line 不拆，
+        // OCR 卡片/复制口径不变。间隙门槛 2.5 字高：正常词距
+        // 约 0.3 字高、两端对齐拉伸也难超 1 字高。
+        {
+            NSMutableString *segText = [NSMutableString string];
+            CGRect segBox = CGRectNull;
+            CGRect prevObsBox = CGRectNull;
+            for (VNRecognizedTextObservation *obs in group) {
+                NSString *piece = cleanedByObs[@((uintptr_t)obs)] ?:
+                    [obs topCandidates:1].firstObject.string;
+                if (!piece.length) continue;
+                CGRect ob = obs.boundingBox;
+                CGFloat gap = CGRectIsNull(prevObsBox) ? 0
+                    : ob.origin.x - CGRectGetMaxX(prevObsBox);
+                CGFloat h = MAX(prevObsBox.size.height,
+                                ob.size.height);
+                if (segText.length && h > 0 && gap > h * 2.5) {
+                    [boxLines addObject:@{@"t": [segText copy],
+                        @"x": @(segBox.origin.x),
+                        @"y": @(segBox.origin.y),
+                        @"w": @(segBox.size.width),
+                        @"h": @(segBox.size.height)}];
+                    segText = [NSMutableString string];
+                    segBox = CGRectNull;
+                }
+                if (segText.length &&
+                    ![segText hasSuffix:@" "] &&
+                    h > 0 && gap > h * 0.35 &&
+                    [[NSCharacterSet alphanumericCharacterSet]
+                        characterIsMember:
+                            [segText characterAtIndex:
+                                segText.length - 1]] &&
+                    [[NSCharacterSet alphanumericCharacterSet]
+                        characterIsMember:
+                            [piece characterAtIndex:0]])
+                    [segText appendString:@" "];
+                [segText appendString:piece];
+                segBox = CGRectIsNull(segBox) ? ob
+                    : CGRectUnion(segBox, ob);
+                prevObsBox = ob;
+            }
+            if (segText.length && !CGRectIsNull(segBox))
+                [boxLines addObject:@{@"t": [segText copy],
+                    @"x": @(segBox.origin.x),
+                    @"y": @(segBox.origin.y),
+                    @"w": @(segBox.size.width),
+                    @"h": @(segBox.size.height)}];
+            else if (!segText.length)
+                [boxLines addObject:@{@"t": line,
+                    @"x": @(lineBox.origin.x),
+                    @"y": @(lineBox.origin.y),
+                    @"w": @(lineBox.size.width),
+                    @"h": @(lineBox.size.height)}];
+        }
         prevLineBox = lineBox;
     }
     CGImageRelease(cgImage);

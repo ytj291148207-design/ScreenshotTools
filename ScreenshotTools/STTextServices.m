@@ -575,6 +575,101 @@ static BOOL STOCRLineIsShortPhrase(NSString *t) {
         if (w.length) count++;
     return count <= 3;
 }
+// 百度/腾讯路逐行符号清洗（与守护 Vision 路 STToolFilteredOCRString
+// 同口径的精简版）：表情/图标符号区整段剔除，❌ 误读成的孤立
+// X/x/×/Ｘ/Χ/Х 行首尾剥掉，纯符号行整行丢；句读标点行保留。
+static BOOL STOCRScalarIsSymbol(uint32_t s) {
+    return (s >= 0x2190 && s <= 0x21FF) || (s >= 0x2300 && s <= 0x23FF) ||
+           (s >= 0x2460 && s <= 0x24FF) || (s >= 0x2500 && s <= 0x25FF) ||
+           (s >= 0x2600 && s <= 0x27BF) || (s >= 0x27F0 && s <= 0x27FF) ||
+           (s >= 0x2900 && s <= 0x297F) || (s >= 0x2B00 && s <= 0x2BFF) ||
+           (s >= 0x1F000 && s <= 0x1FAFF) || (s >= 0x1FB00 && s <= 0x1FBFF) ||
+           (s >= 0xE000 && s <= 0xF8FF) || (s >= 0xFE00 && s <= 0xFE0F) ||
+           (s >= 0x20D0 && s <= 0x20FF) || s == 0xFFFC || s == 0xFFFD;
+}
+static BOOL STOCRTokenIsCrossGlyph(NSString *tok) {
+    if (tok.length != 1) return NO;
+    unichar c = [tok characterAtIndex:0];
+    return c == 'X' || c == 'x' || c == 0x00D7 || c == 0xFF38 ||
+           c == 0xFF58 || c == 0x03A7 || c == 0x03C7 || c == 0x0425 ||
+           c == 0x0445 || c == 0x2A2F;
+}
+static BOOL STOCRRestIsCodeOrCJK(NSString *rest) {
+    if ([rest rangeOfString:@" "].location == NSNotFound) return YES;
+    for (NSUInteger i = 0; i < rest.length; i++) {
+        unichar c = [rest characterAtIndex:i];
+        if ((c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF))
+            return YES;
+    }
+    return NO;
+}
+static NSString *STOCRCleanLine(NSString *raw) {
+    if (!raw.length) return nil;
+    NSMutableString *cleaned = [NSMutableString string];
+    [raw enumerateSubstringsInRange:NSMakeRange(0, raw.length)
+        options:NSStringEnumerationByComposedCharacterSequences
+        usingBlock:^(NSString *seq, NSRange range, NSRange enclosing,
+                     BOOL *stop) {
+            BOOL drop = NO;
+            for (NSUInteger i = 0; i < seq.length && !drop; i++) {
+                uint32_t s = [seq characterAtIndex:i];
+                if (s >= 0xD800 && s <= 0xDBFF && i + 1 < seq.length) {
+                    uint32_t lo = [seq characterAtIndex:i + 1];
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        s = 0x10000 + ((s - 0xD800) << 10) + (lo - 0xDC00);
+                        i++;
+                    }
+                }
+                if (STOCRScalarIsSymbol(s)) drop = YES;
+            }
+            if (!drop) [cleaned appendString:seq];
+        }];
+    NSString *t = [cleaned stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while (t.length) {
+        if (STOCRTokenIsCrossGlyph(t)) return nil;
+        NSRange sp = [t rangeOfString:@" " options:NSBackwardsSearch];
+        if (sp.location != NSNotFound && sp.location >= 4 &&
+            STOCRRestIsCodeOrCJK([t substringToIndex:sp.location]) &&
+            STOCRTokenIsCrossGlyph([t substringFromIndex:sp.location + 1])) {
+            t = [[t substringToIndex:sp.location]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceCharacterSet]];
+            continue;
+        }
+        NSRange fp = [t rangeOfString:@" "];
+        if (fp.location != NSNotFound && t.length - fp.location - 1 >= 4 &&
+            [t rangeOfString:@" " options:0
+                        range:NSMakeRange(fp.location + 1,
+                            t.length - fp.location - 1)]
+                    .location == NSNotFound &&
+            STOCRTokenIsCrossGlyph([t substringToIndex:fp.location])) {
+            t = [[t substringFromIndex:fp.location + 1]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceCharacterSet]];
+            continue;
+        }
+        if (t.length >= 5 && [t characterAtIndex:t.length - 1] == 0x00D7) {
+            t = [t substringToIndex:t.length - 1];
+            continue;
+        }
+        break;
+    }
+    if (!t.length) return nil;
+    // 纯符号行丢（无字母数字汉字且无句读标点）。
+    BOOL hasCore = NO, hasSentencePunct = NO;
+    NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+    for (NSUInteger i = 0; i < t.length; i++) {
+        unichar c = [t characterAtIndex:i];
+        if ([alnum characterIsMember:c]) hasCore = YES;
+        if ([@".,!?;:。，、；：？！…" rangeOfString:
+                [NSString stringWithCharacters:&c length:1]]
+                .location != NSNotFound)
+            hasSentencePunct = YES;
+    }
+    if (!hasCore && !hasSentencePunct) return nil;
+    return t;
+}
 static NSString *STOCRMergeWrappedLines(NSString *text) {
     if (![text containsString:@"\n"]) return text;
     NSArray<NSString *> *rows = [text componentsSeparatedByString:@"\n"];
@@ -697,7 +792,8 @@ static void STBaiduOCRRecognize(UIImage *image, STOCRCompletion completion) {
             if ([words isKindOfClass:NSArray.class]) {
                 for (id item in (NSArray *)words) {
                     if (![item isKindOfClass:NSDictionary.class]) continue;
-                    NSString *word = STJSONStringValue(((NSDictionary *)item)[@"words"]);
+                    NSString *word = STOCRCleanLine(
+                        STJSONStringValue(((NSDictionary *)item)[@"words"]));
                     if (word.length) [lines addObject:word];
                 }
             }
@@ -796,7 +892,8 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
         if ([detections isKindOfClass:NSArray.class]) {
             for (id item in (NSArray *)detections) {
                 if (![item isKindOfClass:NSDictionary.class]) continue;
-                NSString *word = STJSONStringValue(((NSDictionary *)item)[@"DetectedText"]);
+                NSString *word = STOCRCleanLine(
+                    STJSONStringValue(((NSDictionary *)item)[@"DetectedText"]));
                 if (word.length) [lines addObject:word];
             }
         }

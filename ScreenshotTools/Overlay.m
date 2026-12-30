@@ -435,8 +435,8 @@ static void STRunURLFrameAction(void) {
     });
 }
 
-// URL标准模式/URL冻结模式：不看当前触发模式，直接按指定模式进框选
-// （1 标准实时框选、3 冻结定格框选；同截屏拦截/锁屏长按路径）。
+// URL标准/即时/冻结模式：不看当前触发模式，直接按指定模式进框选
+// （1 标准实时框选、2 即时拉框松手贴图、3 冻结定格框选；同截屏拦截/锁屏长按路径）。
 // 会话中再打开任一链接 = 取消框选（toggle，不叠层），与其它触发一致。
 static void STRunURLCropModeAction(NSInteger mode) {
     if ([STFreezeSelectController isCropActive]) {
@@ -859,6 +859,11 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             if (STMasterEnabled() && STFlag(ST_URL_STANDARD_KEY, NO))
                 STRunURLCropModeAction(1);
         }
+        else if (CFEqual(key, ST_URL_INSTANT)) {
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+            if (STMasterEnabled() && STFlag(ST_URL_INSTANT_KEY, NO))
+                STRunURLCropModeAction(2);
+        }
         else if (CFEqual(key, ST_URL_FREEZE)) {
             CFPreferencesAppSynchronize(ST_DOMAIN);
             if (STMasterEnabled() && STFlag(ST_URL_FREEZE_KEY, NO))
@@ -870,7 +875,7 @@ void STInstallScreenshotOverlayObservers(void) {
     STInstallScreenshotInterceptHooks(); // 仅 SpringBoard 调用本函数
     STInstallCustomTriggers(); // 锁屏长按（默认关）
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
-    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_FREEZE};
+    CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
     STWriteSharedFlagsMirror();
 }

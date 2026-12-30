@@ -61,6 +61,10 @@ NS_ASSUME_NONNULL_END
 extern "C" {
 #endif
 void STSnapHandleInterfaceOrientationChanged(void);
+// 全屏翻译覆盖层（含等待期拦截层）是否在场：Tweak.xm 的
+// SpringBoard home 手势判定 hook 据此拦截上滑回主屏/后台，
+// 覆盖层撤掉立即恢复。仅 SpringBoard 主线程读写。
+BOOL STFullscreenTranslateActive(void);
 #ifdef __cplusplus
 }
 #endif

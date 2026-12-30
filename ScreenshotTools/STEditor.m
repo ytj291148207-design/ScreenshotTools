@@ -1754,21 +1754,60 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
     if (annotation.kind == STAnnotationKindBrush) {
         if (annotation.points.count == 0) return nil;
-        CGPoint startN, endN;
-        CGRect rectN;
-        NSInteger recognized = STRecognizeShape(annotation.points, size, &startN, &endN, &rectN);
-        if (recognized >= 0) {
-            STEditorAnnotation *shape = [[STEditorAnnotation alloc] init];
-            shape.kind = STAnnotationKindShape;
-            shape.shapeKind = (STShapeKind)recognized;
-            shape.color = annotation.color;
-            shape.lineWidth = annotation.lineWidth;
-            shape.thicknessScale = annotation.thicknessScale;
-            shape.start = startN;
-            shape.end = endN;
-            shape.rect = rectN;
-            shape.points = [annotation.points mutableCopy];
-            return shape;
+        // 涂鸦自动修正（设置「编辑工具」）：关则永远保留自由笔画；
+        // 开则松手后等待设定秒数（0 秒立即）把近似直线/方框/椭圆
+        // 修正成标准图形。延迟期间笔画先原样落图，等待中撤销/删除
+        // 该笔画则修正自动作废，不误改其它标注。
+        if (STDoodleAutoCorrectEnabled()) {
+            CGFloat delay = STDoodleAutoCorrectDelay();
+            if (delay <= 0.001) {
+                CGPoint startN, endN;
+                CGRect rectN;
+                NSInteger recognized = STRecognizeShape(
+                    annotation.points, size, &startN, &endN, &rectN);
+                if (recognized >= 0) {
+                    STEditorAnnotation *shape =
+                        [[STEditorAnnotation alloc] init];
+                    shape.kind = STAnnotationKindShape;
+                    shape.shapeKind = (STShapeKind)recognized;
+                    shape.color = annotation.color;
+                    shape.lineWidth = annotation.lineWidth;
+                    shape.thicknessScale = annotation.thicknessScale;
+                    shape.start = startN;
+                    shape.end = endN;
+                    shape.rect = rectN;
+                    shape.points = [annotation.points mutableCopy];
+                    return shape;
+                }
+            } else {
+                __weak STCanvasView *weakSelf = self;
+                STEditorAnnotation *stroke = annotation;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(delay * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    STCanvasView *canvas = weakSelf;
+                    if (!canvas ||
+                        ![canvas.annotations containsObject:stroke] ||
+                        stroke.kind != STAnnotationKindBrush) return;
+                    CGPoint startN, endN;
+                    CGRect rectN;
+                    NSInteger recognized = STRecognizeShape(stroke.points,
+                        canvas.bounds.size, &startN, &endN, &rectN);
+                    if (recognized < 0) return;
+                    CGRect oldRect = [canvas dirtyRectForAnnotation:stroke];
+                    stroke.kind = STAnnotationKindShape;
+                    stroke.shapeKind = (STShapeKind)recognized;
+                    stroke.start = startN;
+                    stroke.end = endN;
+                    stroke.rect = rectN;
+                    stroke.cachedPointCount = 0;
+                    [canvas invalidateRect:CGRectUnion(oldRect,
+                        [canvas dirtyRectForAnnotation:stroke])];
+                    // 不再 pushUndo：撤销栈里已是落笔前的状态，
+                    // 一次撤销整笔（含修正结果）一起撤掉。
+                    [canvas.delegate canvasDidChange:canvas];
+                });
+            }
         }
         // StayShot keeps single tap dots as well as strokes.
         if (annotation.points.count == 1 || minSide > 0) return annotation;
@@ -2610,21 +2649,28 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (NSArray<NSArray<NSString *> *> *)toolItems {
-    // {标题, 图标名, STTool 代码}；显示顺序：移动在涂鸦左边，涂鸦在箭头左边。
-    return @[
-        @[@"移动", @"mkMove", @"11"],
-        @[@"涂鸦", @"mkDoodle", @"1"],
-        @[@"箭头", @"mkArrow", @"0"],
-        @[@"打码", @"mkMosaic", @"2"],
-        @[@"方框", @"mkRect", @"3"],
-        @[@"高亮", @"mkHighlight", @"4"],
-        @[@"文字", @"mkText", @"5"],
-        @[@"放大镜", @"mkMagnifier", @"6"],
-        @[@"裁切", @"mkEditCrop", @"10"],
-        @[@"撤销", @"mkUndo", @"7"],
-        @[@"重做", @"mkRedo", @"8"],
-        @[@"复制", @"mkCopy", @"9"]
-    ];
+    // {标题, 图标名, STTool 代码}；显示顺序读设置「编辑工具」自定义排序
+    // （默认移动在涂鸦左边、涂鸦在箭头左边），每次进编辑器现读生效。
+    NSDictionary<NSNumber *, NSArray<NSString *> *> *byCode = @{
+        @11: @[@"移动", @"mkMove", @"11"],
+        @1:  @[@"涂鸦", @"mkDoodle", @"1"],
+        @0:  @[@"箭头", @"mkArrow", @"0"],
+        @2:  @[@"打码", @"mkMosaic", @"2"],
+        @3:  @[@"方框", @"mkRect", @"3"],
+        @4:  @[@"高亮", @"mkHighlight", @"4"],
+        @5:  @[@"文字", @"mkText", @"5"],
+        @6:  @[@"放大镜", @"mkMagnifier", @"6"],
+        @10: @[@"裁切", @"mkEditCrop", @"10"],
+        @7:  @[@"撤销", @"mkUndo", @"7"],
+        @8:  @[@"重做", @"mkRedo", @"8"],
+        @9:  @[@"复制", @"mkCopy", @"9"]
+    };
+    NSMutableArray<NSArray<NSString *> *> *items = [NSMutableArray array];
+    for (NSNumber *code in STEditorToolOrder()) {
+        NSArray<NSString *> *item = byCode[code];
+        if (item) [items addObject:item];
+    }
+    return items;
 }
 
 - (UIColor *)currentStrokeColor {
@@ -2849,8 +2895,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.toolBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
     self.toolBar.layer.cornerRadius = 26;
     self.toolBar.layer.cornerCurve = kCACornerCurveContinuous;
-    self.toolBar.layer.borderWidth = 0.5;
-    self.toolBar.layer.borderColor = UIColor.separatorColor.CGColor;
+    self.toolBar.layer.borderWidth = 0; // 无背景边框线
     self.toolBar.clipsToBounds = YES;
     self.toolBar.layer.shadowColor = UIColor.blackColor.CGColor;
     self.toolBar.layer.shadowOpacity = 0.16;
@@ -2898,8 +2943,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.cropBar.backgroundColor = self.toolBar.backgroundColor;
     self.cropBar.layer.cornerRadius = 26;
     self.cropBar.layer.cornerCurve = kCACornerCurveContinuous;
-    self.cropBar.layer.borderWidth = 0.5;
-    self.cropBar.layer.borderColor = self.toolBar.layer.borderColor;
+    self.cropBar.layer.borderWidth = 0;
     self.cropBar.clipsToBounds = YES;
     self.cropBar.layer.shadowColor = UIColor.blackColor.CGColor;
     self.cropBar.layer.shadowOpacity = 0.16;
@@ -3259,7 +3303,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         totalW += width;
     }
     NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:count];
-    CGFloat x = MAX(0.0, (innerW - totalW) / 2.0); // 放得下整排居中，放不下靠左滚动
+    CGFloat x = MAX(10.0, (innerW - totalW) / 2.0); // 首尾留10pt，滑到头不被圆角遮住
     for (NSUInteger i = 0; i < count; i++) {
         CGFloat width = widths[i].doubleValue;
         // 全部槽位同高占满工具行；toolsH 异常偏小时钳制不越界。
@@ -3294,7 +3338,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
                       self.view.window != nil;
     self.appliedToolFrames = frames;
     self.toolScroll.contentSize =
-        CGSizeMake(CGRectGetMaxX(frames.lastObject.CGRectValue),
+        CGSizeMake(CGRectGetMaxX(frames.lastObject.CGRectValue) + 10.0,
                    self.toolScroll.bounds.size.height);
     void (^applyFrames)(void) = ^{
         for (NSUInteger i = 0; i < frames.count; i++) {
@@ -4690,9 +4734,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     // 背景全是语义色、深浅自动；这里只刷新 layer.borderColor 的
     // CGColor 快照与按键配置（语义色本身无需手动切换）。
     self.toolBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.toolBar.layer.borderColor = UIColor.separatorColor.CGColor;
     self.cropBar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.cropBar.layer.borderColor = UIColor.separatorColor.CGColor;
     [self applyPillStyleToButton:self.cancelButton title:@"取消" primary:NO];
     [self applyPillStyleToButton:self.saveButton title:@"保存" primary:YES];
     [self applyPillStyleToButton:self.cropCancelButton title:@"取消" primary:NO];
