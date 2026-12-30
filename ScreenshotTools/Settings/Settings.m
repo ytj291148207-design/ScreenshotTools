@@ -3586,15 +3586,14 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 
 // 翻译服务显示顺序：Apple Translate（弹窗）/Apple Translate
 // （原生）/百度翻译/有道翻译（密钥）/DeepL（免API）/Google
-// （免API）/有道翻译（免API）/腾讯翻译（免API，已停服垫底）。
-// 枚举值不变，只改行序映射。
+// （免API）/有道翻译（免API）。枚举值不变（腾讯 6 已删占位
+// 不出行），只改行序映射。
 static NSInteger STTranslateServiceForRow(NSInteger row) {
     static const NSInteger order[] = {
         STTranslateServiceSystem, STTranslateServiceAppleNative,
         STTranslateServiceBaidu,
         STTranslateServiceYoudao, STTranslateServiceDeepL,
-        STTranslateServiceGoogle, STTranslateServiceYoudaoFree,
-        STTranslateServiceTencent
+        STTranslateServiceGoogle, STTranslateServiceYoudaoFree
     };
     if (row < 0 || row >= (NSInteger)(sizeof(order) / sizeof(order[0])))
         return STTranslateServiceGoogle;
@@ -3629,9 +3628,9 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/
-        // DeepL/Google/有道免API/腾讯免API，行号经 STTranslateServiceForRow 映射。
-        case 0: return (NSInteger)STTranslateServiceTitles().count - 1;
+        // 服务列表删「关闭」（枚举 0）与腾讯（占位 6），共七行，
+        // 行号经 STTranslateServiceForRow 映射。
+        case 0: return (NSInteger)STTranslateServiceTitles().count - 2;
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
         case 3: return 3; // 有道翻译：appKey/appSecret/获取API
@@ -3659,10 +3658,9 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
-            // 显示顺序系统/百度/有道/DeepL/Google/有道免API/腾讯，
-            // 图标颜色跟服务走不跟行走（下标 service-1）。
-            NSInteger service = STTranslateServiceForRow(path.row);
-            // 下标 service-1，服务 1..8 共八项，新增原生补第八项。
+            // 显示顺序弹窗/原生/百度/有道/DeepL/Google/有道免API，
+            // 图标颜色跟服务走不跟行走（下标 service-1，6 为已删
+            // 腾讯占位、数组留位对齐不显示）。
             NSArray<NSString *> *icons = @[@"translate", @"book",
                                            @"cloud", @"translate", @"translate",
                                            @"translate", @"book", @"translate"];
@@ -3679,8 +3677,6 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                 subtitle = @"国内可能需要代理网络";
             else if (service == STTranslateServiceYoudaoFree)
                 subtitle = @"接口随时可能变化失效";
-            else if (service == STTranslateServiceTencent)
-                subtitle = @"已停服，偶尔能用但也不能用";
             return STServiceChoiceCell(STTranslateServiceTitles()[(NSUInteger)service],
                                        service == STTranslateServiceValue(),
                                        icons[(NSUInteger)(service - 1)],

@@ -7768,10 +7768,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if (STTranslateServiceValue() == STTranslateServiceSystem) {
             // 全屏翻译选系统翻译：系统弹窗不回传译文、贴不
             // 回原文位置（夕熙：这样就无法贴译文），不弹弹窗，
-            // 自动换能回传译文的服务原位覆盖（腾讯翻译→
-            // DeepL→Google→百度/有道兜底链，见
-            // STTranslateTextInPlace；DeepL/Google 国内常不通
-            // 且免接口有字数上限，腾讯免密钥国内直达打头），
+            // 自动换能回传译文的服务原位覆盖（原生→DeepL→
+            // 有道免API→Google→百度/有道兜底链，见
+            // STTranslateTextInPlace），
             // 设置里选的服务不改；选区翻译/OCR 卡片选系统
             // 翻译仍直接弹系统弹窗，不受影响。等待层/加载圈/
             // 关闭键/滑后台关译文口径与其它服务完全一致，

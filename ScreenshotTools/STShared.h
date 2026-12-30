@@ -748,7 +748,7 @@ typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceBaidu = 3,  // 百度翻译
     STTranslateServiceSystem = 4, // Apple Translate（弹窗，不回传译文）
     STTranslateServiceDeepL = 5,  // DeepL（免API，网页免费接口，失败回退 Google）
-    STTranslateServiceTencent = 6, // 腾讯翻译（免API，TranSmart 网页接口，已停服）
+    STTranslateServiceTencent = 6, // 已删占位（原腾讯翻译免API，数值保留防旧偏好串位，读到按 Google）
     STTranslateServiceYoudaoFree = 7, // 有道翻译（免API，网页版接口，免密钥）
     STTranslateServiceAppleNative = 8 // Apple Translate（原生，直连引擎回填译文）
 };
@@ -790,13 +790,15 @@ static inline STOCRService STOCRServiceValue(void) {
     return (STOCRService)STPrefInteger(ST_OCR_SERVICE_KEY, STOCRServiceVision, STOCRServiceTencent);
 }
 static inline STTranslateService STTranslateServiceValue(void) {
-    // 列表已删「关闭」：没存过/旧值停在关闭都按 Google（免API），
-    // 保证翻译入口永远有服务可用，不再报「未开启」出不了译文。
+    // 列表已删「关闭」与腾讯翻译：没存过/旧值停在关闭或
+    // 腾讯（占位 6）都按 Google（免API），保证翻译入口永远
+    // 有服务可用，不再报「未开启」出不了译文。
     NSInteger value = STPrefInteger(ST_TRANSLATE_SERVICE_KEY,
                                     STTranslateServiceGoogle,
                                     STTranslateServiceAppleNative);
-    return value <= 0 ? STTranslateServiceGoogle
-                      : (STTranslateService)value;
+    return (value <= 0 || value == STTranslateServiceTencent)
+               ? STTranslateServiceGoogle
+               : (STTranslateService)value;
 }
 static inline STTranslateTarget STTranslateTargetValue(void) {
     return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetUkrainian);
@@ -805,7 +807,8 @@ static inline NSArray<NSString *> *STOCRServiceTitles(void) {
     return @[@"系统 Vision", @"百度 OCR", @"腾讯 OCR"];
 }
 static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
-    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"Apple Translate（弹窗）", @"DeepL（免API）", @"腾讯翻译（免API）", @"有道翻译（免API）", @"Apple Translate（原生）"];
+    // 下标与枚举对齐：0 关闭、6 腾讯均为已删占位，不显示。
+    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"Apple Translate（弹窗）", @"DeepL（免API）", @"", @"有道翻译（免API）", @"Apple Translate（原生）"];
 }
 static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
     return @[@"简体中文", @"English", @"日本語", @"한국어", @"繁體中文",
