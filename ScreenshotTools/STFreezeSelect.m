@@ -109,10 +109,11 @@ static NSString * const STOCRWordSelectedAttributeName =
 static UIColor *STOCRWordChipColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
-        // HammerIt appearance/darkAppearance 实色：浅色纯白、
-        // 深色 RGB 0.392 灰，alpha 均为 1（反汇编实证）。
+        // 浅色纯白已是最白（alpha 1）；深色由 HammerIt
+        // 0.392 灰提亮到 0.55（夕熙定逐词背景更白点），
+        // 正文区改 Prominent 后浅色白块与底的明暗差也拉开。
         return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:0.392 alpha:1.0]
+            ? [UIColor colorWithWhite:0.55 alpha:1.0]
             : UIColor.whiteColor;
     }];
 }
@@ -2860,6 +2861,9 @@ static const char STGlowOriginalImageKey;
 @interface STOCRSheetViewController : UIViewController
     <UISheetPresentationControllerDelegate>
 @property(nonatomic, strong) UIView *ocrCard;
+// detent 按屏高算的参考高度（presenter 窗口高）；旋转时
+// 更新并 invalidateDetents 让 resolver 按新高度重算。
+@property(nonatomic, assign) CGFloat detentReferenceHeight;
 @end
 @implementation STOCRSheetViewController
 - (void)viewDidLoad {
@@ -2872,6 +2876,34 @@ static const char STGlowOriginalImageKey;
     if (!self.ocrCard) return;
     self.ocrCard.frame = self.view.bounds;
     [[STSnapManager shared] stOCRLayoutHostSheetCard:self.ocrCard];
+}
+// 旋转/分屏改尺寸：参考高度换新值并让系统重算 detent，
+// 免 resolver 还拿旧方向屏高算 70%/90%（invalidateDetents
+// 是 iOS 16 API，部署目标 15.0，运行时查再调）。
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:
+           (id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size
+          withTransitionCoordinator:coordinator];
+    // 注意 size 是 sheet 自己视图的新尺寸（高=当前 detent
+    // 高），不是屏高，不能拿它当参考；转完读窗口高才是
+    // 新方向屏高，再 invalidateDetents 重算。
+    UISheetPresentationController *sheetController =
+        self.sheetPresentationController;
+    if ([sheetController respondsToSelector:
+            @selector(invalidateDetents)]) {
+        __weak typeof(self) weakSelf = self;
+        [coordinator animateAlongsideTransition:nil
+            completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                (void)ctx;
+                CGFloat windowHeight =
+                    weakSelf.view.window.bounds.size.height;
+                if (windowHeight > 1)
+                    weakSelf.detentReferenceHeight = windowHeight;
+                ((void (*)(id, SEL))objc_msgSend)(sheetController,
+                    @selector(invalidateDetents));
+            }];
+    }
 }
 // 下拉关闭（夕熙定：卡片关闭键去掉，照 HammerIt 下拉
 // 卡片关闭）：交互式 dismiss 放行，系统 sheet 自己带
@@ -8136,39 +8168,6 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     UIView *previewBlur = [bar viewWithTag:9141];
     if (previewBlur)
         previewBlur.frame = CGRectMake(0, 0, previewW, barH);
-    // 真分区挖洞：整卡 Thick 毛玻璃层（tag 9002）在预览框
-    // 处 mask 挖圆角洞，预览 Prominent 层采卡下原始底图，
-    // 不叠采已毛底图（叠采时预览与整卡背景无异，真机
-    // 实证）。even-odd 路径：整卡矩形 + 预览圆角矩形。
-    // 几何（卡尺寸+预览框）不变不重建，免布局频繁调用
-    // 反复换 mask 闪烁。预览框在卡坐标即 bar.frame。
-    UIView *cardBlur = [card viewWithTag:9002];
-    if (cardBlur) {
-        NSString *holeGeo = NSStringFromCGRect(
-            CGRectUnion(card.bounds, bar.frame));
-        holeGeo = [holeGeo stringByAppendingFormat:@"|%@",
-            NSStringFromCGRect(bar.frame)];
-        if (![objc_getAssociatedObject(cardBlur, &STOCRBlurHoleKey)
-                isEqualToString:holeGeo]) {
-            objc_setAssociatedObject(cardBlur, &STOCRBlurHoleKey,
-                holeGeo, OBJC_ASSOCIATION_COPY_NONATOMIC);
-            UIBezierPath *holePath = [UIBezierPath
-                bezierPathWithRect:card.bounds];
-            [holePath appendPath:[UIBezierPath
-                bezierPathWithRoundedRect:bar.frame cornerRadius:10]];
-            holePath.usesEvenOddFillRule = YES;
-            CAShapeLayer *holeMask = [CAShapeLayer layer];
-            holeMask.frame = card.bounds;
-            holeMask.path = holePath.CGPath;
-            holeMask.fillRule = kCAFillRuleEvenOdd;
-            // 拖档/展开动画中同步换 mask，关隐式动画免洞
-            // 跟不上预览框露边。
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            cardBlur.layer.mask = holeMask;
-            [CATransaction commit];
-        }
-    }
     // 标题行在预览下方、模式分段上方（整行可上下拉卡片）。
     CGFloat titleY = CGRectGetMaxY(bar.frame) + 8;
     CGFloat iconX = 12;
@@ -8228,6 +8227,45 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         CGFloat tvY = segY + 40;
         tv.frame = CGRectMake(16, tvY, cardW - 32,
             MAX(30, cardH - 16 - tvY));
+    }
+    // 原文/译文正文区 Prominent 毛玻璃层与正文框同 frame
+    // 同步（夕熙定：选中预览与原文预览两个都 Prominent，
+    // 其余区域最毛 Thick；此前只选中预览挖洞，正文区露
+    // Thick 与整卡同观感）。
+    UIView *bodyBlur = [card viewWithTag:9142];
+    if (bodyBlur && [tv isKindOfClass:[UITextView class]])
+        bodyBlur.frame = tv.frame;
+    // 真分区双挖洞：整卡 Thick 毛玻璃层（tag 9002）在选中
+    // 预览框与原文/译文正文框两处 mask 挖圆角洞，两区
+    // Prominent 层直接采卡下原始底图，不叠采已毛底图。
+    // even-odd 路径：整卡矩形 + 两圆角矩形。几何不变不
+    // 重建，免布局频繁调用反复换 mask 闪烁。
+    UIView *cardBlur = [card viewWithTag:9002];
+    if (cardBlur && [tv isKindOfClass:[UITextView class]]) {
+        NSString *holeGeo = [NSString stringWithFormat:@"%@|%@|%@",
+            NSStringFromCGRect(card.bounds),
+            NSStringFromCGRect(bar.frame),
+            NSStringFromCGRect(tv.frame)];
+        if (![objc_getAssociatedObject(cardBlur, &STOCRBlurHoleKey)
+                isEqualToString:holeGeo]) {
+            objc_setAssociatedObject(cardBlur, &STOCRBlurHoleKey,
+                holeGeo, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            UIBezierPath *holePath = [UIBezierPath
+                bezierPathWithRect:card.bounds];
+            [holePath appendPath:[UIBezierPath
+                bezierPathWithRoundedRect:bar.frame cornerRadius:10]];
+            [holePath appendPath:[UIBezierPath
+                bezierPathWithRoundedRect:tv.frame cornerRadius:12]];
+            holePath.usesEvenOddFillRule = YES;
+            CAShapeLayer *holeMask = [CAShapeLayer layer];
+            holeMask.frame = card.bounds;
+            holeMask.path = holePath.CGPath;
+            holeMask.fillRule = kCAFillRuleEvenOdd;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            cardBlur.layer.mask = holeMask;
+            [CATransaction commit];
+        }
     }
 }
 
@@ -9424,7 +9462,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // 宿主 App 内 present 真 sheet（照 HammerIt）：系统
-// UISheetPresentationController，detents 70%/90% 两档
+// UISheetPresentationController，detents 按屏高 70%/90%
+// 两档（90% 封顶系统最大 detent，实际约屏高 89%），
 // 默认 70%（iOS 16 自定义 detent；iOS 15 无自定义 detent，
 // 只留 large 一档，免 medium 的 50% 档），系统把手；无
 // 关闭键，标题行整行下拉关闭、出现/结束全是系统 sheet
@@ -9483,13 +9522,28 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         BOOL customDetents = NO;
         if (detentClass &&
             [detentClass respondsToSelector:customSel]) {
+            // 按屏高算，不按 maximumDetentValue 算：后者本身
+            // 只有约屏高 89%，再乘 0.90 最高档只剩约 80%
+            // 屏高（真机实测到不了 90%）。参考高度取
+            // presenter 窗口高（无窗口退 presenter 视图高），
+            // 存 sheet 上供 resolver 读、旋转时更新重算；
+            // 90% 封顶 maximumDetentValue，实际约屏高 89%，
+            // 那是系统真 sheet 上限，再高上不去。
+            CGFloat referenceHeight =
+                presenter.view.window.bounds.size.height;
+            if (referenceHeight < 1) referenceHeight = size.height;
+            sheet.detentReferenceHeight = referenceHeight;
+            __weak STOCRSheetViewController *weakSheet = sheet;
             NSMutableArray *detents = [NSMutableArray array];
             for (NSNumber *fraction in @[@0.70, @0.90]) {
                 CGFloat value = fraction.doubleValue;
                 CGFloat (^resolver)(id) = ^CGFloat(id context) {
                     CGFloat maxH = ((CGFloat (*)(id, SEL))objc_msgSend)(
                         context, @selector(maximumDetentValue));
-                    return maxH * value;
+                    CGFloat reference =
+                        weakSheet.detentReferenceHeight;
+                    if (reference < 1) reference = referenceHeight;
+                    return MIN(maxH, reference * value);
                 };
                 id detent = ((id (*)(id, SEL, NSString *, id))
                     objc_msgSend)(detentClass, customSel,
@@ -9646,8 +9700,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selectPan.delegate = self; // 只做收触摸范围/模式门控
     [card addGestureRecognizer:selectPan];
     tv.selectable = [self stOCRSelectMode] == 0;
-    // 正文区不叠白（夕熙定撤叠白）：透明底直接露整卡最毛
-    // 毛玻璃；逐词纯白词块浮在上面仍分得开。
+    // 正文区不叠白（夕熙定撤叠白）：透明底露下面 Prominent
+    // 毛玻璃层（tag 9142）；逐词纯白词块浮在上面分得开。
     tv.backgroundColor = UIColor.clearColor;
     // 长文本滚动条常开、指示条贴右缘不压文字；打开卡片
     // 闪一下提示能滚。直接上下滑即滚，不用找滚动条。
@@ -9661,6 +9715,24 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     tv.layer.borderWidth = 0;
     tv.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // 原文/译文正文区毛玻璃（夕熙定：与选中预览同为
+    // Prominent alpha 0.8，其余区域最毛 Thick 满强度）：
+    // 正文框下单独垫一层，整卡 Thick 在此框处 mask 挖洞
+    // （见布局双挖洞），本层直接采卡下原始底图。frame
+    // 由 stOCRLayoutToolbarInCard 与正文框同步。
+    UIVisualEffectView *bodyBlur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleProminent]];
+    bodyBlur.tag = 9142;
+    bodyBlur.alpha = 0.8;
+    bodyBlur.frame = tv.frame;
+    bodyBlur.userInteractionEnabled = NO;
+    bodyBlur.clipsToBounds = YES;
+    bodyBlur.layer.cornerRadius = 12;
+    bodyBlur.layer.cornerCurve = kCACornerCurveContinuous;
+    bodyBlur.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [card addSubview:bodyBlur];
     [card addSubview:tv];
     // 成为 first responder，系统复制菜单尽量也能正常出；
     // 长文本闪一下滚动条，让用户知道右边能拖、能甩动滚动。
@@ -9754,7 +9826,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 三档之一）alpha 0.8；整卡 Thick 层在此框处 mask
     // 挖洞（见布局），本层直接采卡下原始底图，不再叠在
     // 已毛的 Thick 上与整卡同观感。选中预览与看原文/
-    // 看译文共用此框此层。
+    // 看译文共用此框此层；原文/译文正文区另有一层同档
+    // Prominent（tag 9142），布局里双挖洞。
     // frame 由 stOCRLayoutToolbarInCard 与预览框同步。
     UIVisualEffectView *previewBlur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
