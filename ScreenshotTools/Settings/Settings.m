@@ -7,6 +7,7 @@ UIImage *STIconNamedSized(NSString *name, CGFloat pointSize);
 #import <PhotosUI/PhotosUI.h>
 #import <QuartzCore/QuartzCore.h>
 #import "WatermarkZip.h"
+#import "STBaiduTutorialImage.h"
 
 #import "../STShared.h"
 #import "../STWatermark.h"
@@ -214,6 +215,9 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
 @property(nonatomic, strong) UISwitch *sileoSwitch;
+@end
+// 百度翻译注册教程长图查看页：全屏滚动 + 捏合/双击缩放。
+@interface STBaiduTutorialController : UIViewController <UIScrollViewDelegate>
 @end
 @interface STURLLinksSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *urlSwitch;
@@ -3056,6 +3060,157 @@ static void STOpenGetAPIURL(UIViewController *owner, NSString *name,
     }];
 }
 
+// 注册教程行：百度翻译获取API行正下方，点按进长图查看页。
+static UITableViewCell *STBaiduTutorialCell(void) {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = @"注册教程";
+    content.textProperties.color = UIColor.systemBlueColor;
+    content.image = STSettingIconNamedTinted(@"book", 26.0,
+                                             UIColor.systemOrangeColor);
+    cell.contentConfiguration = content;
+    cell.accessoryView = STDisclosureAccessoryView();
+    cell.accessibilityHint = @"点击查看";
+    return cell;
+}
+
+static UIImage *STBaiduTutorialImage(void) {
+    // 不做静态缓存：长图解码后约 29MB，退出查看页即释放，
+    // 下次进入重新解码（610KB JPEG 解码很快）。
+    NSString *base64 = [NSString stringWithUTF8String:
+        STBaiduTutorialImageBase64];
+    NSData *data = [[NSData alloc]
+        initWithBase64EncodedString:base64 options:0];
+    return data.length ? [UIImage imageWithData:data] : nil;
+}
+
+@implementation STBaiduTutorialController {
+    UIScrollView *_scrollView;
+    UIView *_contentView;
+    NSMutableArray<UIImageView *> *_stripViews;
+    NSMutableArray<NSValue *> *_stripRects; // 原图像素坐标
+    CGSize _imageSize;
+    CGFloat _lastLayoutWidth;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"注册教程";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    _scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _scrollView.delegate = self;
+    _scrollView.minimumZoomScale = 1.0;
+    _scrollView.maximumZoomScale = 4.0;
+    _scrollView.bouncesZoom = YES;
+    _scrollView.showsVerticalScrollIndicator = YES;
+    _scrollView.showsHorizontalScrollIndicator = NO;
+    _scrollView.contentInsetAdjustmentBehavior =
+        UIScrollViewContentInsetAdjustmentNever;
+    _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_scrollView];
+    [NSLayoutConstraint activateConstraints:@[
+        [_scrollView.topAnchor
+            constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [_scrollView.bottomAnchor
+            constraintEqualToAnchor:self.view.bottomAnchor],
+        [_scrollView.leadingAnchor
+            constraintEqualToAnchor:self.view.leadingAnchor],
+        [_scrollView.trailingAnchor
+            constraintEqualToAnchor:self.view.trailingAnchor],
+    ]];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [_scrollView addGestureRecognizer:doubleTap];
+
+    UIImage *image = STBaiduTutorialImage();
+    if (!image.CGImage) {
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+        label.text = @"教程图片加载失败";
+        label.textColor = UIColor.secondaryLabelColor;
+        label.textAlignment = NSTextAlignmentCenter;
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:label];
+        [NSLayoutConstraint activateConstraints:@[
+            [label.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+            [label.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        ]];
+        return;
+    }
+    _imageSize = CGSizeMake(CGImageGetWidth(image.CGImage),
+                            CGImageGetHeight(image.CGImage));
+    _contentView = [UIView new];
+    _contentView.backgroundColor = UIColor.whiteColor;
+    _contentView.isAccessibilityElement = YES;
+    _contentView.accessibilityLabel = @"百度翻译注册教程长图";
+    [_scrollView addSubview:_contentView];
+    // 长图切成横条分片绘制：整图一个 UIImageView 高约 3500pt，
+    // 图层后备过大易空白/吃内存；分片子图共享原图数据不复制像素。
+    _stripViews = [NSMutableArray array];
+    _stripRects = [NSMutableArray array];
+    CGFloat stripHeight = 1024.0;
+    for (CGFloat y = 0; y < _imageSize.height; y += stripHeight) {
+        CGFloat height = MIN(stripHeight, _imageSize.height - y);
+        CGRect rect = CGRectMake(0, y, _imageSize.width, height);
+        CGImageRef strip = CGImageCreateWithImageInRect(image.CGImage, rect);
+        if (!strip) continue;
+        UIImageView *stripView = [[UIImageView alloc]
+            initWithImage:[UIImage imageWithCGImage:strip]];
+        CGImageRelease(strip);
+        stripView.contentMode = UIViewContentModeScaleToFill;
+        [_contentView addSubview:stripView];
+        [_stripViews addObject:stripView];
+        [_stripRects addObject:[NSValue valueWithCGRect:rect]];
+    }
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat width = CGRectGetWidth(_scrollView.bounds);
+    if (width <= 0 || !_contentView || width == _lastLayoutWidth) return;
+    // 旋转/尺寸变化时保留当前阅读位置比例，缩放回 1 倍适配宽度。
+    CGFloat ratio = 0;
+    if (_lastLayoutWidth > 0 && _scrollView.contentSize.height > 0)
+        ratio = _scrollView.contentOffset.y /
+                _scrollView.contentSize.height;
+    _lastLayoutWidth = width;
+    CGFloat scale = width / _imageSize.width;
+    CGFloat height = _imageSize.height * scale;
+    _scrollView.zoomScale = 1.0;
+    _contentView.frame = CGRectMake(0, 0, width, height);
+    for (NSUInteger i = 0; i < _stripViews.count; i++) {
+        CGRect pixelRect = _stripRects[i].CGRectValue;
+        CGFloat top = floor(CGRectGetMinY(pixelRect) * scale);
+        CGFloat bottom = ceil(CGRectGetMaxY(pixelRect) * scale);
+        _stripViews[i].frame =
+            CGRectMake(0, top, width, bottom - top);
+    }
+    _scrollView.contentSize = CGSizeMake(width, height);
+    if (ratio > 0)
+        _scrollView.contentOffset =
+            CGPointMake(0, MIN(ratio * height,
+                               MAX(0, height -
+                                   CGRectGetHeight(_scrollView.bounds))));
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    return _contentView;
+}
+- (void)handleDoubleTap:(UITapGestureRecognizer *)tap {
+    if (!_contentView) return;
+    if (_scrollView.zoomScale > 1.01) {
+        [_scrollView setZoomScale:1.0 animated:YES];
+        return;
+    }
+    CGPoint point = [tap locationInView:_contentView];
+    CGFloat target = 2.5;
+    CGSize size = CGSizeMake(CGRectGetWidth(_scrollView.bounds) / target,
+                             CGRectGetHeight(_scrollView.bounds) / target);
+    CGRect rect = CGRectMake(point.x - size.width / 2,
+                             point.y - size.height / 2,
+                             size.width, size.height);
+    [_scrollView zoomToRect:rect animated:YES];
+}
+@end
+
 // ------------------------------------------------ 识别/翻译测试
 // 设置页内走当前选的服务完整链路跑一遍，成功/失败用系统弹窗
 // （UIAlertController）显示识别文字/译文或失败原因，底部只有一个键。
@@ -3309,7 +3464,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
         case 3: return 3; // 有道翻译：appKey/appSecret/获取API
-        case 4: return 3; // 百度翻译：APP ID/密钥/获取API
+        case 4: return 4; // 百度翻译：APP ID/密钥/获取API/注册教程
         case 5: return 1; // Sileo/Saily 长按翻译开关
         default: return 2;
     }
@@ -3395,6 +3550,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         }
         default: {
             if (path.row == 2) return STGetAPICell();
+            if (path.row == 3) return STBaiduTutorialCell();
             return path.row == 0
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
                 : STServiceSecretCell(@"密钥", ST_TRANSLATE_BAIDU_SECRET_KEY);
@@ -3489,6 +3645,13 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             if (path.row == 2) {
                 STOpenGetAPIURL(self, @"百度翻译开放平台",
                     @"https://fanyi-api.baidu.com/");
+                return;
+            }
+            if (path.row == 3) {
+                STBaiduTutorialController *tutorial =
+                    [STBaiduTutorialController new];
+                [self.navigationController pushViewController:tutorial
+                                                     animated:YES];
                 return;
             }
             STFocusSecretField(table, path);

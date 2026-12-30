@@ -86,10 +86,11 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 用户自定义图标优先原色显示，不被双调盖掉。
 // OCR 卡片背景：整卡只有一层 UIVisualEffectView 毛玻璃
 // （照 HammerIt blurEffectView 全卡 frame、最先
-// addSubview；档位 SystemUltraThinMaterial，见
-// stOCRMakeSheetCardWithFrame）。文本区/图标键透明直接
-// 露毛玻璃，选中预览叠一层白，词块实色浮在毛玻璃上
-// （夕熙定）。
+// addSubview；档位 SystemUltraThinMaterial 再降透明度，
+// 见 stOCRMakeSheetCardWithFrame）。图标键透明直接露
+// 毛玻璃，不叠白（夕熙定撤叠白）；选中预览/看原文预览
+// 区单独一层 UltraThin 满强度毛玻璃，其他区域整卡毛
+// 玻璃降到一半强度，词块实色浮在正文上。
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
 // 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
 // 反过来比黑叠底更亮一档。选中词由深蓝词块覆盖，不走此色。
@@ -156,6 +157,17 @@ static UIColor *STOCRWordChipColor(void) {
        effectiveRange:NULL];
         if ([kernValue isKindOfClass:[NSNumber class]])
             kern = MAX(0.0, kernValue.doubleValue);
+        // 词块高度按字号统一，不随行内字形变：中文行 usedRect
+        // 高、英文行矮，旧画法块高跟着变，矮块半径又被
+        // MIN(6, 高/2) 压小，短词近方形看着太圆、长词太方
+        // （夕熙真机图「OCR 服务」行明显矮一截）。现高度恒为
+        // 字号+4、圆角恒为 6pt，不管词长短/中英，块形统一。
+        UIFont *chipFont = [storage
+            attribute:NSFontAttributeName
+              atIndex:attrRange.location
+       effectiveRange:NULL];
+        CGFloat chipHeight = [chipFont isKindOfClass:[UIFont class]]
+            ? chipFont.pointSize + 4.0 : 0;
         [chipColor setFill];
         [self enumerateLineFragmentsForGlyphRange:glyphRange
             usingBlock:^(CGRect rect, CGRect usedRect,
@@ -171,14 +183,22 @@ static UIColor *STOCRWordChipColor(void) {
             chip.origin.x += origin.x - 2.0;
             chip.size.width = MAX(4.0, chip.size.width -
                 (isLastPart ? kern : 0) + 4.0);
-            // 纵向按行内实际字高收 1pt，行距本身再留分隔，
-            // 上下行词块不粘连。
-            chip.origin.y = origin.y + usedRect.origin.y + 1.0;
-            chip.size.height = MAX(4.0, usedRect.size.height - 2.0);
+            // 纵向以行中心对齐、高度统一（见上），行距本身
+            // 再留分隔，上下行词块不粘连；无字体属性时退回
+            // 行内实际字高收 1pt。
+            if (chipHeight > 0) {
+                chip.origin.y = origin.y + usedRect.origin.y +
+                    (usedRect.size.height - chipHeight) / 2.0;
+                chip.size.height = chipHeight;
+            } else {
+                chip.origin.y = origin.y + usedRect.origin.y + 1.0;
+                chip.size.height =
+                    MAX(4.0, usedRect.size.height - 2.0);
+            }
+            // 圆角恒定 6pt，不随词长/块高缩放。
             UIBezierPath *path = [UIBezierPath
                 bezierPathWithRoundedRect:chip
-                             cornerRadius:MIN(6.0,
-                                              chip.size.height / 2.0)];
+                             cornerRadius:6.0];
             [path fill];
             // 不描边（夕熙定去掉词块线条）：每词独立一块靠
             // 词间真实间隔缝分开，不靠细边定界。
@@ -5534,8 +5554,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：整卡一层 SystemUltraThinMaterial 毛玻璃背景、无边线、
-// 无关闭键（下拉关闭）。
+// 卡）：整卡一层 SystemUltraThinMaterial 毛玻璃背景（再降
+// 透明度更透）、无边线、无关闭键（下拉关闭）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
 - (UIView *)stOCRMakeSheetCardWithFrame:(CGRect)frame
@@ -5557,20 +5577,25 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     // #371 Prominent 嫌不够毛升 SystemThickMaterial 后
     // #372 真机又嫌太毛（夕熙定降狠点），直接降到
     // SystemUltraThinMaterial 最薄一档（iOS 13+，部署
-    // 目标 15 无碍），底下内容影子更透。系统 sheet 本身
-    // 不给材质——宿主 VC 与卡片都是透明底时底下内容会锐利
-    // 透出来（#367 真机图实证），不能指望系统 sheet 垫底。
+    // 目标 15 无碍）；#373 真机仍嫌太毛、再降狠点——系统
+    // 已无更薄档位，再降强度：整卡毛玻璃层 alpha 0.50，
+    // 模糊与材质色只剩一半，底下内容明显更透更锐（夕熙
+    // 定：不叠白，预览区单独满强度、其他区域降狠点）。
+    // 系统 sheet 本身不给材质——宿主 VC 与卡片都是透明底
+    // 时底下内容会锐利透出来（#367 真机图实证），不能指望
+    // 系统 sheet 垫底，故毛玻璃层保留不撤、只降强度。
     UIVisualEffectView *blur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
             effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+    blur.alpha = 0.50;
     blur.frame = card.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleHeight;
     blur.tag = 9002;
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
-    // 卡内文本区/图标键透明直接露毛玻璃，选中预览叠一层白，
-    // 词块实色浮在毛玻璃上（夕熙定）。
+    // 卡内图标键/正文区透明直接露降透后的毛玻璃，不叠白；
+    // 预览区自带满强度毛玻璃层（见 selPreview 处）。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -8006,13 +8031,17 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // OCR 卡片排版（夕熙定新顺序）：选中预览置顶（把手下方），
-// 标题行（复制原文/翻译/复制选中/看原文图标 + 字号滑杆）
-// 改到模式分段（整段/逐行/逐词）上方，文本区在分段下方。
+// 标题行改到模式分段（整段/逐行/逐词）上方，文本区在
+// 分段下方。标题行未翻译时为复制原文/翻译/复制选中；
+// 点翻译回填译文后不保留复制原文独立键：看原文/看译文
+// 切换键在前，单个复制键紧跟其右边跟当前显示走（看译文
+// 时复制译文、看原文时复制原文），其后才是复制选中（夕熙定）。
 // 标题行整行仍可上下拉卡片（本地兜底拖动手势收触范围
 // 同步到标题行新位置，见 shouldReceiveTouch；宿主真 sheet
-// 系统拖动）。复制选中只在有选中文字时出现、看原文只在
-// 已有译文时出现，没出现的键不占位；字号组（小A—滑杆—
-// 大A）紧跟图标右侧吃满剩余宽度，键少滑杆长、键多滑杆短。
+// 系统拖动）。复制选中只在有选中文字时出现、看原文/复制
+// 译文只在已有译文时出现，没出现的键不占位；字号组
+// （小A—滑杆—大A）紧跟图标右侧吃满剩余宽度，键少滑杆
+// 长、键多滑杆短。
 - (void)stOCRLayoutToolbarInCard:(UIView *)card {
     CGFloat cardW = card.bounds.size.width;
     CGFloat cardH = card.bounds.size.height;
@@ -8087,15 +8116,31 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         preview.scrollEnabled = YES;
         preview.alwaysBounceVertical = YES;
     }
+    // 预览区满强度毛玻璃层与预览框同 frame 同步（展开/
+    // 收回/字号变化都走这里），不叠白。
+    UIView *previewBlur = [bar viewWithTag:9141];
+    if (previewBlur)
+        previewBlur.frame = CGRectMake(0, 0, previewW, barH);
     // 标题行在预览下方、模式分段上方（整行可上下拉卡片）。
     CGFloat titleY = CGRectGetMaxY(bar.frame) + 8;
     CGFloat iconX = 12;
     // 图标键与注释成对排位，隐藏的键连注释一起不占位。
-    NSArray<NSArray<NSNumber *> *> *titleIcons = @[
-        @[@9107, @9121], // 复制原文
-        @[@9102, @9122], // 翻译/复制译文
+    // 已有译文（看原文键已亮出）时换序：看原文/看译文在前，
+    // 复制键（原翻译键 tag 9102）紧跟其右边跟当前显示走，
+    // 复制选中再往后；复制原文独立键（9107）隐藏不占位。
+    // 未翻译时复制原文/翻译在原位、看原文键隐藏。
+    UIView *toggleIcon = [card viewWithTag:9108];
+    BOOL hasTranslated = toggleIcon && !toggleIcon.hidden;
+    NSArray<NSArray<NSNumber *> *> *titleIcons = hasTranslated ? @[
+        @[@9108, @9123], // 看原文/看译文
+        @[@9102, @9122], // 复制所见（译文/原文随显示）
         @[@9105, @9140], // 复制选中（有选中才出现）
-        @[@9108, @9123], // 看原文/看译文（有译文才出现）
+        @[@9107, @9121], // 复制原文独立键（已翻译时隐藏）
+    ] : @[
+        @[@9107, @9121], // 复制原文
+        @[@9102, @9122], // 翻译
+        @[@9105, @9140], // 复制选中（有选中才出现）
+        @[@9108, @9123], // 看原文/看译文（未翻译时隐藏）
     ];
     for (NSArray<NSNumber *> *pair in titleIcons) {
         UIView *icon = [card viewWithTag:pair[0].integerValue];
@@ -8138,7 +8183,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     }
 }
 
-// 复制选中键（tag 9105，标题行看原文左边，与整段长按选字共用）：
+// 复制选中键（tag 9105，标题行复制所见键右边，与整段长按选字共用）：
 // 逐行/逐词多选时注释「复制N行/N词」，无选中隐藏不占位。
 // 不再浮贴选中行——浮键会盖住下一行，选完第一行点不到第二行。
 // 选中文字预览：卡片顶部可滚动文本框实时显示将要复制的
@@ -9553,8 +9598,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selectPan.delegate = self; // 只做收触摸范围/模式门控
     [card addGestureRecognizer:selectPan];
     tv.selectable = [self stOCRSelectMode] == 0;
-    // 文本区容器底透明（HammerIt flowView 无叠底）：整段/
-    // 逐行黑字直接落在毛玻璃上，逐词靠纯白词块分层。
+    // 正文区不叠白（夕熙定撤叠白）：透明底直接露整卡降透
+    // 后的一半强度毛玻璃；逐词纯白词块浮在上面仍分得开。
     tv.backgroundColor = UIColor.clearColor;
     // 长文本滚动条常开、指示条贴右缘不压文字；打开卡片
     // 闪一下提示能滚。直接上下滑即滚，不用找滚动条。
@@ -9579,8 +9624,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     });
 
     // 顶部预览栏（tag 9109）：选中预览置顶整宽显示（无选中
-    // 显示占位照常）；标题行（复制原文/翻译/复制选中/看原文
-    // 图标与自适应长度的字号滑杆）在预览下方、模式分段
+    // 显示占位照常）；标题行（未翻译：复制原文/翻译/复制选中；
+    // 已翻译：看原文·看译文/复制所见/复制选中，
+    // 加自适应长度的字号滑杆）在预览下方、模式分段
     // 上方，整行可上下拉卡片。
     UIView *bar = [[UIView alloc] initWithFrame:CGRectZero];
     bar.tag = 9109;
@@ -9629,7 +9675,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [NSString stringWithFormat:@"字号 %ld",
          (long)llround(fontSlider.value)], CGRectZero, 9126)];
 
-    // 复制选中键（标题行、看原文左边，默认隐藏、有选中文字
+    // 复制选中键（标题行、复制所见键右边，默认隐藏、有选中文字
     // 才出现）：与整行图标同款（透明底+蓝双调图标+注释），
     // 逐行/逐词注释带「复制N行/N词」计数，整段注释「复制选中」。
     // 位置由 stOCRLayoutToolbarInCard 按可见键依次排。
@@ -9654,15 +9700,30 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 无选中显示占位「选中文字在此处预览」，有选中实时显示
     // 将要复制的全部文字；拖动滚动看全，点按展开/收回，
     // 不再两行截断看不全。
+    // 预览区毛玻璃（夕熙定：不叠白，选字预览跟原文预览
+    // 区域用改前满强度，其他区域降狠点）：预览框下单独
+    // 垫一层 SystemUltraThinMaterial 满强度（alpha 1），
+    // 叠在整卡一半强度毛玻璃上，预览区毛度明显高于正文/
+    // 标题区。选中预览与看原文/看译文共用此框此层。
+    // frame 由 stOCRLayoutToolbarInCard 与预览框同步。
+    UIVisualEffectView *previewBlur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+    previewBlur.tag = 9141;
+    previewBlur.alpha = 1.0;
+    previewBlur.userInteractionEnabled = NO;
+    previewBlur.clipsToBounds = YES;
+    previewBlur.layer.cornerRadius = 10;
+    previewBlur.layer.cornerCurve = kCACornerCurveContinuous;
+    [bar addSubview:previewBlur];
     UITextView *selPreview = [[UITextView alloc] initWithFrame:CGRectZero];
     selPreview.tag = 9113;
     selPreview.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     selPreview.text = @"选中文字在此处预览";
     selPreview.textColor = UIColor.secondaryLabelColor;
-    // 预览无边框线条、背景叠一层白（夕熙定白 50%，取代
-    // HammerIt previewField 灰边框），圆角 10 靠白层定界。
-    // 选中预览与看原文/看译文共用此框，同为白 50%。
-    selPreview.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.50];
+    // 预览无边框线条、不叠白，透明底露下面满强度毛玻璃，
+    // 圆角 10 与毛玻璃层同形定界。
+    selPreview.backgroundColor = UIColor.clearColor;
     selPreview.layer.cornerRadius = 10;
     selPreview.layer.cornerCurve = kCACornerCurveContinuous;
     selPreview.layer.borderWidth = 0;
@@ -9686,7 +9747,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
     BOOL translateOn = STTranslateServiceValue() != STTranslateServiceOff;
     // 标题行图标（原「识别文字」标题已删）：复制原文（全选复制）/
-    // 翻译 / 看原文，从左排起，无关闭键（下拉关闭）。
+    // 翻译（回填后看原文·看译文在前、此键变复制所见在其右边，
+    // 复制原文独立键隐藏），
+    // 从左排起，无关闭键（下拉关闭）。
     UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
     copy.tag = 9107;
     copy.frame = CGRectMake(12, 14, 42, 34);
@@ -9707,7 +9770,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
     if (translateOn) {
         // 翻译图标键（蓝）：点按翻译，长按弹系统弹窗切换目标语言；
-        // 翻译成功后变复制译文图标键（长按切语言仍可用，选完重译）。
+        // 翻译成功后此键改复制所见（随显示复制译文/原文）并排到
+        // 看原文/看译文右边（长按切语言仍可用，选完重译）。
         UIButton *translate = [UIButton buttonWithType:UIButtonTypeSystem];
         translate.tag = 9102;
         translate.frame = CGRectMake(58, 14, 42, 34);
@@ -9734,8 +9798,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [card addSubview:STOCRCaptionLabel(
             @"翻译", CGRectMake(56, 48, 46, 12), 9122)];
         // 看原文/看译文切换图标键：没翻译时不出现、不占位
-        // （字号滑杆随之拉长），翻译成功后才出现在复制选中
-        // 键右侧（复制选中没出现时紧跟翻译键）。
+        // （字号滑杆随之拉长），翻译成功后排标题行首位出现，
+        // 复制所见键紧跟其右边。
         UIButton *toggle = [UIButton buttonWithType:UIButtonTypeSystem];
         toggle.tag = 9108;
         toggle.frame = CGRectMake(104, 14, 42, 34);
@@ -9758,8 +9822,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [card addSubview:toggleCaption];
     }
     [self stOCRLayoutToolbarInCard:card];
-    // 动作条翻译直达：默认显示译文、看原文键出现、翻译键变
-    // 复制译文。提示（翻译失败原因/服务未开启等）随 sheet 出。
+    // 动作条翻译直达：默认显示译文、看原文键在前、复制所见
+    // （复制译文）在其右边。提示（翻译失败原因等）随 sheet 出。
     if (translated.length)
         [self stOCRApplyTranslated:translated original:text
                             inCard:card];
@@ -9806,6 +9870,19 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if ([toggleCaption isKindOfClass:[UILabel class]])
             toggleCaption.text = toggle.accessibilityLabel;
     }
+    // 复制键跟当前显示走：看译文时复制译文、看原文时复制
+    // 原文；复制原文独立键隐藏不保留（夕熙定）。
+    UIButton *copyFollow = (UIButton *)[card viewWithTag:9102];
+    if ([copyFollow isKindOfClass:[UIButton class]] &&
+        [objc_getAssociatedObject(copyFollow, &STOCRTranslatedKey) length]) {
+        copyFollow.accessibilityLabel =
+            showTranslated ? @"复制译文" : @"复制原文";
+        UILabel *copyCaption = (UILabel *)[card viewWithTag:9122];
+        if ([copyCaption isKindOfClass:[UILabel class]])
+            copyCaption.text = copyFollow.accessibilityLabel;
+    }
+    UIView *copyOriginal = [card viewWithTag:9107];
+    if (copyOriginal) copyOriginal.hidden = YES;
     [self stOCRLayoutToolbarInCard:card];
 }
 
@@ -9819,9 +9896,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // 翻译成功统一回填（面板内翻译键、动作条翻译键两路共用）：
-// 原文/译文存 tv，默认显示译文，标题行看原文键这才出现，
-// 翻译图标键变复制译文。复制原文/复制译文各复制各的，
-// 与当前显示哪边无关。
+// 原文/译文存 tv，默认显示译文，标题行看原文键在前出现、
+// 原翻译键改复制所见排其右边，复制原文独立键隐藏；复制键
+// 跟当前显示走（看译文复制译文、看原文复制原文）。
 - (void)stOCRApplyTranslated:(NSString *)translated
                     original:(NSString *)original
                       inCard:(UIView *)card {
@@ -9836,7 +9913,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     if ([translate isKindOfClass:[UIButton class]]) {
         objc_setAssociatedObject(translate, &STOCRTranslatedKey, translated,
                                  OBJC_ASSOCIATION_COPY_NONATOMIC);
-        // 翻译图标键变复制译文图标键。
+        // 原翻译键改复制所见（默认显示译文即复制译文，切换
+        // 显示时 stOCRShowTranslated 同步改注释），排看原文右边。
         [translate setImage:STOCRDuotoneIcon(@"copy",
                                              UIColor.systemBlueColor)
                    forState:UIControlStateNormal];
@@ -9848,13 +9926,17 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     }
     UIButton *toggle = (UIButton *)[card viewWithTag:9108];
     if ([toggle isKindOfClass:[UIButton class]]) {
-        toggle.hidden = NO; // 有译文才出现看原文键
+        toggle.hidden = NO; // 有译文才出现看原文键（标题行首位）
         toggle.enabled = YES;
         toggle.alpha = 1;
         toggle.tintColor = UIColor.systemBlueColor;
     }
-    [self stOCRLayoutToolbarInCard:card];
-    [self stOCRShowTranslated:YES inCard:card];
+    // 标题行换位带动画：看原文/看译文滑到首位、复制所见
+    // 滑到其右边、复制原文独立键隐藏、滑杆同步，不硬跳。
+    [UIView animateWithDuration:0.25 animations:^{
+        [self stOCRLayoutToolbarInCard:card];
+        [self stOCRShowTranslated:YES inCard:card];
+    }];
 }
 
 - (void)ocrCopyTapped:(UIButton *)sender {
@@ -9935,12 +10017,21 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     if (longPressedAt &&
         [longPressedAt timeIntervalSinceNow] > -1.0)
         return;
-    // 翻译完成后该按钮变为「复制译文」。
+    // 翻译完成后该按钮变为复制所见：跟当前显示走，看译文
+    // 复制译文、看原文复制原文（夕熙定，不保留独立复制键）。
     NSString *translated = objc_getAssociatedObject(sender, &STOCRTranslatedKey);
     if (translated.length) {
-        UIPasteboard.generalPasteboard.string = translated;
+        UIView *card = [self stOCRCardForView:sender];
+        UITextView *tv = (UITextView *)[card viewWithTag:9101];
+        BOOL showingTranslated = ![tv isKindOfClass:[UITextView class]] ||
+            [objc_getAssociatedObject(tv, &STOCRShowingTranslatedKey)
+                boolValue];
+        NSString *original =
+            objc_getAssociatedObject(sender, &STOCRTextKey);
+        UIPasteboard.generalPasteboard.string =
+            showingTranslated ? translated : original;
         [self dismissPanel];
-        [self showToast:@"已复制译文"];
+        [self showToast:showingTranslated ? @"已复制译文" : @"已复制原文"];
         return;
     }
     NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
@@ -9981,11 +10072,36 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if (result.length && errorMessage.length)
             [strong showToast:errorMessage];
         if (!result.length) {
-            button.accessibilityLabel = @"翻译";
-            UILabel *caption = (UILabel *)
-                [[strong stOCRCardForView:button] viewWithTag:9122];
-            if ([caption isKindOfClass:[UILabel class]])
-                caption.text = @"翻译";
+            // 长按重译失败且旧译文还在：恢复复制所见键（注释随
+            // 当前显示），不把标题行留在无复制键状态；无旧译文
+            // 才恢复「翻译」。
+            UIView *failCard = [strong stOCRCardForView:button];
+            UITextView *failTV =
+                (UITextView *)[failCard viewWithTag:9101];
+            NSString *oldTranslated =
+                [failTV isKindOfClass:[UITextView class]]
+                ? objc_getAssociatedObject(failTV, &STOCRTranslatedKey)
+                : nil;
+            UILabel *caption = (UILabel *)[failCard viewWithTag:9122];
+            if (oldTranslated.length) {
+                objc_setAssociatedObject(button, &STOCRTranslatedKey,
+                                         oldTranslated,
+                                         OBJC_ASSOCIATION_COPY_NONATOMIC);
+                [button setImage:STOCRDuotoneIcon(@"copy",
+                                                  UIColor.systemBlueColor)
+                        forState:UIControlStateNormal];
+                BOOL showingTranslated =
+                    [objc_getAssociatedObject(failTV,
+                        &STOCRShowingTranslatedKey) boolValue];
+                button.accessibilityLabel =
+                    showingTranslated ? @"复制译文" : @"复制原文";
+                if ([caption isKindOfClass:[UILabel class]])
+                    caption.text = button.accessibilityLabel;
+            } else {
+                button.accessibilityLabel = @"翻译";
+                if ([caption isKindOfClass:[UILabel class]])
+                    caption.text = @"翻译";
+            }
             [strong showToast:errorMessage.length ? errorMessage : @"翻译失败"];
             return;
         }
