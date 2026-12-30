@@ -60,7 +60,7 @@ static void STToolKeepAlive(id object) {
     pthread_mutex_lock(&lock);
     if (!kept) kept = [[NSMutableArray alloc] init];
     [kept addObject:object];
-    while (kept.count > 2) [kept removeObjectAtIndex:0];
+    while (kept.count > 8) [kept removeObjectAtIndex:0];
     pthread_mutex_unlock(&lock);
 }
 
@@ -667,6 +667,25 @@ static BOOL STToolLineStartsListItem(NSString *t) {
     }
     return NO;
 }
+// 英文短语短行（Shell function / Watermark function 这类
+// 列表项）：两三个词、纯拉丁字母，宽度虽够六个字高（英文
+// 字母窄），但它没填满栏宽、不是折行，绝不能与下一行并。
+// 真折行的英文上一行是整句长行，词数远多于三个；中文行
+// 无空格分词且含汉字，不受此判影响。
+static BOOL STToolLineIsShortPhrase(NSString *t) {
+    NSUInteger latin = 0, cjk = 0;
+    for (NSUInteger i = 0; i < t.length; i++) {
+        unichar c = [t characterAtIndex:i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) latin++;
+        else if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+    }
+    if (!latin || cjk) return NO;
+    NSArray<NSString *> *words = [t componentsSeparatedByCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    NSUInteger count = 0;
+    for (NSString *w in words) if (w.length) count++;
+    return count <= 3;
+}
 static NSString *STToolJoinWrapped(NSString *a, NSString *b) {
     if ([a hasSuffix:@"-"] && a.length > 1) {
         unichar p = [a characterAtIndex:a.length - 2];
@@ -870,12 +889,23 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                 ? NSOrderedAscending : NSOrderedDescending;
         }];
         NSMutableString *line = [NSMutableString string];
+        CGRect prevPieceBox = CGRectNull;
         for (VNRecognizedTextObservation *obs in group) {
             NSString *piece = cleanedByObs[@((uintptr_t)obs)] ?:
                 [obs topCandidates:1].firstObject.string;
             if (!piece.length) continue;
+            // HammerIt token 的 hasBlankBefore 思路：同行碎片间
+            // 是否有空格看几何间隙，不只看字符类——间隙够宽
+            // （>0.35 字高）且两侧拉丁/数字才补空格，中文碎片
+            // 间隙再大也不插空格（原版面本无空格）。
+            CGFloat pieceGap = CGRectIsNull(prevPieceBox) ? 0
+                : obs.boundingBox.origin.x -
+                      CGRectGetMaxX(prevPieceBox);
+            CGFloat pieceH = MAX(prevPieceBox.size.height,
+                                 obs.boundingBox.size.height);
             BOOL needSpace = line.length &&
                 ![line hasSuffix:@" "] &&
+                pieceH > 0 && pieceGap > pieceH * 0.35 &&
                 [[NSCharacterSet alphanumericCharacterSet]
                     characterIsMember:
                         [line characterAtIndex:line.length - 1]] &&
@@ -883,6 +913,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                     characterIsMember:[piece characterAtIndex:0]];
             if (needSpace) [line appendString:@" "];
             [line appendString:piece];
+            prevPieceBox = obs.boundingBox;
         }
         if (!line.length) continue;
         CGRect lineBox = lineBoxes[index.unsignedIntegerValue].CGRectValue;
@@ -892,7 +923,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                           CGRectGetMaxY(lineBox);
             CGFloat lineH = MIN(prevLineBox.size.height,
                                 lineBox.size.height);
-            if (lineH > 0 && gap > lineH * 0.9) {
+            if (lineH > 0 && gap > lineH * 0.75) {
                 [lines addObject:@""];
                 blankBefore = YES;
             }
@@ -907,8 +938,22 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         prevLineBox = lineBox;
     }
     CGImageRelease(cgImage);
-    // 段落合并：同句折行并成一句（复制不带换行），真换行/
-    // 空行分段保留。boxes 模式仍逐行原样（全屏翻译原位覆盖）。
+    // 换行/折行（对照 HammerIt）：它 Vision 每观测行直接
+    // componentsJoinedByString 换行拼、token 流 supportEnterWrap
+    // 保持原文布局，回车是布局标记、视觉折行不产生回车。
+    // 咱们在此基础上多判一步同句折行合并（复制不带假换行），
+    // 判据全几何：行距是正常行距（非段落空行）、字高相近、
+    // 上行右缘贴齐全栏右界（填满栏宽才会被折）、续行左缘在
+    // 栏左界附近（容许段落缩进/悬挂缩进）、上行没句末标点、
+    // 续行不是列表项、英文短语短行不并。真换行（列表/标题/
+    // 句末/段落间距）一律保留 \n，空行分段 \n\n。
+    // boxes 模式仍逐行原样（全屏翻译原位覆盖）。
+    CGFloat columnLeft = 1, columnRight = 0;
+    for (NSDictionary *entry in entries) {
+        CGRect b = [entry[@"box"] CGRectValue];
+        columnLeft = MIN(columnLeft, b.origin.x);
+        columnRight = MAX(columnRight, CGRectGetMaxX(b));
+    }
     NSMutableString *paragraphs = [NSMutableString string];
     NSDictionary *prevEntry = nil;
     for (NSDictionary *entry in entries) {
@@ -920,13 +965,23 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             CGRect prevBox = [prevEntry[@"box"] CGRectValue];
             CGFloat hRatio = prevBox.size.height > 0
                 ? box.size.height / prevBox.size.height : 0;
-            CGFloat leftDiff = fabs(box.origin.x - prevBox.origin.x);
+            CGFloat lineGap = CGRectGetMinY(prevBox) -
+                              CGRectGetMaxY(box);
+            CGFloat refH = MIN(prevBox.size.height, box.size.height);
+            // 上行填满栏宽：右缘离栏右界不超过约 1.5 个字高；
+            // 单栏文本栏右界即最长行右缘，列表短行右缘远离
+            // 栏界不并（英文短语另有短行守卫双保险）。
+            BOOL prevFillsColumn =
+                CGRectGetMaxX(prevBox) >=
+                    columnRight - prevBox.size.height * 1.5;
+            BOOL nextAtColumnLeft =
+                box.origin.x <= columnLeft + box.size.height * 2.2;
             merge = hRatio > 0.65 && hRatio < 1.55 &&
-                leftDiff <= MAX(0.02, prevBox.size.height * 1.2) &&
+                refH > 0 && lineGap <= refH * 0.75 &&
+                prevFillsColumn && nextAtColumnLeft &&
                 prevBox.size.width >= prevBox.size.height * 6 &&
-                prevBox.size.width >= box.size.width * 0.85 &&
-                CGRectGetMaxX(prevBox) >= CGRectGetMaxX(box) - 0.02 &&
                 !STToolLineEndsSentence(prevText) &&
+                !STToolLineIsShortPhrase(prevText) &&
                 !STToolLineStartsListItem(line);
         }
         if (!paragraphs.length) {
@@ -1096,14 +1151,18 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
     // 源语言只给语言码（中文保留脚本）：en-US->zh-CN 真机实证
     // TranslationErrorDomain code=11 不支持，框架认 en->zh-Hans
     // 这类语言/脚本级 locale，地区后缀反而被拒。
+    // Clippa clippad 反汇编实查：源语言映射值是下划线地区级
+    // locale（en_US/ja_JP/hi_IN/vi_VN…），目标中文是脚本级
+    // zh-Hans/zh-Hant。我们此前只试过 en->zh-Hans 与
+    // en-US->zh-CN，从未试 Clippa 的 en_US->zh-Hans 组合。
     NSDictionary<NSString *, NSString *> *map = @{
-        @"zh-Hans": @"zh-Hans", @"zh-Hant": @"zh-Hant",
-        @"en": @"en", @"ja": @"ja", @"ko": @"ko",
-        @"fr": @"fr", @"de": @"de", @"es": @"es",
-        @"it": @"it", @"pt": @"pt", @"ru": @"ru",
-        @"ar": @"ar", @"hi": @"hi", @"id": @"id",
-        @"nl": @"nl", @"pl": @"pl", @"th": @"th",
-        @"tr": @"tr", @"uk": @"uk", @"vi": @"vi",
+        @"zh-Hans": @"zh_CN", @"zh-Hant": @"zh_TW",
+        @"en": @"en_US", @"ja": @"ja_JP", @"ko": @"ko_KR",
+        @"fr": @"fr_FR", @"de": @"de_DE", @"es": @"es_ES",
+        @"it": @"it_IT", @"pt": @"pt_BR", @"ru": @"ru_RU",
+        @"ar": @"ar_AE", @"hi": @"hi_IN", @"id": @"id_ID",
+        @"nl": @"nl_NL", @"pl": @"pl_PL", @"th": @"th_TH",
+        @"tr": @"tr_TR", @"uk": @"uk_UA", @"vi": @"vi_VN",
     };
     STToolLog(@"translate detect dominant=%@", dominant ?: @"-");
     NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
@@ -1120,9 +1179,9 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
             if (c >= 0x4E00 && c <= 0x9FFF) { hasCJK = YES; break; }
         }
         if (hasCJK && ![targetLocaleId hasPrefix:@"zh"])
-            source = @"zh-Hans";
+            source = @"zh_CN";
         else if (hasLatin && ![targetLocaleId hasPrefix:@"en"])
-            source = @"en";
+            source = @"en_US";
     }
     return source;
 }
@@ -1188,8 +1247,10 @@ static NSString *STToolNormalizedTarget(NSString *targetId) {
             return @"zh-Hant";
         return @"zh-Hans";
     }
-    return [targetId componentsSeparatedByString:@"-"].firstObject
-        ?: targetId;
+    // 非中文目标同样下划线地区级（en_US/ja_JP…，对齐 Clippa
+    // 语言选项表），不再剥成语言级 en/ja。
+    return [targetId stringByReplacingOccurrencesOfString:@"-"
+                                               withString:@"_"];
 }
 
 // 单组 locale 尝试：新建 request/translator，最多等 waitSeconds。
@@ -1330,10 +1391,10 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         STToolFail(resultPath, @"系统翻译无法判断源语言");
         return;
     }
-    BOOL sameChinese = ([sourceId isEqualToString:@"zh-Hans"] &&
-                        [targetId isEqualToString:@"zh-CN"]) ||
-                       ([sourceId isEqualToString:@"zh-Hant"] &&
-                        [targetId isEqualToString:@"zh-TW"]);
+    BOOL sameChinese = ([sourceId isEqualToString:@"zh_CN"] &&
+                        [targetId isEqualToString:@"zh-Hans"]) ||
+                       ([sourceId isEqualToString:@"zh_TW"] &&
+                        [targetId isEqualToString:@"zh-Hant"]);
     if ([sourceId isEqualToString:targetId] || sameChinese) {
         // 源=目标：Clippa 直接返回原文。
         if (!STToolWriteResult(resultPath, text))
@@ -1383,27 +1444,17 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     NSString *failure = nil;
     NSInteger failureCode = 0;
     NSString *translated = nil;
-    NSMutableArray<NSArray<NSString *> *> *variants = [NSMutableArray array];
-    [variants addObject:@[sourceId, targetId]];
-    NSString *srcRegion = [sourceId isEqualToString:@"en"] ? @"en-US" :
-        ([sourceId isEqualToString:@"zh-Hans"] ? @"zh-CN" :
-         ([sourceId isEqualToString:@"zh-Hant"] ? @"zh-TW" : sourceId));
-    NSString *tgtRegion = [targetId isEqualToString:@"en"] ? @"en-US" :
-        ([targetId isEqualToString:@"zh-Hans"] ? @"zh-CN" :
-         ([targetId isEqualToString:@"zh-Hant"] ? @"zh-TW" : targetId));
-    if (![srcRegion isEqualToString:sourceId] ||
-        ![tgtRegion isEqualToString:targetId])
-        [variants addObject:@[srcRegion, tgtRegion]];
-    for (NSArray<NSString *> *pair in variants) {
-        for (NSNumber *ded in @[@YES, @NO]) {
-            NSString *f = nil; NSInteger c = 0;
-            translated = STToolTranslateAttempt(
-                translatorClass, requestClass, text, pair[0], pair[1],
-                4.0, ded.boolValue, &f, &c);
-            if (translated.length) break;
-            if (f.length) { failure = f; failureCode = c; }
-        }
+    // Clippa 普通翻译只走 plain translate: 单次、超时 25 秒；
+    // dedicated 只在 englishContext 时用。我们此前 dedicated
+    // 优先、每组只等 4 秒、locale 组合还不对。现对齐：plain
+    // 先等 20 秒（冷启动加载模型），失败再 dedicated 兜底 8 秒。
+    for (NSNumber *ded in @[@NO, @YES]) {
+        NSString *f = nil; NSInteger c = 0;
+        translated = STToolTranslateAttempt(
+            translatorClass, requestClass, text, sourceId, targetId,
+            ded.boolValue ? 8.0 : 20.0, ded.boolValue, &f, &c);
         if (translated.length) break;
+        if (f.length) { failure = f; failureCode = c; }
     }
     if (translated.length) {
         STToolLog(@"translate ok %@->%@ chars=%lu", sourceId, targetId,
@@ -1474,7 +1525,7 @@ static void STToolProcessRequest(NSString *reqPath) {
     // 期限短于 SB 侧超时（OCR/扫码 15s、翻译 12s），SB 不必等满；
     // 翻译两通道各等 5s，看门狗 14s 兜底（SB 侧等 16s）。
     unsigned int timeout =
-        [type isEqualToString:@"translate"] ? 14 : 12;
+        [type isEqualToString:@"translate"] ? 32 : 12;
     NSString *errPath = [resultPath stringByAppendingString:@".err"];
     snprintf(gSTWatchdogErrPath, sizeof(gSTWatchdogErrPath), "%s",
              errPath.fileSystemRepresentation);

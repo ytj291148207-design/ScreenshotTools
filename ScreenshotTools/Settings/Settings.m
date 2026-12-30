@@ -1424,7 +1424,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 - (NSString *)barTitle { return @"动作按键"; }
 - (NSArray<NSString *> *)actionTitles {
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"自定义URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
 }
 - (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
 - (BOOL)showsActionURLLinks { return YES; }
@@ -1471,7 +1471,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     return section == 1 ? 2 : [self buttonCount];
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    return section == 1 ? @"自定义URL链接" : nil;
+    return section == 1 ? @"URL链接" : nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -1485,7 +1485,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
             tap ? UIColor.systemOrangeColor : UIColor.systemTealColor);
         content.imageProperties.maximumSize = CGSizeMake(26, 26);
         content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
-        content.secondaryText = link.length ? link : @"未设置";
+        content.secondaryText = link.length ? link : @"未填写";
         content.prefersSideBySideTextAndSecondaryText = YES;
         content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
         content.secondaryTextProperties.font =
@@ -2898,7 +2898,12 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             strong.testRunning = NO;
             [strong.tableView reloadData];
             if (translated.length) {
-                STShowTestAlert(strong, nil, translated, @"翻译成功");
+                // 兜底成功时把所选服务失败原因一并显示，不掩盖。
+                NSString *message = errorMessage.length
+                    ? [NSString stringWithFormat:@"%@\n（%@）",
+                       translated, errorMessage]
+                    : translated;
+                STShowTestAlert(strong, nil, message, @"翻译成功");
             } else {
                 STShowTestAlert(strong, @"翻译失败",
                     errorMessage.length ? errorMessage : @"未返回译文",
@@ -3184,7 +3189,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         @[@[@"贴图", @"pin"], @[@"复制", @"copy"], @[@"保存", @"save"],
           @[@"分享", @"share"], @[@"编辑", @"edit"], @[@"套壳", @"frame"],
           @[@"OCR", @"ocr"], @[@"扫码", @"qrcode"], @[@"历史", @"history"],
-          @[@"关闭", @"close"], @[@"自定义URL", @"link"], @[@"翻译", @"translate"],
+          @[@"关闭", @"close"], @[@"URL", @"link"], @[@"翻译", @"translate"],
           @[@"AI（键盘侠）", @"ai"], @[@"取字（键盘侠）", @"aitext"],
           @[@"翻译（键盘侠）", @"aitranslate"], @[@"截图（键盘侠）", @"kbshot"]],
         @[@[@"截图", @"camera"], @[@"套壳", @"frame"], @[@"长截图", @"longshot"],

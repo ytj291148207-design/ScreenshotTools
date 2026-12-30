@@ -1339,6 +1339,29 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
         [self failWithMessage:@"录屏视频时长无效，无法套壳。"];
         return;
     }
+    // 横屏录屏：按 preferredTransform 算显示尺寸/方向，壳随横屏旋转，
+    // 逐帧先转正再贴合；旧版忽略 transform 且 scaleX/scaleY 独立缩放，
+    // 横屏画面会被压进竖屏屏幕区变形（甚至侧躺）。
+    CGAffineTransform preferred = sourceVideo.preferredTransform;
+    CGSize displaySize = CGRectApplyAffineTransform(
+        CGRectMake(0, 0, sourceVideo.naturalSize.width,
+                   sourceVideo.naturalSize.height), preferred).size;
+    displaySize = CGSizeMake(fabs(displaySize.width), fabs(displaySize.height));
+    int sourceOrientation = 1;
+    if (preferred.a == 0 && preferred.b == 1 &&
+        preferred.c == -1 && preferred.d == 0) sourceOrientation = 6;
+    else if (preferred.a == 0 && preferred.b == -1 &&
+             preferred.c == 1 && preferred.d == 0) sourceOrientation = 8;
+    else if (preferred.a == -1 && preferred.b == 0 &&
+             preferred.c == 0 && preferred.d == -1) sourceOrientation = 3;
+    if (displaySize.width > 0 && displaySize.height > 0) {
+        BOOL clockwise = sourceOrientation == 6 ||
+            (sourceOrientation == 1 &&
+             UIDevice.currentDevice.orientation ==
+                 UIDeviceOrientationLandscapeRight);
+        STRotateShellForAspect(displaySize.width / displaySize.height,
+                               &shell, &quad, clockwise);
+    }
     CGFloat shellW = shell.size.width, shellH = shell.size.height;
     if (shellW <= 0 || shellH <= 0) {
         [self failWithMessage:@"套壳素材尺寸无效。"];
@@ -1895,6 +1918,8 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                 if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outputBuffer) == kCVReturnSuccess && outputBuffer) {
                     CGRect canvas = CGRectMake(0, 0, outW, outH);
                     CIImage *source = [CIImage imageWithCVPixelBuffer:pixelBuffer options:@{kCIImageColorSpace: (__bridge id)colorSpace}];
+                    if (sourceOrientation != 1)
+                        source = [source imageByApplyingOrientation:sourceOrientation];
                     CGRect extent = source.extent;
                     if (extent.size.width > 0 && extent.size.height > 0) {
                         CGFloat sw = extent.size.width, sh = extent.size.height;

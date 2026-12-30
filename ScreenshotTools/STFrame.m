@@ -416,6 +416,68 @@ UIImage *STReadPNG(NSData *data, NSUInteger maxSide) {
     return result;
 }
 
+// 横屏套壳：截图与 cfg 屏幕区横竖不一致时旋转壳图+quad，内容保持
+// 正向贴合横屏壳，不把横屏图透视压进竖屏屏幕区（旧版全屏横屏
+// 套壳会被压扁拉长）。旋转方向跟随当前物理横屏侧：设备左横时
+// 机身顶（灵动岛侧）在左，壳逆时针转；右横则顺时针。非横屏
+// 场景（贴图/历史后套壳）默认逆时针，成品仍为正向横屏壳。
+BOOL STRotateShellForAspect(CGFloat shotAspect, UIImage **overlay, STQuad *q,
+                             BOOL clockwise) {
+    if (shotAspect < 0.01 || !overlay || !(*overlay).CGImage || !q) return NO;
+    CGFloat w = CGImageGetWidth((*overlay).CGImage);
+    CGFloat h = CGImageGetHeight((*overlay).CGImage);
+    if (!STValidQuad(*q, w, h)) return NO;
+    double minX=q->p[0].x, maxX=q->p[0].x, minY=q->p[0].y, maxY=q->p[0].y;
+    for (int i=1;i<4;i++) {
+        minX=fmin(minX,q->p[i].x); maxX=fmax(maxX,q->p[i].x);
+        minY=fmin(minY,q->p[i].y); maxY=fmax(maxY,q->p[i].y);
+    }
+    double qw=maxX-minX, qh=maxY-minY;
+    if (qw<1 || qh<1) return NO;
+    double quadAspect = qw / qh;
+    BOOL mismatch = (shotAspect > 1.15 && quadAspect < 0.87) ||
+                    (shotAspect < 0.87 && quadAspect > 1.15);
+    if (!mismatch) return NO;
+    UIImageOrientation orientation = clockwise
+        ? UIImageOrientationRight : UIImageOrientationLeft;
+    UIImage *oriented = [UIImage imageWithCGImage:(*overlay).CGImage
+                                            scale:1 orientation:orientation];
+    UIGraphicsImageRendererFormat *fmt =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1; fmt.opaque = NO;
+    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(h, w) format:fmt];
+    UIImage *rotated = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+            (void)ctx;
+            [oriented drawInRect:CGRectMake(0, 0, h, w)];
+        }];
+    if (!rotated.CGImage) return NO;
+    STQuad old = *q, next;
+    if (clockwise) {
+        // (x,y)->(h-y,x)；新序 TL/TR/BR/BL = 旧 BL/TL/TR/BR。
+        int order[4] = {3, 0, 1, 2};
+        for (int i=0;i<4;i++) {
+            next.p[i].x = h - old.p[order[i]].y;
+            next.p[i].y = old.p[order[i]].x;
+        }
+    } else {
+        // (x,y)->(y,w-x)；新序 TL/TR/BR/BL = 旧 TR/BR/BL/TL。
+        int order[4] = {1, 2, 3, 0};
+        for (int i=0;i<4;i++) {
+            next.p[i].x = old.p[order[i]].y;
+            next.p[i].y = w - old.p[order[i]].x;
+        }
+    }
+    if (!STValidQuad(next, h, w)) return NO;
+    *overlay = rotated;
+    *q = next;
+    NSLog(@"[ScreenshotTools] frame shell rotated %@ aspect=%.3f quad=%.0fx%.0f",
+          clockwise ? @"cw" : @"ccw", shotAspect, qw, qh);
+    return YES;
+}
+
 static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, BOOL region);
 // 整屏截图套壳：cfg+png 原合成，整屏图精确贴合屏幕区，不做填充改造。
 UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
@@ -427,6 +489,10 @@ UIImage *STCompositeRegion(UIImage *shot, UIImage *overlay, STQuad q) {
 }
 static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, BOOL region) {
     if (!shot.CGImage || !overlay.CGImage) return nil;
+    STRotateShellForAspect(shot.size.width / MAX(1.0, shot.size.height),
+                           &overlay, &q,
+                           UIDevice.currentDevice.orientation ==
+                               UIDeviceOrientationLandscapeRight);
     CGFloat w=CGImageGetWidth(overlay.CGImage), h=CGImageGetHeight(overlay.CGImage);
     if (!STValidQuad(q,w,h)) return nil;
     // Preserve screenshot detail: if the template canvas is smaller than the

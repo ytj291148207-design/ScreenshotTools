@@ -203,8 +203,15 @@ static UIImage *STEditorApplyFramePreview(STActiveFrame *selection,
         return STEditorDownscaleImage(output, maxWidth, 0);
     }
     CGFloat shellW = CGImageGetWidth(shell.CGImage);
-    CGFloat factor = MIN(1.0, maxWidth / MAX(1.0, shellW));
-    UIImage *smallShell = STEditorDownscaleImage(shell, maxWidth, 0);
+    CGFloat shellH = CGImageGetHeight(shell.CGImage);
+    // 横屏图套竖屏壳时合成层会把壳转横，预览输出宽由壳高决定；
+    // 按壳高限宽，免预览比目标宽大一截、合成更慢。
+    BOOL landscapeMismatch = image.size.width > image.size.height * 1.15 &&
+                             shellH > shellW * 1.15;
+    CGFloat factor = MIN(1.0, maxWidth /
+        MAX(1.0, landscapeMismatch ? shellH : shellW));
+    UIImage *smallShell = STEditorDownscaleImage(
+        shell, MAX(1.0, shellW * factor), MAX(1.0, shellH * factor));
     // 以实际缩小比缩放 quad（floor 取整后与目标宽略有出入）。
     CGFloat actual = smallShell.CGImage
         ? (CGFloat)CGImageGetWidth(smallShell.CGImage) / MAX(1.0, shellW)

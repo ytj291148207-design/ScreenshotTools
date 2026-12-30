@@ -470,9 +470,10 @@ static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
              @"双色", @"彩色", @"亮彩"];
 }
 // 选区框样式：0 经典实线（整框实线+八圆点，默认），
-// 1 四角边框（只画四角 L 形拐角，无整框边线、无圆点，
-// 拐角在选区外侧，颜色/发光仍跟随框色与发光开关），
-// 2 四角直线（同四角布局，但直角直线、方头尖角，无圆角）。
+// 1 四角边框（只画四角粗线圆弧拐角，臂长 36pt、圆弧半径约 16pt，
+// 无整框边线、无圆点，拐角在选区外侧，颜色/发光跟随框色与发光开关），
+// 2 四角直线（四角直角 L 形直线，臂长 28pt、方头尖角、无圆点）。
+// 两者靠路径几何+线宽区分，不只靠线帽。
 typedef NS_ENUM(NSInteger, STSelectionFrameStyle) {
     STSelectionFrameStyleClassic = 0,
     STSelectionFrameStyleCorners = 1,
@@ -526,11 +527,11 @@ typedef NS_ENUM(NSInteger, STOCRService) {
     STOCRServiceTencent = 2   // 腾讯 OCR
 };
 typedef NS_ENUM(NSInteger, STTranslateService) {
-    STTranslateServiceOff = 0,    // 关闭（默认）
+    STTranslateServiceOff = 0,    // 关闭（旧值，列表已删，读到按 Google）
     STTranslateServiceGoogle = 1, // Google（免API，免密钥）
     STTranslateServiceYoudao = 2, // 有道翻译
     STTranslateServiceBaidu = 3,  // 百度翻译
-    STTranslateServiceSystem = 4, // 系统翻译（Translation 框架，不可用回退谷歌）
+    STTranslateServiceSystem = 4, // 系统翻译（守护进程，失败不回退）
     STTranslateServiceDeepL = 5   // DeepL（免API，网页免费接口，失败回退 Google）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
@@ -571,7 +572,13 @@ static inline STOCRService STOCRServiceValue(void) {
     return (STOCRService)STPrefInteger(ST_OCR_SERVICE_KEY, STOCRServiceVision, STOCRServiceTencent);
 }
 static inline STTranslateService STTranslateServiceValue(void) {
-    return (STTranslateService)STPrefInteger(ST_TRANSLATE_SERVICE_KEY, STTranslateServiceOff, STTranslateServiceDeepL);
+    // 列表已删「关闭」：没存过/旧值停在关闭都按 Google（免API），
+    // 保证翻译入口永远有服务可用，不再报「未开启」出不了译文。
+    NSInteger value = STPrefInteger(ST_TRANSLATE_SERVICE_KEY,
+                                    STTranslateServiceGoogle,
+                                    STTranslateServiceDeepL);
+    return value <= 0 ? STTranslateServiceGoogle
+                      : (STTranslateService)value;
 }
 static inline STTranslateTarget STTranslateTargetValue(void) {
     return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetUkrainian);
