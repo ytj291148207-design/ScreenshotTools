@@ -9,7 +9,7 @@
 // 译文，故系统翻译不走 STTranslateText 的 completion 路，
 // 各入口直接弹弹窗；失败明说、不回退 Google 掩盖。唯一例外
 // 是全屏原位翻译：译文要贴回原文位置、弹窗给不了，夕熙定
-// 自动换能回传译文的非系统兜底链（STTranslateTextInPlace），
+// 自动换能回传译文的非系统兜底链（腾讯翻译→DeepL→Google→百度/有道，STTranslateTextInPlace），
 // 不弹弹窗、不改设置里的服务选择。下方
 // _LTTranslator 直连代码暂留作对照/回退参考，不再被调用。
 // 网络请求异步、
@@ -1277,6 +1277,109 @@ static void STBaiduTranslateRaw(NSString *text, STTranslateCompletion completion
     });
 }
 
+// 腾讯 TranSmart（翻译君网页同款，免密钥）：全屏翻译自动换
+// 服务的主力——DeepL/Google 免接口在国内网络常不通（真机
+// 全屏整段翻不出、单独选词走系统弹窗却能翻，就是这条链全
+// 挂），腾讯域名国内直达。非官方接口，失败报给兜底链换
+// DeepL/Google/百度/有道并把原因报给用户，不静默掩盖。
+// 内部服务号 6 不进设置列表（STShared 枚举/标题不动），
+// 只作兜底链与全屏自动换服务的主服务。
+#define STTranslateServiceTranSmart ((STTranslateService)6)
+static NSString *STTranSmartTargetCode(STTranslateTarget target) {
+    switch (target) {
+        case STTranslateTargetZhHans: return @"zh";
+        case STTranslateTargetZhHant: return @"zh-TW";
+        case STTranslateTargetEnglish: return @"en";
+        case STTranslateTargetJapanese: return @"ja";
+        case STTranslateTargetKorean: return @"ko";
+        case STTranslateTargetVietnamese: return @"vi";
+        case STTranslateTargetFrench: return @"fr";
+        case STTranslateTargetGerman: return @"de";
+        case STTranslateTargetSpanish: return @"es";
+        case STTranslateTargetRussian: return @"ru";
+        case STTranslateTargetThai: return @"th";
+        case STTranslateTargetArabic: return @"ar";
+        case STTranslateTargetPortuguese: return @"pt";
+        case STTranslateTargetItalian: return @"it";
+        case STTranslateTargetIndonesian: return @"id";
+        case STTranslateTargetDutch: return @"nl";
+        case STTranslateTargetPolish: return @"pl";
+        case STTranslateTargetTurkish: return @"tr";
+        case STTranslateTargetUkrainian: return @"uk";
+        default: return @"zh";
+    }
+}
+
+static void STTranSmartTranslateRaw(NSString *text,
+                                    STTranslateCompletion completion) {
+    NSString *clientKey = [NSString stringWithFormat:
+        @"browser-chrome-110.0.0-Windows 10-%@-%lld",
+        NSUUID.UUID.UUIDString.lowercaseString,
+        (long long)(NSDate.date.timeIntervalSince1970 * 1000)];
+    NSDictionary *body = @{
+        @"header": @{
+            @"fn": @"auto_translation",
+            @"session": @"",
+            @"client_key": clientKey,
+            @"user": @"",
+        },
+        @"type": @"plain",
+        @"model_category": @"normal",
+        @"text_domain": @"",
+        @"source": @{@"lang": @"auto", @"text_list": @[text]},
+        @"target": @{@"lang": STTranSmartTargetCode(
+                        STTranslateTargetValue())},
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:body
+                                                       options:0
+                                                         error:nil];
+    if (!jsonData.length) {
+        STTranslateFinish(completion, nil, @"腾讯翻译请求构造失败");
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:
+            @"https://transmart.qq.com/api/imt"]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"https://transmart.qq.com"
+        forHTTPHeaderField:@"Origin"];
+    [request setValue:@"https://transmart.qq.com/zh-CN/index"
+        forHTTPHeaderField:@"Referer"];
+    [request setValue:@"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      @"AppleWebKit/537.36 (KHTML, like Gecko) "
+                      @"Chrome/110.0.0.0 Safari/537.36"
+        forHTTPHeaderField:@"User-Agent"];
+    request.HTTPBody = jsonData;
+    STHTTPPerformTimeout(request, 8.0, ^(NSData *data, NSInteger status,
+                                         NSString *errorMessage) {
+        if (errorMessage) {
+            STTranslateFinish(completion, nil,
+                [NSString stringWithFormat:@"腾讯翻译请求失败：%@",
+                    errorMessage]);
+            return;
+        }
+        NSDictionary *root = STJSONParse(data);
+        NSMutableString *result = [NSMutableString string];
+        if ([root isKindOfClass:NSDictionary.class]) {
+            id list = root[@"auto_translation"];
+            if ([list isKindOfClass:NSArray.class]) {
+                for (id item in (NSArray *)list) {
+                    NSString *part = STJSONStringValue(item);
+                    if (part.length) [result appendString:part];
+                }
+            }
+        }
+        if (result.length) {
+            STTranslateFinish(completion, result, nil);
+        } else {
+            STTranslateFinish(completion, nil,
+                [NSString stringWithFormat:@"腾讯翻译失败（HTTP %ld）",
+                    (long)status]);
+        }
+    });
+}
+
 // DeepL 免 API（新版协议）：旧 www2.deepl.com/jsonrpc
 // LMT_handle_texts 已被服务端封禁——返回「旧版本」15 国语言
 // 提示当译文或 429。改走官方 Chrome 扩展/iOS App 同款
@@ -1360,7 +1463,7 @@ static void STDeepLTranslateRaw(NSString *text, STTranslateCompletion completion
         forHTTPHeaderField:@"Origin"];
     [request setValue:@"en-US,en;q=0.9" forHTTPHeaderField:@"Accept-Language"];
     request.HTTPBody = jsonData;
-    STHTTPPerformTimeout(request, 10.0, ^(NSData *data, NSInteger status, NSString *errorMessage) {
+    STHTTPPerformTimeout(request, 6.0, ^(NSData *data, NSInteger status, NSString *errorMessage) {
         if (errorMessage) {
             STTranslateFinish(completion, nil,
                 [NSString stringWithFormat:@"DeepL 请求失败：%@", errorMessage]);
@@ -1508,13 +1611,30 @@ BOOL STPresentSystemTranslationPopup(NSString *text, UIView *sourceView) {
     }
     [host addSubview:textView];
     [host layoutIfNeeded];
+    // 系统翻译动作认第一响应者与 key window：选区翻译在
+    // SpringBoard 全局窗触发时，框选退出后窗口已交还 key、
+    // 隐藏文本框也不是第一响应者，_translate: 会被系统静默
+    // 吞掉（OCR 卡片/设置页在宿主 key window 里才弹得出）。
+    // 触发前先把挂靠窗口设为 key 并让文本框成为第一响应者
+    // 再全选；不可编辑时若成不了第一响应者，临时开 editable
+    // 并给空 inputView 保底（不弹键盘，文字/选区仍全透明）。
+    if (host.window && !host.window.isKeyWindow)
+        [host.window makeKeyAndVisible];
+    BOOL firstResponder = [textView becomeFirstResponder];
+    if (!firstResponder) {
+        textView.inputView =
+            [[UIView alloc] initWithFrame:CGRectZero];
+        textView.editable = YES;
+        firstResponder = [textView becomeFirstResponder];
+    }
     [textView selectAll:nil];
     textView.selectedRange = NSMakeRange(0, clean.length);
     BOOL canPerform = [textView canPerformAction:translateAction
                                        withSender:nil];
     STDiagLog([NSString stringWithFormat:
-        @"system translate popup trigger len=%lu can=%d process=%@",
-        (unsigned long)clean.length, canPerform,
+        @"system translate popup trigger len=%lu can=%d fr=%d key=%d process=%@",
+        (unsigned long)clean.length, canPerform, firstResponder,
+        host.window.isKeyWindow,
         NSProcessInfo.processInfo.processName ?: @"?"]);
     // canPerformAction 在选区语言不受支持时可能为 NO，但
     // 动作本身仍可能弹语言选择；照常触发，成败以弹窗为准，
@@ -1890,35 +2010,40 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
     });
 }
 
-// 非系统翻译兜底链：选的那家失败（谷歌域名国内超时、DeepL
-// 限流、百度/有道密钥或余额问题）自动换下一家，译文照样出，
-// 失败原因随译文一起报（「xxx，已用 DeepL」），不静默掩盖。
-// 顺序：选的服务 → DeepL → Google → 百度（填了密钥才试）→
-// 有道（填了密钥才试）。系统翻译不在链内、也不走链：用户
-// 选系统翻译就是要看系统本身行不行，失败直接报错（见上）。
-// 全屏原位翻译例外：弹窗不回传译文贴不回去，夕熙定自动以
-// DeepL 为主服务进本链（失败再换 Google/百度/有道），失败
-// 原因照常随译文/错误报出，不静默掩盖。
-// 主服务刚失败过（120 秒内）且已有兜底成功过：直接走上次
-// 成功的，免得全屏逐段补译每段都先干等主服务超时。
-static STTranslateService gSTTranslateFailedService = STTranslateServiceOff;
-static STTranslateService gSTTranslateWorkingService = STTranslateServiceOff;
-static NSDate *gSTTranslateFailedAt = nil;
+// 非系统翻译兜底链：选的那家失败（DeepL/Google 域名国内
+// 不通或限流、百度/有道密钥或余额问题）自动换下一家，译文
+// 照样出，失败原因随译文一起报（「xxx，已用腾讯翻译」），
+// 不静默掩盖。顺序：选的服务 → 腾讯翻译（免密钥、国内直达）
+// → DeepL → Google → 百度（填了密钥才试）→ 有道（填了密钥
+// 才试）。系统翻译不在链内、也不走链：用户选系统翻译就是要
+// 看系统本身行不行，失败直接报错（见上）。全屏原位翻译例外：
+// 弹窗不回传译文贴不回去，夕熙定自动以腾讯翻译为主服务进
+// 本链（失败再换 DeepL/Google/百度/有道），失败原因照常随
+// 译文/错误报出，不静默掩盖。
+// 刚失败过的服务 120 秒内直接跳过（还有别的候选时）：全屏
+// 逐行/逐段补译不再每段都先干等不通的服务超时——旧逻辑只
+// 缓存「主服务失败+兜底成功」，全挂时每段重复整条链超时，
+// 全屏几十段等于永远翻不完。全部候选都刚失败过则照常全试
+// （手动重试不被缓存挡死）。
+static NSMutableDictionary<NSNumber *, NSDate *> *
+    gSTTranslateServiceFailedAt = nil;
 
 static NSString *STTranslateServiceName(STTranslateService service) {
-    switch (service) {
+    switch ((NSInteger)service) {
         case STTranslateServiceGoogle: return @"Google";
         case STTranslateServiceYoudao: return @"有道翻译";
         case STTranslateServiceBaidu: return @"百度翻译";
         case STTranslateServiceDeepL: return @"DeepL";
+        case 6: return @"腾讯翻译";
         default: return @"翻译服务";
     }
 }
 
 static BOOL STTranslateServiceUsable(STTranslateService service) {
-    switch (service) {
+    switch ((NSInteger)service) {
         case STTranslateServiceGoogle:
         case STTranslateServiceDeepL:
+        case 6: // 腾讯 TranSmart
             return YES; // 免 API 无需密钥
         case STTranslateServiceBaidu:
             return STPrefString(ST_TRANSLATE_BAIDU_APP_ID_KEY).length &&
@@ -1933,11 +2058,12 @@ static BOOL STTranslateServiceUsable(STTranslateService service) {
 
 static void STTranslateRaw(STTranslateService service, NSString *text,
                            STTranslateCompletion completion) {
-    switch (service) {
+    switch ((NSInteger)service) {
         case STTranslateServiceGoogle: STGoogleTranslateRaw(text, completion); break;
         case STTranslateServiceYoudao: STYoudaoTranslateRaw(text, completion); break;
         case STTranslateServiceBaidu: STBaiduTranslateRaw(text, completion); break;
         case STTranslateServiceDeepL: STDeepLTranslateRaw(text, completion); break;
+        case 6: STTranSmartTranslateRaw(text, completion); break;
         default:
             STTranslateFinish(completion, nil, @"翻译服务未开启，请在设置→翻译服务开启");
             break;
@@ -1947,26 +2073,31 @@ static void STTranslateRaw(STTranslateService service, NSString *text,
 static void STTranslateNonSystem(NSString *text,
                                  STTranslateService primary,
                                  STTranslateCompletion completion) {
-    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
-    BOOL skipPrimary = primary == gSTTranslateFailedService &&
-        gSTTranslateWorkingService != STTranslateServiceOff &&
-        gSTTranslateWorkingService != primary &&
-        gSTTranslateFailedAt &&
-        -gSTTranslateFailedAt.timeIntervalSinceNow < 120;
-    NSArray<NSNumber *> *candidates = skipPrimary
-        ? @[@(gSTTranslateWorkingService), @(STTranslateServiceDeepL),
-            @(STTranslateServiceGoogle), @(STTranslateServiceBaidu),
-            @(STTranslateServiceYoudao)]
-        : @[@(primary), @(STTranslateServiceDeepL),
-            @(STTranslateServiceGoogle), @(STTranslateServiceBaidu),
-            @(STTranslateServiceYoudao)];
+    if (!gSTTranslateServiceFailedAt)
+        gSTTranslateServiceFailedAt = [NSMutableDictionary dictionary];
+    NSArray<NSNumber *> *candidates = @[
+        @(primary), @(STTranslateServiceTranSmart),
+        @(STTranslateServiceDeepL), @(STTranslateServiceGoogle),
+        @(STTranslateServiceBaidu), @(STTranslateServiceYoudao)];
+    NSMutableArray<NSNumber *> *usable = [NSMutableArray array];
     for (NSNumber *candidate in candidates) {
         STTranslateService service = (STTranslateService)candidate.integerValue;
-        if ([order containsObject:candidate]) continue;
+        if ([usable containsObject:candidate]) continue;
         // 主服务没填密钥也先试（失败原因要报「未填密钥」）；
         // 兜底的百度/有道没填密钥直接跳过，不浪费往返。
         if (service != primary && !STTranslateServiceUsable(service)) continue;
+        [usable addObject:candidate];
+    }
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    for (NSNumber *candidate in usable) {
+        NSDate *failedAt = gSTTranslateServiceFailedAt[candidate];
+        if (failedAt && -failedAt.timeIntervalSinceNow < 120) continue;
         [order addObject:candidate];
+    }
+    BOOL primarySkipped = ![order containsObject:@(primary)];
+    if (!order.count) { // 全刚失败过：手动重试照常全试
+        order = usable;
+        primarySkipped = NO;
     }
     __block NSUInteger idx = 0;
     __block NSString *firstReason = nil;
@@ -1986,29 +2117,31 @@ static void STTranslateNonSystem(NSString *text,
             (STTranslateService)order[idx++].integerValue;
         STTranslateRaw(service, text,
             ^(NSString *translated, NSString *errorMessage) {
+            STDiagLog([NSString stringWithFormat:
+                @"translate %@ len=%lu %@",
+                STTranslateServiceName(service),
+                (unsigned long)text.length,
+                translated.length ? @"ok"
+                    : (errorMessage ?: @"fail")]);
             if (translated.length) {
-                if (service == primary) {
-                    gSTTranslateFailedService = STTranslateServiceOff;
-                    gSTTranslateWorkingService = STTranslateServiceOff;
-                    gSTTranslateFailedAt = nil;
+                [gSTTranslateServiceFailedAt
+                    removeObjectForKey:@(service)];
+                if (service == primary || primarySkipped) {
+                    // 主服务成功照常；主服务刚失败被跳过、兜底
+                    // 成功时不重复报原因（首次失败那次已报过），
+                    // 免全屏逐行每行都弹一遍。
                     STTranslateFinish(completion, translated, nil);
                 } else {
-                    gSTTranslateWorkingService = service;
-                    if (skipPrimary) {
-                        STTranslateFinish(completion, translated, nil);
-                    } else {
-                        gSTTranslateFailedService = primary;
-                        gSTTranslateFailedAt = NSDate.date;
-                        STTranslateFinish(completion, translated,
-                            [NSString stringWithFormat:@"%@，已用 %@",
-                                firstReason.length ? firstReason
-                                    : @"所选翻译服务失败",
-                                STTranslateServiceName(service)]);
-                    }
+                    STTranslateFinish(completion, translated,
+                        [NSString stringWithFormat:@"%@，已用 %@",
+                            firstReason.length ? firstReason
+                                : @"所选翻译服务失败",
+                            STTranslateServiceName(service)]);
                 }
                 next = nil;
                 return;
             }
+            gSTTranslateServiceFailedAt[@(service)] = NSDate.date;
             NSString *reason = errorMessage.length ? errorMessage
                 : [NSString stringWithFormat:@"%@未返回译文",
                    STTranslateServiceName(service)];
@@ -2018,6 +2151,89 @@ static void STTranslateNonSystem(NSString *text,
                 firstReason = [NSString stringWithFormat:
                     @"%@；兜底也失败（%@）", firstReason, reason];
             }
+            if (next) next();
+        });
+    };
+    next = step;
+    step();
+}
+
+// 单段超长先切块：DeepL 免接口单次上限 1500 字（超了回
+// 400）、Google 走 GET 网址太长也挂，全屏整段合并请求正好
+// 撞上——单独几个词能翻、全屏翻不出就是它。按句末标点/空格
+// 切到约 900 字一块串行翻再拼回，块失败留该块原文，全失败
+// 才报失败。
+static void STTranslateTextSingle(NSString *text,
+                                  BOOL forceNonSystem,
+                                  STTranslateCompletion completion);
+static void STTranslateTextChunked(NSString *text,
+                                   BOOL forceNonSystem,
+                                   STTranslateCompletion completion) {
+    if (text.length <= 1200) {
+        STTranslateTextSingle(text, forceNonSystem, completion);
+        return;
+    }
+    NSMutableArray<NSString *> *pieces = [NSMutableArray array];
+    NSUInteger pos = 0;
+    while (pos < text.length) {
+        NSUInteger remain = text.length - pos;
+        if (remain <= 900) {
+            [pieces addObject:[text substringFromIndex:pos]];
+            break;
+        }
+        NSUInteger cut = pos + 900;
+        // 在 600..900 区间找最后一个句末/空格断点，找不到硬切。
+        NSCharacterSet *breaks = [NSCharacterSet
+            characterSetWithCharactersInString:@"。！？；.!?; \n"];
+        NSUInteger found = NSNotFound;
+        for (NSUInteger i = cut; i > pos + 600; i--) {
+            if ([breaks characterIsMember:[text characterAtIndex:i - 1]]) {
+                found = i;
+                break;
+            }
+        }
+        if (found != NSNotFound) cut = found;
+        [pieces addObject:[text substringWithRange:
+            NSMakeRange(pos, cut - pos)]];
+        pos = cut;
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    __block NSUInteger idx = 0;
+    __block NSUInteger succeeded = 0;
+    __block NSString *firstError = nil;
+    __block void (^next)(void) = nil;
+    void (^step)(void) = ^{
+        __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = next;
+        (void)keepAlive;
+        if (idx >= pieces.count) {
+            if (!succeeded) {
+                STTranslateFinish(completion, nil,
+                    firstError.length ? firstError : @"翻译失败");
+            } else {
+                STTranslateTarget target = STTranslateTargetValue();
+                NSString *joiner =
+                    (target == STTranslateTargetZhHans ||
+                     target == STTranslateTargetZhHant ||
+                     target == STTranslateTargetJapanese ||
+                     target == STTranslateTargetThai) ? @"" : @" ";
+                STTranslateFinish(completion,
+                    [out componentsJoinedByString:joiner], firstError);
+            }
+            next = nil;
+            return;
+        }
+        NSString *piece = pieces[idx++];
+        STTranslateTextSingle(piece, forceNonSystem,
+            ^(NSString *one, NSString *oneError) {
+            if (one.length) {
+                [out addObject:[one stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet]];
+                succeeded++;
+            } else {
+                [out addObject:piece];
+            }
+            if (!firstError.length && oneError.length)
+                firstError = oneError;
             if (next) next();
         });
     };
@@ -2041,25 +2257,25 @@ static void STTranslateTextSingle(NSString *text,
             return;
         }
         // 全屏原位翻译（forceNonSystem）：弹窗不回传译文、
-        // 贴不回原文位置，夕熙定自动换能译的服务——以
-        // DeepL（免 API）为主服务进非系统兜底链，失败再换
-        // Google→百度/有道（填了密钥才试），上次成功的
-        // 服务 120 秒内直走（链内缓存照常）。只影响本次
-        // 全屏翻译，不改设置里选的「系统翻译」。
-        service = STTranslateServiceDeepL;
+        // 贴不回原文位置，夕熙定自动换能译的服务——以腾讯
+        // 翻译（免密钥、国内直达）为主服务进非系统兜底链，
+        // 失败再换 DeepL→Google→百度/有道（填了密钥才试）。
+        // 只影响本次全屏翻译，不改设置里选的「系统翻译」。
+        service = STTranslateServiceTranSmart;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;
     STTranslateNonSystem(text, service, completion);
 }
 
 // 逐行对齐：原文几行，译文就几行，短行不合并。各家服务
-// 整段翻译时会把英文短行列表并成一行（Watermark function /
-// Action button 并成「水印功能动作按钮」），回行数与原文
-// 不一致时改逐行串行翻译再按原行序拼回，空行原样保留；
-// 单行译文若自带换行压成空格，保证一行对一行。整段回行数
-// 一致走快路不逐行（全屏翻译合并请求、全段语境都保住）；
-// 整段全失败直接报错，不逐行重试同一批失败服务拖时间。
-// 逐行单行失败留该行原文不挡其余，全失败才报失败。
+// 整段翻译时会把英文短行列表并成一行，回行数与原文不一致
+// 时改逐行串行翻译再按原行序拼回，空行原样保留；单行译文
+// 若自带换行压成空格，保证一行对一行。
+// 分块请求：一块约 1000 字（DeepL 免接口上限 1500、Google
+// GET 网址长度都避开），全屏几十段不再一整段撞上限全挂；
+// 块整翻失败也逐行重试（旧逻辑整段全失败直接报错，几十行
+// 一行都翻不出），逐行单行失败留该行原文不挡其余，全失败
+// 才报失败，失败原因随译文报出不静默。
 static void STTranslateTextInternal(NSString *text,
                                     BOOL forceNonSystem,
                                     STTranslateCompletion completion) {
@@ -2079,57 +2295,57 @@ static void STTranslateTextInternal(NSString *text,
                 [NSCharacterSet whitespaceCharacterSet]].length)
             nonEmpty++;
     if (lines.count < 2 || nonEmpty < 2) {
-        STTranslateTextSingle(normalized, forceNonSystem, completion);
+        STTranslateTextChunked(normalized, forceNonSystem, completion);
         return;
     }
-    STTranslateTextSingle(normalized, forceNonSystem,
-        ^(NSString *result, NSString *errorMessage) {
-        if (!result.length) {
-            STTranslateFinish(completion, nil, errorMessage);
-            return;
+    // 切块：连续行累计约 1000 字一块，单行超长自成一块
+    // （块内逐行时再走 Chunked 切句）。
+    NSMutableArray<NSArray<NSNumber *> *> *chunks =
+        [NSMutableArray array];
+    NSMutableArray<NSNumber *> *chunk = [NSMutableArray array];
+    NSUInteger chunkLen = 0;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        if (chunk.count && chunkLen + lines[i].length > 1000) {
+            [chunks addObject:[chunk copy]];
+            chunk = [NSMutableArray array];
+            chunkLen = 0;
         }
-        // 服务常在译文尾带换行，去掉再数行，免误判不一致。
-        NSString *trimmed = result;
-        while ([trimmed hasSuffix:@"\n"])
-            trimmed = [trimmed substringToIndex:trimmed.length - 1];
-        if ([trimmed componentsSeparatedByString:@"\n"].count ==
-                lines.count) {
-            STTranslateFinish(completion, trimmed, errorMessage);
-            return;
-        }
-        NSMutableArray<NSString *> *out =
-            [NSMutableArray arrayWithCapacity:lines.count];
-        for (NSUInteger i = 0; i < lines.count; i++)
-            [out addObject:@""];
-        __block NSUInteger idx = 0;
-        __block NSUInteger succeeded = 0;
-        __block NSString *firstError = errorMessage;
-        __block void (^next)(void) = nil;
-        void (^step)(void) = ^{
-            __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = next;
+        [chunk addObject:@(i)];
+        chunkLen += lines[i].length + 1;
+    }
+    if (chunk.count) [chunks addObject:[chunk copy]];
+
+    NSMutableArray<NSString *> *out =
+        [NSMutableArray arrayWithCapacity:lines.count];
+    for (NSUInteger i = 0; i < lines.count; i++)
+        [out addObject:lines[i]]; // 默认留原文，译成再覆盖
+    __block NSUInteger chunkIdx = 0;
+    __block NSUInteger succeeded = 0;
+    __block NSString *firstError = nil;
+    __block void (^nextChunk)(void) = nil;
+
+    // 块内逐行：整块失败/行数对不上时逐行翻，空行原样。
+    void (^translateLines)(NSArray<NSNumber *> *, void (^)(void)) =
+    ^(NSArray<NSNumber *> *rows, void (^done)(void)) {
+        __block NSUInteger rowIdx = 0;
+        __block void (^nextRow)(void) = nil;
+        void (^rowStep)(void) = ^{
+            __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = nextRow;
             (void)keepAlive;
-            if (idx >= lines.count) {
-                if (!succeeded) {
-                    STTranslateFinish(completion, nil,
-                        firstError.length ? firstError : @"翻译失败");
-                } else {
-                    STTranslateFinish(completion,
-                        [out componentsJoinedByString:@"\n"],
-                        firstError);
-                }
-                next = nil; // 读完捕获再断环，防 block 执行中自毁
+            if (rowIdx >= rows.count) {
+                nextRow = nil;
+                done();
                 return;
             }
-            NSUInteger cur = idx++;
+            NSUInteger cur = rows[rowIdx++].unsignedIntegerValue;
             NSString *line = [lines[cur]
                 stringByTrimmingCharactersInSet:
                     [NSCharacterSet whitespaceCharacterSet]];
             if (!line.length) {
-                out[cur] = lines[cur]; // 空行原样
-                if (next) next();
+                if (nextRow) nextRow();
                 return;
             }
-            STTranslateTextSingle(line, forceNonSystem,
+            STTranslateTextChunked(line, forceNonSystem,
                 ^(NSString *one, NSString *oneError) {
                 if (one.length) {
                     NSString *flat = [[one
@@ -2143,17 +2359,75 @@ static void STTranslateTextInternal(NSString *text,
                     out[cur] = [flat stringByTrimmingCharactersInSet:
                         [NSCharacterSet whitespaceCharacterSet]];
                     succeeded++;
-                } else {
-                    out[cur] = lines[cur]; // 单行失败留原文
                 }
                 if (!firstError.length && oneError.length)
                     firstError = oneError;
-                if (next) next();
+                if (nextRow) nextRow();
             });
         };
-        next = step;
-        step();
-    });
+        nextRow = rowStep;
+        rowStep();
+    };
+
+    void (^chunkStep)(void) = ^{
+        __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = nextChunk;
+        (void)keepAlive;
+        if (chunkIdx >= chunks.count) {
+            if (!succeeded) {
+                STTranslateFinish(completion, nil,
+                    firstError.length ? firstError : @"翻译失败");
+            } else {
+                STTranslateFinish(completion,
+                    [out componentsJoinedByString:@"\n"], firstError);
+            }
+            nextChunk = nil;
+            return;
+        }
+        NSArray<NSNumber *> *rows = chunks[chunkIdx++];
+        NSMutableArray<NSString *> *chunkLines = [NSMutableArray array];
+        NSUInteger chunkNonEmpty = 0;
+        for (NSNumber *row in rows) {
+            [chunkLines addObject:lines[row.unsignedIntegerValue]];
+            if ([lines[row.unsignedIntegerValue]
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceCharacterSet]].length)
+                chunkNonEmpty++;
+        }
+        if (chunkNonEmpty < 2) { // 单行块直接逐行路
+            translateLines(rows, ^{ if (nextChunk) nextChunk(); });
+            return;
+        }
+        STTranslateTextChunked(
+            [chunkLines componentsJoinedByString:@"\n"],
+            forceNonSystem,
+            ^(NSString *result, NSString *errorMessage) {
+            NSString *trimmed = result;
+            while ([trimmed hasSuffix:@"\n"])
+                trimmed = [trimmed substringToIndex:trimmed.length - 1];
+            NSArray<NSString *> *resultLines = trimmed.length
+                ? [trimmed componentsSeparatedByString:@"\n"] : @[];
+            if (resultLines.count == rows.count) {
+                for (NSUInteger i = 0; i < rows.count; i++) {
+                    NSUInteger cur = rows[i].unsignedIntegerValue;
+                    if ([lines[cur] stringByTrimmingCharactersInSet:
+                            [NSCharacterSet whitespaceCharacterSet]].length) {
+                        out[cur] = resultLines[i];
+                        succeeded++;
+                    }
+                }
+                if (!firstError.length && errorMessage.length)
+                    firstError = errorMessage;
+                if (nextChunk) nextChunk();
+                return;
+            }
+            // 整块失败或行数对不上：逐行重试，不整块放弃。
+            if (!firstError.length && errorMessage.length)
+                firstError = errorMessage;
+            translateLines(rows, ^{ if (nextChunk) nextChunk(); });
+        });
+    };
+    nextChunk = chunkStep;
+    chunkStep();
 }
 
 void STTranslateText(NSString *text, STTranslateCompletion completion) {

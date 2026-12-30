@@ -92,9 +92,17 @@ static UIColor *STOCRTextOverlayColor(void) {
     return [UIColor.systemBackgroundColor colorWithAlphaComponent:0.60];
 }
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
-// 一块更白的背景）：比文本区 60% 叠底明显更白，词与词
-// 之间靠空格/行距露出文本区底色成分隔；深色模式反过来
-// 比黑叠底更亮一档。选中词由深蓝底覆盖，不走此色。
+// 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
+// 反过来比黑叠底更亮一档。选中词由深蓝词块覆盖，不走此色。
+// 词块不用 NSBackgroundColor：中文/符号相邻 token 之间没有
+// 空格，系统背景会连成一整条看不出分词（真机实证）。改走
+// 自定义属性 + 专用 LayoutManager 画圆角块，并给每个词尾加
+// 真实字距（kern）把相邻词物理隔开，块与块之间留空白缝；
+// 原文字符串/选中范围/复制内容全不动。
+static NSString * const STOCRWordChipAttributeName =
+    @"STOCRWordChipBackground";
+static NSString * const STOCRWordSelectedAttributeName =
+    @"STOCRWordSelectedBackground";
 static UIColor *STOCRWordChipColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
@@ -103,6 +111,88 @@ static UIColor *STOCRWordChipColor(void) {
             : [UIColor.whiteColor colorWithAlphaComponent:0.92];
     }];
 }
+
+// 逐词词块绘制：只画自定义词块/选中词块，整段/逐行的系统
+// 背景与系统选区仍交回 super。词块横向各扩 2pt 内边距，
+// 右边先扣掉词尾 kern 间隔再扩，免得底色把间隔填满又连片。
+@interface STOCRWordChipLayoutManager : NSLayoutManager
+- (void)stDrawChipAttribute:(NSString *)name
+                    inRange:(NSRange)range atPoint:(CGPoint)origin;
+@end
+
+@implementation STOCRWordChipLayoutManager
+
+- (void)stDrawChipAttribute:(NSString *)name
+                    inRange:(NSRange)range atPoint:(CGPoint)origin {
+    NSTextStorage *storage = self.textStorage;
+    if (!storage.length || !range.length) return;
+    [storage enumerateAttribute:name inRange:range options:0
+        usingBlock:^(id value, NSRange attrRange, BOOL *stop) {
+        if (![value isKindOfClass:[UIColor class]] ||
+            !attrRange.length)
+            return;
+        NSRange glyphRange = [self
+            glyphRangeForCharacterRange:attrRange
+                   actualCharacterRange:NULL];
+        if (!glyphRange.length) return;
+        // 词尾 kern 是词间真实间隔，底色矩形含这段 advance，
+        // 画块时扣掉，间隔处露出文本区底色成分隔缝。
+        CGFloat kern = 0;
+        NSNumber *kernValue = [storage
+            attribute:NSKernAttributeName
+              atIndex:NSMaxRange(attrRange) - 1
+       effectiveRange:NULL];
+        if ([kernValue isKindOfClass:[NSNumber class]])
+            kern = MAX(0.0, kernValue.doubleValue);
+        [(UIColor *)value setFill];
+        [self enumerateLineFragmentsForGlyphRange:glyphRange
+            usingBlock:^(CGRect rect, CGRect usedRect,
+                         NSTextContainer *container,
+                         NSRange fragmentGlyphRange, BOOL *stopFragment) {
+            NSRange part = NSIntersectionRange(glyphRange,
+                                               fragmentGlyphRange);
+            if (!part.length) return;
+            CGRect chip = [self boundingRectForGlyphRange:part
+                                          inTextContainer:container];
+            BOOL isLastPart =
+                NSMaxRange(part) == NSMaxRange(glyphRange);
+            chip.origin.x += origin.x - 2.0;
+            chip.size.width = MAX(4.0, chip.size.width -
+                (isLastPart ? kern : 0) + 4.0);
+            // 纵向按行内实际字高收 1pt，行距本身再留分隔，
+            // 上下行词块不粘连。
+            chip.origin.y = origin.y + usedRect.origin.y + 1.0;
+            chip.size.height = MAX(4.0, usedRect.size.height - 2.0);
+            UIBezierPath *path = [UIBezierPath
+                bezierPathWithRoundedRect:chip
+                             cornerRadius:MIN(6.0,
+                                              chip.size.height / 2.0)];
+            [path fill];
+        }];
+    }];
+}
+
+- (void)drawBackgroundForGlyphRange:(NSRange)glyphsToShow
+                            atPoint:(CGPoint)origin {
+    NSTextStorage *storage = self.textStorage;
+    if (storage.length && glyphsToShow.length) {
+        NSRange charRange = [self
+            characterRangeForGlyphRange:glyphsToShow
+                   actualGlyphRange:NULL];
+        if (charRange.location != NSNotFound) {
+            charRange = NSIntersectionRange(charRange,
+                NSMakeRange(0, storage.length));
+            // 先未选中白块、后选中蓝块，选中范围同矩形覆盖。
+            [self stDrawChipAttribute:STOCRWordChipAttributeName
+                              inRange:charRange atPoint:origin];
+            [self stDrawChipAttribute:STOCRWordSelectedAttributeName
+                              inRange:charRange atPoint:origin];
+        }
+    }
+    [super drawBackgroundForGlyphRange:glyphsToShow atPoint:origin];
+}
+
+@end
 static UIImage *STOCRDuotoneIcon(NSString *key, UIColor *tint) {
     if (STCustomButtonIcon(key)) return STOCRToolbarIcon(key);
     return STSettingIconNamedTinted(key, 24.0, tint)
@@ -2833,6 +2923,7 @@ static BOOL STEditorIsOpen(void) {
     BOOL _scanInFlight;       // 扫码进行中，连点守卫
     BOOL _systemTranslatePopupUp; // 系统翻译弹窗已触发（SB 全局窗保活，见 stPresentSystemTranslationPopup）
     NSUInteger _systemTranslatePopupToken; // 弹窗看守代次，防旧看守误清新弹窗标记
+    NSString *_systemTranslatePopupText; // 本次弹窗原文（看守超时未弹时重试一次用，弹窗关/失败即清）
     UIView *_scanLineView;    // OCR/扫码红色扫描线容器（不挡触摸）
     UIView *_translateOverlayView; // 底部全屏翻译原位覆盖层
     NSString *_translateOwnerBundleID; // 全屏翻译所属前台 App（切走即关译文，不恢复）
@@ -3181,9 +3272,12 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 _toastLabel != nil || _scanLineView != nil ||
                 visibleTranslate != nil || presented;
     _window.hidden = !need;
-    // 框选/面板期间成为 key window 保证触摸路由；结束后交还，避免抢键盘焦点。
+    // 框选/面板/系统翻译弹窗期间成为 key window 保证触摸路由
+    // 与系统动作呈现（弹窗触发认 key window，非 key 时
+    // _translate: 被静默吞掉）；结束后交还，避免抢键盘焦点。
     if ((_cropView != nil || visiblePanel != nil ||
-         visibleTranslate != nil) && !_window.isKeyWindow)
+         visibleTranslate != nil || _systemTranslatePopupUp) &&
+        !_window.isKeyWindow)
         [_window makeKeyAndVisible];
     else if (_cropView == nil && visiblePanel == nil &&
              visibleTranslate == nil && !presented &&
@@ -4061,27 +4155,35 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (_window.rootViewController.presentedViewController)
         return NO; // 已有弹窗在场不叠系统翻译弹窗
     _systemTranslatePopupUp = YES;
+    _systemTranslatePopupText = [text copy];
     NSUInteger token = ++_systemTranslatePopupToken;
-    _window.hidden = NO;
+    // 选区翻译触发时框选已退出、全局窗已交还 key window，
+    // 系统翻译动作在非 key 窗口里会被静默吞掉（无弹窗、
+    // 无报错）；触发前先设回 key 并保活到弹窗关闭。
+    [_window makeKeyAndVisible];
     BOOL ok = STPresentSystemTranslationPopup(text,
         sourceView.window ? sourceView : [self rootView]);
     if (!ok) {
         _systemTranslatePopupUp = NO;
+        _systemTranslatePopupText = nil;
         [self refreshWindowVisibility];
         return NO;
     }
     [self stWatchSystemTranslationPopup:token seenPresented:NO
-                               waited:0];
+                               waited:0 retried:NO];
     return YES;
 }
 
 // 弹窗看守：每 0.5 秒查全局窗根 VC 的 presented 链。见过
-// 弹窗挂上后它消失 = 用户关了弹窗，清标记刷新窗口；3 秒
-// 还没挂上 = 系统没弹（动作被拒/语言不支持），同样清
-// 标记并记日志，免全局窗被标记永久保活、触摸/键盘被占。
+// 弹窗挂上后它消失 = 用户关了弹窗，清标记刷新窗口；1.5 秒
+// 还没挂上先重试触发一次（key window/第一响应者竞态时首
+// 次动作可能被吞）；重试后仍没挂上 = 系统没弹（动作被拒/
+// 语言不支持），清标记、记日志并明说失败，不无声消失，
+// 也不回退其它服务掩盖。
 - (void)stWatchSystemTranslationPopup:(NSUInteger)token
                       seenPresented:(BOOL)seenPresented
-                             waited:(NSTimeInterval)waited {
+                             waited:(NSTimeInterval)waited
+                            retried:(BOOL)retried {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -4095,19 +4197,37 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         if (presented) {
             [strong stWatchSystemTranslationPopup:token
                                   seenPresented:YES
-                                         waited:waited + 0.5];
+                                         waited:waited + 0.5
+                                        retried:retried];
             return;
         }
-        if (seenPresented || waited + 0.5 >= 3.0) {
-            if (!seenPresented)
-                STDiagLog(@"system translate popup not presented in 3s");
+        if (!seenPresented && !retried && waited + 0.5 >= 1.5 &&
+            strong->_systemTranslatePopupText.length) {
+            STDiagLog(@"system translate popup retry trigger");
+            [strong->_window makeKeyAndVisible];
+            STPresentSystemTranslationPopup(
+                strong->_systemTranslatePopupText, [strong rootView]);
+            [strong stWatchSystemTranslationPopup:token
+                                  seenPresented:NO
+                                         waited:waited + 0.5
+                                        retried:YES];
+            return;
+        }
+        if (seenPresented || waited + 0.5 >= 3.5) {
+            BOOL failed = !seenPresented;
+            if (failed)
+                STDiagLog(@"system translate popup not presented");
             strong->_systemTranslatePopupUp = NO;
+            strong->_systemTranslatePopupText = nil;
             [strong refreshWindowVisibility];
+            if (failed)
+                [strong showToast:@"系统翻译弹窗打开失败"];
             return;
         }
         [strong stWatchSystemTranslationPopup:token
                               seenPresented:NO
-                                     waited:waited + 0.5];
+                                     waited:waited + 0.5
+                                    retried:retried];
     });
 }
 
@@ -5212,8 +5332,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：整卡一层背景（宿主=系统 sheet 材质，本地=
-// Prominent 毛玻璃）、无边线、无关闭键（下拉关闭）；卡内文本区/
+// 卡）：整卡一层 Prominent 毛玻璃背景、无边线、无关闭键
+// （下拉关闭）；卡内文本区/
 // 选中预览/图标键共用同一层叠底（夕熙定，照 HammerIt）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
@@ -5230,22 +5350,20 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                                    kCALayerMaxXMinYCorner;
     }
     // 整卡背景只一层（夕熙定：照 HammerIt 整张卡片同一层
-    // 背景）：宿主真 sheet 由系统 sheet 材质作整卡背景，
-    // 不再自叠一层 Prominent 毛玻璃——两层叠着比 HammerIt
-    // 深/灰，看着不一样；本地兜底无系统 sheet，才自绘
-    // Prominent 毛玻璃作整卡那一层（HammerIt 反编译
-    // blurType 0 默认 -> Prominent）。
-    if (!hostSheet) {
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc]
-            initWithEffect:[UIBlurEffect
-                effectWithStyle:UIBlurEffectStyleProminent]];
-        blur.frame = card.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                UIViewAutoresizingFlexibleHeight;
-        blur.tag = 9002;
-        blur.userInteractionEnabled = NO;
-        [card addSubview:blur];
-    }
+    // 背景）：宿主真 sheet 与本地兜底都自绘 Prominent
+    // 毛玻璃作整卡那一层（HammerIt 反编译 blurType 0 默认
+    // -> Prominent）。系统 sheet 本身不给材质——宿主 VC 与
+    // 卡片都是透明底时底下内容会锐利透出来（#367 真机图
+    // 实证），不能指望系统 sheet 垫底。
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleProminent]];
+    blur.frame = card.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleHeight;
+    blur.tag = 9002;
+    blur.userInteractionEnabled = NO;
+    [card addSubview:blur];
     // 卡内只再叠一层：文本区/选中预览/图标键共用
     // STOCRTextOverlayColor 同一层底（见下），外框不再叠。
     CGFloat cardW = frame.size.width;
@@ -7354,8 +7472,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if (STTranslateServiceValue() == STTranslateServiceSystem) {
             // 全屏翻译选系统翻译：系统弹窗不回传译文、贴不
             // 回原文位置（夕熙：这样就无法贴译文），不弹弹窗，
-            // 自动换能回传译文的服务原位覆盖（DeepL→Google→
-            // 百度/有道兜底链，见 STTranslateTextInPlace），
+            // 自动换能回传译文的服务原位覆盖（腾讯翻译→
+            // DeepL→Google→百度/有道兜底链，见
+            // STTranslateTextInPlace；DeepL/Google 国内常不通
+            // 且免接口有字数上限，腾讯免密钥国内直达打头），
             // 设置里选的服务不改；选区翻译/OCR 卡片选系统
             // 翻译仍直接弹系统弹窗，不受影响。等待层/加载圈/
             // 关闭键/滑后台关译文口径与其它服务完全一致，
@@ -7383,7 +7503,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                     translations:lines image:image inRect:rect];
                 return;
             }
-            if (!result.length && texts.count == 1) {
+            if (!result.length) {
+                // 整段全失败：STTranslateTextInPlace 内已分块+
+                // 逐行重试过，再逐段重跑同一条链只会重复超时
+                // （旧逻辑几十段串行重跑、全屏永远翻不完）。
+                // 直接撤等待层并把原因报出来，不静默留原文。
                 strong2->_ocrInFlight = NO;
                 BOOL ownerLeft = [strong2 stTranslateOwnerLeft];
                 [strong2 hideTranslateOverlay]; // 撤等待期拦截层
@@ -7395,6 +7519,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             NSMutableArray<NSString *> *out =
                 [texts mutableCopy];
             __block NSUInteger idx = 0;
+            __block NSUInteger segSucceeded = 0;
+            __block NSString *segError = error;
             __block void (^next)(void) = nil;
             void (^step)(void) = ^{
                 __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = next;
@@ -7406,19 +7532,30 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 }
                 if (idx >= texts.count) {
                     s->_ocrInFlight = NO;
-                    if ([s stTranslateOwnerLeft])
+                    if ([s stTranslateOwnerLeft]) {
                         [s hideTranslateOverlay]; // 已切走不带译文过去
-                    else
+                    } else if (!segSucceeded) {
+                        [s hideTranslateOverlay];
+                        [s showToast:segError.length ? segError
+                            : @"翻译失败"];
+                    } else {
+                        if (segError.length)
+                            [s showToast:segError];
                         [s showTranslateOverlaySegments:todo
                             translations:out image:image inRect:rect];
+                    }
                     next = nil;
                     return;
                 }
                 NSUInteger cur = idx++;
                 STTranslateTextInPlace(texts[cur],
                     ^(NSString *one, NSString *oneError) {
-                    (void)oneError;
-                    if (one.length) out[cur] = one;
+                    if (one.length) {
+                        out[cur] = one;
+                        segSucceeded++;
+                    }
+                    if (!segError.length && oneError.length)
+                        segError = oneError;
                     if (next) next();
                 });
             };
@@ -7437,8 +7574,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // wordChips=逐词模式：每个未选中词/标点一块更白背景
-// （照 HammerIt 逐词图），空格不涂底、行距拉开，词块
-// 之间露出文本区叠底成分隔；选中词随后由蓝底覆盖。
+// （照 HammerIt 逐词图），空格不涂底、行距拉开；相邻词
+// 之间再加真实字距物理隔开（中文/符号无空格也分得清），
+// 词块间露出文本区叠底成分隔缝；选中词随后由蓝块覆盖。
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text
                                  wordChips:(BOOL)wordChips {
     CGFloat fontSize = [self stOCRFontSize];
@@ -7486,10 +7624,31 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             chipCacheRanges = chipRanges;
         }
         UIColor *chipColor = STOCRWordChipColor();
-        for (NSValue *v in chipRanges)
-            if (NSMaxRange(v.rangeValue) <= text.length)
-                [attr addAttribute:NSBackgroundColorAttributeName
-                             value:chipColor range:v.rangeValue];
+        // 词间间隔随字号走：15 号约 7.5pt，词块各扩 2pt
+        // 内边距后仍留约 3.5pt 空白缝，一眼分得清每个词。
+        CGFloat chipGap = MAX(7.0, fontSize * 0.5);
+        for (NSValue *v in chipRanges) {
+            NSRange token = v.rangeValue;
+            if (!token.length || NSMaxRange(token) > text.length)
+                continue;
+            [attr addAttribute:STOCRWordChipAttributeName
+                         value:chipColor range:token];
+            // 词尾加 kern 把下一个词推开：原文无空格（中文、
+            // dawd=当前温度 这类）也真实隔开；已有空格时少加
+            // 一点免英文词距过宽；行尾/文末不加免撑宽折行。
+            NSUInteger after = NSMaxRange(token);
+            if (after >= text.length) continue;
+            unichar next = [text characterAtIndex:after];
+            if (next == '\n' || next == '\r') continue;
+            CGFloat kern = (next == ' ' || next == '\t')
+                ? chipGap * 0.55 : chipGap;
+            NSRange lastChar = [text
+                rangeOfComposedCharacterSequenceAtIndex:after - 1];
+            if (lastChar.location != NSNotFound && lastChar.length &&
+                NSMaxRange(lastChar) <= text.length)
+                [attr addAttribute:NSKernAttributeName
+                             value:@(kern) range:lastChar];
+        }
     }
     // 先圈出链接/手机号范围，数字标注避开它们。
     NSMutableArray<NSValue *> *reserved = [NSMutableArray array];
@@ -7832,12 +7991,18 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         // 会盖过前景色，蓝底上看不清；选中范围摘掉链接属性并把
         // 下划线改白，取消选中时由 stOCRAttributedText 恢复标蓝。
         [attr removeAttribute:NSLinkAttributeName range:v.rangeValue];
-        [attr addAttributes:@{
-            NSBackgroundColorAttributeName:
-                [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1],
+        // 逐词选中走同款圆角词块（与未选中白块同矩形、同
+        // 间隔缝），不走系统背景免蓝底把词间间隔填满连片；
+        // 逐行仍系统蓝底整行。
+        NSMutableDictionary *selectedAttrs = [@{
             NSForegroundColorAttributeName: UIColor.whiteColor,
             NSUnderlineColorAttributeName: UIColor.whiteColor,
-        } range:v.rangeValue];
+        } mutableCopy];
+        selectedAttrs[highlightMode == 2
+            ? STOCRWordSelectedAttributeName
+            : NSBackgroundColorAttributeName] =
+            [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1];
+        [attr addAttributes:selectedAttrs range:v.rangeValue];
     }
     CGPoint offset = tv.contentOffset;
     tv.attributedText = attr;
@@ -9068,6 +9233,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     UITextView *tv = [[UITextView alloc]
         initWithFrame:CGRectMake(16, 158, cardBounds.size.width - 32,
                                  cardBounds.size.height - 158 - 16)];
+    // 逐词词块专用 LayoutManager（圆角块+间隔缝绘制）；
+    // 只换 layoutManager，UITextView 自建的 textStorage/
+    // textContainer 尺寸与滚动口径全保留，整段/逐行不受影响。
+    [tv.textContainer replaceLayoutManager:
+        [[STOCRWordChipLayoutManager alloc] init]];
     tv.tag = 9101;
     tv.editable = NO;
     tv.selectable = YES;

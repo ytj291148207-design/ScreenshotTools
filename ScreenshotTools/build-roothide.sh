@@ -51,8 +51,8 @@ import pathlib,re,sys
 p=pathlib.Path(sys.argv[1]); s=p.read_text()
 s=re.sub(r'(?m)^Architecture:.*$','Architecture: iphoneos-arm64e',s)
 s=re.sub(r'(?m)^Version: (\S+).*$',r'Version: \1+roothide',s)
-# Sileo 本地图标：rootless control 带 /var/jb，隐根包内路径无此前缀。
-s=re.sub(r'(?m)^Icon: file:///var/jb/','Icon: file:///',s)
+# Sileo 图标走 control 的 https 远程图（file:// 本地图 Sileo 不读，
+# 隐根 jbroot 随机路径更写不死），无根/隐根共用同一 URL，不改写。
 p.write_text(s)
 PY
 mkdir -p "$(dirname "$DST")"

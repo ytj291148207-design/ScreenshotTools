@@ -2942,6 +2942,46 @@ static void STFocusSecretField(UITableView *table, NSIndexPath *path) {
     [field becomeFirstResponder];
 }
 
+// 获取API行：每个密钥组填写行正下方一行，点按跳对应开放平台
+// 注册开通拿密钥，免得用户自己找入口。四组共用一样式/跳转。
+static UITableViewCell *STGetAPICell(void) {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = @"获取API";
+    content.textProperties.color = UIColor.systemBlueColor;
+    content.image = STSettingIconNamedTinted(@"key", 26.0,
+                                             UIColor.systemPurpleColor);
+    cell.contentConfiguration = content;
+    cell.accessoryView = STDisclosureAccessoryView();
+    return cell;
+}
+static void STOpenGetAPIURL(UIViewController *owner, NSString *name,
+                            NSString *urlString) {
+    NSURL *url = [NSURL URLWithString:urlString];
+    __weak UIViewController *weakOwner = owner;
+    [UIApplication.sharedApplication openURL:url options:@{}
+        completionHandler:^(BOOL success) {
+        if (success) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"获取API"
+                message:[NSString stringWithFormat:
+                    @"未能打开浏览器。\n%@：%@", name, urlString]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"复制链接"
+                style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+                UIPasteboard.generalPasteboard.string = urlString;
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [weakOwner presentViewController:alert animated:YES
+                                  completion:nil];
+        });
+    }];
+}
+
 // ------------------------------------------------ 识别/翻译测试
 // 设置页内走当前选的服务完整链路跑一遍，成功/失败用系统弹窗
 // （UIAlertController）显示识别文字/译文或失败原因，底部只有一个键。
@@ -3035,7 +3075,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     switch (section) {
         case 0: return (NSInteger)STOCRServiceTitles().count + 1;
         case 1: return 1;
-        default: return 2;
+        default: return 3; // 密钥两行 + 获取API
     }
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
@@ -3072,12 +3112,14 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
                                        colors[(NSUInteger)path.row]);
         }
         case 2:
+            if (path.row == 2) return STGetAPICell();
             return path.row == 0
                 ? STServiceSecretCell(@"API Key", ST_OCR_BAIDU_API_KEY)
                 : STServiceSecretCell(@"Secret Key", ST_OCR_BAIDU_SECRET_KEY);
         case 1:
             return STServiceTestCell(@"运行识别测试", self.testRunning);
         default:
+            if (path.row == 2) return STGetAPICell();
             return path.row == 0
                 ? STServiceSecretCell(@"SecretId", ST_OCR_TENCENT_SECRET_ID_KEY)
                 : STServiceSecretCell(@"SecretKey", ST_OCR_TENCENT_SECRET_KEY_KEY);
@@ -3118,6 +3160,15 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
                 (__bridge CFPropertyListRef)@(path.row), ST_DOMAIN);
             break;
         default:
+            if (path.row == 2) {
+                if (path.section == 2)
+                    STOpenGetAPIURL(self, @"百度智能云文字识别",
+                        @"https://cloud.baidu.com/product/ocr");
+                else
+                    STOpenGetAPIURL(self, @"腾讯云文字识别",
+                        @"https://cloud.tencent.com/product/ocr");
+                return;
+            }
             STFocusSecretField(table, path);
             return;
     }
@@ -3173,6 +3224,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 0: return (NSInteger)STTranslateServiceTitles().count - 1;
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
+        case 3: return 3; // 有道翻译：appKey/appSecret/获取API
+        case 4: return 3; // 百度翻译：APP ID/密钥/获取API
         case 5: return 1; // Sileo/Saily 长按翻译开关
         default: return 2;
     }
@@ -3227,6 +3280,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             return cell;
         }
         case 3:
+            if (path.row == 2) return STGetAPICell();
             return path.row == 0
                 ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
                 : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
@@ -3243,10 +3297,12 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             cell.accessoryView = self.sileoSwitch;
             return cell;
         }
-        default:
+        default: {
+            if (path.row == 2) return STGetAPICell();
             return path.row == 0
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
                 : STServiceSecretCell(@"密钥", ST_TRANSLATE_BAIDU_SECRET_KEY);
+        }
     }
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -3325,6 +3381,22 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             [self presentViewController:sheet animated:YES completion:nil];
             return;
         }
+        case 3:
+            if (path.row == 2) {
+                STOpenGetAPIURL(self, @"有道智云",
+                    @"https://ai.youdao.com/");
+                return;
+            }
+            STFocusSecretField(table, path);
+            return;
+        case 4:
+            if (path.row == 2) {
+                STOpenGetAPIURL(self, @"百度翻译开放平台",
+                    @"https://fanyi-api.baidu.com/");
+                return;
+            }
+            STFocusSecretField(table, path);
+            return;
         case 5:
             return; // 开关行，点行不动作
         default:

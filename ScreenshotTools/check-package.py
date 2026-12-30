@@ -16,12 +16,15 @@ def check(root):
     assert entry['detail'] == info['NSPrincipalClass'] == 'ScreenshotToolsSettingsController'
     assert not list((lib/'ControlCenter/Bundles').glob('ScreenshotToolsCC*.bundle')), 'CC modules must not ship'
     assert (lib/'Application Support/ScreenshotTools').is_dir()
-    # Sileo 插件图标走 control 的 file:// 本地图（B 版蓝底白相机
-    # 白星），包内必须真带对应 PNG 且像素精确，不能只剩远程 URL。
+    # Sileo 插件图标走 control Icon 的 https 远程图（仓库
+    # ScreenshotTools/icon.png，B 版蓝底白相机白星；file://
+    # 本地图 Sileo 不读、隐根随机 jbroot 写不死，真机已证）。
+    # 包内这套是设置列表图标，必须真带 PNG 且像素精确。
+    # CydiaIcon.png 是软件源图标、放包里没用，不再打包。
+    assert not (Path(root)/'CydiaIcon.png').exists(), 'CydiaIcon.png must not ship in deb'
     for icon, size in [(prefs/'listicon.png',29),(prefs/'listicon@2x.png',58),
                        (prefs/'listicon@3x.png',87),(prefs/'icon.png',60),
-                       (prefs/'icon@2x.png',120),(prefs/'icon@3x.png',180),
-                       (Path(root)/'CydiaIcon.png',180)]:
+                       (prefs/'icon@2x.png',120),(prefs/'icon@3x.png',180)]:
         data = icon.read_bytes()
         assert data[:8] == b'\x89PNG\r\n\x1a\n', ('icon not PNG', icon)
         assert struct.unpack('>II', data[16:24]) == (size,size), ('icon size', icon, size)
