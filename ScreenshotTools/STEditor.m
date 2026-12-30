@@ -1045,6 +1045,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     BOOL _textTapPending;
     CGPoint _textTapStartCanvas;
     CGPoint _textTapNormalized;
+    // 涂鸦自动修正（苹果备忘录式）：手指按住且停顿满设定时间才修正，
+    // 松手不修正。generation 让旧的停顿计时在移动/松手/取消后自动作废。
+    NSUInteger _doodleHoldGeneration;
+    CGPoint _doodleHoldAnchorCanvas; // 上次显著移动位置（画布 pt）
+    BOOL _doodleShapeLocked; // 本笔已修正锁定，继续移动只调终点
+    CGPoint _doodleLockedFixedNormalized; // 直线起点 / 方框·椭圆对角（不动）
+    CGPoint _doodleLockedMovingNormalized; // 锁定瞬间终点 / 移动角原位
+    CGPoint _doodleLockedFingerNormalized; // 锁定瞬间手指位置（保留抓取偏移）
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -1092,8 +1100,20 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                                    minSide * 0.023) * 2.0 + 4.0);
             break;
         }
-        case STAnnotationKindBrush:
         case STAnnotationKindShape: {
+            // 修正图形按当前几何算脏区，不按原笔画点集：锁定后拖终点
+            // 扩大/缩小图形时，新旧范围都要失效重绘。
+            if (annotation.shapeKind == STShapeKindLine) {
+                CGPoint a = STPointToCanvas(annotation.start, size);
+                CGPoint b = STPointToCanvas(annotation.end, size);
+                r = CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y),
+                               fabs(b.x - a.x), fabs(b.y - a.y));
+            } else {
+                r = STRectToCanvas(CGRectStandardize(annotation.rect), size);
+            }
+            break;
+        }
+        case STAnnotationKindBrush: {
             if (annotation.points.count) {
                 // 点集包围盒增量缓存：笔画只追加点，每帧只扩新点，
                 // 不整条重扫（长笔画脏区判定 O(新点)）。
@@ -1349,6 +1369,88 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     return 0;
 }
 
+#pragma mark doodle auto-correct (hold to snap, Apple Notes style)
+
+// 作废未触发的停顿计时（移动/松手/取消/新笔画时调用）。
+- (void)cancelDoodleHoldTimer {
+    _doodleHoldGeneration++;
+}
+
+// 手指仍按下且静止满设定时间后尝试修正当前涂鸦笔画。设定 0 秒按
+// 最短停顿 0.1 秒处理，避免落笔瞬间就锁定、根本画不成笔画。
+- (void)scheduleDoodleHoldTimer {
+    [self cancelDoodleHoldTimer];
+    if (!STDoodleAutoCorrectEnabled() || !_hasActive || !_active ||
+        _active.kind != STAnnotationKindBrush || _doodleShapeLocked) return;
+    CGFloat delay = MAX(0.1, STDoodleAutoCorrectDelay());
+    NSUInteger generation = _doodleHoldGeneration;
+    STEditorAnnotation *stroke = _active;
+    __weak STCanvasView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        STCanvasView *canvas = weakSelf;
+        if (!canvas || generation != canvas->_doodleHoldGeneration ||
+            !canvas->_hasActive || canvas->_active != stroke ||
+            stroke.kind != STAnnotationKindBrush ||
+            canvas->_doodleShapeLocked) return;
+        [canvas trySnapActiveDoodleStroke];
+    });
+}
+
+// 停顿到时：识别成功就地把当前笔画转成标准图形并锁定（手指还没松，
+// 继续移动只调终点）；识别失败保持自由笔画，等下次移动后再停顿重试。
+- (void)trySnapActiveDoodleStroke {
+    if (!_hasActive || !_active || _active.kind != STAnnotationKindBrush) return;
+    STEditorAnnotation *stroke = _active;
+    CGPoint startN = stroke.start, endN = stroke.end;
+    CGRect rectN = CGRectZero;
+    NSInteger recognized = STRecognizeShape(stroke.points, self.bounds.size,
+                                            &startN, &endN, &rectN);
+    if (recognized < 0) return;
+    CGRect oldRect = [self dirtyRectForAnnotation:stroke];
+    stroke.kind = STAnnotationKindShape;
+    stroke.shapeKind = (STShapeKind)recognized;
+    _doodleShapeLocked = YES;
+    _doodleLockedFingerNormalized =
+        [self normalizedPointForCanvasPoint:_doodleHoldAnchorCanvas];
+    if (recognized == STShapeKindLine) {
+        stroke.start = startN;
+        stroke.end = endN;
+        stroke.rect = CGRectZero;
+        _doodleLockedFixedNormalized = startN;
+        _doodleLockedMovingNormalized = endN;
+    } else {
+        stroke.rect = CGRectStandardize(rectN);
+        // 移动角 = 离手指最近的角，对角固定；保留抓取偏移，
+        // 继续移动时图形不跳、只随手指位移调这个角。
+        CGRect r = stroke.rect;
+        CGPoint corners[4] = {
+            CGPointMake(CGRectGetMinX(r), CGRectGetMinY(r)),
+            CGPointMake(CGRectGetMaxX(r), CGRectGetMinY(r)),
+            CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r)),
+            CGPointMake(CGRectGetMinX(r), CGRectGetMaxY(r))
+        };
+        NSInteger nearest = 0;
+        CGFloat nearestDistance = CGFLOAT_MAX;
+        for (NSInteger i = 0; i < 4; i++) {
+            CGFloat d = hypot(corners[i].x - _doodleLockedFingerNormalized.x,
+                              corners[i].y - _doodleLockedFingerNormalized.y);
+            if (d < nearestDistance) { nearestDistance = d; nearest = i; }
+        }
+        _doodleLockedMovingNormalized = corners[nearest];
+        _doodleLockedFixedNormalized = corners[(nearest + 2) % 4];
+        stroke.start = _doodleLockedFixedNormalized;
+        stroke.end = _doodleLockedMovingNormalized;
+    }
+    stroke.cachedPointCount = 0;
+    [self invalidateRect:CGRectUnion(oldRect,
+        [self dirtyRectForAnnotation:stroke])];
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+}
+
 #pragma mark touch handling
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -1364,6 +1466,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _editChanged = NO;
     _hasActive = NO;
     _active = nil;
+    [self cancelDoodleHoldTimer];
+    _doodleShapeLocked = NO;
 
     // 1. Handles of the currently selected annotation always win.
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.annotations.count) {
@@ -1478,6 +1582,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
     _active = annotation;
     _hasActive = YES;
+    _doodleShapeLocked = NO;
+    _doodleHoldAnchorCanvas = p;
+    if (annotation.kind == STAnnotationKindBrush) [self scheduleDoodleHoldTimer];
     [self invalidateAnnotation:annotation];
 }
 
@@ -1502,6 +1609,25 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGRectMake(MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
                        fabs(normalized.x - annotation.start.x), fabs(normalized.y - annotation.start.y)),
             CGSizeMake(1, 1)));
+    } else if (annotation.kind == STAnnotationKindShape) {
+        // 已修正锁定：不恢复自由笔画，手指位移只调终点（直线终点 /
+        // 方框·椭圆移动角），起点/对角固定，抓取偏移保留不跳。
+        CGPoint moving = CGPointMake(
+            MIN(MAX(0.0, _doodleLockedMovingNormalized.x +
+                    (normalized.x - _doodleLockedFingerNormalized.x)), 1.0),
+            MIN(MAX(0.0, _doodleLockedMovingNormalized.y +
+                    (normalized.y - _doodleLockedFingerNormalized.y)), 1.0));
+        annotation.end = moving;
+        if (annotation.shapeKind == STShapeKindLine) {
+            annotation.start = _doodleLockedFixedNormalized;
+        } else {
+            annotation.start = _doodleLockedFixedNormalized;
+            annotation.rect = CGRectStandardize(CGRectMake(
+                MIN(_doodleLockedFixedNormalized.x, moving.x),
+                MIN(_doodleLockedFixedNormalized.y, moving.y),
+                fabs(moving.x - _doodleLockedFixedNormalized.x),
+                fabs(moving.y - _doodleLockedFixedNormalized.y)));
+        }
     } else if (annotation.kind == STAnnotationKindBrush) {
         CGPoint last = annotation.points.lastObject.CGPointValue;
         if (hypot(normalized.x - last.x, normalized.y - last.y) * MIN(self.bounds.size.width, self.bounds.size.height) >= 1.2) {
@@ -1687,6 +1813,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             // 涂鸦只脏新线段，不随笔画变长整条失效。
             CGPoint prev = STPointToCanvas(_active.points.lastObject.CGPointValue, self.bounds.size);
             [self updateActiveToCanvasPoint:p];
+            // 显著移动（屏幕约 2pt，按画布缩放反比恒定）重置停顿计时：
+            // 一直在画就不修正，停住满设定时间才修正。微抖不重置。
+            CGFloat holdThreshold = 2.0 / MAX(0.01, self.displayZoomScale);
+            if (hypot(p.x - _doodleHoldAnchorCanvas.x,
+                      p.y - _doodleHoldAnchorCanvas.y) >= holdThreshold) {
+                _doodleHoldAnchorCanvas = p;
+                [self scheduleDoodleHoldTimer];
+            }
             CGFloat pad = MAX(16.0, STCanvasLineWidth(_active.lineWidth, self.bounds.size) * 2.0);
             CGRect seg = CGRectMake(MIN(prev.x, p.x), MIN(prev.y, p.y),
                                     fabs(p.x - prev.x), fabs(p.y - prev.y));
@@ -1752,63 +1886,23 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         return annotation;
     }
 
+    if (annotation.kind == STAnnotationKindShape) {
+        // 按住停顿时已修正锁定的图形：松手直接落图。锁定后把终点拖到
+        // 几乎与起点/对角重合的退化图形不落图，免留看不见的撤销步。
+        if (annotation.shapeKind == STShapeKindLine) {
+            if (hypot(e.x - s.x, e.y - s.y) < 2.0) return nil;
+        } else {
+            CGRect r = STRectToCanvas(annotation.rect, size);
+            if (CGRectGetWidth(r) < 2.0 || CGRectGetHeight(r) < 2.0) return nil;
+        }
+        return annotation;
+    }
+
     if (annotation.kind == STAnnotationKindBrush) {
         if (annotation.points.count == 0) return nil;
-        // 涂鸦自动修正（设置「编辑工具」）：关则永远保留自由笔画；
-        // 开则松手后等待设定秒数（0 秒立即）把近似直线/方框/椭圆
-        // 修正成标准图形。延迟期间笔画先原样落图，等待中撤销/删除
-        // 该笔画则修正自动作废，不误改其它标注。
-        if (STDoodleAutoCorrectEnabled()) {
-            CGFloat delay = STDoodleAutoCorrectDelay();
-            if (delay <= 0.001) {
-                CGPoint startN, endN;
-                CGRect rectN;
-                NSInteger recognized = STRecognizeShape(
-                    annotation.points, size, &startN, &endN, &rectN);
-                if (recognized >= 0) {
-                    STEditorAnnotation *shape =
-                        [[STEditorAnnotation alloc] init];
-                    shape.kind = STAnnotationKindShape;
-                    shape.shapeKind = (STShapeKind)recognized;
-                    shape.color = annotation.color;
-                    shape.lineWidth = annotation.lineWidth;
-                    shape.thicknessScale = annotation.thicknessScale;
-                    shape.start = startN;
-                    shape.end = endN;
-                    shape.rect = rectN;
-                    shape.points = [annotation.points mutableCopy];
-                    return shape;
-                }
-            } else {
-                __weak STCanvasView *weakSelf = self;
-                STEditorAnnotation *stroke = annotation;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(delay * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                    STCanvasView *canvas = weakSelf;
-                    if (!canvas ||
-                        ![canvas.annotations containsObject:stroke] ||
-                        stroke.kind != STAnnotationKindBrush) return;
-                    CGPoint startN, endN;
-                    CGRect rectN;
-                    NSInteger recognized = STRecognizeShape(stroke.points,
-                        canvas.bounds.size, &startN, &endN, &rectN);
-                    if (recognized < 0) return;
-                    CGRect oldRect = [canvas dirtyRectForAnnotation:stroke];
-                    stroke.kind = STAnnotationKindShape;
-                    stroke.shapeKind = (STShapeKind)recognized;
-                    stroke.start = startN;
-                    stroke.end = endN;
-                    stroke.rect = rectN;
-                    stroke.cachedPointCount = 0;
-                    [canvas invalidateRect:CGRectUnion(oldRect,
-                        [canvas dirtyRectForAnnotation:stroke])];
-                    // 不再 pushUndo：撤销栈里已是落笔前的状态，
-                    // 一次撤销整笔（含修正结果）一起撤掉。
-                    [canvas.delegate canvasDidChange:canvas];
-                });
-            }
-        }
+        // 苹果备忘录式：修正只发生在手指按住停顿时（见
+        // scheduleDoodleHoldTimer / trySnapActiveDoodleStroke），
+        // 松手一律保留自由笔画原样落图，不再事后修正。
         // StayShot keeps single tap dots as well as strokes.
         if (annotation.points.count == 1 || minSide > 0) return annotation;
     }
@@ -1849,11 +1943,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     if (_hasActive) {
+        // 松手先作废停顿计时：没停够就松手，保留原笔迹，绝不事后修正。
+        [self cancelDoodleHoldTimer];
         CGRect oldRect = [self dirtyRectForAnnotation:_active];
         [self updateActiveToCanvasPoint:p];
         STEditorAnnotation *finished = [self finalizeActiveAnnotation];
         _active = nil;
         _hasActive = NO;
+        _doodleShapeLocked = NO;
         if (finished) {
             [self.delegate canvasWillChange:self];
             [self.annotations addObject:finished];
@@ -1886,6 +1983,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
         [self.delegate canvasDidChange:self];
     }
+    [self cancelDoodleHoldTimer];
+    _doodleShapeLocked = NO;
     _active = nil;
     _hasActive = NO;
     _draggingExisting = NO;

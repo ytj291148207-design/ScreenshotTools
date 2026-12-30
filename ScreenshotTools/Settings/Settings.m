@@ -1584,7 +1584,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     return section == 1
-        ? @"涂鸦松手后等待修正时间，近似直线/方框/椭圆的笔画自动修正成标准图形；0秒立即修正。"
+        ? @"涂鸦时按住停顿满设定时间，近似直线/方框/椭圆的笔画自动修正成标准图形，修正后继续移动可调终点；直接松手保留原笔迹。0秒按最短停顿0.1秒。"
         : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -1628,7 +1628,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.accessoryView = toggle;
         return cell;
     }
-    content.text = @"修正时间";
+    content.text = @"停顿时间";
     content.image = STSettingIconNamedTinted(@"progress", 26.0,
         UIColor.systemOrangeColor);
     cell.contentConfiguration = content;
@@ -1639,7 +1639,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     slider.maximumValue = 1.0f;
     slider.value = (float)STDoodleAutoCorrectDelay();
     slider.enabled = enabled;
-    slider.accessibilityLabel = @"涂鸦自动修正时间";
+    slider.accessibilityLabel = @"涂鸦自动修正停顿时间";
     [slider addTarget:self action:@selector(autoCorrectSliderChanged:)
      forControlEvents:UIControlEventValueChanged];
     [box addSubview:slider];
@@ -1665,7 +1665,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
-    [self.tableView reloadData]; // 修正时间滑杆随开关亮/灰
+    [self.tableView reloadData]; // 停顿时间滑杆随开关亮/灰
 }
 - (void)autoCorrectSliderChanged:(UISlider *)slider {
     // 档位 0.05s，范围 0–1s，拖动即存。
@@ -3547,7 +3547,9 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                                            UIColor.systemRedColor,
                                            UIColor.systemGreenColor];
             NSString *subtitle = nil;
-            if (service == STTranslateServiceYoudaoFree)
+            if (service == STTranslateServiceGoogle)
+                subtitle = @"国内可能需要代理网络";
+            else if (service == STTranslateServiceYoudaoFree)
                 subtitle = @"接口随时可能变化失效";
             else if (service == STTranslateServiceTencent)
                 subtitle = @"已停服，偶尔能用但也不能用";

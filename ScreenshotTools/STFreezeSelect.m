@@ -84,13 +84,13 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 同风格）：Solar Bold Duotone 带底砖、AlwaysOriginal 不染色，
 // 配色同设置图标映射（复制蓝/翻译绿/关闭红/看原文蓝）。
 // 用户自定义图标优先原色显示，不被双调盖掉。
-// OCR 卡片背景：整卡只有一层 UIVisualEffectView 毛玻璃
+// OCR 卡片背景：整卡一层 UIVisualEffectView 毛玻璃
 // （照 HammerIt blurEffectView 全卡 frame、最先
-// addSubview；档位 SystemUltraThinMaterial 再降透明度，
-// 见 stOCRMakeSheetCardWithFrame）。图标键透明直接露
-// 毛玻璃，不叠白（夕熙定撤叠白）；选中预览/看原文预览
-// 区单独一层 UltraThin 满强度毛玻璃，其他区域整卡毛
-// 玻璃降到一半强度，词块实色浮在正文上。
+// addSubview；其余区域用最毛的 SystemThickMaterial
+// 满强度，见 stOCRMakeSheetCardWithFrame）。图标键
+// 透明直接露毛玻璃，不叠白（夕熙定撤叠白）；选中
+// 预览/看原文预览区单独一层 Prominent 降一点
+// （alpha 0.8），词块实色浮在正文上。
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
 // 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
 // 反过来比黑叠底更亮一档。选中词由深蓝词块覆盖，不走此色。
@@ -183,12 +183,25 @@ static UIColor *STOCRWordChipColor(void) {
             chip.origin.x += origin.x - 2.0;
             chip.size.width = MAX(4.0, chip.size.width -
                 (isLastPart ? kern : 0) + 4.0);
-            // 纵向以行中心对齐、高度统一（见上），行距本身
+            // 纵向按基线锚定居中、高度统一（见上），行距本身
             // 再留分隔，上下行词块不粘连；无字体属性时退回
-            // 行内实际字高收 1pt。
+            // 行内实际字高收 1pt。不能按 usedRect 中心对齐：
+            // 字体 ascender/descender 不对称，汉字字形视觉中心
+            // 比 usedRect 中心高一截，块居中于 usedRect 时字
+            // 偏上、块偏下（真机图字号 21 上内边距约 1pt、
+            // 下约 5pt）。改以基线为锚：字形中心约在基线
+            // 上方 capHeight/2 再加 0.03 字号（汉字 em 框中心
+            // 约基线上 0.38 字号，英文大写 cap 中心接近），
+            // 词块中心对准它，上下内边距才相等。
             if (chipHeight > 0) {
-                chip.origin.y = origin.y + usedRect.origin.y +
-                    (usedRect.size.height - chipHeight) / 2.0;
+                CGPoint glyphLoc =
+                    [self locationForGlyphAtIndex:part.location];
+                CGFloat baseline = origin.y + rect.origin.y +
+                    glyphLoc.y;
+                CGFloat centerY = baseline -
+                    chipFont.capHeight / 2.0 -
+                    chipFont.pointSize * 0.03;
+                chip.origin.y = centerY - chipHeight / 2.0;
                 chip.size.height = chipHeight;
             } else {
                 chip.origin.y = origin.y + usedRect.origin.y + 1.0;
@@ -5554,8 +5567,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：整卡一层 SystemUltraThinMaterial 毛玻璃背景（再降
-// 透明度更透）、无边线、无关闭键（下拉关闭）。
+// 卡）：整卡一层 SystemThickMaterial 最毛毛玻璃背景满强度、
+// 无边线、无关闭键（下拉关闭）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
 - (UIView *)stOCRMakeSheetCardWithFrame:(CGRect)frame
@@ -5570,32 +5583,29 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         card.layer.maskedCorners = kCALayerMinXMinYCorner |
                                    kCALayerMaxXMinYCorner;
     }
-    // 整卡背景只一层（夕熙定：照 HammerIt 整张卡片同一层
-    // 背景）：宿主真 sheet 与本地兜底都自绘毛玻璃作整卡
-    // 那一层。HammerIt 设置三档无/Regular/Prominent
-    // （Localizable 实证），默认档位反汇编未实证到传值；
-    // #371 Prominent 嫌不够毛升 SystemThickMaterial 后
-    // #372 真机又嫌太毛（夕熙定降狠点），直接降到
-    // SystemUltraThinMaterial 最薄一档（iOS 13+，部署
-    // 目标 15 无碍）；#373 真机仍嫌太毛、再降狠点——系统
-    // 已无更薄档位，再降强度：整卡毛玻璃层 alpha 0.50，
-    // 模糊与材质色只剩一半，底下内容明显更透更锐（夕熙
-    // 定：不叠白，预览区单独满强度、其他区域降狠点）。
-    // 系统 sheet 本身不给材质——宿主 VC 与卡片都是透明底
-    // 时底下内容会锐利透出来（#367 真机图实证），不能指望
-    // 系统 sheet 垫底，故毛玻璃层保留不撤、只降强度。
+    // 整卡背景一层（夕熙定）：宿主真 sheet 与本地兜底都
+    // 自绘毛玻璃作整卡那一层。HammerIt 设置三档无/
+    // Regular/Prominent（Localizable 实证），默认档位反
+    // 汇编未实证到传值。档位来回史：#371 Prominent 嫌
+    // 不够毛升 Thick，#372 嫌太毛降 UltraThin，#374 整
+    // 卡 UltraThin 一半强度又太透、正文与底字叠一起读
+    // 不清——夕熙定：其余区域用最毛的 Thick 满强度，
+    // 预览区 Prominent 降一点（alpha 0.8，见 selPreview
+    // 处）。不叠白。系统 sheet 本身不给材质——宿主 VC
+    // 与卡片都是透明底时底下内容会锐利透出来（#367
+    // 真机图实证），不能指望系统 sheet 垫底。
     UIVisualEffectView *blur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
-    blur.alpha = 0.50;
+            effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
+    blur.alpha = 1.0;
     blur.frame = card.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleHeight;
     blur.tag = 9002;
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
-    // 卡内图标键/正文区透明直接露降透后的毛玻璃，不叠白；
-    // 预览区自带满强度毛玻璃层（见 selPreview 处）。
+    // 卡内图标键/正文区透明直接露整卡最毛毛玻璃，不叠白；
+    // 预览区自带 Prominent 降一点毛玻璃层（见 selPreview 处）。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -8116,8 +8126,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         preview.scrollEnabled = YES;
         preview.alwaysBounceVertical = YES;
     }
-    // 预览区满强度毛玻璃层与预览框同 frame 同步（展开/
-    // 收回/字号变化都走这里），不叠白。
+    // 预览区 Prominent 毛玻璃层与预览框同 frame 同步
+    // （展开/收回/字号变化都走这里），不叠白。
     UIView *previewBlur = [bar viewWithTag:9141];
     if (previewBlur)
         previewBlur.frame = CGRectMake(0, 0, previewW, barH);
@@ -9598,8 +9608,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selectPan.delegate = self; // 只做收触摸范围/模式门控
     [card addGestureRecognizer:selectPan];
     tv.selectable = [self stOCRSelectMode] == 0;
-    // 正文区不叠白（夕熙定撤叠白）：透明底直接露整卡降透
-    // 后的一半强度毛玻璃；逐词纯白词块浮在上面仍分得开。
+    // 正文区不叠白（夕熙定撤叠白）：透明底直接露整卡最毛
+    // 毛玻璃；逐词纯白词块浮在上面仍分得开。
     tv.backgroundColor = UIColor.clearColor;
     // 长文本滚动条常开、指示条贴右缘不压文字；打开卡片
     // 闪一下提示能滚。直接上下滑即滚，不用找滚动条。
@@ -9701,16 +9711,16 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 将要复制的全部文字；拖动滚动看全，点按展开/收回，
     // 不再两行截断看不全。
     // 预览区毛玻璃（夕熙定：不叠白，选字预览跟原文预览
-    // 区域用改前满强度，其他区域降狠点）：预览框下单独
-    // 垫一层 SystemUltraThinMaterial 满强度（alpha 1），
-    // 叠在整卡一半强度毛玻璃上，预览区毛度明显高于正文/
-    // 标题区。选中预览与看原文/看译文共用此框此层。
+    // 区域用 Prominent 降一点，其余区域用最毛的 Thick
+    // 满强度）：预览框下单独垫一层 Prominent（HammerIt
+    // 三档之一）alpha 0.8，叠在整卡 Thick 满强度毛玻璃
+    // 上。选中预览与看原文/看译文共用此框此层。
     // frame 由 stOCRLayoutToolbarInCard 与预览框同步。
     UIVisualEffectView *previewBlur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+            effectWithStyle:UIBlurEffectStyleProminent]];
     previewBlur.tag = 9141;
-    previewBlur.alpha = 1.0;
+    previewBlur.alpha = 0.8;
     previewBlur.userInteractionEnabled = NO;
     previewBlur.clipsToBounds = YES;
     previewBlur.layer.cornerRadius = 10;
@@ -9721,7 +9731,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selPreview.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     selPreview.text = @"选中文字在此处预览";
     selPreview.textColor = UIColor.secondaryLabelColor;
-    // 预览无边框线条、不叠白，透明底露下面满强度毛玻璃，
+    // 预览无边框线条、不叠白，透明底露下面 Prominent 毛玻璃，
     // 圆角 10 与毛玻璃层同形定界。
     selPreview.backgroundColor = UIColor.clearColor;
     selPreview.layer.cornerRadius = 10;

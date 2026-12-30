@@ -228,8 +228,9 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_LOCK_LONG_MODE_KEY CFSTR("STLockLongMode")
 // 编辑工具（设置首页「编辑工具」页）：工具栏顺序存 STTool 代码排列
 // （默认 移动/涂鸦/箭头/打码/方框/高亮/文字/放大镜/裁切/撤销/重做/复制）；
-// 涂鸦自动修正默认开，松手后等待设定秒数把近似直线/方框/椭圆的
-// 笔画修正成标准图形（0 秒立即修正，范围 0–1 秒，默认 0.3 秒）。
+// 涂鸦自动修正默认开（苹果备忘录式）：手指按住停顿满设定秒数才把
+// 近似直线/方框/椭圆的笔画修正成标准图形，松手保留原笔迹；
+// 范围 0–1 秒，默认 0.3 秒，0 秒按最短停顿 0.1 秒处理。
 #define ST_EDITOR_TOOL_ORDER_KEY CFSTR("STEditorToolOrder")
 #define ST_DOODLE_AUTO_CORRECT_KEY CFSTR("STDoodleAutoCorrectEnabled")
 #define ST_DOODLE_AUTO_CORRECT_DELAY_KEY CFSTR("STDoodleAutoCorrectDelay")
