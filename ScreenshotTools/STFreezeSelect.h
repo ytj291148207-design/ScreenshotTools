@@ -29,7 +29,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 // 键盘侠 HelloKbAI 联动：向其截图工具栏注册贴图/编辑/套壳/复制四按钮（全屏+选区）。
 // 仅 SpringBoard 主线程调用；类/方法不存在（未装/旧版）静默跳过并延迟重试一次。
+// extern "C"：Tweak.xm 是 ObjC++，裸声明会被 C++ 名字修饰导致 undefined symbol。
+#ifdef __cplusplus
+extern "C" {
+#endif
 void STRegisterHelloKbAIButtons(void);
+#ifdef __cplusplus
+}
+#endif
 
 // 悬浮贴图：多张共存于同一窗口，保持选区原始大小与位置；
 // 拖动移动、捏合缩放、双击关闭、三击保存并关闭、长按菜单、甩出关闭。
@@ -48,4 +55,12 @@ NS_ASSUME_NONNULL_END
 
 // SpringBoard 界面方向变化对账（StayShot 式）：取消框选、
 // 贴图换算保留、面板重排。仅 SpringBoard 主线程调用。
+// extern "C"：调用方 Tweak.xm 是 ObjC++，定义在 STFreezeSelect.m（C 符号），
+// 裸声明会被 C++ 名字修饰，链接报 undefined STSnapHandleInterfaceOrientationChanged。
+#ifdef __cplusplus
+extern "C" {
+#endif
 void STSnapHandleInterfaceOrientationChanged(void);
+#ifdef __cplusplus
+}
+#endif
