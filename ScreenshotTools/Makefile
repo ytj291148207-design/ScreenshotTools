@@ -12,7 +12,7 @@ ScreenshotTools_LIBRARIES = z
 # SB 内零 Vision：OCR/扫码走 stocrtool 守护进程；系统翻译宿主进程内先跑、守护兜底
 # （真机 .ips 实证 SB 内 perform 中 ANE 模型 dealloc 崩溃、
 # usesCPUOnly=YES 未阻止），tweak 不链接 Vision。
-ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
+ScreenshotTools_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore Photos CoreImage ImageIO LinkPresentation CydiaSubstrate AVFoundation CoreMedia CoreVideo Accelerate Metal
 
 BUNDLE_NAME = ScreenshotToolsSettings
 ScreenshotToolsSettings_FILES = Settings/Settings.m Settings/FrameLibrary.m Settings/FrameEditor.m Settings/FrameZip.c Settings/WatermarkZip.c STIcons.m STTextServices.m FrameConfig.c FrameDocument.m STFrame.m FrameSnapshot.c STBuiltinFrame.m STWatermark.m

@@ -227,6 +227,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @interface STCustomIconSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property(nonatomic, copy) NSString *pendingIconKey;
 @end
+// 口味调节页：原外观内容直接并入，不再有外观层。
 @interface STAppearanceSettingsController : STSettingsTableController <UIColorPickerViewControllerDelegate>
 @property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框, 2 = 图标颜色
 @end
@@ -251,9 +252,6 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 - (BOOL)hasActionURLKey; // 动作按键页有 URL 键可点行填写链接（底部页无）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
-@end
-// 口味调节：外观 / 图标更改收进这一页。
-@interface STTasteSettingsController : STSettingsTableController
 @end
 @interface STFrameSettingsController : STSettingsTableController <UIDocumentPickerDelegate>
 @property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
@@ -433,9 +431,46 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     STPost(ST_CHANGED);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+// 首页两组卡片（夕熙定）：第一组 插件开关/触发模式/套壳功能/水印功能/
+// 编辑工具/动作按键/底部按键/翻译服务/OCR服务（9 行）；
+// 第二组 URL链接/口味调节/图标更改/素材跳转（4 行）。
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 9;
-    return 2;
+    if (section == 1) return 4;
+    return 9;
+}
+// 素材跳转：首页图标更改下面一行，点按跳到素材根目录
+// /var/mobile/截图工具/，套壳/水印/历史/图标/BGM 五夹一眼看全。
+// 系统「文件」进不了 /var/mobile，走 Filza 的 filza://view/<路径>
+// （官方 open-in scheme）；没装 Filza 时弹窗给路径并可复制，
+// 不静默失败。
+- (void)openAssetFolder {
+    STMigrateLegacyAssetFoldersIfNeeded();
+    STEnsureAssetFolders();
+    NSString *path = STAssetRootFolder();
+    NSString *encoded = [path stringByAddingPercentEncodingWithAllowedCharacters:
+        NSCharacterSet.URLPathAllowedCharacterSet];
+    // 末尾斜杠标明是目录，Filza 直接进到文件夹里面而不是在上级高亮它。
+    NSURL *url = [NSURL URLWithString:
+        [NSString stringWithFormat:@"filza://view%@/", encoded]];
+    __weak __typeof(self) weakSelf = self;
+    [UIApplication.sharedApplication openURL:url options:@{}
+        completionHandler:^(BOOL success) {
+        if (success) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"素材跳转"
+                message:[NSString stringWithFormat:
+                    @"未能打开文件管理器（需安装 Filza）。\n素材目录：%@", path]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"复制路径"
+                style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                UIPasteboard.generalPasteboard.string = path;
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [weakSelf presentViewController:alert animated:YES completion:nil];
+        });
+    }];
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -455,16 +490,18 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     UIViewController *next = nil;
     if (path.section == 0) {
         if (path.row == 1) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 2) next = [[STFrameSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 3) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 4) next = [[STEditorToolsSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 5) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 6) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 7) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 8) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     } else if (path.section == 1) {
-        if (path.row == 0) next = [[STFrameSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 1) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 2) next = [[STEditorToolsSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 3) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 4) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 5) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 6) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 7) next = [[STURLLinksSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 8) next = [[STTasteSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        if (path.row == 0) next = [[STURLLinksSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 1) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 2) next = [[STCustomIconSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 3) [self openAssetFolder];
     }
     if (next) [self.navigationController pushViewController:next animated:YES];
 }
@@ -477,72 +514,55 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
             content.image = STSettingIconNamedTinted(@"power", 26.0, UIColor.systemBlueColor);
             cell.accessoryView = self.masterSwitch;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else {
+        } else if (path.row == 1) {
             content.text = @"触发模式";
             content.image = STSettingIconNamedTinted(@"magic", 26.0, UIColor.systemGreenColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else if (path.row == 2) {
+            content.text = @"套壳功能";
+            content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else if (path.row == 3) {
+            content.text = @"水印功能";
+            content.image = STSettingIconNamedTinted(@"watermark", 26.0, UIColor.systemPinkColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else if (path.row == 4) {
+            content.text = @"编辑工具";
+            content.image = STSettingIconNamedTinted(@"edit", 26.0, UIColor.systemPurpleColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else if (path.row == 5) {
+            content.text = @"动作按键";
+            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemIndigoColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else if (path.row == 6) {
+            content.text = @"底部按键";
+            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemTealColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else if (path.row == 7) {
+            content.text = @"翻译服务";
+            content.image = STSettingIconNamedTinted(@"translate", 26.0, UIColor.systemGreenColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else {
+            content.text = @"OCR服务";
+            content.image = STSettingIconNamedTinted(@"ocr", 26.0, UIColor.systemBlueColor);
             cell.accessoryView = STDisclosureAccessoryView();
         }
     } else if (path.section == 1) {
         if (path.row == 0) {
-            content.text = @"套壳功能";
-            content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor);
-        } else if (path.row == 1) {
-            content.text = @"水印功能";
-            content.image = STSettingIconNamedTinted(@"watermark", 26.0, UIColor.systemPinkColor);
-        } else if (path.row == 2) {
-            content.text = @"编辑工具";
-            content.image = STSettingIconNamedTinted(@"edit", 26.0, UIColor.systemPurpleColor);
-        } else if (path.row == 3) {
-            content.text = @"动作按键";
-            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemIndigoColor);
-        } else if (path.row == 4) {
-            content.text = @"底部按键";
-            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemTealColor);
-        } else if (path.row == 5) {
-            content.text = @"翻译服务";
-            content.image = STSettingIconNamedTinted(@"translate", 26.0, UIColor.systemGreenColor);
-        } else if (path.row == 6) {
-            content.text = @"OCR服务";
-            content.image = STSettingIconNamedTinted(@"ocr", 26.0, UIColor.systemBlueColor);
-        } else if (path.row == 7) {
             content.text = @"URL链接";
             content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemOrangeColor);
-        } else {
+        } else if (path.row == 1) {
             content.text = @"口味调节";
             content.image = STSettingIconNamedTinted(@"tuning", 26.0, UIColor.systemPinkColor);
+        } else if (path.row == 2) {
+            content.text = @"图标更改";
+            content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemPurpleColor);
+        } else {
+            content.text = @"素材跳转";
+            content.image = STSettingIconNamedTinted(@"folder", 26.0, UIColor.systemOrangeColor);
         }
         cell.accessoryView = STDisclosureAccessoryView();
     }
-    cell.contentConfiguration = content;
-    return cell;
-}
-@end
-
-@implementation STTasteSettingsController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"口味调节";
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 2; }
-- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [table deselectRowAtIndexPath:path animated:YES];
-    UIViewController *next = nil;
-    if (path.row == 0) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    else if (path.row == 1) next = [[STCustomIconSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    if (next) [self.navigationController pushViewController:next animated:YES];
-}
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.row == 0) {
-        content.text = @"外观";
-        content.image = STSettingIconNamedTinted(@"palette", 26.0, UIColor.systemPinkColor);
-    } else if (path.row == 1) {
-        content.text = @"图标更改";
-        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemPurpleColor);
-    }
-    cell.accessoryView = STDisclosureAccessoryView();
     cell.contentConfiguration = content;
     return cell;
 }
@@ -2302,7 +2322,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @implementation STAppearanceSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"外观";
+    self.title = @"口味调节";
     self.tableView.rowHeight = 54;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
@@ -2387,7 +2407,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     if (path.section == 2) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"恢复默认外观";
+        content.text = @"恢复默认";
         content.image = STSettingIconNamedTinted(@"reset", 26.0, UIColor.systemRedColor);
         content.textProperties.color = UIColor.systemRedColor;
         cell.contentConfiguration = content;
@@ -3234,9 +3254,18 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
     __weak typeof(self) weakSelf = self;
     if (path.section == 1) {
         if (self.testRunning) return;
+        NSString *sample = @"Wish you happiness every day";
+        if (STTranslateServiceValue() == STTranslateServiceSystem) {
+            // 系统翻译走系统弹窗（不回传译文）：测试就是把
+            // 样例递给系统弹窗，弹窗里出译文即通；不弹
+            // 成功/失败框冒充结果，弹窗没打开才明说失败。
+            if (!STPresentSystemTranslationPopup(sample, self.view))
+                STShowTestAlert(self, @"翻译失败",
+                    @"系统翻译弹窗打开失败", @"确定");
+            return;
+        }
         self.testRunning = YES;
         [table reloadData];
-        NSString *sample = @"Wish you happiness every day";
         STTranslateText(sample, ^(NSString *translated, NSString *errorMessage) {
             STTranslateSettingsController *strong = weakSelf;
             if (!strong) return;

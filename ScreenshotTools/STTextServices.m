@@ -1,12 +1,14 @@
 // OCR / 翻译服务实现。本地识别（OCR/扫码）走 stocrtool 守护
 // 进程：SpringBoard 内零 Vision——真机 .ips 实证 SB 内 perform
 // 中模型 dealloc 会崩进安全模式，CPU-only 也未阻止。系统翻译
-// 改宿主进程内先跑（StayShot/HammerIt 实查：StayShot 本身无
-// 翻译实现，processImage 转交 HammerItSnapperInterface
-// hammerImage:isTranslate:，HammerIt 全程在宿主进程内跑翻译、
-// 无守护进程；咱们守护进程身份调 _LTTranslator 多版不通，
-// 宿主进程身份（SpringBoard/设置）与系统翻译菜单同路），失败
-// 再走守护进程同一调用兜底，两路都失败才报错、不回退 Google。
+// 系统翻译改走系统翻译弹窗（选词菜单「翻译」sheet，见
+// STPresentSystemTranslationPopup）：直连 _LTTranslator 在
+// 宿主进程 dedicated/plain 与守护进程三路真机都回
+// TranslationErrorDomain code=11，弹窗由系统翻译 UI 服务
+// 自己呈现、不经咱们的进程身份调 translationd。弹窗不回传
+// 译文，故系统翻译不走 STTranslateText 的 completion 路，
+// 各入口直接弹弹窗；失败明说、不回退 Google 掩盖。下方
+// _LTTranslator 直连代码暂留作对照/回退参考，不再被调用。
 // 网络请求异步、
 // 超时 15 秒；在线 OCR 未填密钥或失败时回退本地守护进程识别并
 // 把原因交给调用方 toast。CommonCrypto 在 libSystem 中，无需额外
@@ -1374,6 +1376,155 @@ static void STDeepLTranslateRaw(NSString *text, STTranslateCompletion completion
     });
 }
 
+// ---------- 系统翻译弹窗（选词菜单「翻译」sheet） ----------
+// 直连 _LTTranslator 三路（宿主 dedicated/plain、守护进程）
+// 真机都回 TranslationErrorDomain code=11 且不说原因，改走
+// 系统自己的翻译弹窗：隐藏 UITextView 装原文、全选、触发
+// 系统编辑菜单的 _translate: 动作（Telegram iOS 15 起同路、
+// Chromium 编辑菜单里该动作 selector 亦为 _translate:），
+// 弹窗由系统翻译 UI 服务呈现，身份/语言包/目标语言全归
+// 系统，咱们只负责把选中的原文递过去。代价：弹窗不回传
+// 译文，OCR 卡片回填译文/看原文切换、全屏原位覆盖在系统
+// 翻译下都不成立，译文只在弹窗里看/复制；目标语言设置对
+// 弹窗不生效（弹窗记自己上次选的语言）。
+// 表情符号会让系统翻译动作崩（Telegram 实证需过滤），递
+// 过去前把 emoji 段换成空格，原文在卡片里仍完整保留。
+static NSString *STSystemPopupSanitizedText(NSString *text) {
+    NSMutableString *out = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger i = 0;
+    while (i < text.length) {
+        unichar c = [text characterAtIndex:i];
+        uint32_t scalar = c;
+        NSUInteger width = 1;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.length) {
+            unichar lo = [text characterAtIndex:i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                scalar = 0x10000 + ((uint32_t)(c - 0xD800) << 10) +
+                         (uint32_t)(lo - 0xDC00);
+                width = 2;
+            }
+        }
+        BOOL emoji = (scalar >= 0x1F000 && scalar <= 0x1FAFF) ||
+                     (scalar >= 0x2600 && scalar <= 0x27BF) ||
+                     scalar == 0xFE0F || scalar == 0x200D ||
+                     scalar == 0x20E3;
+        [out appendString:emoji ? @" "
+            : [text substringWithRange:NSMakeRange(i, width)]];
+        i += width;
+    }
+    return [out stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+// 弹窗挂靠视图：调用方给的视图在窗口层级里就用它（OCR
+// 卡片/全局窗根视图），否则找当前进程前台 key window 的
+// top VC 视图（设置页/Sileo 长按走这条）。
+static UIView *STSystemPopupHostView(UIView *sourceView) {
+    if (sourceView.window) return sourceView;
+    UIWindow *window = nil;
+    UIWindow *fallback = nil;
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.screen != UIScreen.mainScreen) continue;
+        for (UIWindow *candidate in windowScene.windows) {
+            if (!fallback && candidate.rootViewController)
+                fallback = candidate;
+            if (candidate.isKeyWindow &&
+                windowScene.activationState ==
+                    UISceneActivationStateForegroundActive)
+                window = candidate;
+        }
+    }
+    if (!window) window = fallback;
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController)
+        top = top.presentedViewController;
+    return top.view;
+}
+
+// 隐藏文本框保活到弹窗呈现完再撤：系统动作可能异步读选区
+// 原文，触发完立刻 remove 有读空风险；留 3 秒足够呈现，
+// 期间 1x1 透明不可交互，用户看不见也点不到。
+static UITextView *gSTSystemPopupTextView = nil;
+static NSUInteger gSTSystemPopupToken = 0;
+
+BOOL STPresentSystemTranslationPopup(NSString *text, UIView *sourceView) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STPresentSystemTranslationPopup(text, sourceView);
+        });
+        return YES; // 已排队到主线程，成败看日志/弹窗本身
+    }
+    NSString *clean = STSystemPopupSanitizedText(text ?: @"");
+    UIView *host = STSystemPopupHostView(sourceView);
+    SEL translateAction = NSSelectorFromString(@"_translate:");
+    if (!clean.length || !host) {
+        STDiagLog([NSString stringWithFormat:
+            @"system translate popup unavailable len=%lu host=%d",
+            (unsigned long)clean.length, host != nil]);
+        return NO;
+    }
+    // 上一个隐藏文本框还没撤（连点）：先撤旧的再上新的，
+    // 免两个选区抢系统动作。
+    [gSTSystemPopupTextView removeFromSuperview];
+    gSTSystemPopupTextView = nil;
+    UITextView *textView = [[UITextView alloc] initWithFrame:
+        CGRectMake(CGRectGetMidX(host.bounds),
+                   CGRectGetMidY(host.bounds), 1, 1)];
+    textView.text = clean;
+    textView.editable = NO;
+    textView.selectable = YES;
+    textView.scrollEnabled = NO;
+    textView.dataDetectorTypes = UIDataDetectorTypeNone;
+    textView.backgroundColor = UIColor.clearColor;
+    textView.textColor = UIColor.clearColor;
+    textView.tintColor = UIColor.clearColor;
+    textView.userInteractionEnabled = NO;
+    textView.accessibilityElementsHidden = YES;
+    if (![textView respondsToSelector:translateAction]) {
+        STDiagLog(@"system translate popup no _translate: action");
+        return NO;
+    }
+    [host addSubview:textView];
+    [host layoutIfNeeded];
+    [textView selectAll:nil];
+    textView.selectedRange = NSMakeRange(0, clean.length);
+    BOOL canPerform = [textView canPerformAction:translateAction
+                                       withSender:nil];
+    STDiagLog([NSString stringWithFormat:
+        @"system translate popup trigger len=%lu can=%d process=%@",
+        (unsigned long)clean.length, canPerform,
+        NSProcessInfo.processInfo.processName ?: @"?"]);
+    // canPerformAction 在选区语言不受支持时可能为 NO，但
+    // 动作本身仍可能弹语言选择；照常触发，成败以弹窗为准，
+    // 不在这里替系统判死刑。触发异常则明说失败。
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(textView,
+                                              translateAction, nil);
+    } @catch (NSException *exception) {
+        [textView removeFromSuperview];
+        STDiagLog([NSString stringWithFormat:
+            @"system translate popup exception %@",
+            exception.name ?: @"?"]);
+        return NO;
+    }
+    gSTSystemPopupTextView = textView;
+    NSUInteger token = ++gSTSystemPopupToken;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gSTSystemPopupToken != token) return;
+        [gSTSystemPopupTextView resignFirstResponder];
+        [gSTSystemPopupTextView removeFromSuperview];
+        gSTSystemPopupTextView = nil;
+    });
+    return YES;
+}
+
+// 以下 _LTTranslator 直连实现暂留对照，不再被调用（系统
+// 翻译已改走上方系统弹窗；直连三路真机 code=11）。
 // 系统翻译：宿主进程内先跑，守护进程兜底。
 // 实查依据：StayShot 0.5.5 无任何翻译实现（无 _LT/网络翻译
 // 字符串），SSHammerItPlugin processImage: 直接转交
@@ -1681,6 +1832,7 @@ static void STAppleInProcessTranslate(NSString *text,
     });
 }
 
+__attribute__((unused))
 static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
     // 先宿主进程内（StayShot/HammerIt 同路身份），失败再守护
     // 进程兜底；两路都失败报两路原因，不回退 Google。
@@ -1855,7 +2007,13 @@ static void STTranslateTextSingle(NSString *text,
                                   STTranslateCompletion completion) {
     STTranslateService service = STTranslateServiceValue();
     if (service == STTranslateServiceSystem) {
-        STSystemTranslate(text, completion); // 系统失败不回退
+        // 系统翻译走系统弹窗、不回传译文（见
+        // STPresentSystemTranslationPopup），各入口已直接弹
+        // 弹窗、不经这里。走到这里说明入口漏接：立即明说，
+        // 不再干等直连 code=11，也不回退 Google 掩盖。
+        STDiagLog(@"system translate via completion path (unwired entry)");
+        STTranslateFinish(completion, nil,
+            @"系统翻译走系统弹窗，请从翻译入口打开");
         return;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;

@@ -26,6 +26,19 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
+// 系统翻译弹窗（选词菜单「翻译」那个系统 sheet）：把 text
+// 全选进隐藏 UITextView 再触发系统 _translate: 动作，由系统
+// 自己呈现翻译弹窗。弹窗不回传译文、目标语言由弹窗自身决定
+// （不读咱们的目标语言设置），调用方不要等 completion、也不要
+// 把原文当译文回填。sourceView 为弹窗挂靠的视图（OCR 卡片/
+// 全局窗根视图/设置页视图），传 nil 或不在窗口层级时自动找
+// 当前进程 key window 的 top VC 视图。返回 YES 只代表系统
+// 动作已触发，不代表弹窗一定弹出或翻译成功（真机看弹窗
+// 本身）；NO 为文本为空/无挂靠视图/系统动作不可用，调用方
+// 须明说失败，不许悄悄回退其它翻译服务掩盖。
+FOUNDATION_EXPORT BOOL STPresentSystemTranslationPopup(
+    NSString *text, UIView * _Nullable sourceView);
+
 // 扫码（条码/二维码）：走 stocrtool 守护进程（SB 内零本地识别
 // 框架，串行队列+单飞，守护不在只 toast）。payloads 为全部识别
 // 结果；为空时 message 为需 toast 的原因。

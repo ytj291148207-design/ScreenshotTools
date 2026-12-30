@@ -25,6 +25,7 @@
 #import "STTextServices.h"
 #import "STWatermark.h"
 #import <ImageIO/ImageIO.h>
+#import <LinkPresentation/LinkPresentation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -79,10 +80,110 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
         custom ? UIImageRenderingModeAlwaysOriginal
                : UIImageRenderingModeAlwaysTemplate];
 }
+// OCR 卡片图标全粗体双调（夕熙定：只换一个格格不入，整行
+// 同风格）：Solar Bold Duotone 带底砖、AlwaysOriginal 不染色，
+// 配色同设置图标映射（复制蓝/翻译绿/关闭红/看原文蓝）。
+// 用户自定义图标优先原色显示，不被双调盖掉。
+static UIImage *STOCRDuotoneIcon(NSString *key, UIColor *tint) {
+    if (STCustomButtonIcon(key)) return STOCRToolbarIcon(key);
+    return STSettingIconNamedTinted(key, 24.0, tint)
+        ?: STOCRToolbarIcon(key);
+}
 static void STMarkCustomIconView(UIImageView *iv, BOOL custom) {
     if (custom) objc_setAssociatedObject(iv, &STCustomIconMarkerKey, @YES,
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+
+// 分享项数据源：光把 UIImage 塞给 UIActivityViewController 时，
+// 系统分享弹窗顶部不显示图片样子（夕熙真机反馈）。走
+// UIActivityItemSource 补三件套让弹窗出预览：
+// ① thumbnailImageForActivityType 给活动缩略图；
+// ② activityViewControllerLinkMetadata 给弹窗头部预览图
+//   （LPLinkMetadata.imageProvider，系统相册分享同款头部）；
+// ③ subject 给邮件等活动标题。实际分享出去的仍是原图全尺寸，
+// 预览只用长边 ≤720 的缩略图，免长图在弹窗里占内存/卡顿。
+@interface STShareImageItemSource : NSObject <UIActivityItemSource>
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, strong) UIImage *thumbnail;
+- (instancetype)initWithImage:(UIImage *)image;
+@end
+
+@implementation STShareImageItemSource
+
+- (instancetype)initWithImage:(UIImage *)image {
+    self = [super init];
+    if (self) {
+        _image = image;
+        _thumbnail = [self.class thumbnailForImage:image];
+    }
+    return self;
+}
+
++ (UIImage *)thumbnailForImage:(UIImage *)image {
+    CGSize size = image.size;
+    CGFloat longest = MAX(size.width, size.height);
+    if (longest <= 720.0 || longest <= 0) return image;
+    CGFloat ratio = 720.0 / longest;
+    CGSize thumbSize = CGSizeMake(MAX(1.0, round(size.width * ratio)),
+                                  MAX(1.0, round(size.height * ratio)));
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    format.opaque = NO; // 透明套壳图预览保留透明，不垫黑/白底
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:thumbSize
+                                               format:format];
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+            [image drawInRect:CGRectMake(0, 0, thumbSize.width,
+                                         thumbSize.height)];
+        }];
+}
+
+- (id)activityViewControllerPlaceholderItem:
+    (UIActivityViewController *)activityViewController {
+    return self.thumbnail ?: self.image;
+}
+
+- (id)activityViewController:(UIActivityViewController *)activityViewController
+         itemForActivityType:(UIActivityType)activityType {
+    return self.image; // 分享出去的是原图，不是预览缩略图
+}
+
+- (NSString *)activityViewController:
+                  (UIActivityViewController *)activityViewController
+            subjectForActivityType:(UIActivityType)activityType {
+    return @"截图";
+}
+
+- (UIImage *)activityViewController:
+                 (UIActivityViewController *)activityViewController
+    thumbnailImageForActivityType:(UIActivityType)activityType
+                    suggestedSize:(CGSize)size {
+    return self.thumbnail ?: self.image;
+}
+
+- (LPLinkMetadata *)activityViewControllerLinkMetadata:
+    (UIActivityViewController *)activityViewController {
+    LPLinkMetadata *metadata = [LPLinkMetadata new];
+    NSUInteger pixelWidth = (NSUInteger)round(self.image.size.width *
+                                              self.image.scale);
+    NSUInteger pixelHeight = (NSUInteger)round(self.image.size.height *
+                                               self.image.scale);
+    metadata.title = [NSString stringWithFormat:@"截图 · %lu×%lu",
+                      (unsigned long)pixelWidth,
+                      (unsigned long)pixelHeight];
+    UIImage *preview = self.thumbnail ?: self.image;
+    if (preview) {
+        metadata.imageProvider =
+            [[NSItemProvider alloc] initWithObject:preview];
+        metadata.iconProvider =
+            [[NSItemProvider alloc] initWithObject:preview];
+    }
+    return metadata;
+}
+
+@end
 
 typedef NS_ENUM(NSInteger, STSnapMode) {
     STSnapStandard = 1, STSnapInstant = 2, STSnapFreeze = 3
@@ -2709,6 +2810,8 @@ static BOOL STEditorIsOpen(void) {
     BOOL _ocrInFlight;        // OCR（+直达翻译）进行中，连点守卫
     BOOL _translateInFlight;  // 面板内翻译进行中，连点守卫
     BOOL _scanInFlight;       // 扫码进行中，连点守卫
+    BOOL _systemTranslatePopupUp; // 系统翻译弹窗已触发（SB 全局窗保活，见 stPresentSystemTranslationPopup）
+    NSUInteger _systemTranslatePopupToken; // 弹窗看守代次，防旧看守误清新弹窗标记
     UIView *_scanLineView;    // OCR/扫码红色扫描线容器（不挡触摸）
     UIView *_translateOverlayView; // 底部全屏翻译原位覆盖层
     NSString *_translateOwnerBundleID; // 全屏翻译所属前台 App（切走即关译文，不恢复）
@@ -3048,7 +3151,11 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     // 前台轮询切走即销毁兜底，译文不带走也不恢复。
     // 面板打开时隐藏底部常驻条，面板关闭后恢复（仍在框选会话时）。
     [_cropView setBottomBarHidden:(visiblePanel != nil)];
-    BOOL presented = _window.rootViewController.presentedViewController != nil;
+    // 系统翻译弹窗由系统异步呈现，触发后 presented 可能
+    // 还没挂上；标记在场期间按已呈现算，免全局窗被藏掉
+    // 连弹窗一起没。标记由看守在弹窗关闭/超时未弹时清。
+    BOOL presented = _window.rootViewController.presentedViewController != nil ||
+                     _systemTranslatePopupUp;
     BOOL need = _pins.count > 0 || _cropView != nil || visiblePanel != nil ||
                 _toastLabel != nil || _scanLineView != nil ||
                 visibleTranslate != nil || presented;
@@ -3915,6 +4022,71 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     });
 }
 
+// 系统翻译弹窗入口（服务选「系统翻译」时各翻译入口走这里，
+// 不走 STTranslateText 回填译文）：弹窗不回传译文，关掉
+// 弹窗回原界面（OCR 卡片/框选会话照常在）。SpringBoard
+// 侧弹窗挂全局窗根 VC，触发前先保活全局窗、触发后看守
+// presented 链，弹窗关掉/超时未弹就清标记交还窗口可见性；
+// 宿主进程（OCR 真 sheet 内）直接挂卡片视图，层级跟宿主。
+- (BOOL)stPresentSystemTranslationPopup:(NSString *)text
+                             sourceView:(UIView *)sourceView {
+    if (!text.length) return NO;
+    if (![self stIsSpringBoardProcess])
+        return STPresentSystemTranslationPopup(text, sourceView);
+    if (![self ensureWindow]) return NO;
+    if (_window.rootViewController.presentedViewController)
+        return NO; // 已有弹窗在场不叠系统翻译弹窗
+    _systemTranslatePopupUp = YES;
+    NSUInteger token = ++_systemTranslatePopupToken;
+    _window.hidden = NO;
+    BOOL ok = STPresentSystemTranslationPopup(text,
+        sourceView.window ? sourceView : [self rootView]);
+    if (!ok) {
+        _systemTranslatePopupUp = NO;
+        [self refreshWindowVisibility];
+        return NO;
+    }
+    [self stWatchSystemTranslationPopup:token seenPresented:NO
+                               waited:0];
+    return YES;
+}
+
+// 弹窗看守：每 0.5 秒查全局窗根 VC 的 presented 链。见过
+// 弹窗挂上后它消失 = 用户关了弹窗，清标记刷新窗口；3 秒
+// 还没挂上 = 系统没弹（动作被拒/语言不支持），同样清
+// 标记并记日志，免全局窗被标记永久保活、触摸/键盘被占。
+- (void)stWatchSystemTranslationPopup:(NSUInteger)token
+                      seenPresented:(BOOL)seenPresented
+                             waited:(NSTimeInterval)waited {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong || strong->_systemTranslatePopupToken != token ||
+            !strong->_systemTranslatePopupUp)
+            return;
+        BOOL presented =
+            strong->_window.rootViewController.presentedViewController != nil;
+        if (presented) {
+            [strong stWatchSystemTranslationPopup:token
+                                  seenPresented:YES
+                                         waited:waited + 0.5];
+            return;
+        }
+        if (seenPresented || waited + 0.5 >= 3.0) {
+            if (!seenPresented)
+                STDiagLog(@"system translate popup not presented in 3s");
+            strong->_systemTranslatePopupUp = NO;
+            [strong refreshWindowVisibility];
+            return;
+        }
+        [strong stWatchSystemTranslationPopup:token
+                              seenPresented:NO
+                                     waited:waited + 0.5];
+    });
+}
+
 - (BOOL)presentViewController:(UIViewController *)vc {
     // 宿主进程（OCR 真 sheet 在场时切语言弹窗/链接弹窗）：
     // 直接在宿主 top VC（即 sheet 本身）上呈现，层级天然正确。
@@ -3951,8 +4123,12 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 
 - (void)shareImage:(UIImage *)image sourceRect:(CGRect)rect {
     if (!image) return;
+    // 走数据源分享：弹窗顶部显示图片预览（见 STShareImageItemSource），
+    // 动作条分享与贴图长按分享共用此入口，两处一起生效。
+    STShareImageItemSource *source =
+        [[STShareImageItemSource alloc] initWithImage:image];
     UIActivityViewController *vc = [[UIActivityViewController alloc]
-        initWithActivityItems:@[image] applicationActivities:nil];
+        initWithActivityItems:@[source] applicationActivities:nil];
     if (vc.popoverPresentationController) {
         vc.popoverPresentationController.sourceView = [self rootView];
         vc.popoverPresentationController.sourceRect =
@@ -4458,31 +4634,27 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // ---------- 历史 ----------
 
 - (NSString *)historyDirectory {
-    // 历史目录迁到必可写的素材根下：旧目录在 <jb前缀>/Library/Application
-    // Support/ScreenshotTools/snap-history，打包后常为 root 0755，
+    // 历史贴图在素材根「历史贴图」夹（/var/mobile/截图工具/历史贴图，
+    // 必可写）：更旧目录在 <jb前缀>/Library/Application Support/
+    // ScreenshotTools/snap-history，打包后常为 root 0755，
     // SpringBoard(mobile) 建不了目录写不了文件且失败全静默 -> 历史永远空。
-    NSString *dir = [STAssetRootFolder()
-        stringByAppendingPathComponent:@"历史记录"];
+    NSString *dir = STHistoryFolder();
+    STEnsureAssetFolders();
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *error = nil;
-    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
-                        attributes:nil error:&error])
-        NSLog(@"[ScreenshotTools] history dir create failed %@: %@",
-              dir, error.localizedDescription);
-    // 一次性迁移旧目录已有记录（若旧目录恰好可写存过图）。
+    if (![fm fileExistsAtPath:dir])
+        NSLog(@"[ScreenshotTools] history dir create failed %@", dir);
+    // 一次性迁移旧目录已有记录（只复制缺失、不覆盖、不删源）：
+    // 旧素材根「历史记录」与 snap-history。index.plist 已有新版时
+    // 不覆盖，旧图文件补进来也不会串索引。
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        STCopyMissingAssetItems(
+            @"/var/mobile/Documents/截图工具素材/历史记录", dir);
         NSString *oldBase = STSharedSupportFolder();
-        if (!oldBase.length) return;
-        NSString *oldDir = [oldBase stringByAppendingPathComponent:@"snap-history"];
-        NSString *oldIndex = [oldDir stringByAppendingPathComponent:@"index.plist"];
-        NSString *newIndex = [dir stringByAppendingPathComponent:@"index.plist"];
-        if (![fm fileExistsAtPath:oldIndex] || [fm fileExistsAtPath:newIndex])
-            return;
-        for (NSString *name in [fm contentsOfDirectoryAtPath:oldDir error:nil])
-            [fm copyItemAtPath:[oldDir stringByAppendingPathComponent:name]
-                        toPath:[dir stringByAppendingPathComponent:name]
-                         error:nil];
+        if (oldBase.length)
+            STCopyMissingAssetItems(
+                [oldBase stringByAppendingPathComponent:@"snap-history"],
+                dir);
     });
     return dir;
 }
@@ -4627,7 +4799,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     return img;
 }
 
-// 历史缩略图：记录时生成固定尺寸 PNG 落盘（历史记录/缩略图/，在素材
+// 历史缩略图：记录时生成固定尺寸 PNG 落盘（历史贴图/缩略图/，在素材
 // 根下重装不丢）+ NSCache 内存缓存，SpringBoard 启动后台预热进内存。
 // 打开历史直接命中内存上图，不解原图、不空白等待；落盘缺失（旧记录）
 // 才降采样原图并补写落盘，之后同样免加载。只显示图，不显示来源标签。
@@ -4984,7 +5156,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：Prominent 毛玻璃 + 白底叠、无边线、关闭键+注释。
+// 卡）：外框只有 Prominent 毛玻璃、不叠白底、无边线、关闭
+// 键+注释；白底叠只在文本展示区与选中预览区（夕熙定）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
 - (UIView *)stOCRMakeSheetCardWithFrame:(CGRect)frame
@@ -5010,17 +5183,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     blur.tag = 9002;
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
-    // 白底叠：毛玻璃上再叠一层系统白（深色模式自动黑），
-    // 靠白底分层、不要任何边框线条围卡片/文本框。
-    UIView *whiteOverlay = [[UIView alloc] initWithFrame:card.bounds];
-    whiteOverlay.tag = 9004;
-    whiteOverlay.backgroundColor =
-        [UIColor.systemBackgroundColor colorWithAlphaComponent:0.72];
-    whiteOverlay.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth |
-        UIViewAutoresizingFlexibleHeight;
-    whiteOverlay.userInteractionEnabled = NO;
-    [card addSubview:whiteOverlay];
+    // 外框不叠白底（夕熙定）：周围只剩毛玻璃，白底叠只留
+    // 文本展示区与选中预览区两处，靠那两块白底分层。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -5042,9 +5206,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     UIButton *close = [UIButton buttonWithType:UIButtonTypeCustom];
     close.tag = 9005;
     close.frame = CGRectMake(cardW - 48, 12, 36, 34);
-    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"]
+    [close setImage:STOCRDuotoneIcon(@"close", UIColor.systemRedColor)
            forState:UIControlStateNormal];
-    close.tintColor = UIColor.secondaryLabelColor;
     [close addTarget:self action:@selector(dismissPanel)
     forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:close];
@@ -5054,8 +5217,9 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 }
 
 // 历史：居中系统原生背景卡片。OCR：照 HammerIt 底部 sheet
-// ——全宽贴底、从底部滑出、把手上下拖两档 detents、白底叠
-// 毛玻璃、无边框线条；切 App 不跟走、回来继续显示。
+// ——全宽贴底、从底部滑出、把手上下拖两档 detents、外框
+// 毛玻璃不叠白底（白底只在文本/预览区）、无边框线条；
+// 切 App 不跟走、回来继续显示。
 // 返回卡片本身，内容由调用方填充，深浅模式由语义色自动适配。
 - (UIView *)presentPanelWithTitle:(NSString *)title cardHeight:(CGFloat)cardHeight {
     return [self presentPanelWithTitle:title cardHeight:cardHeight cardWidth:0];
@@ -5865,6 +6029,20 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             strong->_ocrInFlight = NO;
             [strong showOCRResult:text translated:nil
                            notice:@"翻译服务未开启，请在设置→翻译服务开启"];
+            return;
+        }
+        if (STTranslateServiceValue() == STTranslateServiceSystem) {
+            // 系统翻译走系统弹窗（不回传译文）：OCR 原文照常
+            // 进 sheet 垫底，弹窗盖在上面，关掉弹窗回 sheet
+            // 还能选字复制；弹窗没打开则 sheet 提示里明说，
+            // 不回退其它服务掩盖。
+            [strong hideScanLine];
+            strong->_ocrInFlight = NO;
+            BOOL popupOK = [strong stPresentSystemTranslationPopup:text
+                                                        sourceView:[strong rootView]];
+            [strong showOCRResult:text translated:nil
+                           notice:popupOK ? nil
+                               : @"系统翻译弹窗打开失败"];
             return;
         }
         [strong showToast:@"翻译中…"];
@@ -7076,9 +7254,23 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                     : @"屏幕文字已是目标语言，无需翻译"];
             return;
         }
+        NSString *joined = [texts componentsJoinedByString:@"\n"];
+        if (STTranslateServiceValue() == STTranslateServiceSystem) {
+            // 系统翻译走系统弹窗（不回传译文）：全屏原位覆盖
+            // 在系统翻译下不成立，整屏待译段合并成一段弹系统
+            // 弹窗看译文；先撤等待期拦截层再弹，关掉弹窗回
+            // 原 App，不留覆盖层。等待期已切走则不弹、不把
+            // 原文带到别的 App。
+            BOOL ownerLeft = [strong stTranslateOwnerLeft];
+            [strong hideTranslateOverlay];
+            if (!ownerLeft &&
+                ![strong stPresentSystemTranslationPopup:joined
+                                              sourceView:[strong rootView]])
+                [strong showToast:@"系统翻译弹窗打开失败"];
+            return;
+        }
         // 合并一次请求：段间换行分隔。译文回行数与段数一致
         // 直接对位；不一致逐段补译（慢但不错位）。
-        NSString *joined = [texts componentsJoinedByString:@"\n"];
         STTranslateText(joined, ^(NSString *result, NSString *error) {
             STSnapManager *strong2 = weakSelf;
             if (!strong2 || generation != strong2->_ocrGeneration) return;
@@ -8657,8 +8849,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     modeSeg.frame = CGRectMake(16, 118, cardBounds.size.width - 32, 32);
     modeSeg.selectedSegmentIndex = [self stOCRSelectMode];
     modeSeg.selectedSegmentTintColor = UIColor.systemBlueColor;
-    modeSeg.backgroundColor =
-        [UIColor.systemBackgroundColor colorWithAlphaComponent:0.45]; // 白底叠、无边线
+    modeSeg.backgroundColor = UIColor.clearColor; // 外框不叠白底，白底只在文本/预览区
     [modeSeg setTitleTextAttributes:@{
         NSForegroundColorAttributeName: UIColor.whiteColor,
         NSFontAttributeName: [UIFont systemFontOfSize:14
@@ -8800,7 +8991,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     UIButton *selCopy = [UIButton buttonWithType:UIButtonTypeSystem];
     selCopy.tag = 9105;
     selCopy.hidden = YES;
-    [selCopy setImage:STOCRToolbarIcon(@"copy")
+    [selCopy setImage:STOCRDuotoneIcon(@"copy", UIColor.whiteColor)
              forState:UIControlStateNormal];
     selCopy.tintColor = UIColor.whiteColor;
     selCopy.titleLabel.font =
@@ -8847,9 +9038,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
     copy.tag = 9107;
     copy.frame = CGRectMake(12, 14, 42, 34);
-    [copy setImage:STOCRToolbarIcon(@"copy")
+    [copy setImage:STOCRDuotoneIcon(@"copy", UIColor.systemBlueColor)
           forState:UIControlStateNormal];
-    copy.tintColor = UIColor.labelColor;
     copy.layer.cornerRadius = 10;
     copy.layer.cornerCurve = kCACornerCurveContinuous;
     copy.accessibilityLabel = translateOn ? @"复制原文" : @"复制全部";
@@ -8868,9 +9058,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         UIButton *translate = [UIButton buttonWithType:UIButtonTypeSystem];
         translate.tag = 9102;
         translate.frame = CGRectMake(58, 14, 42, 34);
-        [translate setImage:STOCRToolbarIcon(@"translate")
+        [translate setImage:STOCRDuotoneIcon(@"translate",
+                                             UIColor.systemGreenColor)
                    forState:UIControlStateNormal];
-        translate.tintColor = UIColor.systemBlueColor;
         translate.layer.cornerRadius = 10;
         translate.layer.cornerCurve = kCACornerCurveContinuous;
         translate.accessibilityLabel = @"翻译";
@@ -8894,13 +9084,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         UIButton *toggle = [UIButton buttonWithType:UIButtonTypeSystem];
         toggle.tag = 9108;
         toggle.frame = CGRectMake(104, 14, 42, 34);
-        [toggle setImage:[UIImage systemImageNamed:@"arrow.left.arrow.right"
-                                 withConfiguration:
-            [UIImageSymbolConfiguration
-                configurationWithPointSize:17
-                                    weight:UIImageSymbolWeightSemibold]]
+        // 粗体双调 move-horizontal，与整行图标同风格；
+        // 没翻译时整键 alpha 变淡禁用，翻译后亮起。
+        [toggle setImage:STOCRDuotoneIcon(@"moveh",
+                                          UIColor.systemBlueColor)
                 forState:UIControlStateNormal];
-        toggle.tintColor = UIColor.secondaryLabelColor;
         toggle.enabled = NO;
         toggle.alpha = 0.25;
         toggle.layer.cornerRadius = 10;
@@ -8989,7 +9177,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         objc_setAssociatedObject(translate, &STOCRTranslatedKey, translated,
                                  OBJC_ASSOCIATION_COPY_NONATOMIC);
         // 翻译图标键变复制译文图标键。
-        [translate setImage:STOCRToolbarIcon(@"copy")
+        [translate setImage:STOCRDuotoneIcon(@"copy",
+                                             UIColor.systemBlueColor)
                    forState:UIControlStateNormal];
         translate.accessibilityLabel = @"复制译文";
         UILabel *translateCaption = (UILabel *)[card viewWithTag:9122];
@@ -9056,7 +9245,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(btn, &STOCRLongPressKey, nil,
                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    [btn setImage:STOCRToolbarIcon(@"translate")
+                    [btn setImage:STOCRDuotoneIcon(@"translate",
+                                                   UIColor.systemGreenColor)
                          forState:UIControlStateNormal];
                     btn.accessibilityLabel = @"翻译";
                     UILabel *caption = (UILabel *)
@@ -9094,6 +9284,16 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     }
     NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
     if (!text.length || !sender.enabled || _translateInFlight) return;
+    if (STTranslateServiceValue() == STTranslateServiceSystem) {
+        // 系统翻译走系统弹窗（不回传译文）：弹窗盖在卡片
+        // 上看/复制译文，关掉回卡片原文；按钮不切「复制
+        // 译文」、看原文键不亮（没有回填译文），长按切的
+        // 目标语言对弹窗不生效（弹窗记自己上次的语言）。
+        if (![self stPresentSystemTranslationPopup:text
+                                        sourceView:[self stOCRCardForView:sender] ?: sender])
+            [self showToast:@"系统翻译弹窗打开失败"];
+        return;
+    }
     _translateInFlight = YES; // 连点守卫（按钮禁用之外再加一层）
     sender.enabled = NO;
     sender.alpha = 0.35; // 图标键翻译中变淡

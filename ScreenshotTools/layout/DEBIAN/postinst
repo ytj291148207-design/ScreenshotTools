@@ -1,5 +1,5 @@
 #!/bin/sh
-# ScreenshotTools 安装后：清旧 CC 模块、建历史目录，并扎实拉起
+# ScreenshotTools 安装后：清旧 CC 模块、建素材目录并迁移旧素材，并扎实拉起
 # stocrtool 守护进程（OCR/扫码/系统翻译，Clippa clippad 模式）。
 # SB 内跑 Vision 真机实证 ANE dealloc 崩溃，故守护必须拉起来：
 # 探测实际 jbroot（dpkg 架构区分 rootless/roothide、/var/jb、
@@ -69,10 +69,41 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle"
-# 历史记录目录（SpringBoard 以 mobile 运行，必须可写）
-mkdir -p "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
-chown -R mobile:mobile "/var/mobile/Documents/截图工具素材" 2>/dev/null
-chmod 755 "/var/mobile/Documents/截图工具素材/历史记录" 2>/dev/null
+# 用户素材根 /var/mobile/截图工具/ 五夹（套壳素材/水印素材/历史贴图/
+# 图标素材/BGM）：建齐、mobile 可写，并把旧素材复制过来（只补缺失、
+# 不覆盖、不删源；运行时 STMigrateLegacyAssetFoldersIfNeeded 同口径兜底）。
+ASSETS="/var/mobile/截图工具"
+OLD_ASSETS="/var/mobile/Documents/截图工具素材"
+for D in "套壳素材" "水印素材" "历史贴图" "图标素材" "BGM"; do
+  mkdir -p "$ASSETS/$D" 2>/dev/null
+done
+migrate_assets() {
+  # $1 = 旧目录 $2 = 新目录；旧目录不存在直接跳过
+  [ -d "$1" ] || return 0
+  mkdir -p "$2" 2>/dev/null
+  cp -Rn "$1/." "$2/" 2>/dev/null
+}
+migrate_assets "$OLD_ASSETS/套壳素材" "$ASSETS/套壳素材"
+migrate_assets "$OLD_ASSETS/水印素材" "$ASSETS/水印素材"
+migrate_assets "$OLD_ASSETS/BGM素材" "$ASSETS/BGM"
+migrate_assets "$OLD_ASSETS/BGM" "$ASSETS/BGM"
+migrate_assets "$OLD_ASSETS/历史记录" "$ASSETS/历史贴图"
+migrate_assets "$OLD_ASSETS/历史贴图" "$ASSETS/历史贴图"
+migrate_assets "$OLD_ASSETS/图标素材" "$ASSETS/图标素材"
+migrate_assets "$SHARED/watermark_library" "$ASSETS/水印素材"
+migrate_assets "$SHARED/custom-icons" "$ASSETS/图标素材"
+migrate_assets "/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" "$ASSETS/BGM"
+# 更旧的 Preferences frames 里 UUID 命名的套壳素材夹
+for D in "$SHARED"/*/; do
+  NAME="$(basename "$D")"
+  case "$NAME" in
+    ????????-????-????-????-????????????)
+      migrate_assets "${D%/}" "$ASSETS/套壳素材/$NAME" ;;
+  esac
+done
+chown -R mobile:mobile "$ASSETS" 2>/dev/null
+chmod 755 "$ASSETS" "$ASSETS/套壳素材" "$ASSETS/水印素材" \
+  "$ASSETS/历史贴图" "$ASSETS/图标素材" "$ASSETS/BGM" 2>/dev/null
 
 TOOL="${JB}/usr/bin/stocrtool"
 PLIST_DIR="${JB}/Library/LaunchDaemons"

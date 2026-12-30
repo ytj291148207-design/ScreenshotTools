@@ -282,6 +282,16 @@ static BOOL STURLIsOurs(NSURL *url) {
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (text.length < 2) return;
     if (text.length > 6000) text = [text substringToIndex:6000];
+    if (STTranslateServiceValue() == STTranslateServiceSystem) {
+        // 系统翻译走系统弹窗（不回传译文）：直接在 Sileo/
+        // Saily 当前页面上弹系统翻译弹窗，不先弹咱们的
+        // 「翻译中…」页；弹窗没打开才用咱们的页明说失败，
+        // 不回退其它服务掩盖。
+        UIViewController *top = [self topViewController];
+        if (!STPresentSystemTranslationPopup(text, top.view))
+            [self presentText:@"翻译失败：系统翻译弹窗打开失败"];
+        return;
+    }
     [self presentText:@"翻译中…"];
     __weak typeof(self) weakSelf = self;
     STTranslateText(text, ^(NSString *translated, NSString *error) {

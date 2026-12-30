@@ -7,12 +7,72 @@
 #include <string.h>
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
-// 用户素材根目录（和 SnapFrame Lite 一样放在 /var/mobile/Documents 下）
+// 用户素材根目录（夕熙定）：/var/mobile/截图工具/，下分
+// 套壳素材 / 水印素材 / 历史贴图 / 图标素材 / BGM 五个文件夹。
+// 内部跨进程共享文件（OCR 守护 IPC、开关镜像、当前水印副本等）
+// 不在此目录，仍走各自的共享支持目录/Preferences，不随素材迁移。
 static inline NSString *STAssetRootFolder(void) {
-    return @"/var/mobile/Documents/截图工具素材";
+    return @"/var/mobile/截图工具";
 }
 static inline NSString *STFrameLibraryFolder(void) {
     return [STAssetRootFolder() stringByAppendingPathComponent:@"套壳素材"];
+}
+static inline NSString *STWatermarkLibraryFolder(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"水印素材"];
+}
+static inline NSString *STHistoryFolder(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"历史贴图"];
+}
+static inline NSString *STCustomIconFolder(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"图标素材"];
+}
+static inline NSString *STBGMFolderPath(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"BGM"];
+}
+// 建齐素材根+五夹（755 跨进程可读）；已存在不动作，失败静默
+// （沙盒进程可能建不了，postinst/设置/SpringBoard 会建）。
+static inline void STEnsureAssetFolders(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *dirs = @[STAssetRootFolder(),
+        STFrameLibraryFolder(), STWatermarkLibraryFolder(),
+        STHistoryFolder(), STCustomIconFolder(), STBGMFolderPath()];
+    for (NSString *dir in dirs) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                       attributes:@{NSFilePosixPermissions: @0755}
+                            error:nil];
+        chmod(dir.fileSystemRepresentation, 0755);
+    }
+}
+// 旧素材迁移用：把 srcDir 下缺失的文件/子目录递归复制到 dstDir，
+// 已有文件不覆盖、源不删除（幂等，可回滚）。跳过隐藏文件。
+static inline void STCopyMissingAssetItems(NSString *srcDir,
+                                           NSString *dstDir);
+static inline void STCopyMissingAssetItems(NSString *srcDir,
+                                           NSString *dstDir) {
+    if (!srcDir.length || !dstDir.length ||
+        [srcDir isEqualToString:dstDir]) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:srcDir isDirectory:&isDir] || !isDir)
+        return;
+    [fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @0755}
+                        error:nil];
+    chmod(dstDir.fileSystemRepresentation, 0755);
+    for (NSString *name in [fm contentsOfDirectoryAtPath:srcDir
+                                                    error:nil]) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *src = [srcDir stringByAppendingPathComponent:name];
+        NSString *dst = [dstDir stringByAppendingPathComponent:name];
+        BOOL subIsDir = NO;
+        [fm fileExistsAtPath:src isDirectory:&subIsDir];
+        if (subIsDir) {
+            STCopyMissingAssetItems(src, dst);
+        } else if (![fm fileExistsAtPath:dst]) {
+            if ([fm copyItemAtPath:src toPath:dst error:nil])
+                chmod(dst.fileSystemRepresentation, 0644);
+        }
+    }
 }
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
@@ -574,7 +634,7 @@ typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceGoogle = 1, // Google（免API，免密钥）
     STTranslateServiceYoudao = 2, // 有道翻译
     STTranslateServiceBaidu = 3,  // 百度翻译
-    STTranslateServiceSystem = 4, // 系统翻译（守护进程，失败不回退）
+    STTranslateServiceSystem = 4, // 系统翻译（系统弹窗，失败不回退）
     STTranslateServiceDeepL = 5   // DeepL（免API，网页免费接口，失败回退 Google）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
@@ -675,7 +735,7 @@ static inline id STPreferenceNumber(CFStringRef key) {
 }
 static inline NSArray<NSString *> *STWatermarkFallbackDirs(void);
 static inline id STWatermarkConfigValue(NSString *name) {
-    // 兼容无根环境：依次在共享支持目录 / Preferences frames / /var/tmp / 素材根目录查找 wm.cfg。
+    // 兼容无根环境：依次在共享支持目录 / Preferences frames / /var/tmp 查找 wm.cfg。
     for (NSString *dir in STWatermarkFallbackDirs()) {
         if (!dir.length) continue;
         NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"wm.cfg"]];
@@ -775,12 +835,11 @@ static inline void STListen(CFStringRef name, CFNotificationCallback callback) {
 }
 
 // 自定义按键图标：按图标 key（pin/copy/save/...）存 PNG，动作条/底部条/
-// 贴图长按菜单共用同一 key 即自动同步。存偏好 frames 目录（设置进程
-// mobile 写入、SpringBoard mobile 读取，rootless/roothide 均为真实
-// /var/mobile 路径；目录 755、文件 644 保证跨进程可读）。
-static inline NSString *STCustomIconFolder(void) {
-    return @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames/custom-icons";
-}
+// 贴图长按菜单共用同一 key 即自动同步。存素材根「图标素材」夹
+// （STCustomIconFolder，见文件头；设置进程 mobile 写入、SpringBoard
+// mobile 读取，rootless/roothide 均为真实 /var/mobile 路径；
+// 目录 755、文件 644 保证跨进程可读。宿主 App 沙盒可能读不到，
+// 读不到时回退内置图标，与旧 Preferences 路径同口径）。
 static inline NSString *STCustomIconPath(NSString *key) {
     if (!key.length) return nil;
     NSCharacterSet *bad = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
@@ -821,9 +880,7 @@ static inline BOOL STSaveCustomButtonIcon(NSString *key, UIImage *image) {
     NSData *png = UIImagePNGRepresentation(square);
     if (!png.length) return NO;
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:STCustomIconFolder() withIntermediateDirectories:YES
-                   attributes:@{NSFilePosixPermissions: @0755} error:nil];
-    chmod(STCustomIconFolder().fileSystemRepresentation, 0755);
+    STEnsureAssetFolders();
     if (![png writeToFile:path atomically:YES]) return NO;
     chmod(path.fileSystemRepresentation, 0644);
     return YES;
@@ -833,7 +890,12 @@ static inline void STRemoveCustomButtonIcon(NSString *key) {
     if (path) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 }
 static inline void STRemoveAllCustomButtonIcons(void) {
-    [[NSFileManager defaultManager] removeItemAtPath:STCustomIconFolder() error:nil];
+    // 只清「图标素材」夹内文件，文件夹本身保留（素材根五夹常驻）。
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:STCustomIconFolder()
+                                                    error:nil])
+        [fm removeItemAtPath:[STCustomIconFolder()
+            stringByAppendingPathComponent:name] error:nil];
 }
 
 static inline NSArray<NSString *> *STLiveMarkerPaths(void) {
@@ -1076,7 +1138,7 @@ static inline void STClearSourceFingerprints(void) {
     [[NSFileManager defaultManager] removeItemAtPath:countPath error:nil];
 }
 static inline NSURL *STBGMFolder(void) {
-    return [NSURL fileURLWithPath:[STAssetRootFolder() stringByAppendingPathComponent:@"BGM素材"] isDirectory:YES];
+    return [NSURL fileURLWithPath:STBGMFolderPath() isDirectory:YES];
 }
 static inline NSArray<NSURL *> *STBGMURLs(void) {
     NSArray<NSURL *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:STBGMFolder()
@@ -1154,39 +1216,63 @@ static inline NSString *STWatermarkPath(void) {
     return [STSharedSupportFolder() stringByAppendingPathComponent:@"watermark.png"];
 }
 #define ST_WATERMARK_ACTIVE_KEY CFSTR("STWatermarkActiveFile")
-static inline NSString *STWatermarkLibraryFolder(void) {
-    return [STAssetRootFolder() stringByAppendingPathComponent:@"水印素材"];
-}
-// 把旧版放在 Preferences/...frames 里的套壳素材文件夹和水印素材复制到新目录（幂等）。
+// 把旧版素材复制到新素材根 /var/mobile/截图工具/ 五夹（幂等、
+// 只复制不删除、已有不覆盖）：旧根 /var/mobile/Documents/截图工具素材
+// 下的套壳/水印/BGM素材/历史记录，以及更旧的 Preferences frames
+// 里的 UUID 套壳夹、watermark_library、custom-icons 与 .bgm 目录。
+// postinst 安装时也会做同一迁移，装完不用先开设置素材就在。
 static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
+    STEnsureAssetFolders();
+    NSString *oldRoot = @"/var/mobile/Documents/截图工具素材";
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"套壳素材"],
+        STFrameLibraryFolder());
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"水印素材"],
+        STWatermarkLibraryFolder());
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"BGM素材"],
+        STBGMFolderPath());
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"BGM"],
+        STBGMFolderPath());
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"历史记录"],
+        STHistoryFolder());
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"历史贴图"],
+        STHistoryFolder());
+    STCopyMissingAssetItems(
+        [oldRoot stringByAppendingPathComponent:@"图标素材"],
+        STCustomIconFolder());
+    NSString *oldFrames =
+        @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *oldFrames = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames";
-    NSString *framesNew = STFrameLibraryFolder();
-    NSString *wmNew = STWatermarkLibraryFolder();
-    if (![fm fileExistsAtPath:framesNew]) [fm createDirectoryAtPath:framesNew withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![fm fileExistsAtPath:wmNew]) [fm createDirectoryAtPath:wmNew withIntermediateDirectories:YES attributes:nil error:nil];
-    NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:oldFrames error:nil];
-    for (NSString *sub in subs) {
+    for (NSString *sub in [fm contentsOfDirectoryAtPath:oldFrames
+                                                  error:nil]) {
         if (![[NSUUID alloc] initWithUUIDString:sub]) continue;
-        NSString *dst = [framesNew stringByAppendingPathComponent:sub];
-        if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldFrames stringByAppendingPathComponent:sub] toPath:dst error:nil];
+        STCopyMissingAssetItems(
+            [oldFrames stringByAppendingPathComponent:sub],
+            [STFrameLibraryFolder() stringByAppendingPathComponent:sub]);
     }
-    NSString *oldWm = [oldFrames stringByAppendingPathComponent:@"watermark_library"];
-    NSArray<NSString *> *wms = [fm contentsOfDirectoryAtPath:oldWm error:nil];
-    for (NSString *name in wms) {
-        if (![name.pathExtension.lowercaseString isEqualToString:@"png"]) continue;
-        NSString *dst = [wmNew stringByAppendingPathComponent:name];
-        if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldWm stringByAppendingPathComponent:name] toPath:dst error:nil];
-    }
-    // BGM 素材
-    NSString *bgmNew = [STAssetRootFolder() stringByAppendingPathComponent:@"BGM素材"];
-    if (![fm fileExistsAtPath:bgmNew]) [fm createDirectoryAtPath:bgmNew withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *oldBgm = @"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm";
-    NSArray<NSString *> *bgms = [fm contentsOfDirectoryAtPath:oldBgm error:nil];
-    for (NSString *name in bgms) {
-        if ([name hasPrefix:@"."]) continue;
-        NSString *dst = [bgmNew stringByAppendingPathComponent:name];
-        if (![fm fileExistsAtPath:dst]) [fm copyItemAtPath:[oldBgm stringByAppendingPathComponent:name] toPath:dst error:nil];
+    STCopyMissingAssetItems(
+        [oldFrames stringByAppendingPathComponent:@"watermark_library"],
+        STWatermarkLibraryFolder());
+    STCopyMissingAssetItems(
+        [oldFrames stringByAppendingPathComponent:@"custom-icons"],
+        STCustomIconFolder());
+    STCopyMissingAssetItems(
+        @"/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm",
+        STBGMFolderPath());
+    // 旧素材根里可能落过水印开关标记/wm.cfg（内部文件）：补复制到
+    // Preferences frames 回退目录，素材根不再作回退目录免内部文件
+    // 混进用户素材夹。
+    for (NSString *name in @[@"wm.cfg", @"wm.shot", @"wm.frame",
+                             @"wm.long", @"wm.rec"]) {
+        NSString *src = [oldRoot stringByAppendingPathComponent:name];
+        NSString *dst = [oldFrames stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:src] && ![fm fileExistsAtPath:dst])
+            [fm copyItemAtPath:src toPath:dst error:nil];
     }
 }
 static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
@@ -1243,8 +1329,8 @@ static inline NSArray<NSString *> *STWatermarkFallbackDirs(void) {
     if (sf.length) [dirs addObject:sf];
     [dirs addObject:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"];
     [dirs addObject:@"/var/tmp"];
-    NSString *assets = STAssetRootFolder();
-    if (assets.length && ![dirs containsObject:assets]) [dirs addObject:assets];
+    // 素材根 /var/mobile/截图工具 不作回退目录：wm.cfg/标记是内部
+    // 文件，不混进用户素材夹（旧根里的已由迁移补到 Preferences）。
     return dirs;
 }
 static inline BOOL STWatermarkMarkerExistsAnywhere(CFStringRef key) {
