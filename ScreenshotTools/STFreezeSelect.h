@@ -62,9 +62,12 @@ extern "C" {
 #endif
 void STSnapHandleInterfaceOrientationChanged(void);
 // 全屏翻译覆盖层（含等待期拦截层）是否在场：Tweak.xm 的
-// SpringBoard home 手势判定 hook 据此拦截上滑回主屏/后台，
-// 覆盖层撤掉立即恢复。仅 SpringBoard 主线程读写。
+// SpringBoard home 手势判定 hook 据此在上滑回主屏/后台、
+// 横滑切 App 起手时先关掉译文再放行手势（滑后台可以，
+// 但译文不悬在 switcher/桌面/别的 App 上、回来也不恢复）。
+// 仅 SpringBoard 主线程读写。
 BOOL STFullscreenTranslateActive(void);
+void STFullscreenTranslateCloseForSystemGesture(void);
 #ifdef __cplusplus
 }
 #endif

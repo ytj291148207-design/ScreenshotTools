@@ -486,21 +486,26 @@ static inline UIImage *STButtonCustomIconImage(UIImage *original,
     return img ? [img imageWithRenderingMode:
         UIImageRenderingModeAlwaysOriginal] : original;
 }
-// 套壳结果去向：0 相册（默认）1 粘贴板 2 每次询问。不再悬浮贴图。
+// 套壳结果去向：0 相册（默认）1 粘贴板 2 每次询问
+// 3 相册与粘贴板（成品同时存相册+复制到粘贴板）。不再悬浮贴图。
+// 值 2 保留给每次询问兼容已选用户，新增双交付用 3。
 #define ST_FRAME_RESULT_KEY CFSTR("STFrameResultDestination")
 typedef NS_ENUM(NSInteger, STFrameResultDestination) {
     STFrameResultAlbum = 0,
     STFrameResultPasteboard = 1,
-    STFrameResultAsk = 2
+    STFrameResultAsk = 2,
+    STFrameResultAlbumAndPasteboard = 3
 };
 static inline NSInteger STFrameResultDestinationValue(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_FRAME_RESULT_KEY, ST_DOMAIN));
     NSInteger v = [stored isKindOfClass:NSNumber.class] ? [stored integerValue] : 0;
-    return MAX(0, MIN(2, v));
+    return MAX(0, MIN(3, v));
 }
 static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
-    return v == 1 ? @"粘贴板" : (v == 2 ? @"每次询问" : @"相册");
+    return v == 1 ? @"粘贴板" :
+        (v == 2 ? @"每次询问" :
+        (v == 3 ? @"相册与粘贴板" : @"相册"));
 }
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"雪白", @"翠绿", @"冰蓝", @"芋紫", @"焰红", @"纯金",

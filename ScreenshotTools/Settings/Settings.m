@@ -66,6 +66,47 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
+
+// 自定义图标从系统「文件」选图：与相册共用保存口径（中心裁正方形
+// 144px PNG、保透明）。文件为安全作用域 URL，读完即释放；超大文件
+// 直接拒绝，避免在设置进程里整图解码吃内存。
+static void STPresentCustomIconFilePicker(
+    UIViewController<UIDocumentPickerDelegate> *controller) {
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeImage] asCopy:NO];
+    picker.delegate = controller;
+    picker.allowsMultipleSelection = NO;
+    [controller presentViewController:picker animated:YES completion:nil];
+}
+static BOOL STSaveCustomIconFromFileURL(NSString *key, NSURL *url) {
+    if (!key.length || !url) return NO;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSNumber *size = nil;
+    [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    NSData *data = nil;
+    if (!size || size.unsignedLongLongValue <= 64 * 1024 * 1024)
+        data = [NSData dataWithContentsOfURL:url options:0 error:nil];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!data.length || data.length > 64 * 1024 * 1024) return NO;
+    UIImage *image = [UIImage imageWithData:data];
+    return image.CGImage && STSaveCustomButtonIcon(key, image);
+}
+static void STShowCustomIconFileError(UIViewController *controller) {
+    // 等文件选取器收起后再弹，免得被正在关闭的选取器挡住。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!controller || controller.presentedViewController) return;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"读取图片失败"
+                             message:@"请选择 PNG/JPG 等图片文件。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确定"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [controller presentViewController:alert animated:YES completion:nil];
+    });
+}
+
 // 带内边距的 UILabel：让版本徽标的蓝色圆角背景完整包住文字。
 @interface STPaddedLabel : UILabel
 @property(nonatomic) UIEdgeInsets contentInsets;
@@ -183,7 +224,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @property(nonatomic, strong) UISwitch *urlInstantSwitch;
 @property(nonatomic, strong) UISwitch *urlFreezeSwitch;
 @end
-@interface STCustomIconSettingsController : STSettingsTableController <PHPickerViewControllerDelegate>
+@interface STCustomIconSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property(nonatomic, copy) NSString *pendingIconKey;
 @end
 @interface STAppearanceSettingsController : STSettingsTableController <UIColorPickerViewControllerDelegate>
@@ -192,7 +233,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @interface STButtonGlowTierController : UIViewController
 @end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
-@interface STActionBarSettingsController : STSettingsTableController <PHPickerViewControllerDelegate>
+@interface STActionBarSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property(nonatomic, copy) NSString *pendingIconKey; // 正在换图标的按键 key
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *order; // 按键 id 排列，与顺序偏好一致
 @property(nonatomic, strong) UIView *dragSnapshot;
@@ -621,7 +662,10 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
             alertControllerWithTitle:@"套壳结果" message:@"套壳成品去向"
             preferredStyle:UIAlertControllerStyleActionSheet];
         __weak typeof(self) weakSelf = self;
-        for (NSInteger dest = 0; dest < 3; dest++) {
+        // 展示顺序：相册/粘贴板/相册与粘贴板/每次询问
+        // （值序 0/1/3/2，每次询问值 2 不变兼容已选用户）。
+        for (NSNumber *destNumber in @[@0, @1, @3, @2]) {
+            NSInteger dest = destNumber.integerValue;
             NSString *title = STFrameResultDestinationTitle(dest);
             if (dest == STFrameResultDestinationValue())
                 title = [title stringByAppendingString:@" ✓"];
@@ -1806,6 +1850,13 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         picker.delegate = strong;
         [strong presentViewController:picker animated:YES completion:nil];
     }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从文件选择图片"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        STActionBarSettingsController *strong = weakSelf;
+        if (!strong) return;
+        strong.pendingIconKey = key;
+        STPresentCustomIconFilePicker(strong);
+    }]];
     if (hasCustom) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认图标"
             style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
@@ -1842,6 +1893,21 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
             (void)error;
         });
     }];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSString *key = self.pendingIconKey;
+    self.pendingIconKey = nil;
+    if (!urls.count || !key.length) return;
+    if (STSaveCustomIconFromFileURL(key, urls.firstObject)) {
+        STPost(ST_CHANGED);
+        [self.tableView reloadData];
+    } else {
+        STShowCustomIconFileError(self);
+    }
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.pendingIconKey = nil;
 }
 - (UIColor *)iconTintColorForName:(NSString *)name {
     static NSDictionary<NSString *, UIColor *> *tints;
@@ -2720,19 +2786,19 @@ static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked,
 }
 
 // 密钥隐藏状态按偏好键持久化到偏好域（<密钥键>.hidden）：
-// 此前只存内存，注销/重装插件后状态丢失、恢复明文常开。
-// 无记录（首次/重装偏好被清）默认不隐藏（明文）；用户点小眼睛
-// 隐藏后写显式 YES、再显示写 NO，重装/注销/切换服务/深浅
-// 模式 reloadData 重建 cell 都按存值恢复，只记住用户选择。
+// 无记录（首次/重装偏好被清）默认隐藏（圆点、小眼睛关闭）；
+// 用户点小眼睛显示后写显式 NO、再隐藏写 YES，重装/注销/
+// 切换服务/深浅模式 reloadData 重建 cell 都按存值恢复，
+// 记住用户选择，不再每次重装恢复明文常开。
 static BOOL STSecretIsHidden(NSString *key) {
-    if (!key.length) return NO;
+    if (!key.length) return YES;
     CFPreferencesAppSynchronize(ST_DOMAIN);
     NSString *hiddenKey = [key stringByAppendingString:@".hidden"];
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(
         (__bridge CFStringRef)hiddenKey, ST_DOMAIN));
     if ([value isKindOfClass:[NSNumber class]])
         return [value boolValue];
-    return NO; // 默认不隐藏
+    return YES; // 默认隐藏
 }
 static void STSecretSetHidden(NSString *key, BOOL hidden) {
     if (!key.length) return;
@@ -2782,8 +2848,8 @@ static void STSecretSetHidden(NSString *key, BOOL hidden) {
 @end
 
 // 密钥行：标题左、可见输入框右（原只有标题+箭头、点开弹窗才有框，
-// 用户看不到账号/密码填哪）。语义色深浅都清晰，默认明文不隐藏，
-// 小眼睛可切圆点隐藏；显隐状态持久化，重装/重建 cell 后仍保持。
+// 用户看不到账号/密码填哪）。语义色深浅都清晰，默认圆点隐藏，
+// 小眼睛可切明文显示；显隐状态持久化，重装/重建 cell 后仍保持。
 static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -2804,7 +2870,7 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
             attributes:@{NSForegroundColorAttributeName:
                              UIColor.secondaryLabelColor}];
     BOOL hidden = STSecretIsHidden((__bridge NSString *)key);
-    field.secureTextEntry = hidden; // 默认明文；存过隐藏才圆点
+    field.secureTextEntry = hidden; // 默认圆点隐藏；存过显示才明文
     field.textColor = UIColor.labelColor;
     field.backgroundColor = UIColor.secondarySystemFillColor;
     field.layer.cornerRadius = 8;
@@ -2823,7 +2889,7 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     forControlEvents:UIControlEventEditingDidEndOnExit];
     field.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:field];
-    // 小眼睛：默认明文（eye），点按切隐藏（eye.slash），再点显示；
+    // 小眼睛：默认隐藏（eye.slash），点按切显示（eye），再点隐藏；
     // 图标跟随持久化的隐藏状态，重装/测试刷新后保持用户选择。
     UIButton *eye = [UIButton buttonWithType:UIButtonTypeSystem];
     [eye setImage:[UIImage systemImageNamed:hidden ? @"eye.slash" : @"eye"]
@@ -3522,7 +3588,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (section == 0)
-        return @"点任意行从相册选图更换图标，PNG/JPG 均可，透明 PNG 效果最好。同名功能在各界面共用一张图，改一处同步。";
+        return @"点任意行从相册或文件选图更换图标，PNG/JPG 均可，透明 PNG 效果最好。同名功能在各界面共用一张图，改一处同步。";
     return nil;
 }
 - (UIImage *)defaultIconForKey:(NSString *)key section:(NSInteger)section {
@@ -3602,6 +3668,13 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         picker.delegate = strong;
         [strong presentViewController:picker animated:YES completion:nil];
     }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从文件选择图片"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        STCustomIconSettingsController *strong = weakSelf;
+        if (!strong) return;
+        strong.pendingIconKey = key;
+        STPresentCustomIconFilePicker(strong);
+    }]];
     if (STHasCustomButtonIcon(key)) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认图标"
             style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
@@ -3639,5 +3712,20 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             (void)error;
         });
     }];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSString *key = self.pendingIconKey;
+    self.pendingIconKey = nil;
+    if (!urls.count || !key.length) return;
+    if (STSaveCustomIconFromFileURL(key, urls.firstObject)) {
+        STPost(ST_CHANGED);
+        [self.tableView reloadData];
+    } else {
+        STShowCustomIconFileError(self);
+    }
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.pendingIconKey = nil;
 }
 @end

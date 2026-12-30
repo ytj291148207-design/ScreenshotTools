@@ -310,12 +310,12 @@ void STShowOverlayToast(NSString *text, BOOL ok) {
     });
 }
 
-// URL 套壳去向与框选套壳一致（STFrameResultDestinationValue 三档：
-// 相册/粘贴板/询问弹窗）。询问模式先抓屏、再弹窗、后台合成并行，
+// URL 套壳去向与框选套壳一致（STFrameResultDestinationValue 四档：
+// 相册/粘贴板/相册与粘贴板/询问弹窗）。询问模式先抓屏、再弹窗、后台合成并行，
 // 点选早于合成完成记下选择、合成一好立即交付；取消丢弃成品。
 // 以下状态只在主线程读写。
 static NSUInteger gURLFrameGeneration;
-static NSInteger gURLFramePendingChoice = -1;   // -1 未选 0 相册 1 粘贴板 2 取消
+static NSInteger gURLFramePendingChoice = -1;   // -1 未选 0 相册 1 粘贴板 2 取消 3 相册与粘贴板
 static UIImage *gURLFrameReadyImage;
 static NSData *gURLFrameReadyPNG;
 static BOOL gURLFrameReadyBuiltin;
@@ -327,18 +327,30 @@ static void STURLFrameDeliver(UIImage *output, NSData *pngData,
     gURLFrameReadyPNG = nil;
     gURLFramePendingChoice = -1;
     gURLFrameAskSheetUp = NO;
-    if (choice == 1) {
+    if (choice == 1 || choice == 3) {
         if (pngData.length)
             [UIPasteboard.generalPasteboard setData:pngData
                                   forPasteboardType:@"public.png"];
         else
             UIPasteboard.generalPasteboard.image = output;
-        STShowURLToast(@"URL套壳：已复制到粘贴板", YES);
-        return;
+        if (choice == 1) {
+            STShowURLToast(@"URL套壳：已复制到粘贴板", YES);
+            return;
+        }
+        // choice 3：粘贴板已复制，继续存相册，提示合并一句。
     }
     STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!success) { STShowURLToast(@"保存失败，请重试", NO); return; }
+            if (!success) {
+                STShowURLToast(choice == 3
+                    ? @"已复制到粘贴板，保存相册失败，请重试"
+                    : @"保存失败，请重试", NO);
+                return;
+            }
+            if (choice == 3) {
+                STShowURLToast(@"URL套壳：已保存到相册并复制到粘贴板", YES);
+                return;
+            }
             STShowURLToast(builtin ? @"URL套壳：已套壳当前画面（内置）" : @"URL套壳：已套壳当前画面", YES);
         });
     });
@@ -379,6 +391,9 @@ static void STRunURLFrameAction(void) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"复制到粘贴板"
             style:UIAlertActionStyleDefault
           handler:^(UIAlertAction *a) { STURLFrameAskChose(1, generation); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"相册与粘贴板"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *a) { STURLFrameAskChose(3, generation); }]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
             style:UIAlertActionStyleCancel
           handler:^(UIAlertAction *a) { STURLFrameAskChose(2, generation); }]];
@@ -398,8 +413,9 @@ static void STRunURLFrameAction(void) {
             else if (selection.kind == STFrameBuiltin) output = STApplyBuiltinDeviceFrame(current);
             if (output && watermarkImage && watermarkAfter) output = STWatermarkApplyToImage(output, watermarkImage) ?: output;
             BOOL builtin = selection.kind == STFrameBuiltin;
-            // 询问模式弹窗期间预编码 PNG，点粘贴板直接交付。
-            NSData *png = (output && dest == STFrameResultAsk)
+            // 涉及粘贴板的去向（粘贴板/相册与粘贴板/询问）预编码 PNG，
+            // 交付直接赋现成数据保透明；纯相册不编码。
+            NSData *png = (output && dest != STFrameResultAlbum)
                 ? UIImagePNGRepresentation(output) : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (generation != gURLFrameGeneration) return;
@@ -413,11 +429,13 @@ static void STRunURLFrameAction(void) {
                     STShowURLToast(@"套壳失败：素材不可用", NO);
                     return;
                 }
-                if (dest == STFrameResultPasteboard) {
-                    STURLFrameDeliver(output, nil, 1, builtin);
+                if (dest == STFrameResultPasteboard ||
+                    dest == STFrameResultAlbumAndPasteboard) {
+                    STURLFrameDeliver(output, png,
+                        dest == STFrameResultPasteboard ? 1 : 3, builtin);
                 } else if (dest == STFrameResultAsk) {
                     NSInteger choice = gURLFramePendingChoice;
-                    if (choice == 0 || choice == 1) {
+                    if (choice == 0 || choice == 1 || choice == 3) {
                         STURLFrameDeliver(output, png, choice, builtin);
                     } else if (choice == 2) {
                         gURLFramePendingChoice = -1;   // 已取消，丢弃

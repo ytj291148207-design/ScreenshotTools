@@ -18,18 +18,23 @@ static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 Spring
 %end
 %end
 
-// 全屏翻译上滑回后台拦截：根 VC 系统手势延后在 SpringBoard
-// 窗口上没被采纳（真机实测上滑照样退出），改 hook SpringBoard
-// home/fluid switcher 手势判定——覆盖层在场时判定直接返回
-// NO，手势起手即失败，不进 switcher、不回主屏，只能点右上
-// 关闭键关；覆盖层撤掉标记清零，判定原样放行。另有
-// STFreezeSelect 的 SBSystemGestureManager 禁用断言双拦。
-// 候选类逐个成组、%ctor 里查类存在且实现该方法才 %init，
-// 系统改名/删类时静默跳过，不给不存在的方法硬加 hook。
+// 全屏翻译上滑回后台：放行系统手势，但起手先把译文关掉。
+// 夕熙定版口径：滑后台/切 App 可以，翻译文字必须关掉——
+// 不再拦截 home/fluid switcher 手势（旧拦截判定 return NO +
+// 系统手势禁用断言 + 根 VC 延后全撤），改在手势判定里先
+// 销毁覆盖层（含等待期拦截层，旧翻译回调一并作废）再
+// %orig 放行，译文不悬在 switcher/桌面/别的 App 上，
+// 回原 App 也不恢复。候选类逐个成组、%ctor 里查类存在
+// 且实现该方法才 %init，系统改名/删类时静默跳过；万一
+// 判定 hook 没命中，STFreezeSelect 的前台轮询切走即销毁
+// 兜底。SBSystemGestureManager 是通用系统手势管理器、
+// 不只管 home 手势，不 hook 它，免下拉通知中心/控制中心
+// 也误关译文。
 %group STHomeGestureFluidManagerHooks
 %hook SBFluidSwitcherGestureManager
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (STFullscreenTranslateActive()) return NO;
+    if (STFullscreenTranslateActive())
+        STFullscreenTranslateCloseForSystemGesture();
     return %orig;
 }
 %end
@@ -38,7 +43,8 @@ static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 Spring
 %group STHomeGestureFluidVCHooks
 %hook SBFluidSwitcherViewController
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (STFullscreenTranslateActive()) return NO;
+    if (STFullscreenTranslateActive())
+        STFullscreenTranslateCloseForSystemGesture();
     return %orig;
 }
 %end
@@ -47,16 +53,8 @@ static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 Spring
 %group STHomeGestureControllerHooks
 %hook SBHomeGestureController
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (STFullscreenTranslateActive()) return NO;
-    return %orig;
-}
-%end
-%end
-
-%group STSystemGestureManagerHooks
-%hook SBSystemGestureManager
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (STFullscreenTranslateActive()) return NO;
+    if (STFullscreenTranslateActive())
+        STFullscreenTranslateCloseForSystemGesture();
     return %orig;
 }
 %end
@@ -405,7 +403,8 @@ static void STInstallSileoSailyTranslateIfNeeded(void) {
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
             if (NSClassFromString(@"SpringBoard"))
                 %init(STInterfaceOrientationHooks);
-            // home 手势判定 hook：类存在且实现判定方法才装。
+            // home 手势判定 hook（上滑起手关译文、放行手势）：
+            // 类存在且实现判定方法才装。
             if (STClassImplementsSelector(
                     @"SBFluidSwitcherGestureManager",
                     @selector(gestureRecognizerShouldBegin:)))
@@ -418,10 +417,6 @@ static void STInstallSileoSailyTranslateIfNeeded(void) {
                     @"SBHomeGestureController",
                     @selector(gestureRecognizerShouldBegin:)))
                 %init(STHomeGestureControllerHooks);
-            if (STClassImplementsSelector(
-                    @"SBSystemGestureManager",
-                    @selector(gestureRecognizerShouldBegin:)))
-                %init(STSystemGestureManagerHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
         }
