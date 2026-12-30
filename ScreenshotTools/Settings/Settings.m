@@ -3661,6 +3661,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             // 显示顺序弹窗/原生/百度/有道/DeepL/Google/有道免API，
             // 图标颜色跟服务走不跟行走（下标 service-1，6 为已删
             // 腾讯占位、数组留位对齐不显示）。
+            NSInteger service = STTranslateServiceForRow(path.row);
             NSArray<NSString *> *icons = @[@"translate", @"book",
                                            @"cloud", @"translate", @"translate",
                                            @"translate", @"book", @"translate"];
