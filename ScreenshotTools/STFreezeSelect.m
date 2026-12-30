@@ -86,7 +86,7 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 用户自定义图标优先原色显示，不被双调盖掉。
 // OCR 卡片背景：整卡只有一层 UIVisualEffectView 毛玻璃
 // （照 HammerIt blurEffectView 全卡 frame、最先
-// addSubview；档位升 SystemThickMaterial，见
+// addSubview；档位 SystemUltraThinMaterial，见
 // stOCRMakeSheetCardWithFrame）。文本区/图标键透明直接
 // 露毛玻璃，选中预览叠一层白，词块实色浮在毛玻璃上
 // （夕熙定）。
@@ -129,8 +129,19 @@ static UIColor *STOCRWordChipColor(void) {
     if (!storage.length || !range.length) return;
     [storage enumerateAttribute:name inRange:range options:0
         usingBlock:^(id value, NSRange attrRange, BOOL *stop) {
-        if (![value isKindOfClass:[UIColor class]] ||
-            !attrRange.length)
+        // 值是 @[颜色, 词序号]：序号让相邻词属性值互不相等，
+        // 免 enumerateAttribute 把同色相邻词合并成一整段、
+        // 多词共用一块背景（真机「运行 翻译 测试」连片根因：
+        // 中文词间无空格、共用同一颜色对象，属性段被合并）。
+        UIColor *chipColor = nil;
+        if ([value isKindOfClass:[NSArray class]] &&
+            [(NSArray *)value count] &&
+            [[(NSArray *)value firstObject]
+                isKindOfClass:[UIColor class]])
+            chipColor = [(NSArray *)value firstObject];
+        else if ([value isKindOfClass:[UIColor class]])
+            chipColor = value;
+        if (!chipColor || !attrRange.length)
             return;
         NSRange glyphRange = [self
             glyphRangeForCharacterRange:attrRange
@@ -145,7 +156,7 @@ static UIColor *STOCRWordChipColor(void) {
        effectiveRange:NULL];
         if ([kernValue isKindOfClass:[NSNumber class]])
             kern = MAX(0.0, kernValue.doubleValue);
-        [(UIColor *)value setFill];
+        [chipColor setFill];
         [self enumerateLineFragmentsForGlyphRange:glyphRange
             usingBlock:^(CGRect rect, CGRect usedRect,
                          NSTextContainer *container,
@@ -169,14 +180,8 @@ static UIColor *STOCRWordChipColor(void) {
                              cornerRadius:MIN(6.0,
                                               chip.size.height / 2.0)];
             [path fill];
-            // 细边定界：白块落在白色页面的毛玻璃上时，间隔缝
-            // 透出的底色与白块几乎同色、看着连成一片（真机图
-            // 「系统 vision」共用一整块）。每块描一圈半透细边，
-            // 任何底色上都看得出是独立一块；深色灰块/选中蓝块
-            // 同样适用，不抢字。
-            [[UIColor colorWithWhite:0.0 alpha:0.12] setStroke];
-            path.lineWidth = 0.5;
-            [path stroke];
+            // 不描边（夕熙定去掉词块线条）：每词独立一块靠
+            // 词间真实间隔缝分开，不靠细边定界。
         }];
     }];
 }
@@ -4244,7 +4249,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         // 退回 SB 本地触发：走原保活+看守路，失败明说。
         if (![strong ensureWindow] ||
             strong->_window.rootViewController.presentedViewController) {
-            [strong showToast:@"系统翻译弹窗打开失败"];
+            [strong showToast:@"Apple Translate（弹窗）打开失败"];
             return;
         }
         strong->_systemTranslatePopupUp = YES;
@@ -4256,7 +4261,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             strong->_systemTranslatePopupUp = NO;
             strong->_systemTranslatePopupText = nil;
             [strong refreshWindowVisibility];
-            [strong showToast:@"系统翻译弹窗打开失败"];
+            [strong showToast:@"Apple Translate（弹窗）打开失败"];
             return;
         }
         [strong stWatchSystemTranslationPopup:watchToken
@@ -4360,7 +4365,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         }
         if (total >= 3.5) {
             STDiagLog(@"system translate popup host not presented");
-            [strong stHostShowToast:@"系统翻译弹窗打开失败"
+            [strong stHostShowToast:@"Apple Translate（弹窗）打开失败"
                            progress:NO];
             return;
         }
@@ -4418,7 +4423,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             strong->_systemTranslatePopupText = nil;
             [strong refreshWindowVisibility];
             if (failed)
-                [strong showToast:@"系统翻译弹窗打开失败"];
+                [strong showToast:@"Apple Translate（弹窗）打开失败"];
             return;
         }
         [strong stWatchSystemTranslationPopup:token
@@ -5529,7 +5534,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：整卡一层 SystemThickMaterial 毛玻璃背景、无边线、
+// 卡）：整卡一层 SystemUltraThinMaterial 毛玻璃背景、无边线、
 // 无关闭键（下拉关闭）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
@@ -5549,14 +5554,15 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     // 背景）：宿主真 sheet 与本地兜底都自绘毛玻璃作整卡
     // 那一层。HammerIt 设置三档无/Regular/Prominent
     // （Localizable 实证），默认档位反汇编未实证到传值；
-    // #371 用 Prominent 真机仍嫌不够毛（夕熙反馈差点点），
-    // 升 SystemThickMaterial 最厚一档（iOS 13+，部署目标
-    // 15 无碍），底下内容只剩更糊的影子。系统 sheet 本身
+    // #371 Prominent 嫌不够毛升 SystemThickMaterial 后
+    // #372 真机又嫌太毛（夕熙定降狠点），直接降到
+    // SystemUltraThinMaterial 最薄一档（iOS 13+，部署
+    // 目标 15 无碍），底下内容影子更透。系统 sheet 本身
     // 不给材质——宿主 VC 与卡片都是透明底时底下内容会锐利
     // 透出来（#367 真机图实证），不能指望系统 sheet 垫底。
     UIVisualEffectView *blur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
+            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
     blur.frame = card.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleHeight;
@@ -6483,7 +6489,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                 [strong showToast:ocrNotice
                     ? [NSString stringWithFormat:
                         @"%@；系统翻译弹窗打开失败", ocrNotice]
-                    : @"系统翻译弹窗打开失败"];
+                    : @"Apple Translate（弹窗）打开失败"];
             }
             return;
         }
@@ -7729,7 +7735,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             // 翻译仍直接弹系统弹窗，不受影响。等待层/加载圈/
             // 关闭键/滑后台关译文口径与其它服务完全一致，
             // 兜底换服务的原因照常随 error toast 明说。
-            [strong showToast:@"系统翻译无法原位贴译文，已自动换服务翻译中…"];
+            [strong showToast:@"Apple Translate（弹窗）无法原位贴译文，已走 Apple Translate（原生）翻译中…"];
         }
         // 合并一次请求：段间换行分隔。译文回行数与段数一致
         // 直接对位；不一致逐段补译（慢但不错位）。
@@ -7878,14 +7884,20 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         // 词间间隔随字号走：原 15 号约 7.5pt、扣内边距只剩
         // 约 3.5pt 缝，白块落在白色页毛玻璃上缝与块同色、
         // 真机看着连片。拉大到 15 号约 11pt，扣各扩 2pt
-        // 内边距仍留约 7pt 空白缝，配词块细边一眼分得清。
+        // 内边距仍留约 7pt 空白缝，每词独立一块一眼分得清。
         CGFloat chipGap = MAX(10.0, fontSize * 0.75);
+        NSUInteger chipIndex = 0;
         for (NSValue *v in chipRanges) {
+            chipIndex++;
             NSRange token = v.rangeValue;
             if (!token.length || NSMaxRange(token) > text.length)
                 continue;
+            // 值带词序号：相邻词同色同对象会被属性段合并成
+            // 一整段绘制、多词共用一块（见绘制处注释）。空格
+            // 不在 token 范围内，不涂背景（空格无法选中）。
             [attr addAttribute:STOCRWordChipAttributeName
-                         value:chipColor range:token];
+                         value:@[chipColor, @(chipIndex)]
+                         range:token];
             // 词尾加 kern 把下一个词推开：原文无空格（中文、
             // dawd=当前温度 这类）也真实隔开；已有空格时少加
             // 一点免英文词距过宽；行尾/文末不加免撑宽折行。
@@ -8253,11 +8265,36 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             NSForegroundColorAttributeName: UIColor.whiteColor,
             NSUnderlineColorAttributeName: UIColor.whiteColor,
         } mutableCopy];
-        selectedAttrs[highlightMode == 2
-            ? STOCRWordSelectedAttributeName
-            : NSBackgroundColorAttributeName] =
+        UIColor *selectedColor =
             [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1];
-        [attr addAttributes:selectedAttrs range:v.rangeValue];
+        if (highlightMode == 2) {
+            [attr addAttributes:selectedAttrs range:v.rangeValue];
+            // 逐词选中按词逐块涂蓝：与未选中词块属性段求交，
+            // 每词一块、值带序号防相邻合并，空格不在词块段
+            // 内不涂背景（空格无法选中）。选中范围若不含词块
+            // 段（纯空格等）则不涂蓝块。
+            NSMutableArray<NSValue *> *chipPieces =
+                [NSMutableArray array];
+            [attr enumerateAttribute:STOCRWordChipAttributeName
+                             inRange:v.rangeValue options:0
+                          usingBlock:^(id value, NSRange chipRange,
+                                       BOOL *stop) {
+                if (value && chipRange.length)
+                    [chipPieces addObject:
+                        [NSValue valueWithRange:chipRange]];
+            }];
+            NSUInteger selectedIndex = 0;
+            for (NSValue *piece in chipPieces) {
+                selectedIndex++;
+                [attr addAttribute:STOCRWordSelectedAttributeName
+                             value:@[selectedColor, @(selectedIndex)]
+                             range:piece.rangeValue];
+            }
+        } else {
+            selectedAttrs[NSBackgroundColorAttributeName] =
+                selectedColor;
+            [attr addAttributes:selectedAttrs range:v.rangeValue];
+        }
     }
     CGPoint offset = tv.contentOffset;
     tv.attributedText = attr;
@@ -9622,9 +9659,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selPreview.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     selPreview.text = @"选中文字在此处预览";
     selPreview.textColor = UIColor.secondaryLabelColor;
-    // 预览无边框线条、背景叠一层白（夕熙定白 30%，取代
+    // 预览无边框线条、背景叠一层白（夕熙定白 50%，取代
     // HammerIt previewField 灰边框），圆角 10 靠白层定界。
-    selPreview.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.30];
+    // 选中预览与看原文/看译文共用此框，同为白 50%。
+    selPreview.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.50];
     selPreview.layer.cornerRadius = 10;
     selPreview.layer.cornerCurve = kCACornerCurveContinuous;
     selPreview.layer.borderWidth = 0;
@@ -9914,7 +9952,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         // 目标语言对弹窗不生效（弹窗记自己上次的语言）。
         if (![self stPresentSystemTranslationPopup:text
                                         sourceView:[self stOCRCardForView:sender] ?: sender])
-            [self showToast:@"系统翻译弹窗打开失败"];
+            [self showToast:@"Apple Translate（弹窗）打开失败"];
         return;
     }
     _translateInFlight = YES; // 连点守卫（按钮禁用之外再加一层）

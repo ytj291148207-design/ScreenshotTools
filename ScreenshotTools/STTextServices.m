@@ -2135,70 +2135,84 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
     });
 }
 
-static void STAppleInProcessTranslate(NSString *text,
-                                      STTranslateCompletion completion) {
-    STAppleInProcessAttempt(text, YES, 12.0,
-        ^(NSString *translated, NSString *dedicatedReason) {
+// Apple Translate（原生）：宿主进程内与守护进程两路并行竞速，
+// 任一先出译文即用，总限时 12 秒——超时/两路都失败把原因交
+// 兜底链换下一条并提示，不干等串行三路（旧串行最长 54 秒）。
+// 通道口径照 Clippa：translator 响应 dedicated selector 就走
+// dedicated YES，否则 plain，只跑一路不叠加。code=11 历史上
+// 宿主 dedicated/plain、守护三路都回过；守护 entitlements 已
+// 补 mach-lookup exception（translationd）与 private.translation，
+// 本服务即真机定案入口：日志 apple native in-process/daemon
+// 两行看哪路通。completion 主线程回调。
+static void STAppleNativeTranslate(NSString *text,
+                                   STTranslateCompletion completion) {
+    NSLock *lock = [NSLock new];
+    __block BOOL finished = NO;
+    __block NSString *inProcessReason = nil;
+    __block NSString *daemonReason = nil;
+    __block NSInteger failed = 0;
+    void (^finish)(NSString *, NSString *) =
+        ^(NSString *translated, NSString *reason) {
+        [lock lock];
+        if (finished) { [lock unlock]; return; }
+        finished = YES;
+        [lock unlock];
+        STDiagLog([NSString stringWithFormat:
+            @"apple native %@ in-process=%@ daemon=%@",
+            translated.length ? @"ok" : @"fail",
+            inProcessReason ?: @"-", daemonReason ?: @"-"]);
+        STTranslateFinish(completion, translated, reason);
+    };
+    void (^failOne)(BOOL, NSString *) = ^(BOOL isDaemon, NSString *reason) {
+        [lock lock];
+        if (isDaemon) daemonReason = reason ?: @"未返回译文";
+        else inProcessReason = reason ?: @"未返回译文";
+        failed++;
+        BOOL both = failed >= 2;
+        NSString *bothReason = both ? [NSString stringWithFormat:
+            @"Apple Translate（原生）失败：进程内 %@；守护 %@",
+            inProcessReason ?: @"未返回译文",
+            daemonReason ?: @"未返回译文"] : nil;
+        [lock unlock];
+        if (both) finish(nil, bothReason);
+    };
+    // 路一：宿主进程内（Clippa 单通道口径，限时 10 秒）。
+    STAppleInProcessAttempt(text, YES, 10.0,
+        ^(NSString *translated, NSString *reason) {
         NSString *trimmed = [translated
             stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (trimmed.length) {
-            completion(translated, nil);
-            return;
-        }
-        STAppleInProcessAttempt(text, NO, 8.0,
-            ^(NSString *plainTranslated, NSString *plainReason) {
-            NSString *plainTrimmed = [plainTranslated
-                stringByTrimmingCharactersInSet:
-                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (plainTrimmed.length) {
-                completion(plainTranslated, nil);
-                return;
-            }
-            completion(nil, [NSString stringWithFormat:
-                @"dedicated %@；plain %@",
-                dedicatedReason ?: @"未返回译文",
-                plainReason ?: @"未返回译文"]);
-        });
+        if (trimmed.length) finish(translated, nil);
+        else failOne(NO, reason);
     });
-}
-
-__attribute__((unused))
-static void STSystemTranslate(NSString *text, STTranslateCompletion completion) {
-    // 先宿主进程内（StayShot/HammerIt 同路身份），失败再守护
-    // 进程兜底；两路都失败报两路原因，不回退 Google。
-    STAppleInProcessTranslate(text,
-        ^(NSString *translated, NSString *inProcessReason) {
-        NSString *trimmed = [translated
-            stringByTrimmingCharactersInSet:
+    // 路二：守护进程（clippad 同架构，entitlements 带
+    // translationd mach-lookup exception），限时 11 秒。
+    dispatch_async(STLocalQueue(), ^{
+        __block NSString *result = nil;
+        __block NSString *err = nil;
+        STLocalRunSingleFlight(@"translate", &err, ^{
+            NSData *payload =
+                [text dataUsingEncoding:NSUTF8StringEncoding];
+            NSString *raw = STDaemonRequestSync(@"translate",
+                STAppleTargetLocaleId(), payload, @"txt", 11.0, &err);
+            result = [raw stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (trimmed.length) {
-            STTranslateFinish(completion, translated, nil);
-            return;
-        }
-        dispatch_async(STLocalQueue(), ^{
-            __block NSString *result = nil;
-            __block NSString *err = nil;
-            STLocalRunSingleFlight(@"translate", &err, ^{
-                NSData *payload =
-                    [text dataUsingEncoding:NSUTF8StringEncoding];
-                NSString *raw = STDaemonRequestSync(@"translate",
-                    STAppleTargetLocaleId(), payload, @"txt", 34.0, &err);
-                result = [raw stringByTrimmingCharactersInSet:
-                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                if (raw && !result.length && !err)
-                    err = @"未返回译文";
-            });
-            if (result.length) {
-                STTranslateFinish(completion, result, nil);
-                return;
-            }
-            NSString *reason = [NSString stringWithFormat:
-                @"系统翻译失败：进程内 %@；守护 %@",
-                inProcessReason ?: @"未返回译文",
-                err ?: @"未返回译文"];
-            STTranslateFinish(completion, nil, reason);
+            if (raw && !result.length && !err)
+                err = @"未返回译文";
         });
+        if (result.length) finish(result, nil);
+        else failOne(YES, err);
+    });
+    // 总限时：到点未出译文按超时失败，兜底链换下一条并提示。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(12.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [lock lock];
+        NSString *reason = [NSString stringWithFormat:
+            @"Apple Translate（原生）超时（进程内 %@；守护 %@）",
+            inProcessReason ?: @"未返回", daemonReason ?: @"未返回"];
+        [lock unlock];
+        finish(nil, reason);
     });
 }
 
@@ -2229,6 +2243,7 @@ static NSString *STTranslateServiceName(STTranslateService service) {
         case STTranslateServiceDeepL: return @"DeepL";
         case STTranslateServiceTencent: return @"腾讯翻译（免API）";
         case STTranslateServiceYoudaoFree: return @"有道翻译（免API）";
+        case STTranslateServiceAppleNative: return @"Apple Translate（原生）";
         default: return @"翻译服务";
     }
 }
@@ -2239,6 +2254,7 @@ static BOOL STTranslateServiceUsable(STTranslateService service) {
         case STTranslateServiceDeepL:
         case STTranslateServiceTencent: // 腾讯 TranSmart（已停服）
         case STTranslateServiceYoudaoFree: // 有道网页版
+        case STTranslateServiceAppleNative: // 原生直连，无需密钥
             return YES; // 免 API 无需密钥
         case STTranslateServiceBaidu:
             return STPrefString(ST_TRANSLATE_BAIDU_APP_ID_KEY).length &&
@@ -2260,6 +2276,7 @@ static void STTranslateRaw(STTranslateService service, NSString *text,
         case STTranslateServiceDeepL: STDeepLTranslateRaw(text, completion); break;
         case STTranslateServiceTencent: STTranSmartTranslateRaw(text, completion); break;
         case STTranslateServiceYoudaoFree: STYoudaoFreeTranslateRaw(text, completion); break;
+        case STTranslateServiceAppleNative: STAppleNativeTranslate(text, completion); break;
         default:
             STTranslateFinish(completion, nil, @"翻译服务未开启，请在设置→翻译服务开启");
             break;
@@ -2450,15 +2467,15 @@ static void STTranslateTextSingle(NSString *text,
             // 明说，不再干等直连 code=11，也不回退掩盖。
             STDiagLog(@"system translate via completion path (unwired entry)");
             STTranslateFinish(completion, nil,
-                @"系统翻译走系统弹窗，请从翻译入口打开");
+                @"Apple Translate（弹窗）请从翻译入口打开");
             return;
         }
-        // 全屏原位翻译（forceNonSystem）：弹窗不回传译文、
-        // 贴不回原文位置，夕熙定自动换能译的服务——以 DeepL
-        // 为主服务进非系统兜底链（腾讯已停服降为兜底），
-        // 失败再换有道免API→Google→腾讯→百度/有道密钥。
-        // 只影响本次全屏翻译，不改设置里选的「系统翻译」。
-        service = STTranslateServiceDeepL;
+        // 全屏原位翻译（forceNonSystem）：选弹窗时弹窗不回
+        // 传译文、贴不回原文位置，夕熙定改走 Apple Translate
+        // （原生）回填；原生超时/失败进兜底链换下一条
+        // （DeepL→有道免API→Google→腾讯→百度/有道密钥）并
+        // 提示原因。只影响本次全屏，不改设置里的选择。
+        service = STTranslateServiceAppleNative;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;
     STTranslateNonSystem(text, service, completion);

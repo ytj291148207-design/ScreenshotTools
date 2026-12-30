@@ -289,7 +289,7 @@ static BOOL STURLIsOurs(NSURL *url) {
         // 不回退其它服务掩盖。
         UIViewController *top = [self topViewController];
         if (!STPresentSystemTranslationPopup(text, top.view))
-            [self presentText:@"翻译失败：系统翻译弹窗打开失败"];
+            [self presentText:@"翻译失败：Apple Translate（弹窗）打开失败"];
         return;
     }
     [self presentText:@"翻译中…"];

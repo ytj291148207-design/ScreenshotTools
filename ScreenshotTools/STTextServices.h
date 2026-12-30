@@ -26,12 +26,11 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
-// 全屏原位翻译专用：译文必须回传才能贴回原文位置，系统翻译
-// 弹窗不回传译文，故服务选「系统翻译」时自动换能回传译文的
-// 非系统兜底链（腾讯翻译→DeepL→Google→百度/有道，填了密钥才试后两家）
-// 原位覆盖，不弹系统弹窗，也不改用户在设置里选的服务；选
-// 其它服务时与 STTranslateText 完全一致。选区翻译/OCR 卡片/
-// 翻译测试/Sileo 长按选系统翻译仍走下方系统弹窗，不受影响。
+// 全屏原位翻译专用：译文必须回传才能贴回原文位置。选
+// 「Apple Translate（弹窗）」时改走「Apple Translate（原生）」
+// 直连引擎回填，原生超时/失败进兜底链换下一条并提示原因；
+// 不改用户在设置里选的服务。选区翻译/OCR 卡片/翻译测试/
+// Sileo 长按选弹窗仍走下方系统弹窗，不受影响。
 FOUNDATION_EXPORT void STTranslateTextInPlace(
     NSString *text, STTranslateCompletion completion);
 

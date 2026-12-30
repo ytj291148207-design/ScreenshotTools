@@ -2081,7 +2081,7 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         NSString *f = nil; NSInteger c = 0;
         translated = STToolTranslateAttempt(
             translatorClass, requestClass, text, sourceId, targetId,
-            ded.boolValue ? 15.0 : 8.0, ded.boolValue, &f, &c);
+            ded.boolValue ? 7.0 : 4.0, ded.boolValue, &f, &c);
         if (translated.length) break;
         if (f.length) { failure = f; failureCode = c; }
     }

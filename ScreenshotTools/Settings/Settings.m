@@ -3258,14 +3258,16 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 }
 @end
 
-// 翻译服务显示顺序：系统翻译/百度翻译/有道翻译（密钥）/
-// 有道翻译（免API）/DeepL（免API）/Google（免API）/
-// 腾讯翻译（免API，已停服保留垫底）。枚举值不变，只改行序映射。
+// 翻译服务显示顺序：Apple Translate（弹窗）/Apple Translate
+// （原生）/百度翻译/有道翻译（密钥）/DeepL（免API）/Google
+// （免API）/有道翻译（免API）/腾讯翻译（免API，已停服垫底）。
+// 枚举值不变，只改行序映射。
 static NSInteger STTranslateServiceForRow(NSInteger row) {
     static const NSInteger order[] = {
-        STTranslateServiceSystem, STTranslateServiceBaidu,
-        STTranslateServiceYoudao, STTranslateServiceYoudaoFree,
-        STTranslateServiceDeepL, STTranslateServiceGoogle,
+        STTranslateServiceSystem, STTranslateServiceAppleNative,
+        STTranslateServiceBaidu,
+        STTranslateServiceYoudao, STTranslateServiceDeepL,
+        STTranslateServiceGoogle, STTranslateServiceYoudaoFree,
         STTranslateServiceTencent
     };
     if (row < 0 || row >= (NSInteger)(sizeof(order) / sizeof(order[0])))
@@ -3301,8 +3303,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/有道免API/
-        // DeepL/Google/腾讯免API，行号经 STTranslateServiceForRow 映射。
+        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/
+        // DeepL/Google/有道免API/腾讯免API，行号经 STTranslateServiceForRow 映射。
         case 0: return (NSInteger)STTranslateServiceTitles().count - 1;
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
@@ -3331,24 +3333,26 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
-            // 显示顺序系统/百度/有道/有道免API/DeepL/Google/腾讯，
+            // 显示顺序系统/百度/有道/DeepL/Google/有道免API/腾讯，
             // 图标颜色跟服务走不跟行走（下标 service-1）。
             NSInteger service = STTranslateServiceForRow(path.row);
+            // 下标 service-1，服务 1..8 共八项，新增原生补第八项。
             NSArray<NSString *> *icons = @[@"translate", @"book",
                                            @"cloud", @"translate", @"translate",
-                                           @"translate", @"book"];
+                                           @"translate", @"book", @"translate"];
             NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
                                            UIColor.systemPinkColor,
                                            UIColor.systemOrangeColor,
                                            UIColor.systemGreenColor,
                                            UIColor.systemTealColor,
                                            UIColor.systemIndigoColor,
-                                           UIColor.systemRedColor];
+                                           UIColor.systemRedColor,
+                                           UIColor.systemGreenColor];
             NSString *subtitle = nil;
             if (service == STTranslateServiceYoudaoFree)
                 subtitle = @"接口随时可能变化失效";
             else if (service == STTranslateServiceTencent)
-                subtitle = @"已停服，少量文字可能可用";
+                subtitle = @"已停服，偶尔能用但也不能用";
             return STServiceChoiceCell(STTranslateServiceTitles()[(NSUInteger)service],
                                        service == STTranslateServiceValue(),
                                        icons[(NSUInteger)(service - 1)],
@@ -3409,7 +3413,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             // 成功/失败框冒充结果，弹窗没打开才明说失败。
             if (!STPresentSystemTranslationPopup(sample, self.view))
                 STShowTestAlert(self, @"翻译失败",
-                    @"系统翻译弹窗打开失败", @"确定");
+                    @"Apple Translate（弹窗）打开失败", @"确定");
             return;
         }
         self.testRunning = YES;
