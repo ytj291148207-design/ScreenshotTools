@@ -243,7 +243,10 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
     if ([tableNames containsObject:name])
-        return [[cls alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        // 裸 Class 的 initWithStyle: 签名歧义（编译器会挑
+        // UISplitViewControllerStyle 那个），强转表格控制器定型。
+        return [(UITableViewController *)[cls alloc]
+            initWithStyle:UITableViewStyleInsetGrouped];
     if ([plainNames containsObject:name]) return [[cls alloc] init];
     return nil;
 }
