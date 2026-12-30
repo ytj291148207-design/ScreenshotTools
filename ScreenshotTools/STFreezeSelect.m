@@ -148,7 +148,7 @@ static NSAttributedString *STTranslateDisplayText(NSString *text,
 }
 // 全屏翻译覆盖层在场标记（refreshWindowVisibility 单点维护）：
 // 上滑回后台/横滑切 App 放行，但起手关译文——Tweak.xm 的
-// home 手势判定 hook 读此标记，在场就先销毁覆盖层再放行；
+// fluid switcher 起手 hook 读此标记，在场就先销毁覆盖层再放行；
 // 前台轮询切走即销毁兜底（见 stTranslateOwnerTimerFired）。
 static BOOL gSTFullscreenTranslateActive = NO;
 BOOL STFullscreenTranslateActive(void) {
@@ -208,6 +208,24 @@ static UIColor *STOCRPreviewGrayColor(void) {
             ? [UIColor colorWithWhite:1.0 alpha:0.10]
             : [UIColor colorWithWhite:0.0 alpha:0.06];
     }];
+}
+// OCR 卡片两档高度（夕熙定 50%/90%）：竖屏低档=屏高 50%、
+// 高档=90%（宿主真 sheet 封顶系统最大，实际约 89%）。
+// 横屏屏高只有约 400pt，50% 约 200pt，预览+标题+分段就
+// 占约 158pt、正文只剩约 30pt 没法看，故横屏低档保底
+// 300pt（约横屏高 70%，正文区约 120pt 起步），仍封顶
+// 高档 90% 不越档；iPad 横屏屏高大、50% 已超 300pt 时
+// 照 50% 走。size 为当前方向窗口/面板尺寸（宽>高=横屏）。
+static CGFloat STOCRSheetLowHeight(CGSize size) {
+    if (size.height < 1) return 0;
+    CGFloat low = size.height * 0.50;
+    if (size.width > size.height)
+        low = MAX(low, MIN(size.height * 0.90, 300.0));
+    return low;
+}
+static CGFloat STOCRSheetLowFraction(CGSize size) {
+    return size.height > 1
+        ? STOCRSheetLowHeight(size) / size.height : 0.50;
 }
 static NSString * const STOCRWordChipAttributeName =
     @"STOCRWordChipBackground";
@@ -1203,6 +1221,8 @@ static void STStoreSelection(CGRect rect) {
     UIColor *_buttonIconCustomColor; // 自定义图标色（nil 跟随炫光）
     BOOL _urlLongPressFired; // URL 长按已触发，吞掉随后松手的点按
     NSInteger _selectionStyle; // 选区框样式（applyAppearance 刷新，见 STShared）
+    CGFloat _buttonIconScale;  // 图标缩放缓存（applyAppearance 刷新，布局不读偏好）
+    BOOL _selectionGlow;       // 选区发光缓存（同上，updateLayers 每帧用）
     CGFloat _chromeRotation;   // 底部条/动作卡片相对内容的旋转角
 }
 
@@ -1241,6 +1261,7 @@ static void STStoreSelection(CGRect rect) {
                          mode:(STSnapMode)mode instant:(BOOL)instant {
     if ((self = [super initWithFrame:frame])) {
         _image = image; _mode = mode; _instant = instant;
+        _buttonIconScale = STButtonIconScale(); _selectionGlow = YES;
         // alpha 0.01 的底色保证合成器把触摸路由给本窗口（run #268 经验）；
         // 触发后整屏先压暗（见 updateLayers），触摸层保留不回归。
         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
@@ -1431,7 +1452,7 @@ static const CGFloat STCardButtonW = 54.0;
         UIImageView *iv = [[UIImageView alloc]
             initWithImage:STResolvedButtonIcon(icons[i], &customIcon)];
         STMarkCustomIconView(iv, customIcon);
-        CGFloat iconSize = 26.0 * STButtonIconScale();
+        CGFloat iconSize = 26.0 * _buttonIconScale;
         iv.frame = CGRectMake((STCardButtonW - iconSize) / 2.0,
                               MAX(2.0, (40.0 - iconSize) / 2.0), iconSize, iconSize);
         iv.contentMode = UIViewContentModeScaleAspectFit;
@@ -1646,7 +1667,9 @@ static const char STGlowOriginalImageKey;
     _border.lineCap = _borderDark.lineCap = _borderGlow.lineCap = kCALineCapButt;
     _border.lineJoin = _borderDark.lineJoin = _borderGlow.lineJoin = kCALineJoinMiter;
     // 发光：辉光层描边+阴影同框色；关则整层隐藏（updateLayers 同步 path）。
+    _buttonIconScale = STButtonIconScale();
     BOOL glow = STSelectionFrameGlowEnabled();
+    _selectionGlow = glow;
     _borderGlow.hidden = _handlesGlow.hidden = !glow;
     _borderGlow.strokeColor = [frame colorWithAlphaComponent:0.55].CGColor;
     _borderGlow.shadowColor = frame.CGColor;
@@ -1707,8 +1730,12 @@ static const char STGlowOriginalImageKey;
     _buttonIconCustomColor = STButtonIconCustomColor();
     _buttonGlowOn = _buttonGlowTier > 0 || _buttonIconCustomColor != nil;
     if (_buttonGlowOn) {
-        [self refreshButtonGlow];
-        if (self.window) [self startButtonGlowAnimation];
+        // 未上屏（init 阶段）不逐个渲染炫光图标堵触发首帧；
+        // presentAnimated 上屏后下一 runloop 再刷（见下）。
+        if (self.window) {
+            [self refreshButtonGlow];
+            [self startButtonGlowAnimation];
+        }
     } else {
         [self stopButtonGlowAnimation];
         [self clearButtonGlowShadows];
@@ -1767,7 +1794,7 @@ static const char STGlowOriginalImageKey;
         UIImageView *iv = [[UIImageView alloc]
             initWithImage:STResolvedButtonIcon(icons[bid], &customIcon)];
         STMarkCustomIconView(iv, customIcon);
-        CGFloat iconSize = 26.0 * STButtonIconScale();
+        CGFloat iconSize = 26.0 * _buttonIconScale;
         iv.frame = CGRectMake((bw - iconSize) / 2.0,
                               MAX(1.0, (36.0 - iconSize) / 2.0), iconSize, iconSize);
         iv.contentMode = UIViewContentModeScaleAspectFit;
@@ -1853,7 +1880,7 @@ static const char STGlowOriginalImageKey;
         btnIndex++;
         for (UIView *sub in v.subviews) {
             if ([sub isKindOfClass:UIImageView.class]) {
-                CGFloat iconSize = 26.0 * STButtonIconScale();
+                CGFloat iconSize = 26.0 * _buttonIconScale;
                 sub.frame = CGRectMake((bw - iconSize) / 2.0,
                                        MAX(1.0, (36.0 - iconSize) / 2.0),
                                        iconSize, iconSize);
@@ -1938,7 +1965,17 @@ static const char STGlowOriginalImageKey;
 
 - (void)presentAnimated {
     [self applyAppearance]; // 设置「外观」改色后下次触发即生效
-    [self startButtonGlowAnimation]; // 炫彩发光开时流动（关时内部直接返回）
+    if (_buttonGlowOn) {
+        // 炫光图标逐个渐变渲染不堵卡片首帧：先让卡片/底部条
+        // 上屏，下一 runloop 再刷炫光并起流动（差一帧无感）。
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STCropView *strong = weakSelf;
+            if (!strong || !strong.window || !strong->_buttonGlowOn) return;
+            [strong refreshButtonGlow];
+            [strong startButtonGlowAnimation];
+        });
+    }
     _dim.opacity = 0;
     [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
     if (!_instant) {
@@ -1986,7 +2023,7 @@ static const char STGlowOriginalImageKey;
         (_selectionStyle == STSelectionFrameStyleFourSides);
     _border.hidden = _borderDark.hidden = !_hasSel;
     _handles.hidden = _handlesCore.hidden = !_hasSel || noHandles;
-    BOOL glowOn = _hasSel && STSelectionFrameGlowEnabled();
+    BOOL glowOn = _hasSel && _selectionGlow; // 缓存值，拖动每帧不读偏好
     _borderGlow.hidden = !glowOn;
     _handlesGlow.hidden = !glowOn || noHandles;
     _guides.hidden = !(_hasSel && _dragging);
@@ -2159,7 +2196,7 @@ static const char STGlowOriginalImageKey;
     CGFloat rightX = barW - 8;
     if (_cardCloseButton) {
         _cardCloseButton.frame = CGRectMake(rightX - 40, 2, 40, STCardHeaderH - 4);
-        CGFloat closeIcon = 22.0 * STButtonIconScale();
+        CGFloat closeIcon = 22.0 * _buttonIconScale;
         for (UIView *sub in _cardCloseButton.subviews)
             if ([sub isKindOfClass:UIImageView.class])
                 sub.frame = CGRectMake((40.0 - closeIcon) / 2.0,
@@ -2171,7 +2208,7 @@ static const char STGlowOriginalImageKey;
         _cardHistoryButton.frame = CGRectMake(rightX - 78, 2, 78, STCardHeaderH - 4);
         for (UIView *sub in _cardHistoryButton.subviews) {
             if ([sub isKindOfClass:UIImageView.class]) {
-                CGFloat histIcon = 22.0 * STButtonIconScale();
+                CGFloat histIcon = 22.0 * _buttonIconScale;
                 sub.frame = CGRectMake(MAX(0.0, 15.0 - histIcon / 2.0),
                                        (STCardHeaderH - 4 - histIcon) / 2.0,
                                        histIcon, histIcon);
@@ -3004,7 +3041,7 @@ static const char STGlowOriginalImageKey;
 - (void)showToast:(NSString *)text;
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text;
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text
-                                 wordChips:(BOOL)wordChips;
+                                 chipsMode:(NSInteger)chipsMode;
 - (CGFloat)stOCRFontSize;
 - (void)stOCRApplyTranslated:(NSString *)translated
                     original:(NSString *)original
@@ -3055,9 +3092,10 @@ static const char STGlowOriginalImageKey;
 @interface STOCRSheetViewController : UIViewController
     <UISheetPresentationControllerDelegate>
 @property(nonatomic, strong) UIView *ocrCard;
-// detent 按屏高算的参考高度（presenter 窗口高）；旋转时
-// 更新并 invalidateDetents 让 resolver 按新高度重算。
-@property(nonatomic, assign) CGFloat detentReferenceHeight;
+// detent 按屏高算的参考尺寸（presenter 窗口尺寸，宽高
+// 一起存供横屏低档保底判定）；旋转时更新并
+// invalidateDetents 让 resolver 按新方向重算。
+@property(nonatomic, assign) CGSize detentReferenceSize;
 @end
 @implementation STOCRSheetViewController
 - (void)viewDidLoad {
@@ -3071,8 +3109,8 @@ static const char STGlowOriginalImageKey;
     self.ocrCard.frame = self.view.bounds;
     [[STSnapManager shared] stOCRLayoutHostSheetCard:self.ocrCard];
 }
-// 旋转/分屏改尺寸：参考高度换新值并让系统重算 detent，
-// 免 resolver 还拿旧方向屏高算 70%/90%（invalidateDetents
+// 旋转/分屏改尺寸：参考尺寸换新值并让系统重算 detent，
+// 免 resolver 还拿旧方向屏高算 50%/90%（invalidateDetents
 // 是 iOS 16 API，部署目标 15.0，运行时查再调）。
 - (void)viewWillTransitionToSize:(CGSize)size
        withTransitionCoordinator:
@@ -3080,8 +3118,8 @@ static const char STGlowOriginalImageKey;
     [super viewWillTransitionToSize:size
           withTransitionCoordinator:coordinator];
     // 注意 size 是 sheet 自己视图的新尺寸（高=当前 detent
-    // 高），不是屏高，不能拿它当参考；转完读窗口高才是
-    // 新方向屏高，再 invalidateDetents 重算。
+    // 高），不是屏高，不能拿它当参考；转完读窗口尺寸才是
+    // 新方向屏尺寸，再 invalidateDetents 重算。
     UISheetPresentationController *sheetController =
         self.sheetPresentationController;
     if ([sheetController respondsToSelector:
@@ -3090,10 +3128,10 @@ static const char STGlowOriginalImageKey;
         [coordinator animateAlongsideTransition:nil
             completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
                 (void)ctx;
-                CGFloat windowHeight =
-                    weakSelf.view.window.bounds.size.height;
-                if (windowHeight > 1)
-                    weakSelf.detentReferenceHeight = windowHeight;
+                CGSize windowSize =
+                    weakSelf.view.window.bounds.size;
+                if (windowSize.height > 1)
+                    weakSelf.detentReferenceSize = windowSize;
                 ((void (*)(id, SEL))objc_msgSend)(sheetController,
                     @selector(invalidateDetents));
             }];
@@ -3101,7 +3139,7 @@ static const char STGlowOriginalImageKey;
 }
 // 下拉关闭（夕熙定：卡片关闭键去掉，照 HammerIt 下拉
 // 卡片关闭）：交互式 dismiss 放行，系统 sheet 自己带
-// 弹性过渡滑下；70↔90 拖档、点 sheet 外关闭同系统口径。
+// 弹性过渡滑下；50↔90 拖档、点 sheet 外关闭同系统口径。
 - (BOOL)presentationControllerShouldDismiss:
     (UIPresentationController *)presentationController {
     (void)presentationController;
@@ -3178,7 +3216,7 @@ static BOOL STEditorIsOpen(void) {
     NSTimer *_ocrPanelOwnerTimer; // 本地兜底 OCR 面板在场时轮询前台 App（0.25 秒）
     UIViewController *_ocrHostSheetVC; // 宿主 App 内真 sheet（仅宿主进程非空）
     NSDictionary *_ocrHostSheetPending; // SB 派发给宿主后等 ack 的兜底载荷（token/text/translated/notice/generation）
-    CGFloat _ocrSheetFraction;   // OCR sheet 当前高度比例（detents 0.70/0.90 两档，拖动中连续）
+    CGFloat _ocrSheetFraction;   // OCR sheet 当前高度比例（低档 50%/横屏保底、高档 90%，拖动中连续）
     CGFloat _ocrSheetDragStartFraction; // sheet 拖动起始比例
     UICollectionView *_historyGrid;
     NSArray<NSDictionary *> *_historyShown;
@@ -3212,6 +3250,8 @@ static BOOL STEditorIsOpen(void) {
     UIView *_translateOverlayView; // 底部全屏翻译原位覆盖层
     NSString *_translateOwnerBundleID; // 全屏翻译所属前台 App（切走即关译文，不恢复）
     NSTimer *_translateOwnerTimer; // 全屏翻译在场时轮询前台 App（0.25 秒，仅覆盖层在场）
+    BOOL _translateSwitcherVisibleBaseline; // 覆盖层上场时多任务窗是否可见（轮询只认不可见→可见的跳变，免误关）
+    BOOL _translateSwitcherBaselineKnown; // 上行基线是否读到了（读不到不据此关）
     UILabel *_translateLongPressLabel; // 本次长按的段（防松手误点按它；强引用，关覆盖层时清 nil）
     NSMutableArray<UILabel *> *_translateSelectedLabels; // 已选译文段（不连续点选）
     BOOL _translateSelectMode; // 长按进入点选模式：点段逐个加/减选，不再切换原文
@@ -3516,7 +3556,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 - (UIView *)rootView { return _window.rootViewController.view; }
 
 - (void)refreshWindowVisibility {
-    // 覆盖层在场标记单点维护：home 手势判定 hook 读它决定
+    // 覆盖层在场标记单点维护：fluid switcher 起手 hook 读它决定
     // 上滑起手是否先关译文。窗口还没建时覆盖层必不在场。
     gSTFullscreenTranslateActive = _translateOverlayView != nil;
     if (!_window) return;
@@ -3543,7 +3583,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     _window.cropView = _cropView;
     _window.panelView = visibleTranslate ?: visiblePanel; // 翻译覆盖层最上层，触摸先落它
     // 全屏翻译不延后/不禁用系统边缘手势：上滑回后台、横滑
-    // 切 App 照常，起手由 home 手势判定 hook 关掉译文、
+    // 切 App 照常，起手由 fluid switcher 起手 hook 关掉译文、
     // 前台轮询切走即销毁兜底，译文不带走也不恢复。
     // 面板打开时隐藏底部常驻条，面板关闭后恢复（仍在框选会话时）。
     [_cropView setBottomBarHidden:(visiblePanel != nil)];
@@ -3657,7 +3697,17 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     STExcludeFromSnapshotRecursive(crop); // 抓屏时排除框选层（边框不进图）
     [self refreshWindowVisibility];
     [crop presentAnimated];
-    [self prewarmSessionResources:crop]; // 后台预热，主线程零卡顿
+    // 预热延后 0.8s：套壳/水印/历史/炫光后台渲染不与触发首帧
+    // 和用户立即拉框抢 CPU（utility 队列在 SB 里照样占核）。
+    __weak STCropView *weakCrop = crop;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STCropView *strongCrop = weakCrop;
+        STSnapManager *strong = weakSelf;
+        if (strong && strongCrop && strong->_cropView == strongCrop)
+            [strong prewarmSessionResources:strongCrop];
+    });
 }
 
 // 会话预热：beginWithImage 后后台并行暖缓存，用户点动作时直接命中。
@@ -4440,7 +4490,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     // 系统翻译 UI 不呈现（#367 无弹窗、#370 看守超时报「打开
     // 失败」；设 key window/第一响应者/重试都试过，没用——
     // SB 不是普通 App 进程，系统翻译呈现不认它）；而宿主进程
-    // 同一触发能弹（OCR 卡片/设置测试/Sileo 长按真机已证）。
+    // 同一触发能弹（OCR 卡片/设置测试真机已证）。
     // 照 OCR 真 sheet 的派发路：偏好域载荷 + Darwin 通知，
     // 宿主在自己 top VC 上触发并回 ack；1.2 秒无 ack（宿主未
     // 注入/正忙）退回 SB 本地触发兜底，不无声消失。本地面板
@@ -5721,7 +5771,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 // OCR sheet 上下滑拖动（detents 两档 + 下拉关闭）：标题行
 // 整行（预览下方、模式分段上方，图标/字号滑杆区）与顶部
-// 把手都可上下拉——上拉 70→90、下拉 90→70、70 档再下拉
+// 把手都可上下拉——上拉低档→90、下拉 90→低档、低档再下拉
 // 整卡跟手下移，拉够/快甩关闭，不够弹簧回弹。预览内滚/
 // 文本区滚动/滑选不受影响（手势只收把手+标题行，见
 // shouldReceiveTouch；
@@ -5731,20 +5781,24 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     UIView *card = [_panelView viewWithTag:9001];
     if (!card || _panelView.bounds.size.height < 1) return;
     CGFloat panelH = _panelView.bounds.size.height;
+    // 低档比例随方向走（竖屏 50%、横屏保底 300pt 换算），
+    // 面板 bounds 已是观看者方向尺寸。
+    CGFloat lowFraction =
+        STOCRSheetLowFraction(_panelView.bounds.size);
     if (gesture.state == UIGestureRecognizerStateBegan) {
         _ocrSheetDragStartFraction = _ocrSheetFraction;
         [card.layer removeAllAnimations];
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         CGFloat raw = _ocrSheetDragStartFraction -
             [gesture translationInView:_panelView].y / panelH;
-        if (raw >= 0.70) {
-            // 70↔90 拖档：卡片贴底改高，90% 以上橡皮筋封顶。
+        if (raw >= lowFraction) {
+            // 低档↔90 拖档：卡片贴底改高，90% 以上橡皮筋封顶。
             _ocrSheetFraction = MIN(0.92, raw);
             card.transform = CGAffineTransformIdentity;
             [self stOCRLayoutSheetCard:card
                               fraction:_ocrSheetFraction];
         } else {
-            // 70% 档再往下拖 = 下拉关闭跟手：卡高保持 70%，
+            // 低档再往下拖 = 下拉关闭跟手：卡高保持低档，
             // 整卡随手指下移（照系统 sheet，不压缩内容）。
             // 必须先清 transform 再排版设 frame：transform
             // 非 identity 时设 frame 会反算 center 把位移吃掉，
@@ -5752,10 +5806,10 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             // 位移差，卡片原地卡住不跟手、松手才直接消失
             // （2026-12-31 真机录屏实证）。清掉再排版、最后
             // 设回全量 excess，卡片才逐帧跟手指下移。
-            _ocrSheetFraction = 0.70;
+            _ocrSheetFraction = lowFraction;
             card.transform = CGAffineTransformIdentity;
-            [self stOCRLayoutSheetCard:card fraction:0.70];
-            CGFloat excess = (0.70 - raw) * panelH;
+            [self stOCRLayoutSheetCard:card fraction:lowFraction];
+            CGFloat excess = (lowFraction - raw) * panelH;
             card.transform =
                 CGAffineTransformMakeTranslation(0, excess);
         }
@@ -5764,15 +5818,15 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         CGFloat velocity = [gesture velocityInView:_panelView].y;
         CGFloat raw = _ocrSheetDragStartFraction -
             [gesture translationInView:_panelView].y / panelH;
-        CGFloat excess = MAX(0, (0.70 - raw) * panelH);
+        CGFloat excess = MAX(0, (lowFraction - raw) * panelH);
         // 下拉够远或快速下甩 = 关闭，滑下动画在 dismissPanel
-        // 弹性续上当前位移；不够则弹簧回弹 70% 档。
+        // 弹性续上当前位移；不够则弹簧回弹低档。
         if (gesture.state == UIGestureRecognizerStateEnded &&
             (excess > 120 || (excess > 24 && velocity > 900))) {
             [self dismissPanel];
             return;
         }
-        CGFloat detents[] = {0.70, 0.90};
+        CGFloat detents[] = {lowFraction, 0.90};
         CGFloat target = detents[0];
         CGFloat best = CGFLOAT_MAX;
         for (int i = 0; i < 2; i++) {
@@ -5781,8 +5835,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         }
         if (velocity < -500 && target < 0.90)
             target = 0.90;
-        else if (velocity > 500 && target > 0.70)
-            target = 0.70;
+        else if (velocity > 500 && target > lowFraction)
+            target = lowFraction;
         _ocrSheetFraction = target;
         // 吸附/回弹带弹性（照 HammerIt 系统 sheet 手感）：
         // 弹簧阻尼 0.82 略过冲，初速随甩动速度。
@@ -5907,11 +5961,12 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             ? MIN(bounds.size.width - 16, requestedWidth)
             : MIN(bounds.size.width - 32, 430));
     // 调用方按竖屏高传 cardHeight；横置观看时换算成同比例
-    // 观看者高，免得卡片占满横屏高。OCR sheet 默认 70% 档。
+    // 观看者高，免得卡片占满横屏高。OCR sheet 默认低档
+    // （竖屏 50%、横屏保底 300pt，见 STOCRSheetLowHeight）。
     CGFloat heightFraction = _window.bounds.size.height > 0
-        ? cardHeight / _window.bounds.size.height : 0.70;
+        ? cardHeight / _window.bounds.size.height : 0.50;
     if (hammerSheet) {
-        _ocrSheetFraction = 0.70;
+        _ocrSheetFraction = STOCRSheetLowFraction(viewerSize);
         heightFraction = _ocrSheetFraction;
     }
     CGFloat cardH = hammerSheet ? bounds.size.height * heightFraction
@@ -6013,9 +6068,20 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     UIView *card = [_panelView viewWithTag:9001];
     if (card) {
         BOOL hammerSheet = [card viewWithTag:9002] != nil;
-        CGFloat fraction = hammerSheet
-            ? (_ocrSheetFraction > 0.3 ? _ocrSheetFraction : 0.70)
-            : (oldFraction > 0.3 ? oldFraction : 0.72);
+        // 旋转后低档比例随新方向变（竖 50%↔横保底约 70%），
+        // 当前比例吸附到新方向最近档，免竖屏低档转横屏只剩
+        // 50% 横屏高正文挤没、横屏低档转竖屏停在约 70%。
+        CGFloat lowFraction = STOCRSheetLowFraction(viewer);
+        CGFloat fraction;
+        if (hammerSheet) {
+            CGFloat cur = _ocrSheetFraction > 0.3
+                ? _ocrSheetFraction : lowFraction;
+            fraction = fabs(cur - 0.90) < fabs(cur - lowFraction)
+                ? 0.90 : lowFraction;
+            _ocrSheetFraction = fraction;
+        } else {
+            fraction = oldFraction > 0.3 ? oldFraction : 0.72;
+        }
         CGFloat cardW = hammerSheet ? viewer.width
                                     : MIN(viewer.width - 32, 430);
         CGFloat cardH = hammerSheet ? viewer.height * fraction
@@ -6130,7 +6196,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     }
     // 全屏翻译手势（整屏 pan/长按/工具条拖动）整屏收触摸，
     // 不走下面面板卡片判定。底边上滑是系统手势、不经这里，
-    // 放行回后台并由 home 手势判定 hook 关掉译文。
+    // 放行回后台并由 fluid switcher 起手 hook 关掉译文。
     if ([g.name hasPrefix:@"stTranslate"]) return YES;
     // 点卡片外压暗区关闭，点卡片/历史查看页内不关闭
     if (_historyViewer && [touch.view isDescendantOfView:_historyViewer])
@@ -6812,17 +6878,68 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 // 全屏翻译滑后台关译文（夕熙定版）：上滑回桌面/横滑切到
 // 别的 App 放行，但译文直接关掉销毁，不隐藏保留、回原
-// App 不恢复。home 手势判定 hook 在手势起手就关（见
-// Tweak.xm）；这里 0.25 秒轮询前台 App 兜底——通知跳转、
-// 锁屏后解锁进别的 App 等非手势切走，或判定 hook 没命中
+// App 不恢复。fluid switcher 手势起手 hook 在起手就关
+// （见 Tweak.xm）；这里 0.25 秒轮询兜底——通知跳转、锁
+// 屏后解锁进别的 App 等非手势切走，或起手 hook 没命中
 // 时，前台一离开所属 App 立即销毁覆盖层（含等待期拦截
 // 层，hideTranslateOverlay 作废旧回调，译完不重开）。
+// 多任务界面里前台仍报所属 App（贴片残留叠卡片真机实
+// 证），故轮询再认多任务窗可见跳变：覆盖层上场时记基
+// 线，只在基线不可见→后来可见时关；基线本就可见（桌
+// 面翻译/读法不准）不据此关，免误杀。
+- (BOOL)stSwitcherWindowVisible:(BOOL *)known {
+    if (known) *known = NO;
+    @try {
+        id scene = _window.windowScene;
+        SEL controllerSel = NSSelectorFromString(@"switcherController");
+        if (!scene || ![scene respondsToSelector:controllerSel])
+            return NO;
+        id controller = ((id (*)(id, SEL))objc_msgSend)(
+            scene, controllerSel);
+        if (!controller) return NO;
+        id contentVC = nil;
+        for (NSString *name in @[@"contentViewController",
+                                 @"switcherContentController",
+                                 @"fluidSwitcherViewController",
+                                 @"_contentViewController",
+                                 @"contentController"]) {
+            SEL sel = NSSelectorFromString(name);
+            if (![controller respondsToSelector:sel]) continue;
+            contentVC = ((id (*)(id, SEL))objc_msgSend)(
+                controller, sel);
+            if (contentVC) break;
+        }
+        SEL visibleSel = NSSelectorFromString(@"isWindowVisible");
+        if (!contentVC ||
+            ![contentVC respondsToSelector:visibleSel])
+            return NO;
+        if (known) *known = YES;
+        return ((BOOL (*)(id, SEL))objc_msgSend)(
+            contentVC, visibleSel);
+    } @catch (__unused NSException *e) {
+        if (known) *known = NO;
+        return NO;
+    }
+}
+
 - (BOOL)stTranslateOwnerLeft {
     if (!_translateOverlayView || !_translateOwnerBundleID)
         return NO;
     NSString *current = [self stFrontmostBundleID];
-    if (!current) return NO; // 读不到前台不乱关
-    return ![current isEqualToString:_translateOwnerBundleID];
+    // 读不到前台不据此乱关，但多任务跳变照查（见下）。
+    if (current &&
+        ![current isEqualToString:_translateOwnerBundleID])
+        return YES;
+    BOOL ownerIsApp = _translateOwnerBundleID.length &&
+        ![_translateOwnerBundleID
+            isEqualToString:@"com.apple.springboard"];
+    if (ownerIsApp && _translateSwitcherBaselineKnown &&
+        !_translateSwitcherVisibleBaseline) {
+        BOOL known = NO;
+        if ([self stSwitcherWindowVisible:&known] && known)
+            return YES;
+    }
+    return NO;
 }
 
 - (void)stTranslateOwnerTimerFired:(NSTimer *)timer {
@@ -6833,10 +6950,20 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 }
 
 - (void)stTranslateStartOwnerTrackingWithOwner:(NSString *)owner {
+    // 等待层→译文层重建同所属 App 时保留原基线，免重建
+    // 时已在多任务界面把可见记成基线、轮询再也认不出跳变。
+    BOOL sameOwner = _translateOwnerBundleID.length &&
+        [_translateOwnerBundleID isEqualToString:owner ?: @""];
     [_translateOwnerTimer invalidate];
     _translateOwnerTimer = nil;
     _translateOwnerBundleID = owner;
-    if (!_translateOwnerBundleID) return; // 前台未知靠手势判定 hook 关
+    if (!sameOwner) {
+        BOOL known = NO;
+        _translateSwitcherVisibleBaseline =
+            [self stSwitcherWindowVisible:&known];
+        _translateSwitcherBaselineKnown = known;
+    }
+    if (!_translateOwnerBundleID) return; // 前台未知靠手势起手 hook 关
     _translateOwnerTimer = [NSTimer
         timerWithTimeInterval:0.25 target:self
                      selector:@selector(stTranslateOwnerTimerFired:)
@@ -6850,6 +6977,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     [_translateOwnerTimer invalidate];
     _translateOwnerTimer = nil;
     _translateOwnerBundleID = nil;
+    _translateSwitcherVisibleBaseline = NO;
+    _translateSwitcherBaselineKnown = NO;
 }
 
 - (void)hideTranslateOverlay {
@@ -7586,7 +7715,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 等待期拦截层→译文层是整层重建：所属 App 必须跨重建
     // 保留。切走期间译完时若按当前前台重新认主，译文就会
     // 显示到别的 App 上（正是要防的带走）；正常切走时等待
-    // 层已被轮询/手势判定销毁、回调作废，走不到这里。
+    // 层已被轮询/手势起手销毁、回调作废，走不到这里。
     NSString *prevOwner = _translateOwnerBundleID;
     BOOL hadOverlay = _translateOverlayView != nil;
     [self hideTranslateOverlay];
@@ -7634,7 +7763,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     blockPan.delaysTouchesEnded = NO;
     [overlay addGestureRecognizer:blockPan];
     // 不装边缘 pan、不延后系统手势：底边上滑回后台、横滑
-    // 切 App 照常放行，起手由 home 手势判定 hook 关译文；
+    // 切 App 照常放行，起手由 fluid switcher 起手 hook 关译文；
     // 覆盖层内普通滑动仍被 blockPan 吞掉，下层不滚动。
     // 字号先分组统一算：原文同大小的段，Vision 字形框高
     // 因升/降部不同略有差异，逐段按框高定字号再逐段塞
@@ -8262,30 +8391,67 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 // 不标免得满屏蓝。链接/手机号里的数字不抢标注，仍走系统检测
 // （点开 Safari/拨号确认）。长按选字复制不受影响。
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text {
-    return [self stOCRAttributedText:text wordChips:NO];
+    return [self stOCRAttributedText:text chipsMode:0];
 }
 
-// wordChips=逐词模式：每个未选中词/标点一块更白背景
-// （照 HammerIt 逐词图），空格不涂底、行距拉开；相邻词
-// 之间再加真实字距物理隔开（中文/符号无空格也分得清），
-// 词块间露出文本区叠底成分隔缝；选中词随后由蓝块覆盖。
+// chipsMode=选择模式同口径：1 逐行每行一块更白背景、
+// 2 逐词每个未选中词/标点一块（照 HammerIt 逐词图），
+// 行距拉开让块间露出文本区叠底成分隔缝；逐词空格不涂
+// 底、相邻词再加真实字距物理隔开（中文/符号无空格也
+// 分得清），逐行整行涂底含行内空格、不加字距免排版
+// 漂移；选中行/词随后由同款蓝块覆盖。0 整段无块。
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text
-                                 wordChips:(BOOL)wordChips {
+                                 chipsMode:(NSInteger)chipsMode {
     CGFloat fontSize = [self stOCRFontSize];
     NSMutableDictionary *baseAttrs = [@{
         NSFontAttributeName: [UIFont systemFontOfSize:fontSize],
         NSForegroundColorAttributeName: UIColor.labelColor,
     } mutableCopy];
-    if (wordChips) {
+    if (chipsMode == 1 || chipsMode == 2) {
         NSMutableParagraphStyle *style =
             [[NSMutableParagraphStyle alloc] init];
-        style.lineSpacing = fontSize * 0.45; // 词块行间分隔
+        style.lineSpacing = fontSize * 0.45; // 行/词块行间分隔
         baseAttrs[NSParagraphStyleAttributeName] = style;
     }
     NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
         initWithString:text ?: @"" attributes:baseAttrs];
     if (!text.length) return attr;
-    if (wordChips) {
+    if (chipsMode == 1) {
+        // 逐行背景（夕熙定同逐词白块）：按逻辑行整行一块，
+        // 范围与逐行点选单元一致（去首尾空白，空行不涂），
+        // 值带行序号防相邻行同色属性段合并成一整片；折行
+        // 的续行片段由绘制层逐片段各画一块。行内空格在
+        // 范围内一并涂底（整行一块），不加 kern。
+        UIColor *chipColor = STOCRWordChipColor();
+        NSCharacterSet *ws =
+            NSCharacterSet.whitespaceAndNewlineCharacterSet;
+        NSUInteger lineIndex = 0;
+        NSUInteger idx = 0;
+        while (idx < text.length) {
+            NSRange line = [text lineRangeForRange:
+                NSMakeRange(idx, 0)];
+            NSRange unit = line;
+            while (unit.length && [ws characterIsMember:
+                       [text characterAtIndex:unit.location]]) {
+                unit.location++;
+                unit.length--;
+            }
+            while (unit.length && [ws characterIsMember:
+                       [text characterAtIndex:
+                           NSMaxRange(unit) - 1]])
+                unit.length--;
+            if (unit.length) {
+                lineIndex++;
+                [attr addAttribute:STOCRWordChipAttributeName
+                             value:@[chipColor, @(lineIndex)]
+                             range:unit];
+            }
+            NSUInteger next = NSMaxRange(line);
+            if (next <= idx) break;
+            idx = next;
+        }
+    }
+    if (chipsMode == 2) {
         // 分词范围按文本缓存：滑选每移动一格都重建标注，
         // 每回重跑 tagger 长文本会卡；同文本只分一次。
         static NSString *chipCacheText;
@@ -8482,7 +8648,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 将要复制的全部文字）。预览高度自适应选中文本：字号跟
     // 正文自定义字号同步，按实际排版行数算高，选中少就矮、
     // 省下的高度全给正文区；选中多到上限才在框内滚动。
-    // 上限随卡片高度走（卡高 30%：默认 70% 档约占屏 21%，
+    // 上限随卡片高度走（卡高 30%：默认低档约占屏 15%，
     // 拉到 90% 档约占屏 27%），点按展开上限放宽到约卡高
     // 55% 看更多，再点收回；标题行/模式切换/文本区随预览
     // 高低同步移位，不遮正文。无选中复位展开态。
@@ -8726,27 +8892,26 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [objc_getAssociatedObject(tv, &STOCRSelectModeKey) integerValue];
     NSMutableAttributedString *attr =
         [[self stOCRAttributedText:tv.text
-                        wordChips:highlightMode == 2] mutableCopy];
+                        chipsMode:highlightMode] mutableCopy];
     for (NSValue *v in valid) {
         // 选中蓝底白字：链接/数字原本蓝字蓝下划线，linkTextAttributes
         // 会盖过前景色，蓝底上看不清；选中范围摘掉链接属性并把
         // 下划线改白，取消选中时由 stOCRAttributedText 恢复标蓝。
         [attr removeAttribute:NSLinkAttributeName range:v.rangeValue];
-        // 逐词选中走同款圆角词块（与未选中白块同矩形、同
-        // 间隔缝），不走系统背景免蓝底把词间间隔填满连片；
-        // 逐行仍系统蓝底整行。
+        // 逐行/逐词选中走同款圆角块（与未选中白块同矩形、
+        // 同间隔缝），不走系统背景免蓝底把间隔填满连片。
         NSMutableDictionary *selectedAttrs = [@{
             NSForegroundColorAttributeName: UIColor.whiteColor,
             NSUnderlineColorAttributeName: UIColor.whiteColor,
         } mutableCopy];
         UIColor *selectedColor =
             [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1];
-        if (highlightMode == 2) {
+        if (highlightMode == 1 || highlightMode == 2) {
             [attr addAttributes:selectedAttrs range:v.rangeValue];
-            // 逐词选中按词逐块涂蓝：与未选中词块属性段求交，
-            // 每词一块、值带序号防相邻合并，空格不在词块段
-            // 内不涂背景（空格无法选中）。选中范围若不含词块
-            // 段（纯空格等）则不涂蓝块。
+            // 选中按块涂蓝：与未选中块属性段求交，每行/词
+            // 一块、值带序号防相邻合并；逐词空格不在块段内
+            // 不涂（空格无法选中），逐行整行含行内空格。
+            // 选中范围若不含块段（纯空格等）则不涂蓝块。
             NSMutableArray<NSValue *> *chipPieces =
                 [NSMutableArray array];
             [attr enumerateAttribute:STOCRWordChipAttributeName
@@ -9816,10 +9981,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // 宿主 App 内 present 真 sheet（照 HammerIt）：系统
-// UISheetPresentationController，detents 按屏高 70%/90%
-// 两档（90% 封顶系统最大 detent，实际约屏高 89%），
-// 默认 70%（iOS 16 自定义 detent；iOS 15 无自定义 detent，
-// 只留 large 一档，免 medium 的 50% 档），系统把手；无
+// UISheetPresentationController，detents 按屏高 50%/90%
+// 两档（90% 封顶系统最大 detent，实际约屏高 89%；横屏
+// 低档保底 300pt，见 STOCRSheetLowHeight），默认低档
+// （iOS 16 自定义 detent；iOS 15 无自定义 detent，退
+// medium/large 两档近似 50%/90%），系统把手；无
 // 关闭键，标题行整行下拉关闭、出现/结束全是系统 sheet
 // 弹性过渡（照 HammerIt）。层级在宿主
 // 内容之上、状态栏/控制中心/通知之下，
@@ -9854,13 +10020,13 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     if (size.width < 1 || size.height < 1)
         size = UIScreen.mainScreen.bounds.size;
     UIView *card = [self stOCRMakeSheetCardWithFrame:
-        CGRectMake(0, 0, size.width, size.height * 0.70)
+        CGRectMake(0, 0, size.width, STOCRSheetLowHeight(size))
                                           hostSheet:YES];
     STOCRSheetViewController *sheet =
         [STOCRSheetViewController new];
     sheet.ocrCard = card;
     sheet.modalPresentationStyle = UIModalPresentationPageSheet;
-    [sheet setModalInPresentation:NO]; // 下拉/点外关闭（夕熙定删关闭键）；70↔90 拖档照常
+    [sheet setModalInPresentation:NO]; // 下拉/点外关闭（夕熙定删关闭键）；50↔90 拖档照常
     UISheetPresentationController *sheetController =
         sheet.sheetPresentationController;
     if (sheetController) {
@@ -9882,26 +10048,33 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             [detentClass respondsToSelector:customSel]) {
             // 按屏高算，不按 maximumDetentValue 算：后者本身
             // 只有约屏高 89%，再乘 0.90 最高档只剩约 80%
-            // 屏高（真机实测到不了 90%）。参考高度取
-            // presenter 窗口高（无窗口退 presenter 视图高），
-            // 存 sheet 上供 resolver 读、旋转时更新重算；
-            // 90% 封顶 maximumDetentValue，实际约屏高 89%，
-            // 那是系统真 sheet 上限，再高上不去。
-            CGFloat referenceHeight =
-                presenter.view.window.bounds.size.height;
-            if (referenceHeight < 1) referenceHeight = size.height;
-            sheet.detentReferenceHeight = referenceHeight;
+            // 屏高（真机实测到不了 90%）。参考尺寸取
+            // presenter 窗口尺寸（无窗口退 presenter 视图
+            // 尺寸），存 sheet 上供 resolver 读、旋转时更新
+            // 重算；低档走 STOCRSheetLowHeight（竖屏 50%、
+            // 横屏保底 300pt），高档 90% 封顶
+            // maximumDetentValue，实际约屏高 89%，那是系统
+            // 真 sheet 上限，再高上不去。
+            CGSize referenceSize =
+                presenter.view.window.bounds.size;
+            if (referenceSize.height < 1) referenceSize = size;
+            sheet.detentReferenceSize = referenceSize;
             __weak STOCRSheetViewController *weakSheet = sheet;
             NSMutableArray *detents = [NSMutableArray array];
-            for (NSNumber *fraction in @[@0.70, @0.90]) {
+            for (NSNumber *fraction in @[@0.50, @0.90]) {
                 CGFloat value = fraction.doubleValue;
+                BOOL isLow = value < 0.90;
                 CGFloat (^resolver)(id) = ^CGFloat(id context) {
                     CGFloat maxH = ((CGFloat (*)(id, SEL))objc_msgSend)(
                         context, @selector(maximumDetentValue));
-                    CGFloat reference =
-                        weakSheet.detentReferenceHeight;
-                    if (reference < 1) reference = referenceHeight;
-                    return MIN(maxH, reference * value);
+                    CGSize reference =
+                        weakSheet.detentReferenceSize;
+                    if (reference.height < 1)
+                        reference = referenceSize;
+                    CGFloat want = isLow
+                        ? STOCRSheetLowHeight(reference)
+                        : reference.height * value;
+                    return MIN(maxH, want);
                 };
                 id detent = ((id (*)(id, SEL, NSString *, id))
                     objc_msgSend)(detentClass, customSel,
@@ -9912,15 +10085,18 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             if (detents.count == 2) {
                 sheetController.detents = detents;
                 sheetController.selectedDetentIdentifier =
-                    @"stocr70";
+                    @"stocr50";
                 customDetents = YES;
             }
         }
         if (!customDetents) {
+            // iOS 15 无自定义 detent：medium/large 近似
+            // 50%/90% 两档，默认 medium 低档。
             sheetController.detents = @[
+                UISheetPresentationControllerDetent.mediumDetent,
                 UISheetPresentationControllerDetent.largeDetent];
             sheetController.selectedDetentIdentifier =
-                UISheetPresentationControllerDetentIdentifierLarge;
+                UISheetPresentationControllerDetentIdentifierMedium;
         }
     }
     _ocrHostSheetVC = sheet;
@@ -9932,12 +10108,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // 本地兜底（桌面/宿主未应答）：SpringBoard 全局窗底部面板，
-// 形态与真 sheet 一致（全宽贴底、70% 档、把手拖两档）。
+// 形态与真 sheet 一致（全宽贴底、低档、把手拖两档）。
 - (void)stOCRShowLocalResult:(NSString *)text
                   translated:(NSString *)translated
                       notice:(NSString *)notice {
     UIView *card = [self presentPanelWithTitle:@""
-        cardHeight:_window.bounds.size.height * 0.70
+        cardHeight:_window.bounds.size.height * 0.50
          cardWidth:560 hammerSheet:YES];
     if (!card) return;
     [self stOCRFillCard:card withText:text
@@ -10025,7 +10201,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 上看不见（浅色黑字/深色白字跟系统）。
     tv.textColor = UIColor.labelColor;
     tv.attributedText = [self stOCRAttributedText:text
-        wordChips:[self stOCRSelectMode] == 2];
+        chipsMode:[self stOCRSelectMode]];
     objc_setAssociatedObject(tv, &STOCRSelectModeKey,
                              @([self stOCRSelectMode]),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -10321,8 +10497,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     objc_setAssociatedObject(tv, &STOCRFreeSelPaintKey, nil,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     tv.attributedText = [self stOCRAttributedText:shown
-        wordChips:[objc_getAssociatedObject(tv, &STOCRSelectModeKey)
-                      integerValue] == 2];
+        chipsMode:[objc_getAssociatedObject(tv, &STOCRSelectModeKey)
+                      integerValue]];
     tv.selectedRange = NSMakeRange(0, 0);
     tv.contentOffset = CGPointZero;
     UIButton *selCopy = (UIButton *)[card viewWithTag:9105];
@@ -10976,7 +11152,7 @@ void STSnapHandleInterfaceOrientationChanged(void) {
     [[STSnapManager shared] reconcileInterfaceOrientation];
 }
 
-// home 手势判定 hook 调用：上滑回后台/横滑切 App 起手先关
+// fluid switcher 起手 hook 调用：上滑回后台/横滑切 App 起手先关
 // 译文（含等待期拦截层，旧回调作废），手势本身放行。
 // 覆盖层不在场时 hideTranslateOverlay 直接返回，重复调用无碍。
 void STFullscreenTranslateCloseForSystemGesture(void) {

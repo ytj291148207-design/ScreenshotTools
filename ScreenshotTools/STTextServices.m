@@ -1685,7 +1685,7 @@ static NSString *STSystemPopupSanitizedText(NSString *text) {
 
 // 弹窗挂靠视图：调用方给的视图在窗口层级里就用它（OCR
 // 卡片/全局窗根视图），否则找当前进程前台 key window 的
-// top VC 视图（设置页/Sileo 长按走这条）。
+// top VC 视图（设置页走这条）。
 static UIView *STSystemPopupHostView(UIView *sourceView) {
     if (sourceView.window) return sourceView;
     UIWindow *window = nil;
@@ -2434,14 +2434,6 @@ static void STTranslateTextInternal(NSString *text,
 void STTranslateText(NSString *text, STTranslateCompletion completion) {
     // 卡片/选区整段解析自动中英。
     STTranslateTextInternal(text, NO, NO, NO, completion);
-}
-
-void STTranslateTextPerLine(NSString *text,
-                            STTranslateCompletion completion) {
-    // Sileo/Saily 整页标签混排逐行解析自动中英（见头文件）；
-    // 服务选择与兜底链同 STTranslateText，弹窗服务已在
-    // 入口单独走系统弹窗、不经这里。
-    STTranslateTextInternal(text, NO, NO, YES, completion);
 }
 
 // 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选

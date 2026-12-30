@@ -7,6 +7,17 @@
 #include <string.h>
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
+// 偏好同步节流：触发建卡/拖动布局一帧内几十个 getter 各自
+// CFPreferencesAppSynchronize（跨进程同步）是动作卡片触发
+// 不顺畅的主因之一。0.25s 内只真同步一次：触发首读仍拿到
+// 设置最新值，同一突发内后续读走进程缓存；拖动中最多 4 次/秒。
+static inline void STSyncPreferences(void) {
+    static NSTimeInterval lastSync = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastSync < 0.25) return;
+    lastSync = now;
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
 // 用户素材根目录（夕熙定）：/var/mobile/截图工具/，下分
 // 套壳素材 / 水印素材 / 历史贴图 / 图标素材 / BGM 五个文件夹。
 // 内部跨进程共享文件（OCR 守护 IPC、开关镜像、当前水印副本等）
@@ -238,7 +249,7 @@ static inline NSArray<NSNumber *> *STEditorDefaultToolOrder(void) {
     return @[@11, @1, @0, @2, @3, @4, @5, @6, @10, @7, @8, @9];
 }
 static inline NSArray<NSNumber *> *STEditorToolOrder(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(
         ST_EDITOR_TOOL_ORDER_KEY, ST_DOMAIN));
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
@@ -264,7 +275,7 @@ static inline void STEditorSaveToolOrder(NSArray<NSNumber *> *order) {
 // 按键条选择（动作条/底部条共用）：bit i = 1 表示隐藏第 i 个按键，默认全部显示；
 // 顺序偏好存按键 id 的排列数组，设置页拖动排序后写入。
 static inline NSUInteger STBarHiddenMask(CFStringRef key, NSInteger count) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     NSUInteger mask = [value isKindOfClass:NSNumber.class] ? (NSUInteger)[value unsignedIntegerValue] : 0;
     mask &= (NSUInteger)((1u << (NSUInteger)count) - 1u);
@@ -273,7 +284,7 @@ static inline NSUInteger STBarHiddenMask(CFStringRef key, NSInteger count) {
     return mask;
 }
 static inline NSArray<NSNumber *> *STBarOrder(CFStringRef key, NSInteger count) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
     BOOL seen[32] = {0};
@@ -349,7 +360,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 // 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
 // 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     if ([stored isKindOfClass:NSString.class] &&
         ([stored length] == 6 || [stored length] == 8)) {
@@ -369,7 +380,7 @@ static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
     return fallback;
 }
 static inline CGFloat STAppearanceAlphaValue(CFStringRef key) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     CGFloat alpha = [stored isKindOfClass:NSNumber.class]
         ? [stored doubleValue] : 1.0;
@@ -411,7 +422,7 @@ static inline UIColor *STSelectionFrameColor(void) {
 // 7 双色（粉青）8 彩色（虹彩）9 亮彩（虹彩外散+闪点）。只作用于
 // 按键图标，文字保持普通颜色。旧开关偏好迁移：开→8 彩色。
 static inline NSInteger STButtonGlowTier(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_GLOW_TIER_KEY, ST_DOMAIN));
     if ([stored isKindOfClass:NSNumber.class])
         return MAX(0, MIN(9, [stored integerValue]));
@@ -425,7 +436,7 @@ static inline UIColor *STButtonIconCustomColor(void) {
 }
 // 动作条/底部条图标大小缩放（外观滑杆 0.6–1.4，默认 1.0，基准 26pt）。
 static inline CGFloat STButtonIconScale(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ICON_SCALE_KEY, ST_DOMAIN));
     CGFloat scale = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 1.0;
     return MAX(0.6, MIN(1.4, scale));
@@ -433,7 +444,7 @@ static inline CGFloat STButtonIconScale(void) {
 // 动作卡片/底部条背景圆弧半径（口味调节滑杆 0–36pt，默认 24 现值；
 // 0 = 方角，36 = 大圆弧，底部条高 56 超过半高自然成胶囊端）。
 static inline CGFloat STActionCardCornerRadius(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_CARD_CORNER_RADIUS_KEY, ST_DOMAIN));
     CGFloat radius = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 24.0;
     return MAX(0.0, MIN(36.0, radius));
@@ -669,7 +680,7 @@ typedef NS_ENUM(NSInteger, STFrameResultDestination) {
     STFrameResultAlbumAndPasteboard = 3
 };
 static inline NSInteger STFrameResultDestinationValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_FRAME_RESULT_KEY, ST_DOMAIN));
     NSInteger v = [stored isKindOfClass:NSNumber.class] ? [stored integerValue] : 0;
     return MAX(0, MIN(3, v));
@@ -694,7 +705,7 @@ typedef NS_ENUM(NSInteger, STSelectionFrameStyle) {
     STSelectionFrameStyleCornerLines = 2
 };
 static inline NSInteger STSelectionFrameStyleValue(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_SELECTION_STYLE_KEY, ST_DOMAIN));
     NSInteger v = [stored isKindOfClass:NSNumber.class] ? [stored integerValue] : 0;
     return MAX(0, MIN(2, v));
@@ -704,7 +715,7 @@ static inline NSString *STSelectionFrameStyleTitle(NSInteger v) {
 }
 // 选区框发光开关，默认开（辉光跟随框色）。
 static inline BOOL STSelectionFrameGlowEnabled(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_SELECTION_GLOW_KEY, ST_DOMAIN));
     return [stored isKindOfClass:NSNumber.class] ? [stored boolValue] : YES;
 }
@@ -736,7 +747,6 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 #define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
 #define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
 #define ST_TRANSLATE_BAIDU_SECRET_KEY CFSTR("STTranslateBaiduSecret")
-#define ST_SILEO_TRANSLATE_KEY CFSTR("STSileoSailyTranslate")
 typedef NS_ENUM(NSInteger, STOCRService) {
     STOCRServiceVision = 0,   // 系统 Vision 本地（默认）
     STOCRServiceBaidu = 1,    // 百度 OCR
@@ -779,13 +789,13 @@ typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetAutoZhEn = 19
 };
 static inline NSInteger STPrefInteger(CFStringRef key, NSInteger fallback, NSInteger maxValue) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     NSInteger result = [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value integerValue] : fallback;
     return MAX(0, MIN(maxValue, result));
 }
 static inline NSString *STPrefString(CFStringRef key) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     if (![value isKindOfClass:NSString.class]) return @"";
     return [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -810,7 +820,7 @@ static inline STTranslateTarget STTranslateTargetValue(void) {
     // 迁移后用户再手动选的语言照常保存、不再被覆盖。沙盒
     // 宿主进程写偏好失败时标记落不下，本次仍返回自动中英，
     // 设置进程下次读到会把迁移真正落盘。
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id migrated = CFBridgingRelease(CFPreferencesCopyAppValue(
         ST_TRANSLATE_TARGET_AUTO_DEFAULT_KEY, ST_DOMAIN));
     if (![migrated isKindOfClass:NSNumber.class] ||
@@ -940,7 +950,7 @@ static inline id STWatermarkConfigValue(NSString *name) {
     return nil;
 }
 static inline NSString *STURLPreferenceLink(CFStringRef key, NSString *fallback) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     if ([v isKindOfClass:NSString.class]) {
         NSString *text = [(NSString *)v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -976,11 +986,6 @@ static inline BOOL STRawEnabled(CFStringRef key) {
 // 面板显示/复制/翻译/识别测试拿到的都是过滤后文本。
 static inline BOOL STOCRFilterSpacesEnabled(void) {
     return STFlag(ST_OCR_FILTER_SPACES_KEY, NO);
-}
-// Sileo/Saily 长按插件描述/更新日志翻译（抄 HammerIt 触发方式，
-// 默认开，翻译服务页可关）。
-static inline BOOL STSileoSailyTranslateEnabled(void) {
-    return STFlag(ST_SILEO_TRANSLATE_KEY, YES);
 }
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
@@ -1114,12 +1119,33 @@ static inline NSArray<NSString *> *STCustomIconCandidatePaths(NSString *key) {
     return paths;
 }
 static inline UIImage *STCustomButtonIcon(NSString *key) {
+    // 建卡时每键探一遍候选路径（英文+中文名×2 扩展名，约 7 次
+    // 文件打开/键，动作+底部约 25 键）同步堵主线程。按 key 缓存
+    // 命中与未命中，图标素材夹 mtime 变了（增删/原子替换）整表失效，
+    // 设置里换图标下次触发照常生效；每 call 只剩一次 stat。
+    static NSMutableDictionary *cache = nil;
+    static NSTimeInterval folderStamp = -1;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    struct stat st;
+    NSTimeInterval stamp =
+        stat(STCustomIconFolder().fileSystemRepresentation, &st) == 0
+            ? (NSTimeInterval)st.st_mtimespec.tv_sec +
+                  st.st_mtimespec.tv_nsec / 1e9
+            : 0;
+    if (stamp != folderStamp) {
+        folderStamp = stamp;
+        [cache removeAllObjects];
+    }
+    id hit = cache[key];
+    if (hit) return hit == NSNull.null ? nil : (UIImage *)hit;
+    UIImage *found = nil;
     for (NSString *path in STCustomIconCandidatePaths(key)) {
         NSData *data = [NSData dataWithContentsOfFile:path];
         UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
-        if (image.CGImage) return image;
+        if (image.CGImage) { found = image; break; }
     }
-    return nil;
+    cache[key] = found ?: NSNull.null;
+    return found;
 }
 static inline BOOL STHasCustomButtonIcon(NSString *key) {
     for (NSString *path in STCustomIconCandidatePaths(key)) {
@@ -1256,7 +1282,7 @@ static inline NSArray *STReadSourcePlistArray(NSString *path) {
     return [NSArray arrayWithContentsOfFile:path];
 }
 static inline NSArray<NSData *> *STReadSourceFingerprints(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_FINGERPRINTS_KEY, ST_DOMAIN));
     NSArray *encoded=[value isKindOfClass:NSArray.class] ? value : nil;
     if(!encoded.count) {
@@ -1352,7 +1378,7 @@ static inline void STWriteSourceAssetIdentifiers(NSArray<NSString *> *identifier
     for(NSString *path in STSourceAssetIDExchangePaths()) [valid writeToFile:path atomically:YES];
 }
 static inline NSArray<NSString *> *STReadSourceAssetIdentifiers(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     id value=CFBridgingRelease(CFPreferencesCopyAppValue(ST_SOURCE_ASSET_IDS_KEY, ST_DOMAIN));
     if([value isKindOfClass:NSArray.class] && [value count]) return value;
     for(NSString *path in STSourceAssetIDExchangePaths()) {
@@ -1664,7 +1690,7 @@ static inline void STWatermarkDebugWrite(NSString *text) {
 // Settings 进程直接按 CFPreferences 现状同步所有水印开关标记 + 数值快照到共享支持目录
 // （SpringBoard 写共享目录可能被沙盒挡住；而 Settings 写 active.stf 已证明可写该目录）。
 static inline void STWatermarkSyncAllMarkers(void) {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     BOOL legacyFound = NO;
     id legacyValue = CFBridgingRelease(CFPreferencesCopyAppValue(ST_WATERMARK_ENABLED_KEY, ST_DOMAIN));
     BOOL legacy = NO;

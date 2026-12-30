@@ -28,14 +28,6 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
-// 逐行解析自动中英：入参是换行分隔的多行文本时逐行定有效
-// 目标，中文行译英文、英文/其它行译简中。Sileo/Saily 长按
-// 收集的是整页 UI 标签（中文按钮/栏目名与英文描述混排），
-// 整段判定会被中文标签带偏翻成英文、英文描述原样回卡片，
-// 故 Sileo 走逐行；选固定语言时与 STTranslateText 一致。
-FOUNDATION_EXPORT void STTranslateTextPerLine(
-    NSString *text, STTranslateCompletion completion);
-
 // 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选
 // 服务并报错；普通翻译用 STTranslateText 保留缓存。
 FOUNDATION_EXPORT void STTranslateTextForTest(
@@ -46,8 +38,8 @@ FOUNDATION_EXPORT void STTranslateTextForTest(
 // 中文段译英文、其余段译简中，同屏混排各译各的。选
 // 「Apple Translate（弹窗）」时改走「Apple Translate（原生）」
 // 直连引擎回填，原生超时/失败进兜底链换下一条并提示原因；
-// 不改用户在设置里选的服务。选区翻译/OCR 卡片/翻译测试/
-// Sileo 长按选弹窗仍走下方系统弹窗，不受影响。
+// 不改用户在设置里选的服务。选区翻译/OCR 卡片/翻译测试
+// 选弹窗仍走下方系统弹窗，不受影响。
 FOUNDATION_EXPORT void STTranslateTextInPlace(
     NSString *text, STTranslateCompletion completion);
 

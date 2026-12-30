@@ -21,15 +21,26 @@ static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 Spring
 // 全屏翻译上滑回后台：放行系统手势，但起手先把译文关掉。
 // 夕熙定版口径：滑后台/切 App 可以，翻译文字必须关掉——
 // 不再拦截 home/fluid switcher 手势（旧拦截判定 return NO +
-// 系统手势禁用断言 + 根 VC 延后全撤），改在手势判定里先
+// 系统手势禁用断言 + 根 VC 延后全撤），改在手势起手先
 // 销毁覆盖层（含等待期拦截层，旧翻译回调一并作废）再
 // %orig 放行，译文不悬在 switcher/桌面/别的 App 上，
-// 回原 App 也不恢复。候选类逐个成组、%ctor 里查类存在
-// 且实现该方法才 %init，系统改名/删类时静默跳过；万一
-// 判定 hook 没命中，STFreezeSelect 的前台轮询切走即销毁
-// 兜底。SBSystemGestureManager 是通用系统手势管理器、
-// 不只管 home 手势，不 hook 它，免下拉通知中心/控制中心
-// 也误关译文。
+// 回原 App 也不恢复。
+// 主路是 SBFluidSwitcherViewController 的 fluid switcher
+// 手势起手回调 handleFluidSwitcherGestureManager:
+// didBeginGesture:（上滑回桌面/停顿进多任务/横滑切 App
+// 都经它，iOS 17 头文件实证该方法存在）：旧版只 hook
+// 候选类的 gestureRecognizerShouldBegin:，但多任务控制
+// 器并不实现该判定方法，%ctor 的实现检查直接跳过、hook
+// 从未装上，前台轮询在多任务界面里又仍认原 App 为前台，
+// 译文贴片就残留叠在多任务卡片上（真机实证）。
+// willBeginGestureWithType:identifier: 同为起手回调，一并
+// 挂上互为备份；viewWillAppear: 兜非手势进多任务（双击
+// Home 键/辅助触控/键盘快捷键）。候选逐个成组、%ctor 里
+// 查类存在且实现该方法才 %init，系统改名/删类时静默跳
+// 过；STFreezeSelect 的前台轮询切走即销毁再兜底。
+// SBSystemGestureManager 是通用系统手势管理器、不只管
+// home 手势，不 hook 它，免下拉通知中心/控制中心也误关
+// 译文。
 %group STHomeGestureFluidManagerHooks
 %hook SBFluidSwitcherGestureManager
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
@@ -56,6 +67,44 @@ static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 Spring
     if (STFullscreenTranslateActive())
         STFullscreenTranslateCloseForSystemGesture();
     return %orig;
+}
+%end
+%end
+
+// fluid switcher 手势起手（主路）：上滑回桌面、停顿进多
+// 任务、横滑切 App 起手即关译文再放行，贴片不进多任务
+// 界面。覆盖层不在场时关闭函数直接返回，日常手势零影响。
+%group STFluidSwitcherDidBeginGestureHooks
+%hook SBFluidSwitcherViewController
+- (void)handleFluidSwitcherGestureManager:(id)manager
+                          didBeginGesture:(id)gesture {
+    if (STFullscreenTranslateActive())
+        STFullscreenTranslateCloseForSystemGesture();
+    %orig;
+}
+%end
+%end
+
+%group STFluidSwitcherWillBeginGestureHooks
+%hook SBFluidSwitcherViewController
+- (void)willBeginGestureWithType:(long long)type
+                      identifier:(id)identifier {
+    if (STFullscreenTranslateActive())
+        STFullscreenTranslateCloseForSystemGesture();
+    %orig;
+}
+%end
+%end
+
+// 非手势进多任务/回桌面兜底：多任务控制器出现即关译文。
+// 桌面全屏翻译时它早已出现、不重复触发；通知中心等盖住
+// 再露出若触发出现回调，按切走口径关译文、不恢复。
+%group STFluidSwitcherAppearHooks
+%hook SBFluidSwitcherViewController
+- (void)viewWillAppear:(BOOL)animated {
+    if (STFullscreenTranslateActive())
+        STFullscreenTranslateCloseForSystemGesture();
+    %orig;
 }
 %end
 %end
@@ -167,279 +216,6 @@ static BOOL STURLIsOurs(NSURL *url) {
 %end
 %end
 
-// ---------------------------------------------------------------- Sileo/Saily 长按描述翻译
-// 抄 HammerIt 触发方式：Sileo/Saily 里长按插件的描述内容或更新
-// 日志触发翻译。tweak 本就注入所有 UIKit App，这里只在 bundle id
-// 含 sileo/saily 的进程装长按手势，其余 App 零影响。开关在
-// 设置→翻译服务→SILEO/SAILY，默认开，每次触发实时读偏好。
-#import "STTextServices.h"
-
-@interface STSileoTranslateController : UIViewController
-@property(nonatomic, copy) NSString *bodyText;
-@end
-@implementation STSileoTranslateController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"翻译";
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemClose
-        target:self action:@selector(closeTapped)];
-    UITextView *textView = [[UITextView alloc] initWithFrame:self.view.bounds];
-    textView.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    textView.editable = NO;
-    textView.selectable = YES;
-    textView.font = [UIFont systemFontOfSize:16];
-    textView.textColor = UIColor.labelColor;
-    textView.backgroundColor = UIColor.clearColor;
-    textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
-    textView.text = self.bodyText;
-    [self.view addSubview:textView];
-}
-- (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
-@end
-
-@interface STSileoLongPressHandler : NSObject <UIGestureRecognizerDelegate>
-@end
-@implementation STSileoLongPressHandler
-+ (instancetype)shared {
-    static STSileoLongPressHandler *handler;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ handler = [STSileoLongPressHandler new]; });
-    return handler;
-}
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
-    shouldRecognizeSimultaneouslyWithGestureRecognizer:
-        (UIGestureRecognizer *)other {
-    return YES; // 不抢 Sileo/Saily 自己的长按/滚动
-}
-// 收集一棵子树里可见的 UILabel/UITextView 文字（按纵坐标排序、去重）。
-- (void)collectTextInView:(UIView *)view into:(NSMutableArray *)items
-                     seen:(NSMutableSet *)seen {
-    if (!view || view.hidden || view.alpha < 0.05) return;
-    NSString *text = nil;
-    if ([view isKindOfClass:UILabel.class])
-        text = [(UILabel *)view text];
-    else if ([view isKindOfClass:UITextView.class] &&
-             ![(UITextView *)view isEditable])
-        text = [(UITextView *)view text];
-    text = [text stringByTrimmingCharactersInSet:
-        NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (text.length >= 2 && ![seen containsObject:text]) {
-        [seen addObject:text];
-        CGRect frame = [view convertRect:view.bounds toView:nil];
-        [items addObject:@{@"y": @(CGRectGetMinY(frame)),
-                           @"x": @(CGRectGetMinX(frame)),
-                           @"t": text}];
-    }
-    for (UIView *sub in view.subviews)
-        [self collectTextInView:sub into:items seen:seen];
-}
-- (NSString *)joinedTextInView:(UIView *)view {
-    NSMutableArray *items = [NSMutableArray array];
-    [self collectTextInView:view into:items seen:[NSMutableSet set]];
-    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a,
-                                                   NSDictionary *b) {
-        NSComparisonResult byY = [a[@"y"] compare:b[@"y"]];
-        return byY != NSOrderedSame ? byY : [a[@"x"] compare:b[@"x"]];
-    }];
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    for (NSDictionary *item in items) [lines addObject:item[@"t"]];
-    return [lines componentsJoinedByString:@"\n"];
-}
-- (UIViewController *)rootViewController {
-    UIWindow *window = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *candidate in [(UIWindowScene *)scene windows])
-            if (candidate.isKeyWindow) window = candidate;
-    }
-    if (!window) window = UIApplication.sharedApplication.windows.firstObject;
-    return window.rootViewController;
-}
-- (UIViewController *)topViewController {
-    UIViewController *top = [self rootViewController];
-    while (top.presentedViewController) top = top.presentedViewController;
-    return top;
-}
-// 咱们的翻译卡是否已在呈现链上（不只看最顶层：卡上再叠了
-// 系统弹窗等时也算开着）。topViewController 本就走到最顶层，
-// 旧防叠检查看它的 presentedViewController 恒为空，卡开着再
-// 长按会把第二张直接 present 在旧卡上面。
-- (STSileoTranslateController *)presentedSileoTranslatePage {
-    for (UIViewController *vc = [self rootViewController]; vc;
-         vc = vc.presentedViewController) {
-        if ([vc isKindOfClass:STSileoTranslateController.class])
-            return (STSileoTranslateController *)vc;
-        if ([vc isKindOfClass:UINavigationController.class])
-            for (UIViewController *child in
-                 ((UINavigationController *)vc).viewControllers)
-                if ([child isKindOfClass:STSileoTranslateController.class])
-                    return (STSileoTranslateController *)child;
-    }
-    return nil;
-}
-- (BOOL)sileoTranslateCardIsPresented {
-    return [self presentedSileoTranslatePage] != nil;
-}
-- (void)presentText:(NSString *)text {
-    if (!text.length) return;
-    if ([self sileoTranslateCardIsPresented]) return; // 防叠第二张
-    UIViewController *top = [self topViewController];
-    if (!top || top.presentedViewController) return;
-    STSileoTranslateController *page = [STSileoTranslateController new];
-    page.bodyText = text;
-    UINavigationController *nav =
-        [[UINavigationController alloc] initWithRootViewController:page];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) {
-        nav.sheetPresentationController.detents = @[
-            UISheetPresentationControllerDetent.mediumDetent,
-            UISheetPresentationControllerDetent.largeDetent];
-        nav.sheetPresentationController.prefersGrabberVisible = YES;
-    }
-    [top presentViewController:nav animated:YES completion:nil];
-}
-- (void)translateText:(NSString *)text {
-    text = [text stringByTrimmingCharactersInSet:
-        NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (text.length < 2) return;
-    // 卡开着（含翻译中）再长按不重复触发；WKWebView 异步回调
-    // 回来时卡已打开也在这里拦下。手动关卡后 completion 重新
-    // 弹出走 presentText，不受此拦。
-    if ([self sileoTranslateCardIsPresented]) return;
-    if (text.length > 6000) text = [text substringToIndex:6000];
-    if (STTranslateServiceValue() == STTranslateServiceSystem) {
-        // 系统翻译走系统弹窗（不回传译文）：直接在 Sileo/
-        // Saily 当前页面上弹系统翻译弹窗，不先弹咱们的
-        // 「翻译中…」页；弹窗没打开才用咱们的页明说失败，
-        // 不回退其它服务掩盖。
-        UIViewController *top = [self topViewController];
-        if (!STPresentSystemTranslationPopup(text, top.view))
-            [self presentText:@"翻译失败：Apple Translate（弹窗）打开失败"];
-        return;
-    }
-    [self presentText:@"翻译中…"];
-    __weak typeof(self) weakSelf = self;
-    // 收集的是整页 UI 标签：中文按钮/栏目名与英文描述混排。
-    // 自动中英必须逐行解析——整段判定会被中文标签加权带偏
-    // 定成译英文，英文描述行原样回卡片看着像没翻译。
-    STTranslateTextPerLine(text, ^(NSString *translated, NSString *error) {
-        STSileoLongPressHandler *strong = weakSelf;
-        if (!strong) return;
-        // 咱们的翻译页还在呈现链上就原地换译文（哪怕被别的
-        // 弹窗盖住也不叠新卡），已被手动关掉才重新弹出。
-        STSileoTranslateController *page =
-            [strong presentedSileoTranslatePage];
-        if (page) {
-            // 兜底成功也带失败原因（「xxx，已用 DeepL」），
-            // 不静默掩盖所选服务失败。
-            page.bodyText = translated.length
-                ? (error.length
-                    ? [NSString stringWithFormat:@"%@\n\n（%@）",
-                       translated, error]
-                    : translated)
-                : [NSString stringWithFormat:@"翻译失败：%@",
-                   error.length ? error : @"未返回译文"];
-            for (UIView *sub in page.view.subviews)
-                if ([sub isKindOfClass:UITextView.class])
-                    [(UITextView *)sub setText:page.bodyText];
-        } else if (translated.length) {
-            [strong presentText:error.length
-                ? [NSString stringWithFormat:@"%@\n\n（%@）",
-                   translated, error]
-                : translated];
-        }
-    });
-}
-- (void)longPressed:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-    if (!STMasterEnabled() || !STSileoSailyTranslateEnabled()) return;
-    if ([self sileoTranslateCardIsPresented]) return; // 卡开着不叠
-    UIView *hit = [gesture.view hitTest:[gesture locationInView:gesture.view]
-                              withEvent:nil];
-    if (!hit) return;
-    // 导航栏/标签栏/按钮上长按不触发，只认内容区。
-    for (UIView *view = hit; view; view = view.superview) {
-        if ([view isKindOfClass:UINavigationBar.class] ||
-            [view isKindOfClass:UITabBar.class] ||
-            [view isKindOfClass:UIButton.class])
-            return;
-        // 描述是网页时（WKWebView）取选中文字，没有选中取整页文字。
-        if ([NSStringFromClass(view.class) isEqualToString:@"WKWebView"] &&
-            [view respondsToSelector:
-                @selector(evaluateJavaScript:completionHandler:)]) {
-            __weak typeof(self) weakSelf = self;
-            void (^completion)(id, NSError *) = ^(id result, NSError *error) {
-                if ([result isKindOfClass:NSString.class])
-                    [weakSelf translateText:(NSString *)result];
-            };
-            ((void (*)(id, SEL, NSString *, id))objc_msgSend)(
-                view, @selector(evaluateJavaScript:completionHandler:),
-                @"(window.getSelection&&window.getSelection().toString())"
-                @"||document.body.innerText", completion);
-            return;
-        }
-    }
-    // 原生描述/更新日志：从长按点往上找第一层够长的文字块，
-    // 层太小（单个短标签）继续往上，整页过大则用上一层结果。
-    NSString *best = nil;
-    NSInteger level = 0;
-    for (UIView *view = hit; view && level < 6;
-         view = view.superview, level++) {
-        NSString *text = [self joinedTextInView:view];
-        if (text.length >= 30 && text.length <= 6000) { best = text; break; }
-        if (text.length > 6000) break;
-        if (text.length > best.length) best = text;
-    }
-    if (best.length >= 2) [self translateText:best];
-}
-- (void)install {
-    UIWindow *window = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *candidate in [(UIWindowScene *)scene windows])
-            if (candidate.isKeyWindow) window = candidate;
-    }
-    if (!window) window = UIApplication.sharedApplication.windows.firstObject;
-    if (!window) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self install]; });
-        return;
-    }
-    for (UIGestureRecognizer *existing in window.gestureRecognizers)
-        if ([existing isKindOfClass:UILongPressGestureRecognizer.class] &&
-            existing.delegate == self)
-            return; // 已装过
-    UILongPressGestureRecognizer *longPress =
-        [[UILongPressGestureRecognizer alloc]
-            initWithTarget:self action:@selector(longPressed:)];
-    longPress.minimumPressDuration = 0.5;
-    longPress.cancelsTouchesInView = NO;
-    longPress.delegate = self;
-    [window addGestureRecognizer:longPress];
-}
-@end
-
-static void STInstallSileoSailyTranslateIfNeeded(void) {
-    NSString *bundleID =
-        NSBundle.mainBundle.bundleIdentifier.lowercaseString ?: @"";
-    if (![bundleID containsString:@"sileo"] &&
-        ![bundleID containsString:@"saily"])
-        return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[STSileoLongPressHandler shared] install];
-    });
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:UIApplicationDidFinishLaunchingNotification
-        object:nil queue:NSOperationQueue.mainQueue
-        usingBlock:^(__unused NSNotification *note) {
-            [[STSileoLongPressHandler shared] install];
-        }];
-}
-
 %ctor {
     @autoreleasepool {
         if (NSClassFromString(@"UIApplication")) {
@@ -447,11 +223,10 @@ static void STInstallSileoSailyTranslateIfNeeded(void) {
             %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
         }
         if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
-        STInstallSileoSailyTranslateIfNeeded();
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
             if (NSClassFromString(@"SpringBoard"))
                 %init(STInterfaceOrientationHooks);
-            // home 手势判定 hook（上滑起手关译文、放行手势）：
+            // fluid switcher 起手 hook（上滑起手关译文、放行手势）：
             // 类存在且实现判定方法才装。
             if (STClassImplementsSelector(
                     @"SBFluidSwitcherGestureManager",
@@ -465,6 +240,19 @@ static void STInstallSileoSailyTranslateIfNeeded(void) {
                     @"SBHomeGestureController",
                     @selector(gestureRecognizerShouldBegin:)))
                 %init(STHomeGestureControllerHooks);
+            // fluid switcher 起手/出现关译文（主路，见上）：
+            // 方法存在才装，缺一不影响其余。
+            if (STClassImplementsSelector(
+                    @"SBFluidSwitcherViewController",
+                    @selector(handleFluidSwitcherGestureManager:
+                                  didBeginGesture:)))
+                %init(STFluidSwitcherDidBeginGestureHooks);
+            if (STClassImplementsSelector(
+                    @"SBFluidSwitcherViewController",
+                    @selector(willBeginGestureWithType:identifier:)))
+                %init(STFluidSwitcherWillBeginGestureHooks);
+            if (NSClassFromString(@"SBFluidSwitcherViewController"))
+                %init(STFluidSwitcherAppearHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
         }

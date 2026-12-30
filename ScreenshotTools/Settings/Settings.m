@@ -185,25 +185,69 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 }
 
 
-// 设置导航路径自存（夕熙定）：滑后台进程被杀后系统只恢复到
-// 插件首页，子页全丢。每次子页出现/被 push 盖住时把插件
-// 首页之后的子页类名链存偏好；首页首次出现（进程新起）按
-// 链恢复子页。手动返回到哪层存哪层、返回首页清保存，
-// 手动退出插件（首页被 pop）也清——进程死没有 pop 回调，
-// 保存留着正好给下次恢复，不误清。
+// 设置导航路径自存（夕熙定）：切到别的 App 再回来，系统
+// 可能杀进程只恢复到插件首页，也可能同进程把子页栈重置回
+// 首页，子页全丢。每次子页出现/被 push 盖住/进后台时把
+// 插件首页之后的子页类名链存偏好；首页每次成为栈顶都按
+// 链尝试恢复（不再只试实例首次出现——同实例栈被系统重置
+// 时首次标记已用掉，旧逻辑不但不恢复还把保存清了）。
+// 只有确认手动返回首页/手动退出插件才清保存：手动 pop
+// 在 App 前台发生且此前没带子页进过后台；系统重置发生在
+// 后台或带子页进后台之后，不误清、不误判手动。
 #define ST_SETTINGS_NAV_PATH_KEY CFSTR("STSettingsNavPath")
+static BOOL STSettingsNavManualPop;
+static BOOL STSettingsNavBackgroundedWithSubpage;
+static __weak UINavigationController *STSettingsNavWeakNav;
+static NSUInteger STSettingsNavRootIndex(
+    NSArray<UIViewController *> *stack) {
+    for (NSUInteger i = 0; i < stack.count; i++) {
+        if ([NSStringFromClass(stack[i].class)
+                isEqualToString:@"ScreenshotToolsSettingsController"])
+            return i;
+    }
+    return NSNotFound;
+}
 static void STSettingsNavSaveFrom(UIViewController *from) {
     UINavigationController *nav = from.navigationController;
     if (!nav) return;
+    STSettingsNavWeakNav = nav;
+    // 进后台兜底保存：此前保存若漏了，杀进程前再存一次；
+    // 只在栈里确有子页时存并记标记，栈已被系统重置成
+    // 首页时绝不清保存（那正是要恢复的路径）。
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationDidEnterBackgroundNotification
+            object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) {
+                UINavigationController *n = STSettingsNavWeakNav;
+                NSArray<UIViewController *> *s = n.viewControllers;
+                NSUInteger r = STSettingsNavRootIndex(s);
+                if (r != NSNotFound && s.count > r + 1) {
+                    STSettingsNavBackgroundedWithSubpage = YES;
+                    STSettingsNavSaveFrom(s.lastObject);
+                }
+            }];
+        // 切回来栈完好（子页还在栈顶）：稍等系统重置窗口
+        // 过了再清后台标记，免之后手动返回首页被误恢复；
+        // 栈已被重置成首页则不清，留给首页恢复消费。
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationWillEnterForegroundNotification
+            object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    UINavigationController *n = STSettingsNavWeakNav;
+                    NSArray<UIViewController *> *s = n.viewControllers;
+                    NSUInteger r = STSettingsNavRootIndex(s);
+                    if (r != NSNotFound && s.count > r + 1)
+                        STSettingsNavBackgroundedWithSubpage = NO;
+                });
+            }];
+    });
     NSArray<UIViewController *> *stack = nav.viewControllers;
-    NSUInteger rootIdx = NSNotFound;
-    for (NSUInteger i = 0; i < stack.count; i++) {
-        if ([NSStringFromClass(stack[i].class)
-                isEqualToString:@"ScreenshotToolsSettingsController"]) {
-            rootIdx = i;
-            break;
-        }
-    }
+    NSUInteger rootIdx = STSettingsNavRootIndex(stack);
     if (rootIdx == NSNotFound) return;
     NSMutableArray<NSString *> *path = [NSMutableArray array];
     for (NSUInteger i = rootIdx + 1; i < stack.count; i++)
@@ -250,16 +294,17 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
     if ([plainNames containsObject:name]) return [[cls alloc] init];
     return nil;
 }
-static void STSettingsNavRestore(UIViewController *root) {
+static BOOL STSettingsNavRestore(UIViewController *root) {
     UINavigationController *nav = root.navigationController;
-    if (!nav) return;
+    if (!nav) return NO;
+    STSettingsNavWeakNav = nav;
     // 栈里已有子页（进程没死、只是切回来）不重复恢复。
-    if (nav.viewControllers.lastObject != root) return;
+    if (nav.viewControllers.lastObject != root) return NO;
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(
         ST_SETTINGS_NAV_PATH_KEY, ST_DOMAIN));
     if (![stored isKindOfClass:[NSArray class]] || ![stored count])
-        return;
+        return NO;
     NSMutableArray<UIViewController *> *stack =
         [nav.viewControllers mutableCopy];
     for (id name in stored) {
@@ -268,8 +313,28 @@ static void STSettingsNavRestore(UIViewController *root) {
         if (!next) break; // 不可恢复页截断，停在上一层
         [stack addObject:next];
     }
-    if (stack.count > nav.viewControllers.count)
-        [nav setViewControllers:stack animated:NO];
+    if (stack.count <= nav.viewControllers.count) return NO;
+    [nav setViewControllers:stack animated:NO];
+    return nav.viewControllers.lastObject != root;
+}
+// 首页成为栈顶时调用（willAppear 先试、didAppear 再试）：
+// 手动返回首页才清保存不恢复；带子页进过后台/进程新起/
+// 系统重置栈都恢复。willAppear 在转场中 setViewControllers
+// 可能被导航转场吞掉，所以 didAppear 必须能重试，且重试前
+// 绝不能清保存——旧逻辑首次标记+willAppear 清保存正是
+// 切 App 回来变首页且路径被抹掉的根因。
+static void STSettingsNavMaybeRestore(UIViewController *root) {
+    if (root.navigationController.topViewController != root) return;
+    if (STSettingsNavManualPop &&
+        !STSettingsNavBackgroundedWithSubpage) {
+        STSettingsNavManualPop = NO;
+        STSettingsNavClear();
+        return;
+    }
+    if (STSettingsNavRestore(root)) {
+        STSettingsNavManualPop = NO;
+        STSettingsNavBackgroundedWithSubpage = NO;
+    }
 }
 
 // 设置子页基类：统一语义底色 + 深浅切换强制刷新。
@@ -317,18 +382,37 @@ static void STSettingsNavRestore(UIViewController *root) {
     [super viewWillAppear:animated];
     [self st_refreshForInterfaceStyleIfNeeded];
     // 导航路径自存：本页成为栈顶（含手动返回到本层）存
-    // 当前链，返回越浅存得越短。
+    // 当前链，返回越浅存得越短。本页还在栈顶说明不是
+    // 手动退回首页，清手动标记（滑返回取消也走这里）；
+    // 带子页进后台后栈完好切回来，同样清后台标记。
+    if (self.navigationController.topViewController == self) {
+        STSettingsNavManualPop = NO;
+        STSettingsNavBackgroundedWithSubpage = NO;
+        STSettingsNavSaveFrom(self);
+    }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // willAppear 时栈顶判定若因转场没赶上，出现完再存一次。
     if (self.navigationController.topViewController == self)
         STSettingsNavSaveFrom(self);
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    // 被新子页 push 盖住（非 pop 离开）时存全链：新子页
-    // 若是普通页（炫光档/教程）不走本基类，靠这里记下它。
-    // pop 手动返回不存，上一层出现时会存短链/清保存。
-    if (!self.isMovingFromParentViewController &&
-        self.navigationController.topViewController != self)
+    if (self.isMovingFromParentViewController) {
+        // 前台手动 pop 且没带子页进过后台：记手动，退到
+        // 首页时清保存不恢复；退到上一层子页时其 willAppear
+        // 会清标记并存短链。后台被系统重置栈的 pop 不记
+        // 手动，保存留给切回来恢复。
+        if (UIApplication.sharedApplication.applicationState ==
+                UIApplicationStateActive &&
+            !STSettingsNavBackgroundedWithSubpage)
+            STSettingsNavManualPop = YES;
+    } else if (self.navigationController.topViewController != self) {
+        // 被新子页 push 盖住时存全链：新子页若是普通页
+        // （炫光档/教程）不走本基类，靠这里记下它。
         STSettingsNavSaveFrom(self);
+    }
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
@@ -355,7 +439,6 @@ static void STSettingsNavRestore(UIViewController *root) {
 @end
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
-@property(nonatomic, strong) UISwitch *sileoSwitch;
 @end
 // 百度翻译注册教程长图查看页：全屏滚动 + 捏合/双击缩放。
 @interface STBaiduTutorialController : UIViewController <UIScrollViewDelegate>
@@ -432,9 +515,7 @@ static void STSettingsNavRestore(UIViewController *root) {
 @property(nonatomic, strong) UIView *brandHeader;
 @end
 
-@implementation ScreenshotToolsSettingsController {
-    BOOL _stNavRestoreChecked;
-}
+@implementation ScreenshotToolsSettingsController
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     if (previousTraitCollection.userInterfaceStyle ==
@@ -471,12 +552,9 @@ static void STSettingsNavRestore(UIViewController *root) {
     [self.view addSubview:table];
     table.tableHeaderView = [self makeBrandHeader];
     [self refreshSwitches];
-    // 导航恢复尽量在出现前做完，免首页闪一下再跳子页；
-    // 此刻还没挂上导航栈则留给首次 viewWillAppear。
-    if (self.navigationController.topViewController == self) {
-        _stNavRestoreChecked = YES;
-        STSettingsNavRestore(self);
-    }
+    // 不在 viewDidLoad 恢复：此刻 push 转场未完，改栈可能
+    // 被转场吞掉。恢复放 viewWillAppear 先试、viewDidAppear
+    // 重试，见 STSettingsNavMaybeRestore。
 }
 
 - (UIImage *)brandIcon {
@@ -572,21 +650,27 @@ static void STSettingsNavRestore(UIViewController *root) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshSwitches];
-    // 进程新起首次到首页：按自存路径恢复子页（滑后台被杀
-    // 后系统只回到首页）。之后再回首页是手动返回，清保存。
-    if (!_stNavRestoreChecked) {
-        _stNavRestoreChecked = YES;
-        STSettingsNavRestore(self);
-    } else if (self.navigationController.topViewController == self) {
-        STSettingsNavClear();
-    }
+    // 首页每次成为栈顶都尝试恢复（切 App 回来栈被重置、
+    // 进程新起都走这里）；手动返回才清，见 MaybeRestore。
+    STSettingsNavMaybeRestore(self);
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // willAppear 转场中改栈若被吞，出现完再试一次；已恢复
+    // 时栈顶是子页，这里直接跳过。
+    STSettingsNavMaybeRestore(self);
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     if (self.isMovingFromParentViewController) {
-        // 手动退出插件回设置列表：清保存，下次进来从首页。
-        // 进程被杀没有此回调，保存留给恢复。
-        STSettingsNavClear();
+        // 前台手动退出插件回设置列表：清保存，下次进来从
+        // 首页。后台被系统重置/进程被杀不走这里或状态非
+        // 前台，保存留给恢复。滑返回取消时子页/首页再次
+        // 出现会按当时栈重存，不误留空保存。
+        if (UIApplication.sharedApplication.applicationState ==
+                UIApplicationStateActive &&
+            !STSettingsNavBackgroundedWithSubpage)
+            STSettingsNavClear();
     } else if (self.navigationController.topViewController != self) {
         // 被子页 push 盖住：存全链（子页出现时还会再存）。
         STSettingsNavSaveFrom(self);
@@ -3584,16 +3668,16 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 }
 @end
 
-// 翻译服务显示顺序：Apple Translate（弹窗）/Apple Translate
-// （原生）/百度翻译/有道翻译（密钥）/DeepL（免API）/Google
-// （免API）/有道翻译（免API）。枚举值不变（腾讯 6 已删占位
+// 翻译服务显示顺序：百度翻译/有道翻译（密钥）/DeepL（免API）
+// /Google（免API）/有道翻译（免API）/Apple Translate（弹窗）
+// /Apple Translate（原生）。枚举值不变（腾讯 6 已删占位
 // 不出行），只改行序映射。
 static NSInteger STTranslateServiceForRow(NSInteger row) {
     static const NSInteger order[] = {
-        STTranslateServiceSystem, STTranslateServiceAppleNative,
         STTranslateServiceBaidu,
         STTranslateServiceYoudao, STTranslateServiceDeepL,
-        STTranslateServiceGoogle, STTranslateServiceYoudaoFree
+        STTranslateServiceGoogle, STTranslateServiceYoudaoFree,
+        STTranslateServiceSystem, STTranslateServiceAppleNative
     };
     if (row < 0 || row >= (NSInteger)(sizeof(order) / sizeof(order[0])))
         return STTranslateServiceGoogle;
@@ -3614,18 +3698,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
     self.title = @"翻译服务";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
-    self.sileoSwitch = [UISwitch new];
-    self.sileoSwitch.accessibilityLabel = @"Sileo/Saily长按翻译";
-    [self.sileoSwitch addTarget:self action:@selector(sileoToggleChanged:)
-        forControlEvents:UIControlEventValueChanged];
 }
-- (void)sileoToggleChanged:(UISwitch *)sender {
-    CFPreferencesSetAppValue(ST_SILEO_TRANSLATE_KEY,
-        sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         // 服务列表删「关闭」（枚举 0）与腾讯（占位 6），共七行，
@@ -3635,7 +3709,6 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
         case 3: return 3; // 有道翻译：appKey/appSecret/获取API
         case 4: return 4; // 百度翻译：APP ID/密钥/获取API/注册教程
-        case 5: return 1; // Sileo/Saily 长按翻译开关
         default: return 2;
     }
 }
@@ -3646,19 +3719,13 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 2: return @"目标语言";
         case 3: return @"有道翻译密钥";
         case 4: return @"百度翻译密钥";
-        default: return @"SILEO/SAILY";
+        default: return @"百度翻译密钥";
     }
-}
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    // 抄 HammerIt 说明：长按插件的描述内容或更新日志触发。
-    return section == 5
-        ? @"Sileo/Saily：长按插件的描述内容或更新日志触发翻译"
-        : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
-            // 显示顺序弹窗/原生/百度/有道/DeepL/Google/有道免API，
+            // 显示顺序百度/有道/DeepL/Google/有道免API/弹窗/原生，
             // 图标颜色跟服务走不跟行走（下标 service-1，6 为已删
             // 腾讯占位、数组留位对齐不显示）。
             NSInteger service = STTranslateServiceForRow(path.row);
@@ -3706,19 +3773,6 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             return path.row == 0
                 ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
                 : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
-        case 5: {
-            UITableViewCell *cell = [[UITableViewCell alloc]
-                initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-            UIListContentConfiguration *content = [cell defaultContentConfiguration];
-            content.text = @"长按描述翻译";
-            content.image = STSettingIconNamedTinted(@"translate", 26.0,
-                                                     UIColor.systemBlueColor);
-            cell.contentConfiguration = content;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            self.sileoSwitch.on = STSileoSailyTranslateEnabled();
-            cell.accessoryView = self.sileoSwitch;
-            return cell;
-        }
         default: {
             if (path.row == 2) return STGetAPICell();
             if (path.row == 3) return STBaiduTutorialCell();
