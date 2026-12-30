@@ -1950,6 +1950,84 @@ static NSString *STAppleSourceLocaleId(NSString *text,
     return source;
 }
 
+
+// code=11 语言配对嫌疑（2026-12-31 外部排查指出公开
+// TranslationError.unsupportedLanguagePairing=11）：同一语种对
+// 换 locale 写法轮试——下划线地区级/语言级/连字符地区级/
+// 脚本级交叉组合，code=11 立刻换下一组，成功组缓存下次直达。
+// 顺序：当前 Clippa 组优先，其后 en->zh-Hans、en-US->zh-CN、
+// en->zh 等写法（泛化到任意源/目标语种）。
+static NSMutableDictionary<NSString *, NSArray<NSString *> *> *
+    gSTAppleComboCache = nil;
+
+static NSArray<NSArray<NSString *> *> *STAppleLocaleCombos(
+        NSString *sourceId, NSString *targetRaw, NSString *targetNorm) {
+    NSString *srcLang = [[sourceId componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: sourceId;
+    NSString *tgtLang = [[targetNorm componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: targetNorm;
+    NSString *srcUnder = [sourceId stringByReplacingOccurrencesOfString:@"-"
+                                                             withString:@"_"];
+    NSString *srcHyphen = [sourceId stringByReplacingOccurrencesOfString:@"_"
+                                                              withString:@"-"];
+    NSString *tgtUnder = [targetRaw stringByReplacingOccurrencesOfString:@"-"
+                                                              withString:@"_"];
+    NSArray<NSArray<NSString *> *> *ordered = @[
+        @[srcUnder, targetNorm],
+        @[srcLang, targetNorm],
+        @[srcHyphen, targetRaw],
+        @[srcLang, tgtLang],
+        @[srcUnder, tgtUnder],
+        @[srcHyphen, targetNorm],
+        @[srcLang, targetRaw],
+        @[srcUnder, tgtLang],
+    ];
+    NSMutableArray<NSArray<NSString *> *> *combos = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSString *cacheKey = [NSString stringWithFormat:@"%@>%@",
+                          srcLang, tgtLang];
+    NSArray<NSString *> *cached = gSTAppleComboCache[cacheKey];
+    if (cached.count == 2) {
+        [combos addObject:cached];
+        [seen addObject:[cached componentsJoinedByString:@"->"]];
+    }
+    for (NSArray<NSString *> *pair in ordered) {
+        if ([pair[0] isEqualToString:pair[1]]) continue;
+        NSString *key = [pair componentsJoinedByString:@"->"];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [combos addObject:pair];
+    }
+    return combos;
+}
+
+static void STAppleCacheCombo(NSString *sourceId, NSString *targetId) {
+    NSString *srcLang = [[sourceId componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: sourceId;
+    NSString *tgtLang = [[targetId componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: targetId;
+    if (!gSTAppleComboCache)
+        gSTAppleComboCache = [[NSMutableDictionary alloc] init];
+    gSTAppleComboCache[[NSString stringWithFormat:@"%@>%@",
+                        srcLang, tgtLang]] = @[sourceId, targetId];
+    STDiagLog([NSString stringWithFormat:
+        @"apple native combo cached %@->%@", sourceId, targetId]);
+}
+
+// NSError 全量日志：domain/code/描述/userInfo（截断防日志爆炸），
+// 定案 code=11 到底是配对还是身份看 userInfo。
+static NSString *STAppleErrorDetail(NSError *error) {
+    NSString *info = error.userInfo.description ?: @"{}";
+    if (info.length > 800) info = [info substringToIndex:800];
+    return [NSString stringWithFormat:@"%@ code=%ld desc=%@ userInfo=%@",
+            error.domain ?: @"-", (long)error.code,
+            error.localizedDescription ?: @"-", info];
+}
+
 static NSString *STAppleExtractTranslation(id result) {
     if ([result isKindOfClass:NSString.class]) return result;
     if ([result isKindOfClass:NSAttributedString.class])
@@ -1999,26 +2077,11 @@ static void STAppleKeepAlive(id object) {
 // 现 dedicated 先跑、失败再 plain 兜底，两路原因都报。
 // completion 主线程回调，成功给译文、失败给原因（调用方
 // 再走守护兜底）。
-static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
+static void STAppleInProcessAttempt(NSString *text, NSString *sourceId,
+                                    NSString *targetId, BOOL useDedicated,
                                     NSTimeInterval waitSeconds,
                                     STTranslateCompletion completion) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSString *targetId =
-            STAppleNormalizedTarget(STAppleTargetLocaleId());
-        NSString *sourceId = STAppleSourceLocaleId(text, targetId);
-        if (!sourceId.length) {
-            completion(nil, @"无法判断源语言");
-            return;
-        }
-        BOOL sameChinese =
-            ([sourceId isEqualToString:@"zh_CN"] &&
-             [targetId isEqualToString:@"zh-Hans"]) ||
-            ([sourceId isEqualToString:@"zh_TW"] &&
-             [targetId isEqualToString:@"zh-Hant"]);
-        if ([sourceId isEqualToString:targetId] || sameChinese) {
-            completion(text, nil);
-            return;
-        }
         if (!dlopen("/System/Library/PrivateFrameworks/Translation.framework/Translation",
                     RTLD_LAZY))
             dlopen("/System/Library/Frameworks/Translation.framework/Translation",
@@ -2033,11 +2096,15 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
             completion(nil, @"系统翻译框架不可用");
             return;
         }
+        translatorName = NSStringFromClass(translatorClass);
+        requestName = NSStringFromClass(requestClass);
         __block BOOL finished = NO;
         __block id request = nil;
         __block id translator = nil;
-        void (^finish)(NSString *, NSString *) =
-            ^(NSString *translated, NSString *reason) {
+        __block NSString *translatorName = @"-";
+        __block NSString *requestName = @"-";
+        void (^finish)(NSString *, NSString *, NSString *) =
+            ^(NSString *translated, NSString *reason, NSString *detail) {
             if (finished) return;
             finished = YES;
             @try {
@@ -2050,10 +2117,14 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
                         @selector(cleanup));
             } @catch (__unused NSException *e) {}
             STDiagLog([NSString stringWithFormat:
-                @"apple in-process %@->%@ %@ %@",
+                @"apple in-process %@->%@ %@ translator=%@ request=%@ "
+                @"bundle=%@ %@",
                 sourceId, targetId,
                 useDedicated ? @"dedicated" : @"plain",
-                translated.length ? @"ok" : (reason ?: @"fail")]);
+                translatorName, requestName,
+                NSBundle.mainBundle.bundleIdentifier ?: @"(none)",
+                translated.length ? @"ok"
+                                  : (detail ?: reason ?: @"fail")]);
             completion(translated, reason);
         };
         @try {
@@ -2076,7 +2147,7 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
             STAppleKeepAlive(request);
             STAppleKeepAlive(translator);
             if (!request || !translator) {
-                finish(nil, @"系统翻译入口不可用");
+                finish(nil, @"系统翻译入口不可用", nil);
                 return;
             }
             ((void (*)(id, SEL, id))objc_msgSend)(request,
@@ -2088,7 +2159,8 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
                         finish(nil, [NSString stringWithFormat:
                             @"%@ code=%ld",
                             error.domain ?: @"系统翻译失败",
-                            (long)error.code]);
+                            (long)error.code],
+                            STAppleErrorDetail(error));
                         return;
                     }
                     NSString *t = STAppleExtractTranslation(result);
@@ -2096,11 +2168,11 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
                         stringByTrimmingCharactersInSet:
                             NSCharacterSet
                                 .whitespaceAndNewlineCharacterSet];
-                    if (trimmed.length) finish(t, nil);
+                    if (trimmed.length) finish(t, nil, nil);
                     else finish(nil, [NSString stringWithFormat:
                         @"未返回译文(%@)",
                         result ? NSStringFromClass([result class])
-                               : @"nil"]);
+                               : @"nil"], nil);
                 });
             };
             ((void (*)(id, SEL, id))objc_msgSend)(request,
@@ -2119,20 +2191,91 @@ static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
                 ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
                     translator, dedicated, request, YES);
             } else {
-                finish(nil, @"系统翻译入口不可用");
+                finish(nil, @"系统翻译入口不可用", nil);
                 return;
             }
         } @catch (NSException *exception) {
             finish(nil, [NSString stringWithFormat:@"系统翻译异常 %@",
-                         exception.name ?: @"?"]);
+                         exception.name ?: @"?"],
+                   [NSString stringWithFormat:@"exception %@ reason=%@",
+                    exception.name ?: @"?", exception.reason ?: @"?"]);
             return;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(waitSeconds * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            finish(nil, @"进程内超时");
+            finish(nil, @"进程内超时", nil);
         });
     });
+}
+
+
+// 进程内轮试：locale 组合逐组试（首组等 4 秒冷启动，其后
+// 1.5 秒/组，总预算 9.5 秒不超原生总限时）。只有错误码/
+// 空结果才换下一组（配对被拒的形态）；超时/异常/框架不可用
+// 是通道问题，换写法救不了，直接报。成功组缓存。
+static void STAppleInProcessTranslate(NSString *text,
+                                      STTranslateCompletion completion) {
+    NSString *targetRaw = STAppleTargetLocaleId();
+    NSString *targetNorm = STAppleNormalizedTarget(targetRaw);
+    NSString *sourceId = STAppleSourceLocaleId(text, targetNorm);
+    if (!sourceId.length) {
+        completion(nil, @"无法判断源语言");
+        return;
+    }
+    BOOL sameChinese =
+        ([sourceId isEqualToString:@"zh_CN"] &&
+         [targetNorm isEqualToString:@"zh-Hans"]) ||
+        ([sourceId isEqualToString:@"zh_TW"] &&
+         [targetNorm isEqualToString:@"zh-Hant"]);
+    if ([sourceId isEqualToString:targetNorm] || sameChinese) {
+        completion(text, nil);
+        return;
+    }
+    NSArray<NSArray<NSString *> *> *combos =
+        STAppleLocaleCombos(sourceId, targetRaw, targetNorm);
+    NSDate *started = [NSDate date];
+    __block void (^tryNext)(NSUInteger) = nil;
+    void (^step)(NSUInteger) = ^(NSUInteger index) {
+        if (index >= combos.count ||
+            -started.timeIntervalSinceNow > 9.5) {
+            completion(nil, [NSString stringWithFormat:
+                @"已试%lu组locale均失败",
+                (unsigned long)MIN(index, combos.count)]);
+            return;
+        }
+        NSArray<NSString *> *pair = combos[index];
+        STAppleInProcessAttempt(text, pair[0], pair[1], YES,
+            index == 0 ? 4.0 : 1.5,
+            ^(NSString *translated, NSString *reason) {
+            NSString *trimmed = [translated
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (trimmed.length) {
+                STAppleCacheCombo(pair[0], pair[1]);
+                completion(translated, nil);
+                return;
+            }
+            BOOL pairingSuspect =
+                [reason containsString:@"code="] ||
+                [reason hasPrefix:@"未返回译文"];
+            STDiagLog([NSString stringWithFormat:
+                @"apple in-process combo %lu/%lu %@->%@ fail %@%@",
+                (unsigned long)(index + 1),
+                (unsigned long)combos.count, pair[0], pair[1],
+                reason ?: @"-",
+                pairingSuspect ? @"" : @" (stop)"]);
+            if (pairingSuspect && index + 1 < combos.count)
+                tryNext(index + 1);
+            else
+                completion(nil, [NSString stringWithFormat:
+                    @"%@（已试%lu组locale）", reason ?: @"失败",
+                    (unsigned long)(index + 1)]);
+        });
+    };
+    tryNext = step;
+    STAppleKeepAlive(step);
+    step(0);
 }
 
 // Apple Translate（原生）：宿主进程内与守护进程两路并行竞速，
@@ -2176,8 +2319,8 @@ static void STAppleNativeTranslate(NSString *text,
         [lock unlock];
         if (both) finish(nil, bothReason);
     };
-    // 路一：宿主进程内（Clippa 单通道口径，限时 10 秒）。
-    STAppleInProcessAttempt(text, YES, 10.0,
+    // 路一：宿主进程内（dedicated 通道，locale 组合轮试）。
+    STAppleInProcessTranslate(text,
         ^(NSString *translated, NSString *reason) {
         NSString *trimmed = [translated
             stringByTrimmingCharactersInSet:

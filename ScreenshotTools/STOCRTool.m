@@ -1862,9 +1862,9 @@ static NSString *STToolExtractTranslation(id result) {
     return nil;
 }
 
-// 目标 locale 归一到语言/脚本级一组（en->zh-Hans）：地区后缀
-// （zh-CN/en-US）真机实证被框架 code=11 拒，8 组轮试已删——
-// 全组合失败最可能是离线语言包未下载，换写法救不了。
+// 目标 locale 归一（en_US->zh-Hans 为轮试首组）：code=11
+// 公开定义为语言配对不受支持，locale 写法组合在
+// STToolLocaleCombos 轮试定案，不再单组定生死。
 static NSString *STToolNormalizedTarget(NSString *targetId) {
     if ([targetId hasPrefix:@"zh"]) {
         if ([targetId containsString:@"Hant"] ||
@@ -1877,6 +1877,71 @@ static NSString *STToolNormalizedTarget(NSString *targetId) {
     // 语言选项表），不再剥成语言级 en/ja。
     return [targetId stringByReplacingOccurrencesOfString:@"-"
                                                withString:@"_"];
+}
+
+
+// code=11 语言配对嫌疑轮试（同 STTextServices 口径）：同一
+// 语种对换 locale 写法组合逐组试，成功组缓存（守护长驻，
+// 下次直达）。顺序当前 Clippa 组优先，其后语言级/连字符
+// 地区级/纯语言码等写法。
+static NSMutableDictionary<NSString *, NSArray<NSString *> *> *
+    gSTToolComboCache = nil;
+
+static NSArray<NSArray<NSString *> *> *STToolLocaleCombos(
+        NSString *sourceId, NSString *targetRaw, NSString *targetNorm) {
+    NSString *srcLang = [[sourceId componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: sourceId;
+    NSString *tgtLang = [[targetNorm componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: targetNorm;
+    NSString *srcUnder = [sourceId stringByReplacingOccurrencesOfString:@"-"
+                                                             withString:@"_"];
+    NSString *srcHyphen = [sourceId stringByReplacingOccurrencesOfString:@"_"
+                                                              withString:@"-"];
+    NSString *tgtUnder = [targetRaw stringByReplacingOccurrencesOfString:@"-"
+                                                              withString:@"_"];
+    NSArray<NSArray<NSString *> *> *ordered = @[
+        @[srcUnder, targetNorm],
+        @[srcLang, targetNorm],
+        @[srcHyphen, targetRaw],
+        @[srcLang, tgtLang],
+        @[srcUnder, tgtUnder],
+        @[srcHyphen, targetNorm],
+        @[srcLang, targetRaw],
+        @[srcUnder, tgtLang],
+    ];
+    NSMutableArray<NSArray<NSString *> *> *combos = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSArray<NSString *> *cached =
+        gSTToolComboCache[[NSString stringWithFormat:@"%@>%@",
+                           srcLang, tgtLang]];
+    if (cached.count == 2) {
+        [combos addObject:cached];
+        [seen addObject:[cached componentsJoinedByString:@"->"]];
+    }
+    for (NSArray<NSString *> *pair in ordered) {
+        if ([pair[0] isEqualToString:pair[1]]) continue;
+        NSString *key = [pair componentsJoinedByString:@"->"];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [combos addObject:pair];
+    }
+    return combos;
+}
+
+static void STToolCacheCombo(NSString *sourceId, NSString *targetId) {
+    NSString *srcLang = [[sourceId componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: sourceId;
+    NSString *tgtLang = [[targetId componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]]
+        firstObject] ?: targetId;
+    if (!gSTToolComboCache)
+        gSTToolComboCache = [[NSMutableDictionary alloc] init];
+    gSTToolComboCache[[NSString stringWithFormat:@"%@>%@",
+                       srcLang, tgtLang]] = @[sourceId, targetId];
+    STToolLog(@"translate combo cached %@->%@", sourceId, targetId);
 }
 
 // 单组 locale 尝试：新建 request/translator，最多等 waitSeconds。
@@ -1926,13 +1991,24 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
             @selector(setText:), text);
         void (^handler)(id, NSError *) = ^(id result, NSError *error) {
             if (error) {
-                failure = error.localizedDescription ?: @"系统翻译失败";
+                failure = [NSString stringWithFormat:@"%@ code=%ld",
+                           error.domain ?: @"系统翻译失败",
+                           (long)error.code];
                 failureCode = error.code;
-                STToolLog(@"translate try %@->%@ %@ error=%@ code=%ld %@",
+                NSString *info = error.userInfo.description ?: @"{}";
+                if (info.length > 800)
+                    info = [info substringToIndex:800];
+                STToolLog(@"translate try %@->%@ %@ translator=%@ "
+                          @"request=%@ bundle=%@ error=%@ code=%ld "
+                          @"desc=%@ userInfo=%@",
                           sourceId, targetId,
                           useDedicated ? @"dedicated" : @"plain",
+                          NSStringFromClass(translatorClass),
+                          NSStringFromClass(requestClass),
+                          NSBundle.mainBundle.bundleIdentifier
+                              ?: @"(none)",
                           error.domain ?: @"-", (long)error.code,
-                          error.localizedDescription ?: @"");
+                          error.localizedDescription ?: @"", info);
             } else {
                 NSString *t = STToolExtractTranslation(result);
                 NSString *trimmed = [t stringByTrimmingCharactersInSet:
@@ -2077,14 +2153,49 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     // 可能被前一轮 cleanup 影响。现 dedicated 先等 15 秒
     // （冷启动加载模型），失败再 plain 兜底 8 秒；看门狗
     // 32 秒、SB 侧等 34 秒，总时长不超。
-    for (NSNumber *ded in @[@YES, @NO]) {
+    // locale 组合轮试（dedicated 通道）：首组等 4 秒冷启动，
+    // 其后 1.5 秒/组，总预算 9 秒不超 SB 侧 11 秒等待。只有
+    // 错误码/空结果换下一组；超时（failure 空）/异常是通道
+    // 问题直接停。组合全败再 plain 通道对照一组。
+    NSArray<NSArray<NSString *> *> *combos = STToolLocaleCombos(
+        sourceId, targetLocaleId.length ? targetLocaleId : @"zh-CN",
+        targetId);
+    NSDate *comboStarted = [NSDate date];
+    NSUInteger tried = 0;
+    for (NSArray<NSString *> *pair in combos) {
+        if (tried > 0 && -comboStarted.timeIntervalSinceNow > 9.0)
+            break;
+        NSString *f = nil; NSInteger c = 0;
+        translated = STToolTranslateAttempt(
+            translatorClass, requestClass, text, pair[0], pair[1],
+            tried == 0 ? 4.0 : 1.5, YES, &f, &c);
+        tried++;
+        if (translated.length) {
+            STToolCacheCombo(pair[0], pair[1]);
+            sourceId = pair[0]; targetId = pair[1];
+            break;
+        }
+        if (f.length) { failure = f; failureCode = c; }
+        STToolLog(@"translate combo %lu/%lu %@->%@ fail %@",
+                  (unsigned long)tried, (unsigned long)combos.count,
+                  pair[0], pair[1], f ?: @"timeout");
+        if (!f.length || [f isEqualToString:@"系统翻译异常"] ||
+            [f isEqualToString:@"系统翻译入口不可用"])
+            break;
+    }
+    if (!translated.length &&
+        -comboStarted.timeIntervalSinceNow <= 9.0) {
         NSString *f = nil; NSInteger c = 0;
         translated = STToolTranslateAttempt(
             translatorClass, requestClass, text, sourceId, targetId,
-            ded.boolValue ? 7.0 : 4.0, ded.boolValue, &f, &c);
-        if (translated.length) break;
-        if (f.length) { failure = f; failureCode = c; }
+            2.0, NO, &f, &c);
+        if (translated.length)
+            STToolCacheCombo(sourceId, targetId);
+        else if (f.length) { failure = f; failureCode = c; }
     }
+    if (failure.length && !translated.length)
+        failure = [NSString stringWithFormat:@"%@（已试%lu组locale）",
+                   failure, (unsigned long)tried];
     if (translated.length) {
         STToolLog(@"translate ok %@->%@ chars=%lu", sourceId, targetId,
                   (unsigned long)translated.length);
@@ -2093,9 +2204,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         return;
     }
     if (failureCode == 11) {
-        // code=11：同机 Clippa 秒出译文，语言包在；是通道/身份
-        // 问题，看 stocrtool.log 定案。不误导用户去下载语言包。
-        STToolFail(resultPath, @"系统翻译暂不可用");
+        // code=11：locale 组合已轮试全败，看 stocrtool.log 的
+        // userInfo 定案配对还是身份。不误导用户去下载语言包。
+        STToolFail(resultPath, failure ?: @"系统翻译暂不可用");
     } else {
         STToolFail(resultPath, failure ?: @"系统翻译超时");
     }

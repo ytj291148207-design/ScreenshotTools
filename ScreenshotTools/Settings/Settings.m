@@ -67,6 +67,46 @@ static UIImage *STAppearancePaletteIcon(UIColor *color) {
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
+// 长截图水印行图标：素材与动作键长截图一致（STMingCuteIcons
+// longshot 线条图），只换设置行底砖背景色——青色 16% 圆角底砖
+// + 青色字形，与同组其它水印行同口径（底砖半径/字形内缩照
+// STSettingIconNamedTinted）。不再用双调三层叠片 long。
+static UIImage *STLongWatermarkIcon(void) {
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGFloat size = 26.0;
+        UIColor *tint = UIColor.systemTealColor;
+        UIImage *base = STMingCuteIcon(@"longshot");
+        if (!base) return;
+        UIGraphicsImageRendererFormat *fmt =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = UIScreen.mainScreen.scale;
+        fmt.opaque = NO;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+            initWithSize:CGSizeMake(size, size) format:fmt];
+        image = [renderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *ctx) {
+            CGRect tile = CGRectMake(0, 0, size, size);
+            UIBezierPath *tilePath = [UIBezierPath
+                bezierPathWithRoundedRect:tile cornerRadius:size * 0.28];
+            [[tint colorWithAlphaComponent:0.16] setFill];
+            [tilePath fill];
+            CGRect glyph = CGRectInset(tile, size * 0.15, size * 0.15);
+            CGContextRef cg = ctx.CGContext;
+            CGContextBeginTransparencyLayer(cg, NULL);
+            [base drawInRect:glyph];
+            CGContextSetBlendMode(cg, kCGBlendModeSourceIn);
+            [tint setFill];
+            CGContextFillRect(cg, glyph);
+            CGContextEndTransparencyLayer(cg);
+        }];
+        image = [image imageWithRenderingMode:
+            UIImageRenderingModeAlwaysOriginal];
+    });
+    return image;
+}
+
 
 // 自定义图标从系统「文件」选图：与相册共用保存口径（中心裁正方形
 // 144px PNG、保透明）。文件为安全作用域 URL，读完即释放；超大文件
@@ -965,7 +1005,10 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         NSArray<UISwitch *> *switches = @[self.shotWatermarkSwitch, self.frameWatermarkSwitch, self.longWatermarkSwitch, self.recWatermarkSwitch];
         NSUInteger row = (NSUInteger)path.row;
         content.text = titles[row];
-        content.image = STSettingIconNamedTinted(icons[row], 26.0, colors[row]);
+        // 长截图水印（row 2）素材跟动作键长截图一致，只换底砖色；
+        // 其余三行仍走双调设置图标。
+        content.image = row == 2 ? STLongWatermarkIcon()
+            : STSettingIconNamedTinted(icons[row], 26.0, colors[row]);
         cell.contentConfiguration = content;
         cell.accessoryView = switches[row];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
