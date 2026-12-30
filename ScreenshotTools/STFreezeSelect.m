@@ -5625,8 +5625,20 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
        shouldReceiveTouch:(UITouch *)touch {
-    // OCR 逐行/逐词滑选手势在卡片内，照常收触摸。
-    if ([g.name isEqualToString:@"stOCRSelectLongPress"]) return YES;
+    // OCR 逐行/逐词滑选 pan 挂在卡片上（照 HammerIt：
+    // pan 挂容器、collectionView 在容器内原生滚动，两者
+    // 靠系统手势仲裁分工）。卡片还装预览/标题行，只收
+    // 文本区内的触摸，预览内滚、标题行拉卡不被抢；
+    // 整段模式不收，长按选字/链接原样。
+    if ([g.name isEqualToString:@"stOCRSelectPan"]) {
+        UITextView *tv = (UITextView *)[g.view viewWithTag:9101];
+        if (![tv isKindOfClass:[UITextView class]]) return NO;
+        NSInteger mode = [objc_getAssociatedObject(tv,
+            &STOCRSelectModeKey) integerValue];
+        if (mode == 0 || !tv.text.length) return NO;
+        CGPoint point = [touch locationInView:tv];
+        return CGRectContainsPoint(tv.bounds, point);
+    }
     // OCR sheet 上下滑收标题行整行（标题行已移到预览下方、
     // 模式分段上方，图标/字号滑杆区仍整行可上下拉）+
     // 顶部把手区；预览内滚、文本滚动与滑选不被抢。图标
@@ -5656,7 +5668,10 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 // 全屏翻译手势彼此可同时判定：整屏 pan 与段长按
 // 并行（长按滑选靠 Changed 采样），与段点按不并行。
-// 其余手势（OCR 滑选等）维持默认互斥。
+// 其余手势维持默认互斥——OCR 滑选 pan 与文本区原生滚动
+// pan 正是靠默认互斥+系统仲裁分工（照 HammerIt，它没有
+// simultaneous delegate、没有方向/速度判定、从不关
+// scrollEnabled），不要给它开同时识别。
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
         (UIGestureRecognizer *)other {
@@ -8034,9 +8049,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     for (UIGestureRecognizer *g in tv.gestureRecognizers)
         if ([g.name isEqualToString:@"stOCRSelectTap"])
             g.enabled = mode != 0;
-    // 滑选长按常开、靠 shouldBegin 分工：整段它立即失败；
-    // 逐行/逐词直接上下滑恒原生滚动带惯性（选中保留），
-    // 按住稍停再拖才是滑选（空白也吸附），互不延迟。
+    // 滑选 pan 常开、靠 shouldReceiveTouch 按模式收触摸：
+    // 整段不收；逐行/逐词与原生滚动 pan 系统仲裁分工
+    // （照 HammerIt），滚动不被滑选拖累。
     // 切模式清掉旧选中（蓝底+自由选区+工具栏复制键）。
     [self stOCRApplyHighlight:NSMakeRange(NSNotFound, 0) toTextView:tv];
     tv.selectedRange = NSMakeRange(0, 0);
@@ -8336,8 +8351,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 // 不再是沿路逐个加选、选上摘不掉。起手未选整段加选、
 // 起手已选整段减选；范围外的不连续选中保留。滑选不要求
 // 准确触到文字：起手/滑过空白都吸附最近行/词，范围照常
-// 跟随伸缩（精准只管点选）；滑到文本区上下边缘自动滚动
-// 续选。整段模式不放行。
+// 跟随伸缩（精准只管点选）。整段模式不放行。
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if ([g.name isEqualToString:@"stOCRSheetPan"]) {
         // 标题行整行可上下拉，但须竖直占优才起手：字号
@@ -8347,19 +8361,22 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         CGPoint translation = [pan translationInView:g.view];
         return fabs(translation.y) > fabs(translation.x) * 1.2;
     }
-    if (![g.name isEqualToString:@"stOCRSelectLongPress"]) return YES;
-    UITextView *tv = (UITextView *)g.view;
+    if (![g.name isEqualToString:@"stOCRSelectPan"]) return YES;
+    UITextView *tv = (UITextView *)[g.view viewWithTag:9101];
     if (![tv isKindOfClass:[UITextView class]]) return NO;
     NSInteger mode = [objc_getAssociatedObject(tv, &STOCRSelectModeKey)
         integerValue];
     if (mode == 0 || !tv.text.length) return NO;
-    // 滚动与滑选彻底分工（录屏实证旧分工难受：已有选中时
-    // 上下滑恒被滑选吃掉、文本几乎滚不动，快速甩动门槛
-    // 800pt/s 又太高，慢拖滚动全变滑选）：
-    // 直接上下滑 = 原生滚动，恒带惯性、选中保留，不再判
-    // 速度/右边缘/有无选中；按住稍停（0.25 秒）再拖 =
-    // 滑选，起手/滑过空白吸附最近行/词不要求触字。
-    // 点选精准口径不变。
+    // 照 HammerIt 抄明白的滚动分工（反汇编实证）：选词区
+    // 是 UICollectionView 原生滚动，滑选是挂在容器上的
+    // UIPan（delaysTouchesBegan=YES），全二进制没有
+    // setScrollEnabled、没有 simultaneous delegate、没有
+    // 方向/速度/边缘判定——滚动与滑选靠系统手势仲裁：
+    // 上下拖滚动 pan 赢、文本跟手滚带惯性且不改选中
+    // （录屏实证），滑选 pan 赢时按锚点范围选。旧的速度
+    // 门槛/右边缘/按住 0.25 秒/滑选锁滚动全是自创分工，
+    // 录屏实证滚动难受，已删。起手/滑过空白吸附最近
+    // 行/词不要求触字，点选精准口径不变。
     CGPoint start = [g locationInView:tv];
     NSRange unit = [self stOCRUnitRangeAtPoint:start
                                     inTextView:tv mode:mode precise:NO];
@@ -8367,11 +8384,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 - (void)stOCRDragSelectEndForTextView:(UITextView *)tv {
-    tv.scrollEnabled = YES; // 滑选结束恢复原生滚动
+    // 滑选从不锁滚动（照 HammerIt），结束只清状态。
     NSMutableDictionary *state = objc_getAssociatedObject(
         tv, &STOCRDragSelectKey);
-    NSTimer *timer = state[@"timer"];
-    [timer invalidate];
     objc_setAssociatedObject(tv, &STOCRDragSelectKey, nil,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // 拖动中冻结的预览高度松手后自适应到选中文本实际行数。
@@ -8450,8 +8465,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                          lastRange:current];
 }
 
-- (void)ocrTextPanned:(UILongPressGestureRecognizer *)gesture {
-    UITextView *tv = (UITextView *)gesture.view;
+- (void)ocrTextPanned:(UIPanGestureRecognizer *)gesture {
+    // pan 挂卡片（照 HammerIt 挂容器），文本区按 tag 取；
+    // locationInView:tv 是内容坐标（含 contentOffset），
+    // 与 HammerIt locationInView:collectionView 同口径。
+    UITextView *tv = (UITextView *)[gesture.view viewWithTag:9101];
     if (![tv isKindOfClass:[UITextView class]]) return;
     NSInteger mode = [objc_getAssociatedObject(tv, &STOCRSelectModeKey)
         integerValue];
@@ -8461,21 +8479,15 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     }
     CGPoint now = [gesture locationInView:tv];
     if (gesture.state == UIGestureRecognizerStateBegan) {
-        CGPoint start = now; // 长按起手点即锚点（无 pan 位移门槛）
-        // 滑选期间锁滚动，免原生 pan 跟着一起滚把锚点冲走；
-        // 松手在 DragSelectEnd 恢复。直接滑动不进这里、照常滚。
-        tv.scrollEnabled = NO;
-        UIImpactFeedbackGenerator *haptic =
-            [[UIImpactFeedbackGenerator alloc]
-                initWithStyle:UIImpactFeedbackStyleLight];
-        [haptic impactOccurred]; // 告知已进滑选，可上下拖选
+        // pan 赢下仲裁才进这里（照 HammerIt panRecognizer:
+        // state Began 取 beginIndexPath）；滚动赢时本手势
+        // 直接失败、选中不动。滑选期间不锁滚动——仲裁已
+        // 分工，原生滚动 pan 本轮不会再抢。
+        CGPoint start = now;
         NSRange first = [self stOCRUnitRangeAtPoint:start
                                          inTextView:tv mode:mode
                                             precise:NO];
-        if (first.location == NSNotFound || !first.length) {
-            tv.scrollEnabled = YES; // 没进滑选别把滚动锁死
-            return;
-        }
+        if (first.location == NSNotFound || !first.length) return;
         // 起手单元记锚点 + 拖选前快照（照 HammerIt
         // beginIndexPath/beginSelectState）：起手未选整段
         // 加选、起手已选整段减选，范围随手指伸缩重算。
@@ -8489,7 +8501,6 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             @"before": before,
             @"lastUnit": [NSValue valueWithRange:
                 NSMakeRange(NSNotFound, 0)],
-            @"lastPoint": [NSValue valueWithCGPoint:now],
         } mutableCopy];
         objc_setAssociatedObject(tv, &STOCRDragSelectKey, state,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -8500,13 +8511,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             (unitNow.location != NSNotFound && unitNow.length)
                 ? unitNow : first
             inTextView:tv mode:mode state:state];
-        // 边缘自动滚动定时器：手指停在上下边缘也续滚续选。
-        NSTimer *timer = [NSTimer timerWithTimeInterval:0.03
-            target:self selector:@selector(stOCRDragAutoScroll:)
-            userInfo:tv repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:timer
-                                  forMode:NSRunLoopCommonModes];
-        state[@"timer"] = timer;
+        // 无边缘自动滚动定时器（照 HammerIt）：续选靠手指
+        // 继续拖，滚动靠原生滚动 pan，互不叠加速度。
         return;
     }
     NSMutableDictionary *state = objc_getAssociatedObject(
@@ -8521,54 +8527,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if (unit.location != NSNotFound && unit.length)
             [self stOCRDragSelectApplyToUnit:unit inTextView:tv
                                         mode:mode state:state];
-        state[@"lastPoint"] = [NSValue valueWithCGPoint:now];
     } else if (gesture.state == UIGestureRecognizerStateEnded ||
                gesture.state == UIGestureRecognizerStateCancelled ||
                gesture.state == UIGestureRecognizerStateFailed) {
         [self stOCRDragSelectEndForTextView:tv];
     }
-}
-
-// 滑选边缘自动滚动：手指在文本区可见上下 48pt 内，文本朝手指
-// 方向滚，越贴边滚得越快（最高约 600pt/s，长文本不用一屏屏
-// 蹭），滚出的新行/词在手指下继续选中；滚到头/面板关即停。
-- (void)stOCRDragAutoScroll:(NSTimer *)timer {
-    UITextView *tv = timer.userInfo;
-    NSMutableDictionary *state = [tv isKindOfClass:[UITextView class]]
-        ? objc_getAssociatedObject(tv, &STOCRDragSelectKey) : nil;
-    if (!state || !tv.window) {
-        [timer invalidate];
-        return;
-    }
-    NSInteger mode = [objc_getAssociatedObject(tv, &STOCRSelectModeKey)
-        integerValue];
-    if (mode == 0) return;
-    CGPoint point = [state[@"lastPoint"] CGPointValue];
-    CGFloat visibleTop = tv.bounds.origin.y;
-    CGFloat visibleBottom = visibleTop + tv.bounds.size.height;
-    CGFloat edge = 48;
-    CGFloat delta = 0;
-    if (point.y > visibleBottom - edge)
-        delta = MIN(18, 4 + (point.y - (visibleBottom - edge)) / 2.5);
-    else if (point.y < visibleTop + edge)
-        delta = -MIN(18, 4 + ((visibleTop + edge) - point.y) / 2.5);
-    if (!delta) return;
-    CGFloat maxOffset = MAX(0, tv.contentSize.height +
-        tv.contentInset.bottom - tv.bounds.size.height);
-    CGFloat target = MIN(maxOffset, MAX(-tv.contentInset.top,
-                                        tv.contentOffset.y + delta));
-    CGFloat applied = target - tv.contentOffset.y;
-    if (fabs(applied) < 0.5) return;
-    tv.contentOffset = CGPointMake(tv.contentOffset.x, target);
-    // 手指屏幕位置不动、内容滚了 applied，内容坐标点同步平移，
-    // 锚点范围跟随滚到手指下的新行/词伸长。
-    CGPoint moved = CGPointMake(point.x, point.y + applied);
-    NSRange unit = [self stOCRUnitRangeAtPoint:moved
-                                    inTextView:tv mode:mode precise:NO];
-    if (unit.location != NSNotFound && unit.length)
-        [self stOCRDragSelectApplyToUnit:unit inTextView:tv
-                                    mode:mode state:state];
-    state[@"lastPoint"] = [NSValue valueWithCGPoint:moved];
 }
 
 // 点普通数字复制它（不关面板）；逐行/逐词模式点链接/数字只
@@ -9271,25 +9234,23 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selectTap.enabled = [self stOCRSelectMode] != 0;
     selectTap.cancelsTouchesInView = YES; // 逐行/逐词点选不触发链接跳转
     [tv addGestureRecognizer:selectTap];
-    // 逐行/逐词滑选：锚点到当前单元整段范围选中（照 HammerIt），拖回缩回。
-    // 逐行/逐词直接上下滑恒原生滚动带惯性、选中保留；
-    // 按住稍停（0.25 秒）再拖进滑选（不要求准确触字，空白
-    // 吸附最近行/词），滑选贴边自动滚动续选。旧的速度/
-    // 右边缘/有无选中分工已删（录屏实证滚动难受）。
+    // 逐行/逐词滑选照 HammerIt 原机制（反汇编实证）：
+    // UIPan 挂容器（这里是卡片）、delaysTouchesBegan=YES，
+    // 其余全默认——不设 delegate 同时识别、不关
+    // scrollEnabled、不判方向/速度/边缘。文本区原生滚动
+    // pan 与滑选 pan 靠系统仲裁：上下拖滚动赢、跟手带
+    // 惯性不改选中，滑选赢按锚点范围选（空白吸附最近
+    // 行/词，拖回缩回）。旧的速度门槛/右边缘/按住
+    // 0.25 秒/锁滚动/边缘定时器全删。
     // 逐行/逐词关系统选字免抢手势，
-    // 整段 selectable 恢复、滑选禁用，长按选字/链接原样。
-    UILongPressGestureRecognizer *selectPan =
-        [[UILongPressGestureRecognizer alloc]
+    // 整段 selectable 恢复、滑选不收触摸，长按选字/链接原样。
+    UIPanGestureRecognizer *selectPan =
+        [[UIPanGestureRecognizer alloc]
             initWithTarget:self action:@selector(ocrTextPanned:)];
-    selectPan.name = @"stOCRSelectLongPress";
-    selectPan.minimumPressDuration = 0.25;
-    selectPan.allowableMovement = 12;
-    selectPan.numberOfTouchesRequired = 1;
-    selectPan.cancelsTouchesInView = YES;
-    selectPan.delegate = self;
-    [tv addGestureRecognizer:selectPan];
-    // 不让原生滚动等滑选判定：直接上下滑立即滚动带惯性，
-    // 按住稍停才进滑选，两边都不延迟。
+    selectPan.name = @"stOCRSelectPan";
+    selectPan.delaysTouchesBegan = YES; // HammerIt 唯一非默认项
+    selectPan.delegate = self; // 只做收触摸范围/模式门控
+    [card addGestureRecognizer:selectPan];
     tv.selectable = [self stOCRSelectMode] == 0;
     // 文字展示照 HammerIt 布局但不要线条框住：文本区白底叠
     // （系统白半透，深色自动黑），无边框线，靠白底分层。
