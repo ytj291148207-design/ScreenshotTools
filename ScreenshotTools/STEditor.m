@@ -3012,7 +3012,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.stylePanel.frame = CGRectMake(0, 0, toolW, styleH);
     CGFloat toolsTop = styleH - 1;
     CGFloat toolsH = toolH - toolsTop - 2;
-    self.toolScroll.frame = CGRectMake(4, toolsTop, toolW - 8, toolsH);
+    // 滚动区铺满工具栏全宽：裁切只发生在工具栏圆角边缘，工具滑到背景
+    // 边缘才被割，不在内缩的滚动区边界提前被切。首尾留白在槽位布局里留。
+    self.toolScroll.frame = CGRectMake(0, toolsTop, toolW, toolsH);
     // 槽位 frame 由选中态决定（选中加宽挤开邻居、间隙恒定）；目标未变时
     // apply 内部直接返回，不打断正在跑的站起弹簧；尺寸真变了才瞬间重排。
     [self applyToolButtonLayoutAnimated:NO];
@@ -3303,7 +3305,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         totalW += width;
     }
     NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:count];
-    CGFloat x = MAX(10.0, (innerW - totalW) / 2.0); // 首尾留10pt，滑到头不被圆角遮住
+    CGFloat x = MAX(18.0, (innerW - totalW) / 2.0); // 首尾留18pt，滑到头首/末工具完整露出不被圆角遮住
     for (NSUInteger i = 0; i < count; i++) {
         CGFloat width = widths[i].doubleValue;
         // 全部槽位同高占满工具行；toolsH 异常偏小时钳制不越界。
@@ -3338,7 +3340,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
                       self.view.window != nil;
     self.appliedToolFrames = frames;
     self.toolScroll.contentSize =
-        CGSizeMake(CGRectGetMaxX(frames.lastObject.CGRectValue) + 10.0,
+        CGSizeMake(CGRectGetMaxX(frames.lastObject.CGRectValue) + 18.0,
                    self.toolScroll.bounds.size.height);
     void (^applyFrames)(void) = ^{
         for (NSUInteger i = 0; i < frames.count; i++) {

@@ -552,12 +552,28 @@ static void STBaiduOCRToken(NSString *apiKey, NSString *secretKey,
     });
 }
 
+// 韩文靠空格分词：谚文与拉丁/数字一样是「空格分词字」，
+// 折行合并补空格、自动过滤空格保留，口径与守护路一致。
+static BOOL STOCRIsHangulChar(unichar c) {
+    return (c >= 0xAC00 && c <= 0xD7A3) ||
+           (c >= 0x1100 && c <= 0x11FF) ||
+           (c >= 0x3130 && c <= 0x318F) ||
+           (c >= 0xA960 && c <= 0xA97F) ||
+           (c >= 0xD7B0 && c <= 0xD7FF) ||
+           (c >= 0xFFA0 && c <= 0xFFDC);
+}
+static BOOL STOCRIsSpacedWordChar(unichar c) {
+    return (c >= '0' && c <= '9') ||
+           (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           STOCRIsHangulChar(c);
+}
+
 // 同句折行合并（无几何的百度/腾讯路；守护 Vision 路按几何判，不走这里，免得把几何判开的两个气泡又并回去）：上一行
 // 是长行（>=12 字，气泡一行常只有十二三字）且没句末标点、
 // 下一行不是列表项/空行分隔，
 // 判为宽度折行并成一句，复制不带换行。短行列表、标题、句号
-// 结尾、空行分段都不并。英文折行两词间补空格，中文直接连，
-// 英文连字符断词去掉连字符。
+// 结尾、空行分段都不并。英文/韩文折行两词间补空格，中文
+// 直接连，英文连字符断词去掉连字符。
 // 英文短语短行（Watermark function 等列表项）：两三个词、
 // 纯拉丁字母，字符数虽过 12 也不是折行，不与下一行并。
 // 与守护 Vision 路 STToolLineIsShortPhrase 同口径。
@@ -715,13 +731,9 @@ static NSString *STOCRMergeWrappedLines(NSString *text) {
             } else {
                 unichar last = [out characterAtIndex:out.length - 1];
                 unichar first = [line characterAtIndex:0];
-                BOOL ll = (last >= '0' && last <= '9') ||
-                    (last >= 'A' && last <= 'Z') ||
-                    (last >= 'a' && last <= 'z');
-                BOOL fl = (first >= '0' && first <= '9') ||
-                    (first >= 'A' && first <= 'Z') ||
-                    (first >= 'a' && first <= 'z');
-                if (ll && fl) [out appendString:@" "];
+                if (STOCRIsSpacedWordChar(last) &&
+                    STOCRIsSpacedWordChar(first))
+                    [out appendString:@" "];
                 [out appendString:line];
             }
         } else {
@@ -906,18 +918,21 @@ static void STTencentOCRRecognize(UIImage *image, STOCRCompletion completion) {
     });
 }
 
-// 自动过滤空格：中文/标点旁的空格去掉，英文单词之间保留。
-// 规则：空格串（半角/全角/不换行空格/制表符，连续多个算一串）
-// 两侧都是拉丁字母或数字时保留为一个半角空格（如 hello world、
-// iPhone 16、138 0013 分组数字）；英文句读（,.;:!?）后接拉丁字母
-// 也保留（hello, world）。其余一律去掉：中文之间、中文与英文/数字
-// 之间、中文标点旁、行首行尾。换行保留。
+// 自动过滤空格：中文/标点旁的空格去掉，英文/韩文单词之间保留
+// （韩文靠空格分词，删掉整句粘成一串）。规则：空格串（半角/
+// 全角/不换行空格/制表符，连续多个算一串）两侧都是拉丁字母、
+// 数字或谚文时保留为一个半角空格（如 hello world、안녕 하세요、
+// iPhone 16、138 0013 分组数字）；英文句读（,.;:!?）后接拉丁
+// 字母/谚文也保留（hello, world / 안녕, 하세요）；谚文与汉字
+// 相邻的空格保留（中韩混排的词界）。其余一律去掉：中文之间、
+// 中文与英文/数字之间、中文标点旁、行首行尾。换行保留。
 static BOOL STOCRIsLatinWordChar(unichar c) {
     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
         (c >= '0' && c <= '9')) return YES;
     if (c >= 0x00C0 && c <= 0x024F && c != 0x00D7 && c != 0x00F7) return YES;
     if (c >= 0x1E00 && c <= 0x1EFF) return YES; // 越南语等拉丁扩展
     if (c >= 0x0300 && c <= 0x036F) return YES; // 组合变音符
+    if (STOCRIsHangulChar(c)) return YES; // 谚文同拉丁：空格分词
     return NO;
 }
 
@@ -945,7 +960,12 @@ static NSString *STOCRFilterSpaces(NSString *text) {
                           prev == ':' || prev == '!' || prev == '?') &&
                          STOCRIsLatinWordChar(next) &&
                          !(next >= '0' && next <= '9'))
-                    keep = YES; // 英文句读后空格
+                    keep = YES; // 英文/韩文句读后空格
+                else if ((STOCRIsHangulChar(prev) &&
+                          next >= 0x4E00 && next <= 0x9FFF) ||
+                         (prev >= 0x4E00 && prev <= 0x9FFF &&
+                          STOCRIsHangulChar(next)))
+                    keep = YES; // 中韩混排词界空格
             }
             if (keep) [out appendString:@" "];
             i = j;
@@ -1364,7 +1384,7 @@ static void STDeepLTranslateRaw(NSString *text, STTranslateCompletion completion
 // 身份、靠 entitlements+内嵌 Info.plist 冒充），locale/通道
 // 对齐 Clippa 后仍不通；宿主进程（SpringBoard/设置）身份与
 // 系统翻译菜单一致，先在这里跑同一套 Clippa 参数（源
-// en_US 下划线地区级、目标 zh-Hans 脚本级、plain translate:、
+// en_US 下划线地区级、目标 zh-Hans 脚本级、dedicated 通道、
 // 主线程），失败再发守护进程请求兜底。两路都失败直接报错，
 // 不回退 Google——用户选系统翻译就是要看系统本身行不行。
 // Vision 仍只在守护进程，SB 内零 Vision 不变；_LTTranslator
@@ -1486,11 +1506,20 @@ static void STAppleKeepAlive(id object) {
     while (kept.count > 8) [kept removeObjectAtIndex:0];
 }
 
-// 宿主进程内系统翻译：主线程 plain translate:（Clippa 普通
-// 翻译口径），15 秒超时。completion 主线程回调，成功给译文、
-// 失败给原因（调用方再走守护兜底）。
-static void STAppleInProcessTranslate(NSString *text,
-                                      STTranslateCompletion completion) {
+// 宿主进程内系统翻译：主线程，dedicated 通道优先。
+// Clippa clippad 反汇编复核（CLPAppleTranslation
+// translateText:targetLanguage:englishContext:completion:）：
+// englishContext 只管源语言检测不到时的英文兜底；通道选择
+// 看 translator 是否响应 translate:useDedicatedTextMachPort:，
+// 响应就走 dedicated YES，不响应才退 plain translate:。
+// 此前误读成 plain 优先、dedicated 仅 englishContext，进程
+// 内只跑 plain 从未试 dedicated，真机 plain 回 code=11。
+// 现 dedicated 先跑、失败再 plain 兜底，两路原因都报。
+// completion 主线程回调，成功给译文、失败给原因（调用方
+// 再走守护兜底）。
+static void STAppleInProcessAttempt(NSString *text, BOOL useDedicated,
+                                    NSTimeInterval waitSeconds,
+                                    STTranslateCompletion completion) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *targetId =
             STAppleNormalizedTarget(STAppleTargetLocaleId());
@@ -1539,8 +1568,9 @@ static void STAppleInProcessTranslate(NSString *text,
                         @selector(cleanup));
             } @catch (__unused NSException *e) {}
             STDiagLog([NSString stringWithFormat:
-                @"apple in-process %@->%@ %@",
+                @"apple in-process %@->%@ %@ %@",
                 sourceId, targetId,
+                useDedicated ? @"dedicated" : @"plain",
                 translated.length ? @"ok" : (reason ?: @"fail")]);
             completion(translated, reason);
         };
@@ -1593,15 +1623,19 @@ static void STAppleInProcessTranslate(NSString *text,
             };
             ((void (*)(id, SEL, id))objc_msgSend)(request,
                 @selector(setCompletionHandler:), handler);
-            if ([translator respondsToSelector:@selector(translate:)]) {
+            SEL dedicated =
+                @selector(translate:useDedicatedTextMachPort:);
+            if (useDedicated &&
+                [translator respondsToSelector:dedicated]) {
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                    translator, dedicated, request, YES);
+            } else if ([translator respondsToSelector:
+                           @selector(translate:)]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     translator, @selector(translate:), request);
-            } else if ([translator respondsToSelector:
-                           @selector(translate:useDedicatedTextMachPort:)]) {
+            } else if ([translator respondsToSelector:dedicated]) {
                 ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
-                    translator,
-                    @selector(translate:useDedicatedTextMachPort:),
-                    request, YES);
+                    translator, dedicated, request, YES);
             } else {
                 finish(nil, @"系统翻译入口不可用");
                 return;
@@ -1612,9 +1646,37 @@ static void STAppleInProcessTranslate(NSString *text,
             return;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(15.0 * NSEC_PER_SEC)),
+                                     (int64_t)(waitSeconds * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             finish(nil, @"进程内超时");
+        });
+    });
+}
+
+static void STAppleInProcessTranslate(NSString *text,
+                                      STTranslateCompletion completion) {
+    STAppleInProcessAttempt(text, YES, 12.0,
+        ^(NSString *translated, NSString *dedicatedReason) {
+        NSString *trimmed = [translated
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length) {
+            completion(translated, nil);
+            return;
+        }
+        STAppleInProcessAttempt(text, NO, 8.0,
+            ^(NSString *plainTranslated, NSString *plainReason) {
+            NSString *plainTrimmed = [plainTranslated
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (plainTrimmed.length) {
+                completion(plainTranslated, nil);
+                return;
+            }
+            completion(nil, [NSString stringWithFormat:
+                @"dedicated %@；plain %@",
+                dedicatedReason ?: @"未返回译文",
+                plainReason ?: @"未返回译文"]);
         });
     });
 }

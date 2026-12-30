@@ -801,11 +801,9 @@ static NSString *STToolJoinWrapped(NSString *a, NSString *b) {
     }
     unichar last = a.length ? [a characterAtIndex:a.length - 1] : 0;
     unichar first = b.length ? [b characterAtIndex:0] : 0;
-    BOOL lastLatin = (last >= '0' && last <= '9') ||
-        (last >= 'A' && last <= 'Z') || (last >= 'a' && last <= 'z');
-    BOOL firstLatin = (first >= '0' && first <= '9') ||
-        (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z');
-    if (lastLatin && firstLatin)
+    // 拉丁/数字/谚文两侧折行处原本是词间空格，合并补回；
+    // 中文/假名直接连（本无空格）。
+    if (STToolIsSpacedWordChar(last) && STToolIsSpacedWordChar(first))
         return [a stringByAppendingFormat:@" %@", b];
     return [a stringByAppendingString:b];
 }
@@ -1171,21 +1169,28 @@ static void STToolOCR(NSString *imagePath, NSString *language,
             if (!piece.length) continue;
             // HammerIt token 的 hasBlankBefore 思路：同行碎片间
             // 是否有空格看几何间隙，不只看字符类——间隙够宽
-            // （>0.35 字高）且两侧拉丁/数字才补空格，中文碎片
-            // 间隙再大也不插空格（原版面本无空格）。
+            // （>0.35 字高）才补空格。韩文词距窄（空格约
+            // 0.25em、碎片盒贴字形），谚文侧门槛降到 0.18
+            // 字高，免得词间空格被间隙门槛吞掉；词内音节
+            // 间隙远小于此，不会误插。
             CGFloat pieceGap = CGRectIsNull(prevPieceBox) ? 0
                 : obs.boundingBox.origin.x -
                       CGRectGetMaxX(prevPieceBox);
             CGFloat pieceH = MAX(prevPieceBox.size.height,
                                  obs.boundingBox.size.height);
+            unichar lineLast = line.length
+                ? [line characterAtIndex:line.length - 1] : 0;
+            unichar pieceFirst = [piece characterAtIndex:0];
+            CGFloat gapThreshold =
+                (STToolIsHangulChar(lineLast) ||
+                 STToolIsHangulChar(pieceFirst)) ? 0.18 : 0.35;
             BOOL needSpace = line.length &&
                 ![line hasSuffix:@" "] &&
-                pieceH > 0 && pieceGap > pieceH * 0.35 &&
+                pieceH > 0 && pieceGap > pieceH * gapThreshold &&
                 [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:
-                        [line characterAtIndex:line.length - 1]] &&
+                    characterIsMember:lineLast] &&
                 [[NSCharacterSet alphanumericCharacterSet]
-                    characterIsMember:[piece characterAtIndex:0]];
+                    characterIsMember:pieceFirst];
             if (needSpace) [line appendString:@" "];
             [line appendString:piece];
             prevPieceBox = obs.boundingBox;
@@ -1239,16 +1244,20 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                     segText = [NSMutableString string];
                     segBox = CGRectNull;
                 }
+                // 与文本行同口径：谚文侧间隙门槛 0.18 字高。
+                unichar segLast = segText.length
+                    ? [segText characterAtIndex:segText.length - 1] : 0;
+                unichar segFirst = [piece characterAtIndex:0];
+                CGFloat segGapThreshold =
+                    (STToolIsHangulChar(segLast) ||
+                     STToolIsHangulChar(segFirst)) ? 0.18 : 0.35;
                 if (segText.length &&
                     ![segText hasSuffix:@" "] &&
-                    h > 0 && gap > h * 0.35 &&
+                    h > 0 && gap > h * segGapThreshold &&
                     [[NSCharacterSet alphanumericCharacterSet]
-                        characterIsMember:
-                            [segText characterAtIndex:
-                                segText.length - 1]] &&
+                        characterIsMember:segLast] &&
                     [[NSCharacterSet alphanumericCharacterSet]
-                        characterIsMember:
-                            [piece characterAtIndex:0]])
+                        characterIsMember:segFirst])
                     [segText appendString:@" "];
                 [segText appendString:piece];
                 segBox = CGRectIsNull(segBox) ? ob
@@ -1820,15 +1829,18 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     NSString *failure = nil;
     NSInteger failureCode = 0;
     NSString *translated = nil;
-    // Clippa 普通翻译只走 plain translate: 单次、超时 25 秒；
-    // dedicated 只在 englishContext 时用。我们此前 dedicated
-    // 优先、每组只等 4 秒、locale 组合还不对。现对齐：plain
-    // 先等 20 秒（冷启动加载模型），失败再 dedicated 兜底 8 秒。
-    for (NSNumber *ded in @[@NO, @YES]) {
+    // Clippa 反汇编复核：englishContext 只管源语言兜底，通道
+    // 看 translator 是否响应 dedicated selector，响应就走
+    // dedicated YES、否则 plain。此前误读 plain 优先，守护
+    // plain 先等 20 秒回 code=11 后 dedicated 只剩 8 秒且
+    // 可能被前一轮 cleanup 影响。现 dedicated 先等 15 秒
+    // （冷启动加载模型），失败再 plain 兜底 8 秒；看门狗
+    // 32 秒、SB 侧等 34 秒，总时长不超。
+    for (NSNumber *ded in @[@YES, @NO]) {
         NSString *f = nil; NSInteger c = 0;
         translated = STToolTranslateAttempt(
             translatorClass, requestClass, text, sourceId, targetId,
-            ded.boolValue ? 8.0 : 20.0, ded.boolValue, &f, &c);
+            ded.boolValue ? 15.0 : 8.0, ded.boolValue, &f, &c);
         if (translated.length) break;
         if (f.length) { failure = f; failureCode = c; }
     }
