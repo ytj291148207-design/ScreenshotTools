@@ -8576,7 +8576,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [STOCRSheetViewController new];
     sheet.ocrCard = card;
     sheet.modalPresentationStyle = UIModalPresentationPageSheet;
-    [sheetVC setModalInPresentation:YES]; // 下滑/点外不关闭，只关闭键关（夕熙定）；70↔90 拖档照常
+    [sheet setModalInPresentation:YES]; // 下滑/点外不关闭，只关闭键关（夕熙定）；70↔90 拖档照常
     UISheetPresentationController *sheetController =
         sheet.sheetPresentationController;
     if (sheetController) {
