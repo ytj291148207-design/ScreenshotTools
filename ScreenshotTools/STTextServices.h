@@ -26,6 +26,11 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
+// 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选
+// 服务并报错；普通翻译用 STTranslateText 保留缓存。
+FOUNDATION_EXPORT void STTranslateTextForTest(
+    NSString *text, STTranslateCompletion completion);
+
 // 全屏原位翻译专用：译文必须回传才能贴回原文位置。选
 // 「Apple Translate（弹窗）」时改走「Apple Translate（原生）」
 // 直连引擎回填，原生超时/失败进兜底链换下一条并提示原因；

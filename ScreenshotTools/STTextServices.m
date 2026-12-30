@@ -2428,6 +2428,7 @@ static void STTranslateRaw(STTranslateService service, NSString *text,
 
 static void STTranslateNonSystem(NSString *text,
                                  STTranslateService primary,
+                                 BOOL bypassFailureCache,
                                  STTranslateCompletion completion) {
     if (!gSTTranslateServiceFailedAt)
         gSTTranslateServiceFailedAt = [NSMutableDictionary dictionary];
@@ -2447,8 +2448,13 @@ static void STTranslateNonSystem(NSString *text,
     }
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     for (NSNumber *candidate in usable) {
-        NSDate *failedAt = gSTTranslateServiceFailedAt[candidate];
-        if (failedAt && -failedAt.timeIntervalSinceNow < 120) continue;
+        // 翻译测试入口不吃失败缓存：每次真试所选服务（原生
+        // 失败第一次报、之后 120 秒被跳过且兜底成功不再报
+        // 原因，主人以为不报错了）；普通翻译保留缓存。
+        if (!bypassFailureCache) {
+            NSDate *failedAt = gSTTranslateServiceFailedAt[candidate];
+            if (failedAt && -failedAt.timeIntervalSinceNow < 120) continue;
+        }
         [order addObject:candidate];
     }
     BOOL primarySkipped = ![order containsObject:@(primary)];
@@ -2498,7 +2504,10 @@ static void STTranslateNonSystem(NSString *text,
                 next = nil;
                 return;
             }
-            gSTTranslateServiceFailedAt[@(service)] = NSDate.date;
+            // 测试入口也不写失败缓存，免得测一次把普通翻译
+            // 的主服务挡 120 秒、连测又被自己挡住。
+            if (!bypassFailureCache)
+                gSTTranslateServiceFailedAt[@(service)] = NSDate.date;
             NSString *reason = errorMessage.length ? errorMessage
                 : [NSString stringWithFormat:@"%@未返回译文",
                    STTranslateServiceName(service)];
@@ -2522,12 +2531,15 @@ static void STTranslateNonSystem(NSString *text,
 // 才报失败。
 static void STTranslateTextSingle(NSString *text,
                                   BOOL forceNonSystem,
+                                  BOOL bypassFailureCache,
                                   STTranslateCompletion completion);
 static void STTranslateTextChunked(NSString *text,
                                    BOOL forceNonSystem,
+                                   BOOL bypassFailureCache,
                                    STTranslateCompletion completion) {
     if (text.length <= 1200) {
-        STTranslateTextSingle(text, forceNonSystem, completion);
+        STTranslateTextSingle(text, forceNonSystem,
+                              bypassFailureCache, completion);
         return;
     }
     NSMutableArray<NSString *> *pieces = [NSMutableArray array];
@@ -2581,6 +2593,7 @@ static void STTranslateTextChunked(NSString *text,
         }
         NSString *piece = pieces[idx++];
         STTranslateTextSingle(piece, forceNonSystem,
+                              bypassFailureCache,
             ^(NSString *one, NSString *oneError) {
             if (one.length) {
                 [out addObject:[one stringByTrimmingCharactersInSet:
@@ -2600,6 +2613,7 @@ static void STTranslateTextChunked(NSString *text,
 
 static void STTranslateTextSingle(NSString *text,
                                   BOOL forceNonSystem,
+                                  BOOL bypassFailureCache,
                                   STTranslateCompletion completion) {
     STTranslateService service = STTranslateServiceValue();
     if (service == STTranslateServiceSystem) {
@@ -2621,7 +2635,7 @@ static void STTranslateTextSingle(NSString *text,
         service = STTranslateServiceAppleNative;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;
-    STTranslateNonSystem(text, service, completion);
+    STTranslateNonSystem(text, service, bypassFailureCache, completion);
 }
 
 // 逐行对齐：原文几行，译文就几行，短行不合并。各家服务
@@ -2635,6 +2649,7 @@ static void STTranslateTextSingle(NSString *text,
 // 才报失败，失败原因随译文报出不静默。
 static void STTranslateTextInternal(NSString *text,
                                     BOOL forceNonSystem,
+                                    BOOL bypassFailureCache,
                                     STTranslateCompletion completion) {
     if (!completion) return;
     if (!text.length) {
@@ -2652,7 +2667,8 @@ static void STTranslateTextInternal(NSString *text,
                 [NSCharacterSet whitespaceCharacterSet]].length)
             nonEmpty++;
     if (lines.count < 2 || nonEmpty < 2) {
-        STTranslateTextChunked(normalized, forceNonSystem, completion);
+        STTranslateTextChunked(normalized, forceNonSystem,
+                               bypassFailureCache, completion);
         return;
     }
     // 切块：连续行累计约 1000 字一块，单行超长自成一块
@@ -2703,6 +2719,7 @@ static void STTranslateTextInternal(NSString *text,
                 return;
             }
             STTranslateTextChunked(line, forceNonSystem,
+                                   bypassFailureCache,
                 ^(NSString *one, NSString *oneError) {
                 if (one.length) {
                     NSString *flat = [[one
@@ -2756,7 +2773,7 @@ static void STTranslateTextInternal(NSString *text,
         }
         STTranslateTextChunked(
             [chunkLines componentsJoinedByString:@"\n"],
-            forceNonSystem,
+            forceNonSystem, bypassFailureCache,
             ^(NSString *result, NSString *errorMessage) {
             NSString *trimmed = result;
             while ([trimmed hasSuffix:@"\n"])
@@ -2788,7 +2805,15 @@ static void STTranslateTextInternal(NSString *text,
 }
 
 void STTranslateText(NSString *text, STTranslateCompletion completion) {
-    STTranslateTextInternal(text, NO, completion);
+    STTranslateTextInternal(text, NO, NO, completion);
+}
+
+// 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选
+// 服务、失败原因每次都随兜底译文报出；普通翻译走上面
+// STTranslateText 保留缓存（全屏逐段不重复干等）。
+void STTranslateTextForTest(NSString *text,
+                            STTranslateCompletion completion) {
+    STTranslateTextInternal(text, NO, YES, completion);
 }
 
 // 全屏原位翻译：见头文件。系统翻译自动换非系统兜底链拿回
@@ -2796,5 +2821,5 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
 // 服务与 STTranslateText 一致。
 void STTranslateTextInPlace(NSString *text,
                             STTranslateCompletion completion) {
-    STTranslateTextInternal(text, YES, completion);
+    STTranslateTextInternal(text, YES, NO, completion);
 }

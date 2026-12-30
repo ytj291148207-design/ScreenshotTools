@@ -184,6 +184,91 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     }
 }
 
+
+// 设置导航路径自存（夕熙定）：滑后台进程被杀后系统只恢复到
+// 插件首页，子页全丢。每次子页出现/被 push 盖住时把插件
+// 首页之后的子页类名链存偏好；首页首次出现（进程新起）按
+// 链恢复子页。手动返回到哪层存哪层、返回首页清保存，
+// 手动退出插件（首页被 pop）也清——进程死没有 pop 回调，
+// 保存留着正好给下次恢复，不误清。
+#define ST_SETTINGS_NAV_PATH_KEY CFSTR("STSettingsNavPath")
+static void STSettingsNavSaveFrom(UIViewController *from) {
+    UINavigationController *nav = from.navigationController;
+    if (!nav) return;
+    NSArray<UIViewController *> *stack = nav.viewControllers;
+    NSUInteger rootIdx = NSNotFound;
+    for (NSUInteger i = 0; i < stack.count; i++) {
+        if ([NSStringFromClass(stack[i].class)
+                isEqualToString:@"ScreenshotToolsSettingsController"]) {
+            rootIdx = i;
+            break;
+        }
+    }
+    if (rootIdx == NSNotFound) return;
+    NSMutableArray<NSString *> *path = [NSMutableArray array];
+    for (NSUInteger i = rootIdx + 1; i < stack.count; i++)
+        [path addObject:NSStringFromClass(stack[i].class)];
+    CFPreferencesSetAppValue(ST_SETTINGS_NAV_PATH_KEY,
+        path.count ? (__bridge CFPropertyListRef)path : NULL,
+        ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
+static void STSettingsNavClear(void) {
+    CFPreferencesSetAppValue(ST_SETTINGS_NAV_PATH_KEY, NULL,
+                             ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
+// 可恢复子页白名单：表格页按 insetGrouped 建、普通页直接
+// init。需带图/文件才能开的预览页（水印预览/结果预览）
+// 不恢复，链到它为止截断，停在上一层。
+static UIViewController *STSettingsNavControllerForName(NSString *name) {
+    static NSSet<NSString *> *tableNames;
+    static NSSet<NSString *> *plainNames;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tableNames = [NSSet setWithArray:@[
+            @"STTriggerModeController", @"STFrameSettingsController",
+            @"STFrameLibraryController", @"STWatermarkSettingsController",
+            @"STWatermarkLibraryController",
+            @"STEditorToolsSettingsController",
+            @"STActionBarSettingsController",
+            @"STBottomBarSettingsController",
+            @"STTranslateSettingsController", @"STOCRSettingsController",
+            @"STURLLinksSettingsController",
+            @"STAppearanceSettingsController",
+            @"STCustomIconSettingsController"]];
+        plainNames = [NSSet setWithArray:@[
+            @"STButtonGlowTierController", @"STBaiduTutorialController"]];
+    });
+    Class cls = NSClassFromString(name);
+    if (!cls) return nil;
+    if ([tableNames containsObject:name])
+        return [[cls alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    if ([plainNames containsObject:name]) return [[cls alloc] init];
+    return nil;
+}
+static void STSettingsNavRestore(UIViewController *root) {
+    UINavigationController *nav = root.navigationController;
+    if (!nav) return;
+    // 栈里已有子页（进程没死、只是切回来）不重复恢复。
+    if (nav.viewControllers.lastObject != root) return;
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_SETTINGS_NAV_PATH_KEY, ST_DOMAIN));
+    if (![stored isKindOfClass:[NSArray class]] || ![stored count])
+        return;
+    NSMutableArray<UIViewController *> *stack =
+        [nav.viewControllers mutableCopy];
+    for (id name in stored) {
+        if (![name isKindOfClass:[NSString class]]) break;
+        UIViewController *next = STSettingsNavControllerForName(name);
+        if (!next) break; // 不可恢复页截断，停在上一层
+        [stack addObject:next];
+    }
+    if (stack.count > nav.viewControllers.count)
+        [nav setViewControllers:stack animated:NO];
+}
+
 // 设置子页基类：统一语义底色 + 深浅切换强制刷新。
 // 此前各页 cell 未显式设背景、trait 变化无人刷新，切深色后
 // 外观页卡片仍白底、URL 页灰卡（旧 trait 下解析的底色残留）。
@@ -228,6 +313,19 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self st_refreshForInterfaceStyleIfNeeded];
+    // 导航路径自存：本页成为栈顶（含手动返回到本层）存
+    // 当前链，返回越浅存得越短。
+    if (self.navigationController.topViewController == self)
+        STSettingsNavSaveFrom(self);
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // 被新子页 push 盖住（非 pop 离开）时存全链：新子页
+    // 若是普通页（炫光档/教程）不走本基类，靠这里记下它。
+    // pop 手动返回不存，上一层出现时会存短链/清保存。
+    if (!self.isMovingFromParentViewController &&
+        self.navigationController.topViewController != self)
+        STSettingsNavSaveFrom(self);
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
@@ -331,7 +429,9 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 @property(nonatomic, strong) UIView *brandHeader;
 @end
 
-@implementation ScreenshotToolsSettingsController
+@implementation ScreenshotToolsSettingsController {
+    BOOL _stNavRestoreChecked;
+}
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     if (previousTraitCollection.userInterfaceStyle ==
@@ -368,6 +468,12 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
     [self.view addSubview:table];
     table.tableHeaderView = [self makeBrandHeader];
     [self refreshSwitches];
+    // 导航恢复尽量在出现前做完，免首页闪一下再跳子页；
+    // 此刻还没挂上导航栈则留给首次 viewWillAppear。
+    if (self.navigationController.topViewController == self) {
+        _stNavRestoreChecked = YES;
+        STSettingsNavRestore(self);
+    }
 }
 
 - (UIImage *)brandIcon {
@@ -463,6 +569,25 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshSwitches];
+    // 进程新起首次到首页：按自存路径恢复子页（滑后台被杀
+    // 后系统只回到首页）。之后再回首页是手动返回，清保存。
+    if (!_stNavRestoreChecked) {
+        _stNavRestoreChecked = YES;
+        STSettingsNavRestore(self);
+    } else if (self.navigationController.topViewController == self) {
+        STSettingsNavClear();
+    }
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (self.isMovingFromParentViewController) {
+        // 手动退出插件回设置列表：清保存，下次进来从首页。
+        // 进程被杀没有此回调，保存留给恢复。
+        STSettingsNavClear();
+    } else if (self.navigationController.topViewController != self) {
+        // 被子页 push 盖住：存全链（子页出现时还会再存）。
+        STSettingsNavSaveFrom(self);
+    }
 }
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -3619,7 +3744,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         }
         self.testRunning = YES;
         [table reloadData];
-        STTranslateText(sample, ^(NSString *translated, NSString *errorMessage) {
+        // 测试不吃失败缓存：每次真试所选服务并报错。
+        STTranslateTextForTest(sample, ^(NSString *translated, NSString *errorMessage) {
             STTranslateSettingsController *strong = weakSelf;
             if (!strong) return;
             strong.testRunning = NO;

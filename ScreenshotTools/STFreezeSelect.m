@@ -90,7 +90,10 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 满强度，见 stOCRMakeSheetCardWithFrame）。图标键
 // 透明直接露毛玻璃，不叠白（夕熙定撤叠白）；选中
 // 预览/看原文预览区单独一层 Prominent 降一点
-// （alpha 0.8），词块实色浮在正文上。
+// （alpha 0.8），整卡 Thick 层在预览区 mask 挖洞、
+// Prominent 直接采卡下原始底图真分区（叠在 Thick 上
+// 采的是已毛底图，观感与整卡无异，真机实证），
+// 词块实色浮在正文上。
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
 // 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
 // 反过来比黑叠底更亮一档。选中词由深蓝词块覆盖，不走此色。
@@ -528,6 +531,7 @@ static const char STOCRFreeSelPaintKey; // 整段自由选区已涂深蓝底白�
 static const char STOCRPreviewExpandedKey; // 选中预览展开态（点按预览切换）
 static const char STOCRPreviewLayoutTimerKey; // 整段选区变化防抖：拖把手期间冻结预览高，稳定后自适应
 static const char STOCRTextStackKey; // 正文 TextKit 栈保活（storage+layoutManager 挂 tv 上，免释放后正文空白）
+static const char STOCRBlurHoleKey; // 整卡毛玻璃挖洞几何缓存（卡尺寸+预览框），几何不变不重建 mask
 
 // ------------------------------------------------ 工具函数
 
@@ -5605,7 +5609,9 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
     // 卡内图标键/正文区透明直接露整卡最毛毛玻璃，不叠白；
-    // 预览区自带 Prominent 降一点毛玻璃层（见 selPreview 处）。
+    // 预览区自带 Prominent 降一点毛玻璃层（见 selPreview
+    // 处），本层在预览框处 mask 挖洞（布局时同步几何，
+    // 见 stOCRLayoutToolbarInCard），Prominent 采原始底图。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -8131,6 +8137,39 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     UIView *previewBlur = [bar viewWithTag:9141];
     if (previewBlur)
         previewBlur.frame = CGRectMake(0, 0, previewW, barH);
+    // 真分区挖洞：整卡 Thick 毛玻璃层（tag 9002）在预览框
+    // 处 mask 挖圆角洞，预览 Prominent 层采卡下原始底图，
+    // 不叠采已毛底图（叠采时预览与整卡背景无异，真机
+    // 实证）。even-odd 路径：整卡矩形 + 预览圆角矩形。
+    // 几何（卡尺寸+预览框）不变不重建，免布局频繁调用
+    // 反复换 mask 闪烁。预览框在卡坐标即 bar.frame。
+    UIView *cardBlur = [card viewWithTag:9002];
+    if (cardBlur) {
+        NSString *holeGeo = NSStringFromCGRect(
+            CGRectUnion(card.bounds, bar.frame));
+        holeGeo = [holeGeo stringByAppendingFormat:@"|%@",
+            NSStringFromCGRect(bar.frame)];
+        if (![objc_getAssociatedObject(cardBlur, &STOCRBlurHoleKey)
+                isEqualToString:holeGeo]) {
+            objc_setAssociatedObject(cardBlur, &STOCRBlurHoleKey,
+                holeGeo, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            UIBezierPath *holePath = [UIBezierPath
+                bezierPathWithRect:card.bounds];
+            [holePath appendPath:[UIBezierPath
+                bezierPathWithRoundedRect:bar.frame cornerRadius:10]];
+            holePath.usesEvenOddFillRule = YES;
+            CAShapeLayer *holeMask = [CAShapeLayer layer];
+            holeMask.frame = card.bounds;
+            holeMask.path = holePath.CGPath;
+            holeMask.fillRule = kCAFillRuleEvenOdd;
+            // 拖档/展开动画中同步换 mask，关隐式动画免洞
+            // 跟不上预览框露边。
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            cardBlur.layer.mask = holeMask;
+            [CATransaction commit];
+        }
+    }
     // 标题行在预览下方、模式分段上方（整行可上下拉卡片）。
     CGFloat titleY = CGRectGetMaxY(bar.frame) + 8;
     CGFloat iconX = 12;
@@ -9713,8 +9752,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 预览区毛玻璃（夕熙定：不叠白，选字预览跟原文预览
     // 区域用 Prominent 降一点，其余区域用最毛的 Thick
     // 满强度）：预览框下单独垫一层 Prominent（HammerIt
-    // 三档之一）alpha 0.8，叠在整卡 Thick 满强度毛玻璃
-    // 上。选中预览与看原文/看译文共用此框此层。
+    // 三档之一）alpha 0.8；整卡 Thick 层在此框处 mask
+    // 挖洞（见布局），本层直接采卡下原始底图，不再叠在
+    // 已毛的 Thick 上与整卡同观感。选中预览与看原文/
+    // 看译文共用此框此层。
     // frame 由 stOCRLayoutToolbarInCard 与预览框同步。
     UIVisualEffectView *previewBlur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
