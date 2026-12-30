@@ -1517,8 +1517,25 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         [self iconTintColorForName:iconName]);
     content.imageProperties.maximumSize = CGSizeMake(26, 26);
     content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
+    // 动作 URL 行本身可点进编辑（点按/长按链接），右侧显点按链接或「未填写」；
+    // 底部页 id10 是翻译（键盘侠），showsActionURLLinks=NO 不误伤。
+    BOOL isActionURLRow = [self showsActionURLLinks] && action == 10;
+    if (isActionURLRow) {
+        NSString *tapLink = STURLButtonTapLink();
+        content.secondaryText = tapLink.length ? tapLink : @"未填写";
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
+        content.secondaryTextProperties.lineBreakMode =
+            NSLineBreakByTruncatingMiddle;
+        cell.accessibilityHint = @"点按填写点按和长按链接";
+    }
     cell.contentConfiguration = content;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.selectionStyle = isActionURLRow
+        ? UITableViewCellSelectionStyleDefault
+        : UITableViewCellSelectionStyleNone;
     // 右侧：开关 + 拖动排序条（≡），两者触摸区域分开、互不误触。
     UISwitch *toggle = [UISwitch new];
     toggle.tag = action;
@@ -1644,8 +1661,71 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 1)
+    if (path.section == 1) {
         [self editActionURLLinkTap:path.row == 0];
+        return;
+    }
+    // 点动作列表里的 URL 行直接进编辑（此前无反应，只能滑到底部第二组）。
+    if ([self showsActionURLLinks] &&
+        path.row >= 0 && (NSUInteger)path.row < self.order.count &&
+        self.order[(NSUInteger)path.row].integerValue == 10)
+        [self editActionURLLinks];
+}
+// URL 行点按：一次填点按+长按两条链接，未填显「未填写」、默认为空无动作。
+- (void)editActionURLLinks {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"URL链接"
+        message:@"第一行是点按链接，第二行是长按链接（开头字母://后面有字）。不填默认为空，按键无动作。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    NSString *tapCurrent = STURLButtonTapLink();
+    NSString *longCurrent = STURLButtonLongLink();
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = tapCurrent;
+        field.placeholder = @"点按链接：未填写";
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.keyboardType = UIKeyboardTypeURL;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = longCurrent;
+        field.placeholder = @"长按链接：未填写";
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.keyboardType = UIKeyboardTypeURL;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSCharacterSet *trim = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+        NSString *tapText = [alert.textFields[0].text
+            stringByTrimmingCharactersInSet:trim];
+        NSString *longText = [alert.textFields[1].text
+            stringByTrimmingCharactersInSet:trim];
+        if ((tapText.length && !STURLButtonLinkIsValid(tapText)) ||
+            (longText.length && !STURLButtonLinkIsValid(longText))) {
+            [weakSelf showActionURLMessage:
+                @"链接要「开头字母://后面有字」，如 xxx://action。未保存。"];
+            return;
+        }
+        CFPreferencesSetAppValue(ST_URL_BUTTON_TAP_LINK_KEY,
+            tapText.length ? (__bridge CFPropertyListRef)tapText : NULL,
+            ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_URL_BUTTON_LONG_LINK_KEY,
+            longText.length ? (__bridge CFPropertyListRef)longText : NULL,
+            ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [alert.textFields.firstObject becomeFirstResponder];
+        });
+    }];
 }
 - (void)showActionURLMessage:(NSString *)text {
     UIAlertController *alert = [UIAlertController
@@ -2478,13 +2558,27 @@ static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked,
     return cell;
 }
 
-// 密钥隐藏状态按偏好键保存在内存：运行测试、切换服务、深浅模式等
-// reloadData 会重建 cell，重建时据此恢复圆点/小眼睛，不重置为明文。
-static NSMutableSet<NSString *> *STHiddenSecretKeys(void) {
-    static NSMutableSet<NSString *> *keys;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ keys = [NSMutableSet set]; });
-    return keys;
+// 密钥隐藏状态按偏好键持久化到偏好域（<密钥键>.hidden）：
+// 此前只存内存，注销/重装插件后状态丢失、恢复明文常开。
+// 无记录（首次/重装偏好被清）默认不隐藏（明文）；用户点小眼睛
+// 隐藏后写显式 YES、再显示写 NO，重装/注销/切换服务/深浅
+// 模式 reloadData 重建 cell 都按存值恢复，只记住用户选择。
+static BOOL STSecretIsHidden(NSString *key) {
+    if (!key.length) return NO;
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSString *hiddenKey = [key stringByAppendingString:@".hidden"];
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        (__bridge CFStringRef)hiddenKey, ST_DOMAIN));
+    if ([value isKindOfClass:[NSNumber class]])
+        return [value boolValue];
+    return NO; // 默认不隐藏
+}
+static void STSecretSetHidden(NSString *key, BOOL hidden) {
+    if (!key.length) return;
+    NSString *hiddenKey = [key stringByAppendingString:@".hidden"];
+    CFPreferencesSetAppValue((__bridge CFStringRef)hiddenKey,
+        hidden ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
 }
 
 // 密钥行内输入框保存：编辑结束即写入，清空即删除。
@@ -2519,12 +2613,7 @@ static NSMutableSet<NSString *> *STHiddenSecretKeys(void) {
     field.secureTextEntry = !field.secureTextEntry;
     field.text = text; // 切换 secure 后恢复文本，防编辑中被清空
     NSString *key = field.accessibilityIdentifier;
-    if (key.length) {
-        if (field.secureTextEntry)
-            [STHiddenSecretKeys() addObject:key];
-        else
-            [STHiddenSecretKeys() removeObject:key];
-    }
+    STSecretSetHidden(key, field.secureTextEntry);
     [button setImage:[UIImage systemImageNamed:
         field.secureTextEntry ? @"eye.slash" : @"eye"]
             forState:UIControlStateNormal];
@@ -2532,8 +2621,8 @@ static NSMutableSet<NSString *> *STHiddenSecretKeys(void) {
 @end
 
 // 密钥行：标题左、可见输入框右（原只有标题+箭头、点开弹窗才有框，
-// 用户看不到账号/密码填哪）。语义色深浅都清晰，默认明文，小眼睛可切圆点隐藏；
-// 已隐藏的密钥在 reloadData 重建 cell 后仍保持隐藏。
+// 用户看不到账号/密码填哪）。语义色深浅都清晰，默认明文不隐藏，
+// 小眼睛可切圆点隐藏；显隐状态持久化，重装/重建 cell 后仍保持。
 static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -2553,9 +2642,8 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
         initWithString:@"点此填写"
             attributes:@{NSForegroundColorAttributeName:
                              UIColor.secondaryLabelColor}];
-    BOOL hidden = [STHiddenSecretKeys()
-        containsObject:(__bridge NSString *)key];
-    field.secureTextEntry = hidden; // 默认明文；已隐藏则重建后仍圆点
+    BOOL hidden = STSecretIsHidden((__bridge NSString *)key);
+    field.secureTextEntry = hidden; // 默认明文；存过隐藏才圆点
     field.textColor = UIColor.labelColor;
     field.backgroundColor = UIColor.secondarySystemFillColor;
     field.layer.cornerRadius = 8;
@@ -2574,8 +2662,8 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     forControlEvents:UIControlEventEditingDidEndOnExit];
     field.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:field];
-    // 小眼睛：默认明文（eye），点按切圆点隐藏（eye.slash），再点恢复；
-    // 图标跟随保存的隐藏状态，测试刷新后不亮回明文。
+    // 小眼睛：默认明文（eye），点按切隐藏（eye.slash），再点显示；
+    // 图标跟随持久化的隐藏状态，重装/测试刷新后保持用户选择。
     UIButton *eye = [UIButton buttonWithType:UIButtonTypeSystem];
     [eye setImage:[UIImage systemImageNamed:hidden ? @"eye.slash" : @"eye"]
          forState:UIControlStateNormal];

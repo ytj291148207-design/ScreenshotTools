@@ -1385,6 +1385,10 @@ static void STTranslateNonSystem(NSString *text,
     __block NSString *firstReason = nil;
     __block void (^next)(void) = nil;
     void (^step)(void) = ^{
+        // next 是 step 唯一强引用，执行中置 nil 会自毁 block，
+        // 之后读 __block 捕获即空指针崩（#355 真机 .ips）。
+        __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = next;
+        (void)keepAlive;
         if (idx >= order.count) {
             NSString *reason = firstReason.length ? firstReason : @"翻译失败";
             STTranslateFinish(completion, nil, reason);
@@ -1497,8 +1501,9 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
         __block NSString *firstError = errorMessage;
         __block void (^next)(void) = nil;
         void (^step)(void) = ^{
+            __attribute__((objc_precise_lifetime)) void (^keepAlive)(void) = next;
+            (void)keepAlive;
             if (idx >= lines.count) {
-                next = nil;
                 if (!succeeded) {
                     STTranslateFinish(completion, nil,
                         firstError.length ? firstError : @"翻译失败");
@@ -1507,6 +1512,7 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
                         [out componentsJoinedByString:@"\n"],
                         firstError);
                 }
+                next = nil; // 读完捕获再断环，防 block 执行中自毁
                 return;
             }
             NSUInteger cur = idx++;
