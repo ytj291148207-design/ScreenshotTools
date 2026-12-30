@@ -5135,10 +5135,11 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 }
 
 // OCR sheet 上下滑拖动（detents 两档 + 下拉关闭）：标题行
-// 整行（把手/图标/字号滑杆所在红框区）都可上下拉——
-// 上拉 70→90、下拉 90→70、70 档再下拉整卡跟手下移，
-// 拉够/快甩关闭，不够弹簧回弹。文本区滚动/滑选不受
-// 影响（手势只收顶部 62pt，见 shouldReceiveTouch；
+// 整行（预览下方、模式分段上方，图标/字号滑杆区）与顶部
+// 把手都可上下拉——上拉 70→90、下拉 90→70、70 档再下拉
+// 整卡跟手下移，拉够/快甩关闭，不够弹簧回弹。预览内滚/
+// 文本区滚动/滑选不受影响（手势只收把手+标题行，见
+// shouldReceiveTouch；
 // 竖直占优才起手，滑杆横拖/图标点按照常，见
 // gestureRecognizerShouldBegin）。
 - (void)ocrSheetPanned:(UIPanGestureRecognizer *)gesture {
@@ -5508,15 +5509,21 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
        shouldReceiveTouch:(UITouch *)touch {
     // OCR 逐行/逐词滑选手势在卡片内，照常收触摸。
     if ([g.name isEqualToString:@"stOCRSelectLongPress"]) return YES;
-    // OCR sheet 上下滑收标题行整行（顶部 62pt，把手/图标/
-    // 字号滑杆区都可上下拉，夕熙定红框区）；文本滚动与
-    // 滑选不被抢。图标点按、滑杆横拖靠竖直占优判定放行
+    // OCR sheet 上下滑收标题行整行（标题行已移到预览下方、
+    // 模式分段上方，图标/字号滑杆区仍整行可上下拉）+
+    // 顶部把手区；预览内滚、文本滚动与滑选不被抢。图标
+    // 点按、滑杆横拖靠竖直占优判定放行
     // （gestureRecognizerShouldBegin）。
     if ([g.name isEqualToString:@"stOCRSheetPan"]) {
         UIView *sheetCard = [_panelView viewWithTag:9001];
         if (!sheetCard) return NO;
         CGPoint point = [touch locationInView:sheetCard];
-        return point.y < 62;
+        if (point.y < 16) return YES; // 把手区
+        UIView *bar = [sheetCard viewWithTag:9109];
+        if (!bar || bar.bounds.size.height < 1)
+            return point.y < 62; // 未排版兜底
+        CGFloat titleY = CGRectGetMaxY(bar.frame) + 8;
+        return point.y >= titleY && point.y < titleY + 52;
     }
     // 全屏翻译手势（整屏 pan/长按/工具条拖动）整屏收触摸，
     // 不走下面面板卡片判定。底边上滑是系统手势、不经这里，
@@ -7572,54 +7579,17 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     return v ?: view.superview;
 }
 
-// OCR 标题行排版：复制原文/翻译/复制选中/看原文图标从左
-// 依次排（复制选中在看原文左边），其中复制选中只在有选中
-// 文字时出现、看原文只在已有译文时出现，没出现的键不占位；
-// 字号组（小A—滑杆—大A）紧跟图标右侧、吃满到卡片右缘
-// （关闭键已删），
-// 滑杆长度自适应吃满剩余宽度——键少时滑杆长、键多时滑杆
-// 短，宽屏/横屏同样拉长，不再封顶。选中预览常驻卡片顶部
-// （图标行下方，照 HammerIt）整宽显示，复制选中键挪到标题
-// 行后预览不再让位、宽一截；模式切换与文本区在预览下方。
+// OCR 卡片排版（夕熙定新顺序）：选中预览置顶（把手下方），
+// 标题行（复制原文/翻译/复制选中/看原文图标 + 字号滑杆）
+// 改到模式分段（整段/逐行/逐词）上方，文本区在分段下方。
+// 标题行整行仍可上下拉卡片（本地兜底拖动手势收触范围
+// 同步到标题行新位置，见 shouldReceiveTouch；宿主真 sheet
+// 系统拖动）。复制选中只在有选中文字时出现、看原文只在
+// 已有译文时出现，没出现的键不占位；字号组（小A—滑杆—
+// 大A）紧跟图标右侧吃满剩余宽度，键少滑杆长、键多滑杆短。
 - (void)stOCRLayoutToolbarInCard:(UIView *)card {
     CGFloat cardW = card.bounds.size.width;
-    CGFloat iconX = 12;
-    // 图标键与注释成对排位，隐藏的键连注释一起不占位。
-    NSArray<NSArray<NSNumber *> *> *titleIcons = @[
-        @[@9107, @9121], // 复制原文
-        @[@9102, @9122], // 翻译/复制译文
-        @[@9105, @9140], // 复制选中（有选中才出现）
-        @[@9108, @9123], // 看原文/看译文（有译文才出现）
-    ];
-    for (NSArray<NSNumber *> *pair in titleIcons) {
-        UIView *icon = [card viewWithTag:pair[0].integerValue];
-        if (!icon) continue;
-        UIView *caption = [card viewWithTag:pair[1].integerValue];
-        if (caption) caption.hidden = icon.hidden;
-        if (icon.hidden) continue;
-        icon.frame = CGRectMake(iconX, 14, 42, 34);
-        if (caption)
-            caption.frame = CGRectMake(iconX - 2, 48, 46, 12);
-        iconX += 46;
-    }
-    CGFloat left = iconX + 2;
-    CGFloat right = cardW - 12; // 无关闭键，滑杆吃满右缘
-    CGFloat groupW = MAX(0, right - left);
-    CGFloat aW = groupW < 110 ? 20 : (cardW < 360 ? 22 : 26);
-    CGFloat x = left;
-    CGFloat sliderW = MAX(20, groupW - aW * 2);
-    UIButton *smallA = (UIButton *)[card viewWithTag:9110];
-    UISlider *slider = (UISlider *)[card viewWithTag:9103];
-    UIButton *bigA = (UIButton *)[card viewWithTag:9111];
-    if ([smallA isKindOfClass:[UIButton class]])
-        smallA.frame = CGRectMake(x, 14, aW, 34);
-    if ([slider isKindOfClass:[UISlider class]])
-        slider.frame = CGRectMake(x + aW, 16, sliderW, 34);
-    if ([bigA isKindOfClass:[UIButton class]])
-        bigA.frame = CGRectMake(x + aW + sliderW, 14, aW, 34);
-    UIView *sliderCaption = [card viewWithTag:9126];
-    if (sliderCaption)
-        sliderCaption.frame = CGRectMake(x + aW, 48, sliderW, 12);
+    CGFloat cardH = card.bounds.size.height;
     UIView *bar = [card viewWithTag:9109];
     if (!bar) return;
     UIButton *selCopy = (UIButton *)[card viewWithTag:9105];
@@ -7627,34 +7597,30 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                     !selCopy.hidden;
     UITextView *tv = (UITextView *)[card viewWithTag:9101];
     UITextView *preview = (UITextView *)[bar viewWithTag:9113];
-    // 选中预览在卡片顶部展示（照 HammerIt：把手/图标行下方
-    // 常驻预览框，无选中显示「选中文字在此处预览」占位，有
-    // 选中实时显示将要复制的全部文字，复制选中键在标题行）。
-    // 预览高度自适应选中文本：字号跟正文自定义字号同步，
-    // 按实际排版行数算高，选中少就矮、省下的高度全给正文
-    // 区；选中多到上限才在框内滚动。上限随卡片高度走
-    // （卡高 30%：默认 70% 档约占屏 21%，拉到 90% 档
-    // 约占屏 27%；比原 37% 省下的高度全给正文区），
-    // 点按展开上限放宽到约卡高 55% 看更多，再点收回；
-    // 模式切换与文本区随预览高低同步移位，不遮正文。
-    // 无选中复位展开态。
+    // 选中预览置顶展示（照 HammerIt：把手下方常驻预览框，
+    // 无选中显示「选中文字在此处预览」占位，有选中实时显示
+    // 将要复制的全部文字）。预览高度自适应选中文本：字号跟
+    // 正文自定义字号同步，按实际排版行数算高，选中少就矮、
+    // 省下的高度全给正文区；选中多到上限才在框内滚动。
+    // 上限随卡片高度走（卡高 30%：默认 70% 档约占屏 21%，
+    // 拉到 90% 档约占屏 27%），点按展开上限放宽到约卡高
+    // 55% 看更多，再点收回；标题行/模式切换/文本区随预览
+    // 高低同步移位，不遮正文。无选中复位展开态。
     BOOL expanded = showCopy &&
         [objc_getAssociatedObject(bar, &STOCRPreviewExpandedKey) boolValue];
     if (!showCopy)
         objc_setAssociatedObject(bar, &STOCRPreviewExpandedKey, @NO,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CGFloat barW = MAX(0, cardW - 24);
-    // 复制选中键已挪标题行，预览整宽、不再给复制键让位。
-    CGFloat previewW = MAX(40, barW);
+    CGFloat previewW = MAX(40, barW); // 预览整宽
     UIFont *previewFont = [tv isKindOfClass:[UITextView class]] && tv.font
         ? tv.font : [UIFont systemFontOfSize:[self stOCRFontSize]];
     if ([preview isKindOfClass:[UITextView class]] &&
         preview.font.pointSize != previewFont.pointSize)
         preview.font = previewFont;
-    CGFloat cardH = card.bounds.size.height;
     CGFloat minBarH = MAX(42, ceil(previewFont.lineHeight) + 16);
-    // 上限同时给正文区留底（图标行 64 + 预览下模式行与
-    // 间距 48 + 底部边距 16 + 正文至少约 80）。
+    // 上限同时给正文区留底（预览顶距 16 + 预览下标题行
+    // 56 + 分段行 40 + 底部边距 16 + 正文至少约 80）。
     CGFloat fitCap = MAX(minBarH, cardH - 208);
     CGFloat normalCap = MIN(fitCap, MAX(minBarH, cardH * 0.30));
     CGFloat expandedCap = MIN(fitCap, MAX(normalCap, cardH * 0.55));
@@ -7672,9 +7638,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         neededH = ceil(CGRectGetHeight(textRect)) + 16;
     }
     CGFloat barH = MIN(cap, MAX(minBarH, neededH));
-    // 滑选/整段拖把手期间冻结预览高度：预览变高会把正文区
-    // 往下推，手指下的行/词/选区把手跟着变，范围会来回跳；
-    // 拖动中预览先在原高度内滚动，逐行/逐词松手
+    // 滑选/整段拖把手期间冻结预览高度：预览变高会把标题行/
+    // 正文区往下推，手指下的行/词/选区把手跟着变，范围会
+    // 来回跳；拖动中预览先在原高度内滚动，逐行/逐词松手
     // （stOCRDragSelectEnd）、整段选区稳定且手指离开
     // （stOCRSchedulePreviewLayoutForTextView 防抖定时器）
     // 后再动画自适应。
@@ -7683,29 +7649,66 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
          objc_getAssociatedObject(tv, &STOCRPreviewLayoutTimerKey)) &&
         bar.bounds.size.height > 0)
         barH = MIN(fitCap, MAX(minBarH, bar.bounds.size.height));
-    bar.frame = CGRectMake(12, 64, barW, barH);
+    bar.frame = CGRectMake(12, 16, barW, barH);
     bar.hidden = NO;
+    // 预览框占满顶部栏整宽：保留换行原样显示，内容超出
+    // 自适应上限才滚动，点按展开/收回。预览恒可内滚，不按
+    // 估算高度关滚动：neededH 是 boundingRect 估算，实际
+    // 排版常比估算高一点，关滚动时末行被裁掉又滚不出来，
+    // 拖动还被 sheet 拖档抢走。内容放得下时只橡皮筋回弹。
+    if ([preview isKindOfClass:[UITextView class]]) {
+        preview.frame = CGRectMake(0, 0, previewW, barH);
+        preview.scrollEnabled = YES;
+        preview.alwaysBounceVertical = YES;
+    }
+    // 标题行在预览下方、模式分段上方（整行可上下拉卡片）。
+    CGFloat titleY = CGRectGetMaxY(bar.frame) + 8;
+    CGFloat iconX = 12;
+    // 图标键与注释成对排位，隐藏的键连注释一起不占位。
+    NSArray<NSArray<NSNumber *> *> *titleIcons = @[
+        @[@9107, @9121], // 复制原文
+        @[@9102, @9122], // 翻译/复制译文
+        @[@9105, @9140], // 复制选中（有选中才出现）
+        @[@9108, @9123], // 看原文/看译文（有译文才出现）
+    ];
+    for (NSArray<NSNumber *> *pair in titleIcons) {
+        UIView *icon = [card viewWithTag:pair[0].integerValue];
+        if (!icon) continue;
+        UIView *caption = [card viewWithTag:pair[1].integerValue];
+        if (caption) caption.hidden = icon.hidden;
+        if (icon.hidden) continue;
+        icon.frame = CGRectMake(iconX, titleY, 42, 34);
+        if (caption)
+            caption.frame = CGRectMake(iconX - 2, titleY + 34, 46, 12);
+        iconX += 46;
+    }
+    CGFloat left = iconX + 2;
+    CGFloat right = cardW - 12; // 无关闭键，滑杆吃满右缘
+    CGFloat groupW = MAX(0, right - left);
+    CGFloat aW = groupW < 110 ? 20 : (cardW < 360 ? 22 : 26);
+    CGFloat x = left;
+    CGFloat sliderW = MAX(20, groupW - aW * 2);
+    UIButton *smallA = (UIButton *)[card viewWithTag:9110];
+    UISlider *slider = (UISlider *)[card viewWithTag:9103];
+    UIButton *bigA = (UIButton *)[card viewWithTag:9111];
+    if ([smallA isKindOfClass:[UIButton class]])
+        smallA.frame = CGRectMake(x, titleY, aW, 34);
+    if ([slider isKindOfClass:[UISlider class]])
+        slider.frame = CGRectMake(x + aW, titleY + 2, sliderW, 34);
+    if ([bigA isKindOfClass:[UIButton class]])
+        bigA.frame = CGRectMake(x + aW + sliderW, titleY, aW, 34);
+    UIView *sliderCaption = [card viewWithTag:9126];
+    if (sliderCaption)
+        sliderCaption.frame =
+            CGRectMake(x + aW, titleY + 34, sliderW, 12);
     UIView *modeSeg = [card viewWithTag:9104];
-    CGFloat segY = CGRectGetMaxY(bar.frame) + 8;
+    CGFloat segY = titleY + 52;
     if (modeSeg)
         modeSeg.frame = CGRectMake(16, segY, cardW - 32, 32);
     if ([tv isKindOfClass:[UITextView class]]) {
         CGFloat tvY = segY + 40;
         tv.frame = CGRectMake(16, tvY, cardW - 32,
             MAX(30, cardH - 16 - tvY));
-    }
-    // 预览框占满顶部栏整宽：保留换行
-    // 原样显示，内容超出自适应上限才滚动，点按展开/收回。
-    if ([preview isKindOfClass:[UITextView class]]) {
-        preview.frame = CGRectMake(0, 0, previewW, barH);
-        // 预览恒可内滚，不按估算高度关滚动：neededH 是
-        // boundingRect 估算，实际排版（行高/末行）常比估算
-        // 高一点，估算判定「刚好放得下」就关滚动时末行被
-        // 裁掉又滚不出来，拖动还被 sheet 拖档抢走（卡片
-        // 拉到 90% 时最明显）。内容放得下时滚动范围为零、
-        // 只橡皮筋回弹，不影响自适应高度与点按展开。
-        preview.scrollEnabled = YES;
-        preview.alwaysBounceVertical = YES;
     }
 }
 
@@ -9031,9 +9034,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
              translated:translated notice:notice];
 }
 
-// OCR 卡片内容填充（宿主真 sheet / 本地兜底共用）：字号滑杆
-// 在图标行，图标下带注释；选中预览常驻卡片顶部（照
-// HammerIt），模式切换与文本区在预览下方。
+// OCR 卡片内容填充（宿主真 sheet / 本地兜底共用）：选中
+// 预览置顶（照 HammerIt），标题行（图标+字号滑杆，图标下
+// 带注释，整行可上下拉卡片）在模式切换上方，文本区在
+// 模式切换下方。实际排版统一走 stOCRLayoutToolbarInCard。
 - (void)stOCRFillCard:(UIView *)card
              withText:(NSString *)text
            translated:(NSString *)translated
@@ -9142,10 +9146,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             [tv flashScrollIndicators];
     });
 
-    // 顶部预览栏（tag 9109）：选中预览常驻卡片顶部整宽显示
-    // （无选中显示占位照常）；复制选中键在标题行看原文左边、
-    // 有选中才出现，预览不给它让位、宽一截。复制原文/翻译/
-    // 看原文图标与自适应长度的字号滑杆都在标题行。
+    // 顶部预览栏（tag 9109）：选中预览置顶整宽显示（无选中
+    // 显示占位照常）；标题行（复制原文/翻译/复制选中/看原文
+    // 图标与自适应长度的字号滑杆）在预览下方、模式分段
+    // 上方，整行可上下拉卡片。
     UIView *bar = [[UIView alloc] initWithFrame:CGRectZero];
     bar.tag = 9109;
     bar.backgroundColor = UIColor.clearColor; // 无边线，预览同层叠底
