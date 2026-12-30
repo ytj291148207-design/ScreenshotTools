@@ -2328,9 +2328,10 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 动作卡片组：背景颜色 + 按键图标炫光 + 动作/底部图标颜色 + 图标大小
-    // + 背景圆弧；选区框组：框颜色 + 选区框样式 + 选区框发光。
-    return section == 0 ? 5 : 3;
+    // 动作卡片组：按键图标炫光 + 动作/底部图标颜色 + 图标大小 + 背景圆弧
+    // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
+    // 选区框组：框颜色 + 选区框样式 + 选区框发光。
+    return section == 0 ? 4 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片";
@@ -2418,6 +2419,15 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         preview.layer.cornerRadius = radius * 34.0 / 106.0;
     STPost(ST_CHANGED);
 }
+- (void)cardBackgroundPreviewTapped:(id)sender {
+    // 背景圆弧行样本卡片即背景颜色入口：点样本进原背景颜色取色器。
+    self.colorTarget = 0;
+    UIColorPickerViewController *picker = [UIColorPickerViewController new];
+    picker.selectedColor = [self colorForSection:0];
+    picker.supportsAlpha = YES;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     if (path.section == 2) {
@@ -2428,9 +2438,9 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.row == 0) {
+    if (path.section == 1 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = path.section == 0 ? @"背景颜色" : @"框颜色";
+        content.text = @"框颜色";
         content.image = STAppearancePaletteIcon([self colorForSection:path.section]);
         cell.contentConfiguration = content;
         // 右侧色块预览 + 箭头，点按打开系统取色器。
@@ -2443,7 +2453,8 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.accessoryView = swatch;
         return cell;
     }
-    if (path.row == 1) {
+    if ((path.section == 0 && path.row == 0) ||
+        (path.section == 1 && path.row == 1)) {
         // 动作卡片组：按键图标炫光；选区框组：选区框样式（发光在下一行）。
         if (path.section == 0) {
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
@@ -2479,7 +2490,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 2) {
+    if (path.section == 0 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"动作/底部图标颜色";
         UIColor *custom = STButtonIconCustomColor();
@@ -2498,7 +2509,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         }
         return cell;
     }
-    if (path.section == 0 && path.row == 3) {
+    if (path.section == 0 && path.row == 2) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
@@ -2535,7 +2546,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 4) {
+    if (path.section == 0 && path.row == 3) {
         // 背景圆弧：0 方角–36 大圆弧，默认 24；样本卡片实时预览。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"背景圆弧";
@@ -2543,14 +2554,18 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.contentConfiguration = content;
         CGFloat radius = STActionCardCornerRadius();
         UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 188, 38)];
-        UIView *preview = [[UIView alloc] initWithFrame:CGRectMake(0, 2, 52, 34)];
+        // 样本卡片可点：进背景颜色取色器（原背景颜色行已删）。
+        UIButton *preview = [UIButton buttonWithType:UIButtonTypeCustom];
+        preview.frame = CGRectMake(0, 2, 52, 34);
         preview.tag = 902;
         preview.backgroundColor = STActionCardBackgroundColor();
         preview.layer.cornerRadius = radius * 34.0 / 106.0;
         preview.layer.cornerCurve = kCACornerCurveContinuous;
         preview.layer.borderWidth = 0.5;
         preview.layer.borderColor = UIColor.separatorColor.CGColor;
-        preview.userInteractionEnabled = NO;
+        preview.accessibilityLabel = @"背景颜色";
+        [preview addTarget:self action:@selector(cardBackgroundPreviewTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
         [box addSubview:preview];
         UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(56, 3, 86, 32)];
         slider.minimumValue = 0;
@@ -2591,13 +2606,13 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         [self.tableView reloadData];
         return;
     }
-    if (path.section == 0 && path.row == 1) {
+    if (path.section == 0 && path.row == 0) {
         STButtonGlowTierController *next =
             [[STButtonGlowTierController alloc] init];
         [self.navigationController pushViewController:next animated:YES];
         return;
     }
-    if (path.section == 0 && path.row == 2) {
+    if (path.section == 0 && path.row == 1) {
         if (!STButtonIconCustomColor()) {
             self.colorTarget = 2;
             UIColorPickerViewController *picker = [UIColorPickerViewController new];
@@ -2663,7 +2678,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (path.row != 0) return;
+    if (!(path.section == 1 && path.row == 0)) return;
     self.colorTarget = path.section;
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
     picker.selectedColor = [self colorForSection:path.section];
@@ -2843,11 +2858,19 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 // ------------------------------------------------ OCR / 翻译服务设置
 
 static UITableViewCell *STServiceChoiceCell(NSString *title, BOOL checked,
-                                            NSString *icon, UIColor *color) {
+                                            NSString *icon, UIColor *color,
+                                            NSString *subtitle) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     content.text = title;
+    if (subtitle.length) {
+        content.secondaryText = subtitle;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
+    }
     if (icon.length)
         content.image = STSettingIconNamedTinted(icon, 26.0, color);
     cell.contentConfiguration = content;
@@ -3160,7 +3183,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
             return STServiceChoiceCell(STOCRServiceTitles()[(NSUInteger)path.row],
                                        path.row == STOCRServiceValue(),
                                        icons[(NSUInteger)path.row],
-                                       colors[(NSUInteger)path.row]);
+                                       colors[(NSUInteger)path.row], nil);
         }
         case 2:
             if (path.row == 2) return STGetAPICell();
@@ -3235,14 +3258,15 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 }
 @end
 
-// 翻译服务显示顺序：系统翻译/百度翻译/有道翻译/
-// 腾讯翻译（免API）/DeepL（免API）/Google（免API）。
-// 枚举值不变，只改行序映射。
+// 翻译服务显示顺序：系统翻译/百度翻译/有道翻译（密钥）/
+// 有道翻译（免API）/DeepL（免API）/Google（免API）/
+// 腾讯翻译（免API，已停服保留垫底）。枚举值不变，只改行序映射。
 static NSInteger STTranslateServiceForRow(NSInteger row) {
     static const NSInteger order[] = {
         STTranslateServiceSystem, STTranslateServiceBaidu,
-        STTranslateServiceYoudao, STTranslateServiceTencent,
-        STTranslateServiceDeepL, STTranslateServiceGoogle
+        STTranslateServiceYoudao, STTranslateServiceYoudaoFree,
+        STTranslateServiceDeepL, STTranslateServiceGoogle,
+        STTranslateServiceTencent
     };
     if (row < 0 || row >= (NSInteger)(sizeof(order) / sizeof(order[0])))
         return STTranslateServiceGoogle;
@@ -3277,8 +3301,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/腾讯/DeepL/Google，
-        // 行号经 STTranslateServiceForRow 映射到枚举值。
+        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/有道免API/
+        // DeepL/Google/腾讯免API，行号经 STTranslateServiceForRow 映射。
         case 0: return (NSInteger)STTranslateServiceTitles().count - 1;
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
@@ -3307,21 +3331,29 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
-            // 显示顺序系统/百度/有道/腾讯/DeepL/Google，图标颜色跟服务走不跟行走。
+            // 显示顺序系统/百度/有道/有道免API/DeepL/Google/腾讯，
+            // 图标颜色跟服务走不跟行走（下标 service-1）。
             NSInteger service = STTranslateServiceForRow(path.row);
             NSArray<NSString *> *icons = @[@"translate", @"book",
                                            @"cloud", @"translate", @"translate",
-                                           @"translate"];
+                                           @"translate", @"book"];
             NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
                                            UIColor.systemPinkColor,
                                            UIColor.systemOrangeColor,
                                            UIColor.systemGreenColor,
                                            UIColor.systemTealColor,
-                                           UIColor.systemIndigoColor];
+                                           UIColor.systemIndigoColor,
+                                           UIColor.systemRedColor];
+            NSString *subtitle = nil;
+            if (service == STTranslateServiceYoudaoFree)
+                subtitle = @"接口随时可能变化失效";
+            else if (service == STTranslateServiceTencent)
+                subtitle = @"已停服，少量文字可能可用";
             return STServiceChoiceCell(STTranslateServiceTitles()[(NSUInteger)service],
                                        service == STTranslateServiceValue(),
                                        icons[(NSUInteger)(service - 1)],
-                                       colors[(NSUInteger)(service - 1)]);
+                                       colors[(NSUInteger)(service - 1)],
+                                       subtitle);
         }
         case 1:
             return STServiceTestCell(@"运行翻译测试", self.testRunning);

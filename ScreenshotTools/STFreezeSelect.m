@@ -84,23 +84,12 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 同风格）：Solar Bold Duotone 带底砖、AlwaysOriginal 不染色，
 // 配色同设置图标映射（复制蓝/翻译绿/关闭红/看原文蓝）。
 // 用户自定义图标优先原色显示，不被双调盖掉。
-// OCR 卡片背景照 HammerIt 反汇编原参数：整卡只有一层
-// UIVisualEffectView 毛玻璃（blurEffectView 全卡 frame、
-// 最先 addSubview），内层不再叠白——文本区/选中预览
-// 容器底全透明，毛玻璃直接透出来；只有词块/按钮是
-// 实色块浮在毛玻璃上（appearance 背景 whiteColor 纯白、
-// darkAppearance 背景 RGB 0.392 灰、alpha 1）。旧版在
-// 毛玻璃上再叠系统白 60%（文本区/预览/图标键），整卡
-// 糊成奶白、看不出毛玻璃，真机反馈不像 HammerIt。
-// 此色只给图标键底（同词块实色），文本区/预览不用。
-static UIColor *STOCRTextOverlayColor(void) {
-    return [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:0.392 alpha:1.0]
-            : UIColor.whiteColor;
-    }];
-}
+// OCR 卡片背景：整卡只有一层 UIVisualEffectView 毛玻璃
+// （照 HammerIt blurEffectView 全卡 frame、最先
+// addSubview；档位升 SystemThickMaterial，见
+// stOCRMakeSheetCardWithFrame）。文本区/图标键透明直接
+// 露毛玻璃，选中预览叠一层白，词块实色浮在毛玻璃上
+// （夕熙定）。
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
 // 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
 // 反过来比黑叠底更亮一档。选中词由深蓝词块覆盖，不走此色。
@@ -180,6 +169,14 @@ static UIColor *STOCRWordChipColor(void) {
                              cornerRadius:MIN(6.0,
                                               chip.size.height / 2.0)];
             [path fill];
+            // 细边定界：白块落在白色页面的毛玻璃上时，间隔缝
+            // 透出的底色与白块几乎同色、看着连成一片（真机图
+            // 「系统 vision」共用一整块）。每块描一圈半透细边，
+            // 任何底色上都看得出是独立一块；深色灰块/选中蓝块
+            // 同样适用，不抢字。
+            [[UIColor colorWithWhite:0.0 alpha:0.12] setStroke];
+            path.lineWidth = 0.5;
+            [path stroke];
         }];
     }];
 }
@@ -5532,9 +5529,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 
 // OCR sheet 卡片外壳（宿主真 sheet 与本地兜底面板共用同一张
-// 卡）：整卡一层 Prominent 毛玻璃背景、无边线、无关闭键
-// （下拉关闭）；卡内文本区/
-// 选中预览/图标键共用同一层叠底（夕熙定，照 HammerIt）。
+// 卡）：整卡一层 SystemThickMaterial 毛玻璃背景、无边线、
+// 无关闭键（下拉关闭）。
 // hostSheet=YES 时把手/上下滑/圆角全交系统 sheet，不自绘；
 // 本地兜底才自绘把手 + 拖动手势模拟 detents。
 - (UIView *)stOCRMakeSheetCardWithFrame:(CGRect)frame
@@ -5550,22 +5546,25 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                                    kCALayerMaxXMinYCorner;
     }
     // 整卡背景只一层（夕熙定：照 HammerIt 整张卡片同一层
-    // 背景）：宿主真 sheet 与本地兜底都自绘 Prominent
-    // 毛玻璃作整卡那一层（HammerIt 反编译 blurType 0 默认
-    // -> Prominent）。系统 sheet 本身不给材质——宿主 VC 与
-    // 卡片都是透明底时底下内容会锐利透出来（#367 真机图
-    // 实证），不能指望系统 sheet 垫底。
+    // 背景）：宿主真 sheet 与本地兜底都自绘毛玻璃作整卡
+    // 那一层。HammerIt 设置三档无/Regular/Prominent
+    // （Localizable 实证），默认档位反汇编未实证到传值；
+    // #371 用 Prominent 真机仍嫌不够毛（夕熙反馈差点点），
+    // 升 SystemThickMaterial 最厚一档（iOS 13+，部署目标
+    // 15 无碍），底下内容只剩更糊的影子。系统 sheet 本身
+    // 不给材质——宿主 VC 与卡片都是透明底时底下内容会锐利
+    // 透出来（#367 真机图实证），不能指望系统 sheet 垫底。
     UIVisualEffectView *blur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleProminent]];
+            effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
     blur.frame = card.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleHeight;
     blur.tag = 9002;
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
-    // 卡内不再叠底：文本区/选中预览透明、词块/图标键实色
-    // 浮在毛玻璃上（HammerIt 原参数，见 STOCRTextOverlayColor）。
+    // 卡内文本区/图标键透明直接露毛玻璃，选中预览叠一层白，
+    // 词块实色浮在毛玻璃上（夕熙定）。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -7876,9 +7875,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             chipCacheRanges = chipRanges;
         }
         UIColor *chipColor = STOCRWordChipColor();
-        // 词间间隔随字号走：15 号约 7.5pt，词块各扩 2pt
-        // 内边距后仍留约 3.5pt 空白缝，一眼分得清每个词。
-        CGFloat chipGap = MAX(7.0, fontSize * 0.5);
+        // 词间间隔随字号走：原 15 号约 7.5pt、扣内边距只剩
+        // 约 3.5pt 缝，白块落在白色页毛玻璃上缝与块同色、
+        // 真机看着连片。拉大到 15 号约 11pt，扣各扩 2pt
+        // 内边距仍留约 7pt 空白缝，配词块细边一眼分得清。
+        CGFloat chipGap = MAX(10.0, fontSize * 0.75);
         for (NSValue *v in chipRanges) {
             NSRange token = v.rangeValue;
             if (!token.length || NSMaxRange(token) > text.length)
@@ -7892,8 +7893,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             if (after >= text.length) continue;
             unichar next = [text characterAtIndex:after];
             if (next == '\n' || next == '\r') continue;
+            // 有空格时空格本身约 0.25 字号宽，kern 只补到与
+            // 无空格同等总间隔，免英文词距忽宽忽窄。
             CGFloat kern = (next == ' ' || next == '\t')
-                ? chipGap * 0.55 : chipGap;
+                ? MAX(0.0, chipGap - fontSize * 0.25) : chipGap;
             NSRange lastChar = [text
                 rangeOfComposedCharacterSequenceAtIndex:after - 1];
             if (lastChar.location != NSNotFound && lastChar.length &&
@@ -9590,7 +9593,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
          (long)llround(fontSlider.value)], CGRectZero, 9126)];
 
     // 复制选中键（标题行、看原文左边，默认隐藏、有选中文字
-    // 才出现）：与整行图标同款（实色底+蓝双调图标+注释），
+    // 才出现）：与整行图标同款（透明底+蓝双调图标+注释），
     // 逐行/逐词注释带「复制N行/N词」计数，整段注释「复制选中」。
     // 位置由 stOCRLayoutToolbarInCard 按可见键依次排。
     UIButton *selCopy = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -9599,7 +9602,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     [selCopy setImage:STOCRDuotoneIcon(@"copy", UIColor.systemBlueColor)
              forState:UIControlStateNormal];
     selCopy.tintColor = UIColor.systemBlueColor;
-    selCopy.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
+    selCopy.backgroundColor = UIColor.clearColor; // 图标键透明底，与卡片毛玻璃一致（夕熙定，不要白背景）
     selCopy.layer.cornerRadius = 10;
     selCopy.layer.cornerCurve = kCACornerCurveContinuous;
     selCopy.accessibilityLabel = @"复制选中文字";
@@ -9619,15 +9622,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selPreview.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     selPreview.text = @"选中文字在此处预览";
     selPreview.textColor = UIColor.secondaryLabelColor;
-    // 预览照 HammerIt previewField 原参数：透明底 + 灰色
-    // 50% 边框（grayColor alpha 0.5）、边框宽 1、圆角 10，
-    // 毛玻璃从预览框里透出来，不再叠白底。
-    selPreview.backgroundColor = UIColor.clearColor;
+    // 预览无边框线条、背景叠一层白（夕熙定白 30%，取代
+    // HammerIt previewField 灰边框），圆角 10 靠白层定界。
+    selPreview.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.30];
     selPreview.layer.cornerRadius = 10;
     selPreview.layer.cornerCurve = kCACornerCurveContinuous;
-    selPreview.layer.borderWidth = 1;
-    selPreview.layer.borderColor =
-        [UIColor.grayColor colorWithAlphaComponent:0.5].CGColor;
+    selPreview.layer.borderWidth = 0;
     selPreview.editable = NO;
     selPreview.selectable = NO;
     selPreview.scrollEnabled = YES;
@@ -9654,7 +9654,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     copy.frame = CGRectMake(12, 14, 42, 34);
     [copy setImage:STOCRDuotoneIcon(@"copy", UIColor.systemBlueColor)
           forState:UIControlStateNormal];
-    copy.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
+    copy.backgroundColor = UIColor.clearColor; // 图标键透明底，与卡片毛玻璃一致（夕熙定，不要白背景）
     copy.layer.cornerRadius = 10;
     copy.layer.cornerCurve = kCACornerCurveContinuous;
     copy.accessibilityLabel = translateOn ? @"复制原文" : @"复制全部";
@@ -9676,7 +9676,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [translate setImage:STOCRDuotoneIcon(@"translate",
                                              UIColor.systemGreenColor)
                    forState:UIControlStateNormal];
-        translate.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
+        translate.backgroundColor = UIColor.clearColor; // 图标键透明底，与卡片毛玻璃一致（夕熙定，不要白背景）
         translate.layer.cornerRadius = 10;
         translate.layer.cornerCurve = kCACornerCurveContinuous;
         translate.accessibilityLabel = @"翻译";
@@ -9707,7 +9707,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 forState:UIControlStateNormal];
         toggle.hidden = YES;
         toggle.enabled = NO;
-        toggle.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
+        toggle.backgroundColor = UIColor.clearColor; // 图标键透明底，与卡片毛玻璃一致（夕熙定，不要白背景）
         toggle.layer.cornerRadius = 10;
         toggle.layer.cornerCurve = kCACornerCurveContinuous;
         toggle.accessibilityLabel = @"看原文";

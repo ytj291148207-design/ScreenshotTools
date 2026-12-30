@@ -747,7 +747,8 @@ typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceBaidu = 3,  // 百度翻译
     STTranslateServiceSystem = 4, // 系统翻译（系统弹窗，失败不回退）
     STTranslateServiceDeepL = 5,  // DeepL（免API，网页免费接口，失败回退 Google）
-    STTranslateServiceTencent = 6 // 腾讯翻译（免API，TranSmart 网页接口，免密钥）
+    STTranslateServiceTencent = 6, // 腾讯翻译（免API，TranSmart 网页接口，已停服）
+    STTranslateServiceYoudaoFree = 7 // 有道翻译（免API，网页版接口，免密钥）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetZhHans = 0,  // 简体中文
@@ -791,7 +792,7 @@ static inline STTranslateService STTranslateServiceValue(void) {
     // 保证翻译入口永远有服务可用，不再报「未开启」出不了译文。
     NSInteger value = STPrefInteger(ST_TRANSLATE_SERVICE_KEY,
                                     STTranslateServiceGoogle,
-                                    STTranslateServiceTencent);
+                                    STTranslateServiceYoudaoFree);
     return value <= 0 ? STTranslateServiceGoogle
                       : (STTranslateService)value;
 }
@@ -802,7 +803,7 @@ static inline NSArray<NSString *> *STOCRServiceTitles(void) {
     return @[@"系统 Vision", @"百度 OCR", @"腾讯 OCR"];
 }
 static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
-    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）", @"腾讯翻译（免API）"];
+    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）", @"腾讯翻译（免API）", @"有道翻译（免API）"];
 }
 static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
     return @[@"简体中文", @"English", @"日本語", @"한국어", @"繁體中文",

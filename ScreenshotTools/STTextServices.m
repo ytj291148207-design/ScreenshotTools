@@ -9,7 +9,7 @@
 // 译文，故系统翻译不走 STTranslateText 的 completion 路，
 // 各入口直接弹弹窗；失败明说、不回退 Google 掩盖。唯一例外
 // 是全屏原位翻译：译文要贴回原文位置、弹窗给不了，夕熙定
-// 自动换能回传译文的非系统兜底链（腾讯翻译→DeepL→Google→百度/有道，STTranslateTextInPlace），
+// 自动换能回传译文的非系统兜底链（DeepL→有道免API→Google→腾讯→百度/有道密钥，STTranslateTextInPlace），
 // 不弹弹窗、不改设置里的服务选择。下方
 // _LTTranslator 直连代码暂留作对照/回退参考，不再被调用。
 // 网络请求异步、
@@ -1207,6 +1207,170 @@ static void STYoudaoTranslateRaw(NSString *text, STTranslateCompletion completio
     });
 }
 
+// 有道翻译（免API）：fanyi.youdao.com 网页版同款，免密钥、
+// 国内域名。aidemo.youdao.com/trans 演示接口实测匿名回
+// 401 not login 已死；旧 dict.youdao.com/webtranslate 加密
+// 接口实测译文与原文无关（反爬毒化），都不用。现行路：
+// 先 POST dict-trans.youdao.com/translate/key 取临时
+// token/secretKey，再 POST /webtranslate/sse 流式翻译，
+// 拼 data: 里的 transIncre。签名为网页 bundle 通用机制：
+// 参数删空值、key 字典序、末尾 key=<secret>，整串 MD5；
+// pointParam 为 key 列表逗号连接。i 先百分号编码再签名。
+// 非官方接口、随时可能变化失效（设置行小字已注明），失败
+// 报原因进兜底链。2026-12-31 VM 实测英译中/多行/中译英/
+// 英译日均通，from=auto 可用、换行保留。
+static NSDictionary<NSString *, NSString *> *
+STYoudaoWebSignedParams(NSDictionary<NSString *, NSString *> *extra,
+                        NSString *secret, NSString *keyid,
+                        NSString *keyfrom, NSString *client,
+                        NSString *appVersion) {
+    NSMutableDictionary<NSString *, NSString *> *params =
+        [NSMutableDictionary dictionaryWithDictionary:@{
+            @"appVersion": appVersion ?: @"12.0.0",
+            @"client": client ?: @"web",
+            @"mid": @"1",
+            @"vendor": @"web",
+            @"screen": @"1",
+            @"model": @"1",
+            @"imei": @"1",
+            @"network": @"wifi",
+            @"product": @"webfanyi",
+            @"keyfrom": keyfrom ?: @"",
+            @"keyid": keyid ?: @"",
+            @"mysticTime": [NSString stringWithFormat:@"%lld",
+                (long long)(NSDate.date.timeIntervalSince1970 * 1000)],
+            @"yduuid": @"abcdefg",
+        }];
+    [params addEntriesFromDictionary:extra];
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *key in params)
+        if (params[key].length) [keys addObject:key];
+    [keys sortUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *pairs = [NSMutableArray array];
+    for (NSString *key in keys)
+        [pairs addObject:[NSString stringWithFormat:@"%@=%@",
+                          key, params[key]]];
+    [pairs addObject:[NSString stringWithFormat:@"key=%@", secret]];
+    params[@"sign"] = STMD5Hex([pairs componentsJoinedByString:@"&"]);
+    [keys addObject:@"key"];
+    params[@"pointParam"] = [keys componentsJoinedByString:@","];
+    return params;
+}
+
+static void STYoudaoFreeTranslateRaw(NSString *text,
+                                     STTranslateCompletion completion) {
+    STTranslateTarget target = STTranslateTargetValue();
+    if (target == STTranslateTargetUkrainian ||
+        target == STTranslateTargetPolish) {
+        // 网页版语种表无乌克兰语/波兰语，实测回 HTTP 500，
+        // 立即明说进兜底链，不干等。
+        STTranslateFinish(completion, nil,
+            @"有道翻译（免API）不支持当前目标语言");
+        return;
+    }
+    NSDictionary *tokenParams = STYoudaoWebSignedParams(@{
+            @"keyid": @"translate-webmain-key-getter",
+            @"targetKeyid": @"translate-webfanyi-webmain",
+        }, @"kSy5gtKA4yRUxAVPJPrdYKZ0jBKyd3t1",
+        @"translate-webmain-key-getter", @"webfanyi.webmain",
+        @"webmain", nil);
+    NSString *tokenURL = [NSString stringWithFormat:
+        @"https://dict-trans.youdao.com/translate/key?%@",
+        STFormBody(tokenParams)];
+    NSMutableURLRequest *tokenRequest = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:tokenURL]];
+    tokenRequest.HTTPMethod = @"POST";
+    [tokenRequest setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+    [tokenRequest setValue:@"https://fanyi.youdao.com/"
+        forHTTPHeaderField:@"Referer"];
+    STHTTPPerformTimeout(tokenRequest, 8.0,
+        ^(NSData *data, NSInteger status, NSString *errorMessage) {
+        NSDictionary *json = errorMessage ? nil : STJSONParse(data);
+        NSDictionary *cred = [json isKindOfClass:NSDictionary.class]
+            && [json[@"data"] isKindOfClass:NSDictionary.class]
+            ? json[@"data"] : nil;
+        NSString *token = STJSONStringValue(cred[@"token"]);
+        NSString *secretKey = STJSONStringValue(cred[@"secretKey"]);
+        if (!token.length || !secretKey.length) {
+            STTranslateFinish(completion, nil,
+                [NSString stringWithFormat:
+                    @"有道翻译（免API）取凭证失败%@",
+                    errorMessage.length
+                        ? [NSString stringWithFormat:@"：%@", errorMessage]
+                        : [NSString stringWithFormat:@"（HTTP %ld）",
+                           (long)status]]);
+            return;
+        }
+        NSDictionary *params = STYoudaoWebSignedParams(@{
+                @"product": @"webfanyi",
+                @"appVersion": @"1",
+                @"client": @"webmain",
+                @"keyfrom": @"webfanyi.webmain",
+                @"keyid": @"translate-webfanyi-webmain",
+                @"modelName": @"llmLite",
+                @"useTerm": @"false",
+                @"i": STFormEncode(text),
+                @"from": @"auto",
+                @"to": STYoudaoTargetCode(target),
+                @"signSecretKey": secretKey,
+                @"keyId": @"translate-webfanyi-webmain",
+                @"token": token,
+                @"source": @"webmain",
+            }, secretKey, @"translate-webfanyi-webmain",
+            @"webfanyi.webmain", @"webmain", @"1");
+        NSMutableURLRequest *request = [NSMutableURLRequest
+            requestWithURL:[NSURL URLWithString:
+                @"https://dict-trans.youdao.com/webtranslate/sse"]];
+        request.HTTPMethod = @"POST";
+        [request setValue:@"application/x-www-form-urlencoded"
+            forHTTPHeaderField:@"Content-Type"];
+        [request setValue:@"text/event-stream"
+            forHTTPHeaderField:@"Accept"];
+        [request setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+        [request setValue:@"https://fanyi.youdao.com/"
+            forHTTPHeaderField:@"Referer"];
+        request.HTTPBody = [STFormBody(params)
+            dataUsingEncoding:NSUTF8StringEncoding];
+        STHTTPPerformTimeout(request, 15.0,
+            ^(NSData *sseData, NSInteger sseStatus,
+              NSString *sseError) {
+            if (sseError) {
+                STTranslateFinish(completion, nil,
+                    [NSString stringWithFormat:
+                        @"有道翻译（免API）请求失败：%@", sseError]);
+                return;
+            }
+            NSString *raw = [[NSString alloc] initWithData:sseData
+                encoding:NSUTF8StringEncoding] ?: @"";
+            NSMutableString *result = [NSMutableString string];
+            for (NSString *line in
+                 [raw componentsSeparatedByString:@"\n"]) {
+                NSString *trimmed = [line
+                    stringByTrimmingCharactersInSet:
+                        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (![trimmed hasPrefix:@"data:"]) continue;
+                NSString *payloadText = [[trimmed substringFromIndex:5]
+                    stringByTrimmingCharactersInSet:
+                        NSCharacterSet.whitespaceCharacterSet];
+                NSDictionary *payload = STJSONParse(
+                    [payloadText dataUsingEncoding:NSUTF8StringEncoding]);
+                if (![payload isKindOfClass:NSDictionary.class])
+                    continue;
+                NSString *incre = STJSONStringValue(payload[@"transIncre"]);
+                if (incre.length) [result appendString:incre];
+            }
+            if (result.length) {
+                STTranslateFinish(completion, result, nil);
+            } else {
+                STTranslateFinish(completion, nil,
+                    [NSString stringWithFormat:
+                        @"有道翻译（免API）失败（HTTP %ld）",
+                        (long)sseStatus]);
+            }
+        });
+    });
+}
+
 static NSString *STBaiduTranslateTargetCode(STTranslateTarget target) {
     switch (target) {
         case STTranslateTargetEnglish: return @"en";
@@ -1287,13 +1451,12 @@ static void STBaiduTranslateRaw(NSString *text, STTranslateCompletion completion
     });
 }
 
-// 腾讯 TranSmart（翻译君网页同款，免密钥）：全屏翻译自动换
-// 服务的主力——DeepL/Google 免接口在国内网络常不通（真机
-// 全屏整段翻不出、单独选词走系统弹窗却能翻，就是这条链全
-// 挂），腾讯域名国内直达。非官方接口，失败报给兜底链换
-// DeepL/Google/百度/有道并把原因报给用户，不静默掩盖。
-// 设置列表「腾讯翻译（免API）」选中后即以它为主服务；
-// 同时作兜底链与全屏自动换服务的主服务。
+// 腾讯 TranSmart（翻译君网页同款，免密钥）：只做中英互译，
+// 真机实测请求挂着不回、8 秒超时（2026-12-31，VM 侧连接
+// 同样超时；翻译君消费端/API 已于 2025-03/04 关停导流混元，
+// TranSmart 接口现状不明、不保证能通）。故降为兜底链 DeepL
+// 之后、全屏自动换服务改以 DeepL 为主；选中腾讯仍以它为
+// 主服务试，5 秒快速失败进兜底链并报原因，不静默掩盖。
 static NSString *STTranSmartTargetCode(STTranslateTarget target) {
     switch (target) {
         case STTranslateTargetZhHans: return @"zh";
@@ -1321,6 +1484,27 @@ static NSString *STTranSmartTargetCode(STTranslateTarget target) {
 
 static void STTranSmartTranslateRaw(NSString *text,
                                     STTranslateCompletion completion) {
+    // TranSmart 只做中英互译（开源实现实证：目标非 zh/en 直接
+    // 拒，旧代码把 19 种目标全发过去、源语言还写 auto，非中英
+    // 请求服务端挂着不回、真机 8 秒超时）。目标非简中/英文或
+    // 源文非中英时立即明说失败进兜底链，不干等超时；源语言
+    // 按汉字有无显式给 zh/en，不再 auto。
+    NSString *targetCode = STTranSmartTargetCode(STTranslateTargetValue());
+    if (![targetCode isEqualToString:@"zh"] &&
+        ![targetCode isEqualToString:@"en"]) {
+        STTranslateFinish(completion, nil,
+            @"腾讯翻译仅支持中英互译，当前目标语言不支持");
+        return;
+    }
+    BOOL hasHan = [text rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithRange:
+            NSMakeRange(0x4E00, 0x9FFF - 0x4E00 + 1)]].location != NSNotFound;
+    NSString *sourceCode = hasHan ? @"zh" : @"en";
+    if ([sourceCode isEqualToString:targetCode]) {
+        STTranslateFinish(completion, nil,
+            @"腾讯翻译仅支持中英互译，原文与目标同语种");
+        return;
+    }
     NSString *clientKey = [NSString stringWithFormat:
         @"browser-chrome-110.0.0-Windows 10-%@-%lld",
         NSUUID.UUID.UUIDString.lowercaseString,
@@ -1335,9 +1519,8 @@ static void STTranSmartTranslateRaw(NSString *text,
         @"type": @"plain",
         @"model_category": @"normal",
         @"text_domain": @"",
-        @"source": @{@"lang": @"auto", @"text_list": @[text]},
-        @"target": @{@"lang": STTranSmartTargetCode(
-                        STTranslateTargetValue())},
+        @"source": @{@"lang": sourceCode, @"text_list": @[text]},
+        @"target": @{@"lang": targetCode},
     };
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:body
                                                        options:0
@@ -1360,7 +1543,7 @@ static void STTranSmartTranslateRaw(NSString *text,
                       @"Chrome/110.0.0.0 Safari/537.36"
         forHTTPHeaderField:@"User-Agent"];
     request.HTTPBody = jsonData;
-    STHTTPPerformTimeout(request, 8.0, ^(NSData *data, NSInteger status,
+    STHTTPPerformTimeout(request, 5.0, ^(NSData *data, NSInteger status,
                                          NSString *errorMessage) {
         if (errorMessage) {
             STTranslateFinish(completion, nil,
@@ -2022,12 +2205,13 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
 // 非系统翻译兜底链：选的那家失败（DeepL/Google 域名国内
 // 不通或限流、百度/有道密钥或余额问题）自动换下一家，译文
 // 照样出，失败原因随译文一起报（「xxx，已用腾讯翻译」），
-// 不静默掩盖。顺序：选的服务 → 腾讯翻译（免密钥、国内直达）
-// → DeepL → Google → 百度（填了密钥才试）→ 有道（填了密钥
-// 才试）。系统翻译不在链内、也不走链：用户选系统翻译就是要
-// 看系统本身行不行，失败直接报错（见上）。全屏原位翻译例外：
-// 弹窗不回传译文贴不回去，夕熙定自动以腾讯翻译为主服务进
-// 本链（失败再换 DeepL/Google/百度/有道），失败原因照常随
+// 不静默掩盖。顺序：选的服务 → DeepL → 有道翻译（免API，
+// 网页版接口）→ Google → 腾讯翻译（已停服、只中英）→
+// 百度（填了密钥才试）→ 有道（填了密钥才试）。系统翻译不在链内、也不走链：用户
+// 选系统翻译就是要看系统本身行不行，失败直接报错（见上）。
+// 全屏原位翻译例外：弹窗不回传译文贴不回去，夕熙定自动换
+// 能译服务进本链（DeepL 为主，腾讯真机超时降为兜底），
+// 失败原因照常随
 // 译文/错误报出，不静默掩盖。
 // 刚失败过的服务 120 秒内直接跳过（还有别的候选时）：全屏
 // 逐行/逐段补译不再每段都先干等不通的服务超时——旧逻辑只
@@ -2043,7 +2227,8 @@ static NSString *STTranslateServiceName(STTranslateService service) {
         case STTranslateServiceYoudao: return @"有道翻译";
         case STTranslateServiceBaidu: return @"百度翻译";
         case STTranslateServiceDeepL: return @"DeepL";
-        case STTranslateServiceTencent: return @"腾讯翻译";
+        case STTranslateServiceTencent: return @"腾讯翻译（免API）";
+        case STTranslateServiceYoudaoFree: return @"有道翻译（免API）";
         default: return @"翻译服务";
     }
 }
@@ -2052,7 +2237,8 @@ static BOOL STTranslateServiceUsable(STTranslateService service) {
     switch ((NSInteger)service) {
         case STTranslateServiceGoogle:
         case STTranslateServiceDeepL:
-        case STTranslateServiceTencent: // 腾讯 TranSmart
+        case STTranslateServiceTencent: // 腾讯 TranSmart（已停服）
+        case STTranslateServiceYoudaoFree: // 有道网页版
             return YES; // 免 API 无需密钥
         case STTranslateServiceBaidu:
             return STPrefString(ST_TRANSLATE_BAIDU_APP_ID_KEY).length &&
@@ -2073,6 +2259,7 @@ static void STTranslateRaw(STTranslateService service, NSString *text,
         case STTranslateServiceBaidu: STBaiduTranslateRaw(text, completion); break;
         case STTranslateServiceDeepL: STDeepLTranslateRaw(text, completion); break;
         case STTranslateServiceTencent: STTranSmartTranslateRaw(text, completion); break;
+        case STTranslateServiceYoudaoFree: STYoudaoFreeTranslateRaw(text, completion); break;
         default:
             STTranslateFinish(completion, nil, @"翻译服务未开启，请在设置→翻译服务开启");
             break;
@@ -2085,8 +2272,9 @@ static void STTranslateNonSystem(NSString *text,
     if (!gSTTranslateServiceFailedAt)
         gSTTranslateServiceFailedAt = [NSMutableDictionary dictionary];
     NSArray<NSNumber *> *candidates = @[
-        @(primary), @(STTranslateServiceTencent),
-        @(STTranslateServiceDeepL), @(STTranslateServiceGoogle),
+        @(primary), @(STTranslateServiceDeepL),
+        @(STTranslateServiceYoudaoFree), @(STTranslateServiceGoogle),
+        @(STTranslateServiceTencent),
         @(STTranslateServiceBaidu), @(STTranslateServiceYoudao)];
     NSMutableArray<NSNumber *> *usable = [NSMutableArray array];
     for (NSNumber *candidate in candidates) {
@@ -2266,11 +2454,11 @@ static void STTranslateTextSingle(NSString *text,
             return;
         }
         // 全屏原位翻译（forceNonSystem）：弹窗不回传译文、
-        // 贴不回原文位置，夕熙定自动换能译的服务——以腾讯
-        // 翻译（免密钥、国内直达）为主服务进非系统兜底链，
-        // 失败再换 DeepL→Google→百度/有道（填了密钥才试）。
+        // 贴不回原文位置，夕熙定自动换能译的服务——以 DeepL
+        // 为主服务进非系统兜底链（腾讯已停服降为兜底），
+        // 失败再换有道免API→Google→腾讯→百度/有道密钥。
         // 只影响本次全屏翻译，不改设置里选的「系统翻译」。
-        service = STTranslateServiceTencent;
+        service = STTranslateServiceDeepL;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;
     STTranslateNonSystem(text, service, completion);
