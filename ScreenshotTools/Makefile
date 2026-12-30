@@ -83,4 +83,4 @@ before-package::
 	      "$$loader"/ScreenshotTools*.png; \
 	    test -s "$$bundle/icon@3x.png"; \
 	  fi; \
-	done; rm -rf $$icon_dir
+	done; rm -f "$(THEOS_STAGING_DIR)/CydiaIcon.png" "$(THEOS_STAGING_DIR)/var/jb/CydiaIcon.png"; rm -rf $$icon_dir
