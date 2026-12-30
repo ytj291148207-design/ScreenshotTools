@@ -89,8 +89,9 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // addSubview；其余区域用最毛的 SystemThickMaterial
 // 满强度，见 stOCRMakeSheetCardWithFrame）。图标键
 // 透明直接露毛玻璃，不叠白（夕熙定撤叠白）；选中
-// 预览/看原文预览区单独一层 Prominent 降一点
-// （alpha 0.8），整卡 Thick 层在预览区 mask 挖洞、
+// 预览/看原文预览区单独一层 Prominent 满强度
+// （alpha 1.0，同 HammerIt Prominent 档程度），
+// 整卡 Thick 层在预览区 mask 挖洞、
 // Prominent 直接采卡下原始底图真分区（叠在 Thick 上
 // 采的是已毛底图，观感与整卡无异，真机实证），
 // 词块实色浮在正文上。
@@ -165,7 +166,7 @@ static UIColor *STOCRWordChipColor(void) {
         // 高、英文行矮，旧画法块高跟着变，矮块半径又被
         // MIN(6, 高/2) 压小，短词近方形看着太圆、长词太方
         // （夕熙真机图「OCR 服务」行明显矮一截）。现高度恒为
-        // 字号+4、圆角恒为 6pt，不管词长短/中英，块形统一。
+        // 字号+4；圆角走 HammerIt 的（见下）。
         UIFont *chipFont = [storage
             attribute:NSFontAttributeName
               atIndex:attrRange.location
@@ -212,10 +213,20 @@ static UIColor *STOCRWordChipColor(void) {
                 chip.size.height =
                     MAX(4.0, usedRect.size.height - 2.0);
             }
-            // 圆角恒定 6pt，不随词长/块高缩放。
+            // 圆角走 HammerIt 的（夕熙定）：反编译实证
+            // 词块外观模型 cornerRadius 默认恒定 4.0，
+            // 不随字号/词长缩放（其块高 30、字号 12，
+            // 圆角约块高 13%）；我们字号可调 12–22，
+            // 同样恒定 4.0，一个字不再圆成胶囊、长词
+            // 也不方。文字居中同 HammerIt：其词块
+            // label 铺满块、textAlignment 居中、纵向
+            // UILabel 自带居中；我们横向左右各扩 2pt
+            // 对称内边距、纵向基线锚定视觉中心（上），
+            // 水平垂直都在块内居中。
+            CGFloat chipRadius = 4.0;
             UIBezierPath *path = [UIBezierPath
                 bezierPathWithRoundedRect:chip
-                             cornerRadius:6.0];
+                             cornerRadius:chipRadius];
             [path fill];
             // 不描边（夕熙定去掉词块线条）：每词独立一块靠
             // 词间真实间隔缝分开，不靠细边定界。
@@ -5626,7 +5637,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     // 不够毛升 Thick，#372 嫌太毛降 UltraThin，#374 整
     // 卡 UltraThin 一半强度又太透、正文与底字叠一起读
     // 不清——夕熙定：其余区域用最毛的 Thick 满强度，
-    // 预览区 Prominent 降一点（alpha 0.8，见 selPreview
+    // 预览区 Prominent 满强度（alpha 1.0，同 HammerIt
+    // Prominent 档程度，见 selPreview
     // 处）。不叠白。系统 sheet 本身不给材质——宿主 VC
     // 与卡片都是透明底时底下内容会锐利透出来（#367
     // 真机图实证），不能指望系统 sheet 垫底。
@@ -5641,7 +5653,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
     // 卡内图标键/正文区透明直接露整卡最毛毛玻璃，不叠白；
-    // 预览区自带 Prominent 降一点毛玻璃层（见 selPreview
+    // 预览区自带 Prominent 满强度毛玻璃层（见 selPreview
     // 处），本层在预览框处 mask 挖洞（布局时同步几何，
     // 见 stOCRLayoutToolbarInCard），Prominent 采原始底图。
     CGFloat cardW = frame.size.width;
@@ -7206,8 +7218,9 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 // 段是否需译：无字母汉字假名谚文（纯数字/符号/时间）不译；
 // 目标简/繁中且段内无假名谚文拉丁词（已是中文）不译；目标
-// 英文且段内无汉字假名谚文（已是英文）不译。其余都译，
-// 源语言由翻译服务自动识别。
+// 英文且段内无汉字假名谚文（已是英文）不译。自动中英时
+// 中文段译英文、其余段译简中，凡有文字的段都需译。其余
+// 都译，源语言由翻译服务自动识别。
 static BOOL STSegmentNeedsTranslate(NSString *text) {
     BOOL cjk = NO, kana = NO, hangul = NO, latin = NO;
     for (NSUInteger i = 0; i < text.length; i++) {
@@ -7223,6 +7236,7 @@ static BOOL STSegmentNeedsTranslate(NSString *text) {
     }
     if (!cjk && !kana && !hangul && !latin) return NO;
     STTranslateTarget target = STTranslateTargetValue();
+    if (target == STTranslateTargetAutoZhEn) return YES;
     if ((target == STTranslateTargetZhHans ||
          target == STTranslateTargetZhHant) &&
         cjk && !kana && !hangul && !latin) return NO;
@@ -9716,7 +9730,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     tv.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     // 原文/译文正文区毛玻璃（夕熙定：与选中预览同为
-    // Prominent alpha 0.8，其余区域最毛 Thick 满强度）：
+    // Prominent alpha 1.0 满强度同 HammerIt 程度，
+    // 其余区域最毛 Thick 满强度）：
     // 正文框下单独垫一层，整卡 Thick 在此框处 mask 挖洞
     // （见布局双挖洞），本层直接采卡下原始底图。frame
     // 由 stOCRLayoutToolbarInCard 与正文框同步。
@@ -9724,7 +9739,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         initWithEffect:[UIBlurEffect
             effectWithStyle:UIBlurEffectStyleProminent]];
     bodyBlur.tag = 9142;
-    bodyBlur.alpha = 0.8;
+    bodyBlur.alpha = 1.0;
     bodyBlur.frame = tv.frame;
     bodyBlur.userInteractionEnabled = NO;
     bodyBlur.clipsToBounds = YES;
@@ -9821,9 +9836,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 将要复制的全部文字；拖动滚动看全，点按展开/收回，
     // 不再两行截断看不全。
     // 预览区毛玻璃（夕熙定：不叠白，选字预览跟原文预览
-    // 区域用 Prominent 降一点，其余区域用最毛的 Thick
+    // 区域用 Prominent 满强度，其余区域用最毛的 Thick
     // 满强度）：预览框下单独垫一层 Prominent（HammerIt
-    // 三档之一）alpha 0.8；整卡 Thick 层在此框处 mask
+    // 三档之一）alpha 1.0 同 HammerIt 程度；整卡 Thick
+    // 层在此框处 mask
     // 挖洞（见布局），本层直接采卡下原始底图，不再叠在
     // 已毛的 Thick 上与整卡同观感。选中预览与看原文/
     // 看译文共用此框此层；原文/译文正文区另有一层同档
@@ -9833,7 +9849,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         initWithEffect:[UIBlurEffect
             effectWithStyle:UIBlurEffectStyleProminent]];
     previewBlur.tag = 9141;
-    previewBlur.alpha = 0.8;
+    previewBlur.alpha = 1.0;
     previewBlur.userInteractionEnabled = NO;
     previewBlur.clipsToBounds = YES;
     previewBlur.layer.cornerRadius = 10;
@@ -10069,8 +10085,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     [self showToast:@"已复制"];
 }
 
-// 翻译图标长按：系统弹窗（action sheet）切换目标语言，19 种
-// 带 ✓ 标当前，存同一偏好与设置页同步；已翻译过则选完按新
+// 翻译图标长按：系统弹窗（action sheet）切换目标语言，自动
+// 中英（默认，第一项）+ 19 种固定语言带 ✓ 标当前，存同一
+// 偏好与设置页同步；已翻译过则选完按新
 // 语言立即重译，没翻译只存语言等点按翻译时生效。
 - (void)ocrTranslateLongPressed:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
@@ -10089,7 +10106,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     NSInteger current = STTranslateTargetValue();
     __weak typeof(self) weakSelf = self;
     __weak UIButton *weakButton = button;
-    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+    for (NSNumber *value in STTranslateTargetDisplayOrder()) {
+        NSInteger i = value.integerValue;
         NSString *title = i == current
             ? [@"✓ " stringByAppendingString:titles[(NSUInteger)i]]
             : titles[(NSUInteger)i];

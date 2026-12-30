@@ -46,14 +46,24 @@ def check(root):
     assert not d.get('Disabled') and d.get('RunAtLoad') and d.get('KeepAlive'), d
     assert d.get('UserName') == 'mobile', d
     assert str(d.get('Program', '')).endswith('/usr/bin/stocrtool'), d
-    # SB 侧零 Vision：tweak 二进制不得含识别框架符号，只许在
-    # stocrtool 里。系统翻译 _LTTranslator 改宿主进程内先跑
-    # （StayShot/HammerIt 在宿主进程跑翻译、无守护；守护身份
-    # 多版不通），LT 符号允许出现在 tweak 里。
+    # SB/宿主侧零 Vision、零 LT：识别与 Apple Translate（原生）
+    # 只在 stocrtool 守护里跑。宿主进程内直连 _LTTranslator 用
+    # 的是宿主 audit token、拿不到守护签名身份，真机 code=11，
+    # 已删；tweak 二进制不得再含 LT 符号。
     tweak_data = tweak.read_bytes()
     for token in ['VNRecognizeTextRequest','VNDetectBarcodesRequest',
-                  'VNImageRequestHandler','setUsesCPUOnly:']:
+                  'VNImageRequestHandler','setUsesCPUOnly:',
+                  '_LTTranslator','_LTParagraphTranslationRequest',
+                  'translate:useDedicatedTextMachPort:']:
         assert token.encode() not in tweak_data, ('tweak must not contain', token)
+    # 守护签名身份：entitlements 必须真签进 stocrtool 二进制
+    # （application-identifier 对齐 Clippa clippad 口径，只看源
+    # plist 不够，查二进制 entitlement blob 里的键与值）。
+    tool_data = tool.read_bytes()
+    for token in ['application-identifier',
+                  'com.netskao.screenshottools.ocrd',
+                  'com.apple.private.translation']:
+        assert token.encode() in tool_data, ('stocrtool entitlement missing', token)
     for file, tokens in [(tweak,['STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','disableUpdateMask','STActiveFrame','applyOnce:','active.stf','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','套壳','长截图','录屏套壳','ocr_req_','ocr_daemon.alive','com.netskao.screenshottools.ocr.request']),
                          (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳选择','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频','识别测试','翻译测试','ocr_daemon.alive'])]:
         data = file.read_bytes()

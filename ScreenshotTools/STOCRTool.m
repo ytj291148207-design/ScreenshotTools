@@ -1763,8 +1763,17 @@ static void STToolScan(NSString *imagePath, NSString *resultPath) {
 // setCompletionHandler:nil] + [translator cleanup]。源语言用
 // NLLanguageRecognizer dominantLanguageForString: 检测并映射
 // locale，源=目标时直接返回原文。全部在守护主进程主线程跑，
-// 崩溃只死守护进程（KeepAlive 拉起），SB 侧回退谷歌。
-static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) {
+// 崩溃只死守护进程（KeepAlive 拉起），失败原因回 SB 侧兜底链。
+// englishContext 对照 Clippa CLPAppleTranslation：它只管源语言
+// 检测不到时的英文兜底（Clippa 选项 appleTranslateEnglishContext
+// 经 options 传入），不决定 dedicated/plain 通道——反汇编里
+// englishContext 寄存器在源语言兜底后即被 CLPAppleMethod 的
+// dedicated selector 探测结果覆写，通道分支看的是 selector
+// 是否存在。本插件无此设置项，恒 YES 保留英文兜底（短英文
+// NL 检测不到时按 en_US，不回退成无法判断源语言）。
+static NSString *STToolSourceLocaleId(NSString *text,
+                                      NSString *targetLocaleId,
+                                      BOOL englishContext) {
     dlopen("/System/Library/Frameworks/NaturalLanguage.framework/NaturalLanguage",
            RTLD_LAZY);
     Class recognizerClass = NSClassFromString(@"NLLanguageRecognizer");
@@ -1793,8 +1802,8 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
     STToolLog(@"translate detect dominant=%@", dominant ?: @"-");
     NSString *source = dominant.length ? (map[dominant] ?: dominant) : nil;
     if (!source.length) {
-        // Clippa englishContext 兜底：检测不到且含拉丁字母按英文，
-        // 含汉字按简体中文，其余放弃（SB 回退谷歌）。
+        // Clippa englishContext 兜底：englishContext 开且检测不到
+        // 含拉丁字母按英文；含汉字按简体中文，其余放弃。
         BOOL hasLatin = [text rangeOfCharacterFromSet:
             [NSCharacterSet characterSetWithCharactersInString:
                 @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"]
@@ -1806,7 +1815,8 @@ static NSString *STToolSourceLocaleId(NSString *text, NSString *targetLocaleId) 
         }
         if (hasCJK && ![targetLocaleId hasPrefix:@"zh"])
             source = @"zh_CN";
-        else if (hasLatin && ![targetLocaleId hasPrefix:@"en"])
+        else if (englishContext && hasLatin &&
+                 ![targetLocaleId hasPrefix:@"en"])
             source = @"en_US";
     }
     return source;
@@ -1945,8 +1955,9 @@ static void STToolCacheCombo(NSString *sourceId, NSString *targetId) {
 }
 
 // 单组 locale 尝试：新建 request/translator，最多等 waitSeconds。
-// useDedicated=YES 走 translate:useDedicatedTextMachPort:（无此
-// selector 时退 plain），NO 直接 plain translate:（探针对比用）。
+// 通道由调用方一次定死（对照 Clippa：translator 响应
+// translate:useDedicatedTextMachPort: 就走 dedicated YES，否则
+// plain translate:），本函数不再中途换通道、不做 plain 对照。
 // 成功返回译文，失败写 *failureOut / *codeOut（0=无错误码）并日志。
 static NSString *STToolTranslateAttempt(Class translatorClass,
                                         Class requestClass,
@@ -2034,7 +2045,11 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
             @selector(setCompletionHandler:), handler);
         SEL dedicated = @selector(translate:useDedicatedTextMachPort:);
         SEL plain = @selector(translate:);
-        if (useDedicated && [translator respondsToSelector:dedicated]) {
+        if (useDedicated) {
+            if (![translator respondsToSelector:dedicated]) {
+                if (failureOut) *failureOut = @"系统翻译入口不可用";
+                return nil;
+            }
             ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
                 translator, dedicated, request, YES);
         } else if ([translator respondsToSelector:plain]) {
@@ -2088,7 +2103,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
     }
     NSString *targetId = STToolNormalizedTarget(
         targetLocaleId.length ? targetLocaleId : @"zh-CN");
-    NSString *sourceId = STToolSourceLocaleId(text, targetId);
+    const BOOL englishContext = YES;
+    NSString *sourceId = STToolSourceLocaleId(text, targetId,
+                                              englishContext);
     if (!sourceId.length) {
         STToolFail(resultPath, @"系统翻译无法判断源语言");
         return;
@@ -2132,31 +2149,29 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         STToolFail(resultPath, @"系统翻译入口不可用");
         return;
     }
-    // 两通道都试：dedicated 优先（Clippa「英文上下文」走
-    // translate:useDedicatedTextMachPort:YES，专属 mach port
-    // 直连 translationd）、plain 兜底。旧顺序 plain 优先且仅
-    // failureCode!=0 才试 dedicated，真机 plain 回「未返回译文」
-    // （error=nil、code=0）时 dedicated 根本没跑过——这正是
-    // 系统翻译一直不通的漏试通道。身份补齐（内嵌 Info.plist +
-    // application-identifier）后 dedicated 不再是旧 code=11
-    // 环境，两路各等 5 秒，任一出译文即成功。
-    // 深修轮试：dedicated/plain × locale 写法（语言级/地区级）。
-    // #350 两通道同 locale 都回空，locale 写法与通道都未定案，
-    // 逐组试到出译文为止，每组日志 try 行可定案哪组通。
+    // 通道对照 Clippa 一次定死：translator 响应 dedicated
+    // selector 就全程 dedicated YES，否则 plain；englishContext
+    // 只管上方源语言英文兜底、不参与通道选择（见
+    // STToolSourceLocaleId 注释）。不再 dedicated 组合全败后
+    // 追加 plain 对照一组——那是旧诊断路，会把等待预算吃到
+    // 客户端超时边缘，且与 Clippa 单通道机制不一致。身份靠
+    // 签名 entitlements 的 application-identifier=
+    // com.netskao.screenshottools.ocrd（与内嵌 Info.plist 的
+    // CFBundleIdentifier、LaunchDaemon Label 三处一致）+
+    // com.apple.private.translation + translationd mach-lookup
+    // exception，照 Clippa clippad 签名身份口径。
+    // locale 组合轮试（单通道）：首组等 4 秒冷启动，其后
+    // 1.5 秒/组，总预算 9 秒（最坏约 10.5 秒回，客户端等
+    // 14 秒）。只有错误码/空结果换下一组；超时（failure 空）/
+    // 异常是通道问题直接停。
     NSString *failure = nil;
     NSInteger failureCode = 0;
     NSString *translated = nil;
-    // Clippa 反汇编复核：englishContext 只管源语言兜底，通道
-    // 看 translator 是否响应 dedicated selector，响应就走
-    // dedicated YES、否则 plain。此前误读 plain 优先，守护
-    // plain 先等 20 秒回 code=11 后 dedicated 只剩 8 秒且
-    // 可能被前一轮 cleanup 影响。现 dedicated 先等 15 秒
-    // （冷启动加载模型），失败再 plain 兜底 8 秒；看门狗
-    // 32 秒、SB 侧等 34 秒，总时长不超。
-    // locale 组合轮试（dedicated 通道）：首组等 4 秒冷启动，
-    // 其后 1.5 秒/组，总预算 9 秒不超 SB 侧 11 秒等待。只有
-    // 错误码/空结果换下一组；超时（failure 空）/异常是通道
-    // 问题直接停。组合全败再 plain 通道对照一组。
+    BOOL useDedicated = [translatorClass instancesRespondToSelector:
+        @selector(translate:useDedicatedTextMachPort:)];
+    STToolLog(@"translate channel=%@ englishContext=%d",
+              useDedicated ? @"dedicated" : @"plain",
+              (int)englishContext);
     NSArray<NSArray<NSString *> *> *combos = STToolLocaleCombos(
         sourceId, targetLocaleId.length ? targetLocaleId : @"zh-CN",
         targetId);
@@ -2168,7 +2183,7 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         NSString *f = nil; NSInteger c = 0;
         translated = STToolTranslateAttempt(
             translatorClass, requestClass, text, pair[0], pair[1],
-            tried == 0 ? 4.0 : 1.5, YES, &f, &c);
+            tried == 0 ? 4.0 : 1.5, useDedicated, &f, &c);
         tried++;
         if (translated.length) {
             STToolCacheCombo(pair[0], pair[1]);
@@ -2182,16 +2197,6 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         if (!f.length || [f isEqualToString:@"系统翻译异常"] ||
             [f isEqualToString:@"系统翻译入口不可用"])
             break;
-    }
-    if (!translated.length &&
-        -comboStarted.timeIntervalSinceNow <= 9.0) {
-        NSString *f = nil; NSInteger c = 0;
-        translated = STToolTranslateAttempt(
-            translatorClass, requestClass, text, sourceId, targetId,
-            2.0, NO, &f, &c);
-        if (translated.length)
-            STToolCacheCombo(sourceId, targetId);
-        else if (f.length) { failure = f; failureCode = c; }
     }
     if (failure.length && !translated.length)
         failure = [NSString stringWithFormat:@"%@（已试%lu组locale）",

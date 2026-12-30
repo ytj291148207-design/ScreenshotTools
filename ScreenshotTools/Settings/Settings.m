@@ -3687,7 +3687,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 1:
             return STServiceTestCell(@"运行翻译测试", self.testRunning);
         case 2: {
-            // 目标语言单行：只显示当前语言 + 箭头，点按弹窗列表选 19 种，
+            // 目标语言单行：只显示当前语言 + 箭头，点按弹窗列表选
+            // 自动中英（默认）+ 19 种固定语言，
             // 不再整组平铺占屏。
             UITableViewCell *cell = [[UITableViewCell alloc]
                 initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -3773,14 +3774,16 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                 ST_DOMAIN);
             break;
         case 2: {
-            // 点按目标语言行 → 弹窗列表选 19 种，当前语言带 ✓。
+            // 点按目标语言行 → 弹窗列表选自动中英（默认，第一项）
+            // + 19 种固定语言，当前语言带 ✓。
             UIAlertController *sheet = [UIAlertController
                 alertControllerWithTitle:@"目标语言"
                 message:nil
                 preferredStyle:UIAlertControllerStyleActionSheet];
             NSArray<NSString *> *titles = STTranslateTargetTitles();
             NSInteger current = STTranslateTargetValue();
-            for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+            for (NSNumber *value in STTranslateTargetDisplayOrder()) {
+                NSInteger i = value.integerValue;
                 NSString *title = i == current
                     ? [@"✓ " stringByAppendingString:titles[(NSUInteger)i]]
                     : titles[(NSUInteger)i];

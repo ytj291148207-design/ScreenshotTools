@@ -731,6 +731,7 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 #define ST_OCR_FILTER_SPACES_KEY CFSTR("STOCRFilterSpaces")
 #define ST_TRANSLATE_SERVICE_KEY CFSTR("STTranslateService")
 #define ST_TRANSLATE_TARGET_KEY CFSTR("STTranslateTarget")
+#define ST_TRANSLATE_TARGET_AUTO_DEFAULT_KEY CFSTR("STTranslateTargetAutoDefaultV1")
 #define ST_TRANSLATE_YOUDAO_APP_KEY CFSTR("STTranslateYoudaoAppKey")
 #define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
 #define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
@@ -772,7 +773,10 @@ typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetDutch = 15,
     STTranslateTargetPolish = 16,
     STTranslateTargetTurkish = 17,
-    STTranslateTargetUkrainian = 18
+    STTranslateTargetUkrainian = 18,
+    // 自动中英追加尾部不改旧序号：中文译英文、其余译简中，
+    // 有效目标按文本解析（见 STTranslateEffectiveTargetForText）。
+    STTranslateTargetAutoZhEn = 19
 };
 static inline NSInteger STPrefInteger(CFStringRef key, NSInteger fallback, NSInteger maxValue) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -801,7 +805,68 @@ static inline STTranslateService STTranslateServiceValue(void) {
                : (STTranslateService)value;
 }
 static inline STTranslateTarget STTranslateTargetValue(void) {
-    return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY, STTranslateTargetZhHans, STTranslateTargetUkrainian);
+    // 默认选择自动中英（夕熙定）：一次性迁移把目标切到自动
+    // 中英并落标记，升级前显式选过的语言也先归到默认自动；
+    // 迁移后用户再手动选的语言照常保存、不再被覆盖。沙盒
+    // 宿主进程写偏好失败时标记落不下，本次仍返回自动中英，
+    // 设置进程下次读到会把迁移真正落盘。
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id migrated = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_TRANSLATE_TARGET_AUTO_DEFAULT_KEY, ST_DOMAIN));
+    if (![migrated isKindOfClass:NSNumber.class] ||
+        ![(NSNumber *)migrated boolValue]) {
+        CFPreferencesSetAppValue(ST_TRANSLATE_TARGET_KEY,
+            (__bridge CFPropertyListRef)@(STTranslateTargetAutoZhEn),
+            ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_TRANSLATE_TARGET_AUTO_DEFAULT_KEY,
+            (__bridge CFPropertyListRef)@YES, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        return STTranslateTargetAutoZhEn;
+    }
+    return (STTranslateTarget)STPrefInteger(ST_TRANSLATE_TARGET_KEY,
+        STTranslateTargetAutoZhEn, STTranslateTargetAutoZhEn);
+}
+// 文本是否中文占优（自动中英判定）：汉字加权——一个汉字信息
+// 量约抵三个拉丁字母，中英混排的中文段（iPhone 设置、
+// Face ID 与密码）不被英文品牌词带偏；英文整句夹少量汉字
+// 仍判非中文。带假名/谚文且汉字不到其六倍判日/韩文
+// （設定を変更 这类汉字重的日本语也不误判中文；中文整段
+// 偶夹一两个假名仍判中文），其余译简中。
+static inline BOOL STTextIsChineseDominant(NSString *text) {
+    NSUInteger cjk = 0, kana = 0, hangul = 0, other = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if ((c >= 0x3400 && c <= 0x4DBF) ||
+            (c >= 0x4E00 && c <= 0x9FFF) ||
+            (c >= 0xF900 && c <= 0xFAFF)) cjk++;
+        else if ((c >= 0x3040 && c <= 0x30FF) ||
+                 (c >= 0x31F0 && c <= 0x31FF) ||
+                 (c >= 0xFF66 && c <= 0xFF9D)) kana++;
+        else if ((c >= 0x1100 && c <= 0x11FF) ||
+                 (c >= 0x3130 && c <= 0x318F) ||
+                 (c >= 0xAC00 && c <= 0xD7AF)) hangul++;
+        else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= 0x00C0 && c <= 0x024F && c != 0x00D7 && c != 0x00F7) ||
+                 (c >= 0x0370 && c <= 0x03FF) ||
+                 (c >= 0x0400 && c <= 0x04FF) ||
+                 (c >= 0x0590 && c <= 0x05FF) ||
+                 (c >= 0x0600 && c <= 0x06FF) ||
+                 (c >= 0x0900 && c <= 0x097F) ||
+                 (c >= 0x0E00 && c <= 0x0E7F)) other++;
+    }
+    if (!cjk) return NO;
+    if ((kana && cjk < kana * 6) ||
+        (hangul && cjk < hangul * 6)) return NO;
+    return cjk * 3 >= other;
+}
+// 有效目标解析：选自动中英时中文译英文、其余译简中；选了
+// 固定语言原样返回。调用方按粒度传文本——全屏逐段传每段、
+// 卡片/选区整段传全文（见 STTextServices 翻译管线）。
+static inline STTranslateTarget STTranslateEffectiveTargetForText(
+        STTranslateTarget configured, NSString *text) {
+    if (configured != STTranslateTargetAutoZhEn) return configured;
+    return STTextIsChineseDominant(text)
+        ? STTranslateTargetEnglish : STTranslateTargetZhHans;
 }
 static inline NSArray<NSString *> *STOCRServiceTitles(void) {
     return @[@"系统 Vision", @"百度 OCR", @"腾讯 OCR"];
@@ -814,7 +879,18 @@ static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
     return @[@"简体中文", @"English", @"日本語", @"한국어", @"繁體中文",
              @"Tiếng Việt", @"Français", @"Deutsch", @"Español", @"Русский",
              @"ไทย", @"العربية", @"Português", @"Italiano", @"Bahasa Indonesia",
-             @"Nederlands", @"Polski", @"Türkçe", @"Українська"];
+             @"Nederlands", @"Polski", @"Türkçe", @"Українська",
+             @"自动中英"];
+}
+// 目标语言弹窗显示顺序：自动中英（默认）排第一，其余按枚举
+// 序；枚举值本身尾部追加不串旧偏好，显示序与存储值解耦。
+static inline NSArray<NSNumber *> *STTranslateTargetDisplayOrder(void) {
+    NSMutableArray<NSNumber *> *order =
+        [NSMutableArray arrayWithObject:@(STTranslateTargetAutoZhEn)];
+    for (NSInteger i = STTranslateTargetZhHans;
+         i <= STTranslateTargetUkrainian; i++)
+        [order addObject:@(i)];
+    return order;
 }
 #define ST_EDIT_CLOSED CFSTR(ST_PREFIX "overlay.editclosed")
 #define ST_REC_STATUS CFSTR(ST_PREFIX "rec.status")

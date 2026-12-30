@@ -23,6 +23,8 @@ FOUNDATION_EXPORT void STOCRRecognizeBoxes(UIImage *image,
 // completion 在主线程回调。
 typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
                                       NSString * _Nullable errorMessage);
+// 目标语言选自动中英（默认）时按整段解析：中文译英文、
+// 其余译简中（卡片/选区口径）；全屏逐段见 InPlace。
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
@@ -31,7 +33,9 @@ FOUNDATION_EXPORT void STTranslateText(NSString *text,
 FOUNDATION_EXPORT void STTranslateTextForTest(
     NSString *text, STTranslateCompletion completion);
 
-// 全屏原位翻译专用：译文必须回传才能贴回原文位置。选
+// 全屏原位翻译专用：译文必须回传才能贴回原文位置。目标
+// 语言选自动中英（默认）时逐段解析（入参段间换行分隔）：
+// 中文段译英文、其余段译简中，同屏混排各译各的。选
 // 「Apple Translate（弹窗）」时改走「Apple Translate（原生）」
 // 直连引擎回填，原生超时/失败进兜底链换下一条并提示原因；
 // 不改用户在设置里选的服务。选区翻译/OCR 卡片/翻译测试/
