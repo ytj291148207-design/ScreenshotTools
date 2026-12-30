@@ -29,8 +29,109 @@ static inline NSString *STCustomIconFolder(void) {
 static inline NSString *STBGMFolderPath(void) {
     return [STAssetRootFolder() stringByAppendingPathComponent:@"BGM"];
 }
-// 建齐素材根+五夹（755 跨进程可读）；已存在不动作，失败静默
-// （沙盒进程可能建不了，postinst/设置/SpringBoard 会建）。
+// 「图标素材」夹不能是空的（夕熙定）：用户在 Filza 里看到空夹
+// 不知道该怎么命名丢素材。夹内常驻一份命名说明，postinst 安装时
+// 先写一份（装完立刻可见），运行时 STEnsureAssetFolders 自愈补回/
+// 更新到最新版；「全部恢复默认图标」只清 PNG、不删说明。
+// 说明正文与 postinst 里那份必须逐字一致，改一处同步另一处。
+static inline NSString *STCustomIconGuideFileName(void) {
+    return @"00-命名说明.txt";
+}
+static inline NSString *STCustomIconGuideText(void) {
+    return
+        @"截图工具 · 图标素材命名说明\n"
+        @"\n"
+        @"把 PNG 图片直接放进本文件夹，英文名或中文名都可以。例如：编辑图标可改名为 edit.png，也可以改名为 编辑.png。\n"
+        @"中文名就是下表右侧的功能名加 .png，例如 复制.png、套壳.png、长截图.png；英文名按下表左侧，大小写要一致。英文名和中文名同时存在时，优先使用英文名。\n"
+        @"\n"
+        @"使用说明：\n"
+        @"1. 建议使用正方形透明 PNG，144×144 或更大。直接丢文件不会自动裁切，非正方形图片可能被拉伸。\n"
+        @"2. 同名功能共用一张图，改一处会同步到其他界面。例如 frame.png 同时用于动作条、底部条和贴图菜单的「套壳」。\n"
+        @"3. 编辑界面的 mk 开头图标相互独立，不与动作条、底部条同名图标同步。编辑界面的复制、保存、套壳若用中文名，要写成 编辑-复制.png、编辑-保存.png、编辑-套壳.png；直接写 复制.png、保存.png、套壳.png 指的是动作条、底部条、贴图菜单。编辑界面其他图标直接用中文名即可，例如 移动.png、涂鸦.png、已套壳.png。\n"
+        @"4. 放好后重新触发截图或重新打开对应界面即可生效；没生效时检查文件权限是否为 644、所有者是否为 mobile。\n"
+        @"5. 不想用了，删除对应英文名或中文名 PNG 即可；也可以在「设置 → 图标更改」里恢复默认，英文名和中文名会一起清除。\n"
+        @"6. 也可以在「设置 → 图标更改」里从相册或文件选图，插件会自动按英文名存到本文件夹，并清除同一功能的旧中文名文件，避免旧图残留。\n"
+        @"7. 本说明由插件自动生成；删除后，下次点「素材跳转」、保存自定义图标或重新安装会自动补回。「全部恢复默认图标」不会删除本说明。\n"
+        @"\n"
+        @"【动作条】\n"
+        @"pin.png          贴图\n"
+        @"copy.png         复制\n"
+        @"save.png         保存\n"
+        @"share.png        分享\n"
+        @"edit.png         编辑\n"
+        @"frame.png        套壳\n"
+        @"ocr.png          OCR\n"
+        @"qrcode.png       扫码\n"
+        @"history.png      历史\n"
+        @"close.png        关闭\n"
+        @"link.png         URL\n"
+        @"translate.png    翻译\n"
+        @"ai.png           AI（键盘侠）\n"
+        @"aitext.png       取字（键盘侠）\n"
+        @"aitranslate.png  翻译（键盘侠）\n"
+        @"kbshot.png       截图（键盘侠）\n"
+        @"\n"
+        @"【底部条】\n"
+        @"camera.png       截图\n"
+        @"frame.png        套壳\n"
+        @"longshot.png     长截图\n"
+        @"ocr.png          OCR\n"
+        @"close.png        关闭\n"
+        @"edit.png         编辑\n"
+        @"translate.png    翻译\n"
+        @"ai.png           AI（键盘侠）\n"
+        @"aitext.png       取字（键盘侠）\n"
+        @"aitranslate.png  翻译（键盘侠）\n"
+        @"kbshot.png       截图（键盘侠）\n"
+        @"\n"
+        @"【贴图长按菜单】\n"
+        @"copy.png         复制\n"
+        @"save.png         保存\n"
+        @"share.png        分享\n"
+        @"edit.png         编辑\n"
+        @"frame.png        套壳\n"
+        @"ocr.png          OCR\n"
+        @"qrcode.png       扫码\n"
+        @"shadow.png       阴影\n"
+        @"close.png        关闭此图\n"
+        @"trash.png        关闭全部\n"
+        @"\n"
+        @"【编辑界面】\n"
+        @"mkMove.png       移动\n"
+        @"mkDoodle.png     涂鸦\n"
+        @"mkArrow.png      箭头\n"
+        @"mkMosaic.png     打码\n"
+        @"mkRect.png       方框\n"
+        @"mkHighlight.png  高亮\n"
+        @"mkText.png       文字\n"
+        @"mkMagnifier.png  放大镜\n"
+        @"mkEditCrop.png   裁切\n"
+        @"mkUndo.png       撤销\n"
+        @"mkRedo.png       重做\n"
+        @"mkCopy.png       复制\n"
+        @"editorFrame.png  套壳\n"
+        @"editorCheck.png  已套壳\n"
+        @"mkSave.png       保存\n"
+        @"mkCancel.png     取消\n"
+        @"\n"
+        @"【OCR 卡片补充】\n"
+        @"copy.png         复制原文 / 复制译文 / 选中复制\n"
+        @"translate.png    翻译\n"
+        @"moveh.png        看原文 / 看译文（中文名：看原文.png 或 看译文.png）\n";
+}
+static inline void STEnsureCustomIconGuide(void) {
+    NSString *path = [STCustomIconFolder()
+        stringByAppendingPathComponent:STCustomIconGuideFileName()];
+    NSData *expected = [STCustomIconGuideText()
+        dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *current = [NSData dataWithContentsOfFile:path];
+    if (![current isEqualToData:expected] &&
+        [expected writeToFile:path atomically:YES])
+        chmod(path.fileSystemRepresentation, 0644);
+}
+// 建齐素材根+五夹（755 跨进程可读）并补齐图标命名说明；
+// 已存在不动作，失败静默（沙盒进程可能建不了，
+// postinst/设置/SpringBoard 会建）。
 static inline void STEnsureAssetFolders(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *dirs = @[STAssetRootFolder(),
@@ -42,6 +143,7 @@ static inline void STEnsureAssetFolders(void) {
                             error:nil];
         chmod(dir.fileSystemRepresentation, 0755);
     }
+    STEnsureCustomIconGuide();
 }
 // 旧素材迁移用：把 srcDir 下缺失的文件/子目录递归复制到 dstDir，
 // 已有文件不覆盖、源不删除（幂等，可回滚）。跳过隐藏文件。
@@ -847,16 +949,92 @@ static inline NSString *STCustomIconPath(NSString *key) {
     return [STCustomIconFolder() stringByAppendingPathComponent:
             [key stringByAppendingPathExtension:@"png"]];
 }
+// 中文文件名也认（夕熙定）：用户在 Filza 里直接丢「编辑.png」
+// 与丢 edit.png 等效。中文名以图标更改页的功能名为准；编辑界面
+// 与动作条/底部条重名的复制/保存/套壳用「编辑-」前缀区分，
+// 保持编辑图标独立、不被普通中文名串改。英文名优先于中文名：
+// 设置里选图存英文名并清掉同功能中文名，恢复默认两边一起清，
+// 避免旧中文图在英文图删除后又冒出来。
+static inline NSArray<NSString *> *STCustomIconChineseNames(NSString *key) {
+    if ([key isEqualToString:@"pin"]) return @[@"贴图"];
+    if ([key isEqualToString:@"copy"]) return @[@"复制"];
+    if ([key isEqualToString:@"save"]) return @[@"保存"];
+    if ([key isEqualToString:@"share"]) return @[@"分享"];
+    if ([key isEqualToString:@"edit"]) return @[@"编辑"];
+    if ([key isEqualToString:@"frame"]) return @[@"套壳"];
+    if ([key isEqualToString:@"ocr"]) return @[]; // OCR.png 即 ocr.png
+    if ([key isEqualToString:@"qrcode"]) return @[@"扫码", @"二维码"];
+    if ([key isEqualToString:@"history"]) return @[@"历史", @"历史记录"];
+    if ([key isEqualToString:@"close"]) return @[@"关闭", @"关闭此图"];
+    if ([key isEqualToString:@"link"]) return @[@"URL", @"url", @"链接"];
+    if ([key isEqualToString:@"translate"]) return @[@"翻译"];
+    if ([key isEqualToString:@"ai"])
+        return @[@"AI（键盘侠）", @"AI键盘侠"]; // AI.png 即 ai.png
+    if ([key isEqualToString:@"aitext"])
+        return @[@"取字（键盘侠）", @"取字键盘侠", @"取字"];
+    if ([key isEqualToString:@"aitranslate"])
+        return @[@"翻译（键盘侠）", @"翻译键盘侠"];
+    if ([key isEqualToString:@"kbshot"])
+        return @[@"截图（键盘侠）", @"截图键盘侠"];
+    if ([key isEqualToString:@"camera"]) return @[@"截图"];
+    if ([key isEqualToString:@"longshot"]) return @[@"长截图"];
+    if ([key isEqualToString:@"shadow"]) return @[@"阴影"];
+    if ([key isEqualToString:@"trash"]) return @[@"关闭全部", @"全部关闭"];
+    if ([key isEqualToString:@"mkMove"]) return @[@"移动", @"编辑-移动"];
+    if ([key isEqualToString:@"mkDoodle"]) return @[@"涂鸦", @"编辑-涂鸦"];
+    if ([key isEqualToString:@"mkArrow"]) return @[@"箭头", @"编辑-箭头"];
+    if ([key isEqualToString:@"mkMosaic"])
+        return @[@"打码", @"马赛克", @"编辑-打码"];
+    if ([key isEqualToString:@"mkRect"]) return @[@"方框", @"编辑-方框"];
+    if ([key isEqualToString:@"mkHighlight"])
+        return @[@"高亮", @"编辑-高亮"];
+    if ([key isEqualToString:@"mkText"]) return @[@"文字", @"编辑-文字"];
+    if ([key isEqualToString:@"mkMagnifier"])
+        return @[@"放大镜", @"编辑-放大镜"];
+    if ([key isEqualToString:@"mkEditCrop"])
+        return @[@"裁切", @"裁剪", @"编辑-裁切"];
+    if ([key isEqualToString:@"mkUndo"]) return @[@"撤销", @"编辑-撤销"];
+    if ([key isEqualToString:@"mkRedo"]) return @[@"重做", @"编辑-重做"];
+    if ([key isEqualToString:@"mkCopy"])
+        return @[@"编辑-复制", @"编辑复制"];
+    if ([key isEqualToString:@"editorFrame"])
+        return @[@"编辑-套壳", @"编辑套壳"];
+    if ([key isEqualToString:@"editorCheck"])
+        return @[@"已套壳", @"编辑-已套壳"];
+    if ([key isEqualToString:@"mkSave"])
+        return @[@"编辑-保存", @"编辑保存"];
+    if ([key isEqualToString:@"mkCancel"]) return @[@"取消", @"编辑-取消"];
+    if ([key isEqualToString:@"moveh"]) return @[@"看原文", @"看译文"];
+    return @[];
+}
+static inline NSArray<NSString *> *STCustomIconCandidatePaths(NSString *key) {
+    NSString *english = STCustomIconPath(key);
+    if (!english) return @[];
+    NSMutableArray<NSString *> *paths =
+        [NSMutableArray arrayWithObject:english];
+    for (NSString *name in STCustomIconChineseNames(key)) {
+        for (NSString *ext in @[@"png", @"PNG"]) {
+            [paths addObject:[STCustomIconFolder()
+                stringByAppendingPathComponent:
+                    [name stringByAppendingPathExtension:ext]]];
+        }
+    }
+    return paths;
+}
 static inline UIImage *STCustomButtonIcon(NSString *key) {
-    NSString *path = STCustomIconPath(key);
-    if (!path) return nil;
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
-    return image.CGImage ? image : nil;
+    for (NSString *path in STCustomIconCandidatePaths(key)) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+        if (image.CGImage) return image;
+    }
+    return nil;
 }
 static inline BOOL STHasCustomButtonIcon(NSString *key) {
-    NSString *path = STCustomIconPath(key);
-    return path && [[NSFileManager defaultManager] fileExistsAtPath:path];
+    for (NSString *path in STCustomIconCandidatePaths(key)) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path])
+            return YES;
+    }
+    return NO;
 }
 static inline BOOL STSaveCustomButtonIcon(NSString *key, UIImage *image) {
     NSString *path = STCustomIconPath(key);
@@ -882,19 +1060,30 @@ static inline BOOL STSaveCustomButtonIcon(NSString *key, UIImage *image) {
     STEnsureAssetFolders();
     if (![png writeToFile:path atomically:YES]) return NO;
     chmod(path.fileSystemRepresentation, 0644);
+    // 设置里选的新图以英文名落地，清掉同功能旧中文名文件，
+    // 免得以后删英文名时旧中文图又被认回来。
+    NSArray<NSString *> *paths = STCustomIconCandidatePaths(key);
+    for (NSUInteger i = 1; i < paths.count; i++)
+        [[NSFileManager defaultManager] removeItemAtPath:paths[i]
+                                                   error:nil];
     return YES;
 }
 static inline void STRemoveCustomButtonIcon(NSString *key) {
-    NSString *path = STCustomIconPath(key);
-    if (path) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    // 恢复默认：英文名与中文名一起清，只清一边会立刻被另一边顶上。
+    for (NSString *path in STCustomIconCandidatePaths(key))
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 }
 static inline void STRemoveAllCustomButtonIcons(void) {
-    // 只清「图标素材」夹内文件，文件夹本身保留（素材根五夹常驻）。
+    // 只清「图标素材」夹内自定义图标，文件夹与命名说明保留
+    // （素材根五夹常驻，说明删了用户又不知道怎么命名）。
     NSFileManager *fm = NSFileManager.defaultManager;
     for (NSString *name in [fm contentsOfDirectoryAtPath:STCustomIconFolder()
-                                                    error:nil])
+                                                    error:nil]) {
+        if ([name isEqualToString:STCustomIconGuideFileName()]) continue;
         [fm removeItemAtPath:[STCustomIconFolder()
             stringByAppendingPathComponent:name] error:nil];
+    }
+    STEnsureCustomIconGuide();
 }
 
 static inline NSArray<NSString *> *STLiveMarkerPaths(void) {
@@ -1273,6 +1462,7 @@ static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
         if ([fm fileExistsAtPath:src] && ![fm fileExistsAtPath:dst])
             [fm copyItemAtPath:src toPath:dst error:nil];
     }
+    STEnsureAssetFolders();
 }
 static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
     NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:STWatermarkLibraryFolder() error:nil];

@@ -7,7 +7,10 @@
 // TranslationErrorDomain code=11，弹窗由系统翻译 UI 服务
 // 自己呈现、不经咱们的进程身份调 translationd。弹窗不回传
 // 译文，故系统翻译不走 STTranslateText 的 completion 路，
-// 各入口直接弹弹窗；失败明说、不回退 Google 掩盖。下方
+// 各入口直接弹弹窗；失败明说、不回退 Google 掩盖。唯一例外
+// 是全屏原位翻译：译文要贴回原文位置、弹窗给不了，夕熙定
+// 自动换能回传译文的非系统兜底链（STTranslateTextInPlace），
+// 不弹弹窗、不改设置里的服务选择。下方
 // _LTTranslator 直连代码暂留作对照/回退参考，不再被调用。
 // 网络请求异步、
 // 超时 15 秒；在线 OCR 未填密钥或失败时回退本地守护进程识别并
@@ -335,8 +338,9 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
     return result;
 }
 
-// OCR 恒自动多语言：传 "*" 给守护，展开系统全部支持语种并排序
-// （简中优先防拉丁模型抢中文），不再有识别语言选择。
+// OCR 恒自动多语言：传 "*" 给守护，主路只跑简中/繁中/英文/越南语
+// （简中优先防拉丁模型抢中文；日韩泰俄阿靠探针路），不再有识别
+// 语言选择。全部语种一起跑是多文字选区慢的主因，已收窄。
 
 // 图片归一化：方向摆正、透明底垫白、不透明重绘（脱离 IOSurface
 // 背衬），长边压到 2048、小图放大到 1024（小字识别率）。守护侧
@@ -365,6 +369,20 @@ static UIImage *STDaemonNormalizedImage(UIImage *image) {
 }
 
 static NSData *STDaemonImagePayload(UIImage *image) {
+    // 已摆正、不透明、长边在 1024-2048 内时直出 JPEG，省整图重绘
+    // 一遍像素拷贝（多文字选区图大，重绘+编码是 perform 外主要耗时）。
+    CGFloat pixelLong = MAX(image.size.width * image.scale,
+                            image.size.height * image.scale);
+    CGImageAlphaInfo alpha = image.CGImage
+        ? CGImageGetAlphaInfo(image.CGImage) : kCGImageAlphaLast;
+    BOOL opaque = alpha == kCGImageAlphaNone ||
+        alpha == kCGImageAlphaNoneSkipFirst ||
+        alpha == kCGImageAlphaNoneSkipLast;
+    if (image.imageOrientation == UIImageOrientationUp && opaque &&
+        pixelLong >= 1024 && pixelLong <= 2048) {
+        NSData *direct = UIImageJPEGRepresentation(image, 0.92);
+        if (direct.length) return direct;
+    }
     UIImage *normalized = STDaemonNormalizedImage(image);
     if (!normalized) return nil;
     // JPEG 0.92：PNG 编码全屏图是 IPC 最大耗时，JPEG 编/解码
@@ -1384,9 +1402,10 @@ static void STDeepLTranslateRaw(NSString *text, STTranslateCompletion completion
 // Chromium 编辑菜单里该动作 selector 亦为 _translate:），
 // 弹窗由系统翻译 UI 服务呈现，身份/语言包/目标语言全归
 // 系统，咱们只负责把选中的原文递过去。代价：弹窗不回传
-// 译文，OCR 卡片回填译文/看原文切换、全屏原位覆盖在系统
-// 翻译下都不成立，译文只在弹窗里看/复制；目标语言设置对
-// 弹窗不生效（弹窗记自己上次选的语言）。
+// 译文，OCR 卡片回填译文/看原文切换在系统翻译下不成立，
+// 译文只在弹窗里看/复制；全屏原位覆盖不走弹窗、自动换非
+// 系统兜底链拿译文贴回（STTranslateTextInPlace）；目标语言
+// 设置对弹窗不生效（弹窗记自己上次选的语言）。
 // 表情符号会让系统翻译动作崩（Telegram 实证需过滤），递
 // 过去前把 emoji 段换成空格，原文在卡片里仍完整保留。
 static NSString *STSystemPopupSanitizedText(NSString *text) {
@@ -1877,6 +1896,9 @@ static void STSystemTranslate(NSString *text, STTranslateCompletion completion) 
 // 顺序：选的服务 → DeepL → Google → 百度（填了密钥才试）→
 // 有道（填了密钥才试）。系统翻译不在链内、也不走链：用户
 // 选系统翻译就是要看系统本身行不行，失败直接报错（见上）。
+// 全屏原位翻译例外：弹窗不回传译文贴不回去，夕熙定自动以
+// DeepL 为主服务进本链（失败再换 Google/百度/有道），失败
+// 原因照常随译文/错误报出，不静默掩盖。
 // 主服务刚失败过（120 秒内）且已有兜底成功过：直接走上次
 // 成功的，免得全屏逐段补译每段都先干等主服务超时。
 static STTranslateService gSTTranslateFailedService = STTranslateServiceOff;
@@ -2004,17 +2026,27 @@ static void STTranslateNonSystem(NSString *text,
 }
 
 static void STTranslateTextSingle(NSString *text,
+                                  BOOL forceNonSystem,
                                   STTranslateCompletion completion) {
     STTranslateService service = STTranslateServiceValue();
     if (service == STTranslateServiceSystem) {
-        // 系统翻译走系统弹窗、不回传译文（见
-        // STPresentSystemTranslationPopup），各入口已直接弹
-        // 弹窗、不经这里。走到这里说明入口漏接：立即明说，
-        // 不再干等直连 code=11，也不回退 Google 掩盖。
-        STDiagLog(@"system translate via completion path (unwired entry)");
-        STTranslateFinish(completion, nil,
-            @"系统翻译走系统弹窗，请从翻译入口打开");
-        return;
+        if (!forceNonSystem) {
+            // 系统翻译走系统弹窗、不回传译文（见
+            // STPresentSystemTranslationPopup），各入口已直接
+            // 弹弹窗、不经这里。走到这里说明入口漏接：立即
+            // 明说，不再干等直连 code=11，也不回退掩盖。
+            STDiagLog(@"system translate via completion path (unwired entry)");
+            STTranslateFinish(completion, nil,
+                @"系统翻译走系统弹窗，请从翻译入口打开");
+            return;
+        }
+        // 全屏原位翻译（forceNonSystem）：弹窗不回传译文、
+        // 贴不回原文位置，夕熙定自动换能译的服务——以
+        // DeepL（免 API）为主服务进非系统兜底链，失败再换
+        // Google→百度/有道（填了密钥才试），上次成功的
+        // 服务 120 秒内直走（链内缓存照常）。只影响本次
+        // 全屏翻译，不改设置里选的「系统翻译」。
+        service = STTranslateServiceDeepL;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;
     STTranslateNonSystem(text, service, completion);
@@ -2028,7 +2060,9 @@ static void STTranslateTextSingle(NSString *text,
 // 一致走快路不逐行（全屏翻译合并请求、全段语境都保住）；
 // 整段全失败直接报错，不逐行重试同一批失败服务拖时间。
 // 逐行单行失败留该行原文不挡其余，全失败才报失败。
-void STTranslateText(NSString *text, STTranslateCompletion completion) {
+static void STTranslateTextInternal(NSString *text,
+                                    BOOL forceNonSystem,
+                                    STTranslateCompletion completion) {
     if (!completion) return;
     if (!text.length) {
         STTranslateFinish(completion, nil, @"没有可翻译的文字");
@@ -2045,10 +2079,10 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
                 [NSCharacterSet whitespaceCharacterSet]].length)
             nonEmpty++;
     if (lines.count < 2 || nonEmpty < 2) {
-        STTranslateTextSingle(normalized, completion);
+        STTranslateTextSingle(normalized, forceNonSystem, completion);
         return;
     }
-    STTranslateTextSingle(normalized,
+    STTranslateTextSingle(normalized, forceNonSystem,
         ^(NSString *result, NSString *errorMessage) {
         if (!result.length) {
             STTranslateFinish(completion, nil, errorMessage);
@@ -2095,7 +2129,7 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
                 if (next) next();
                 return;
             }
-            STTranslateTextSingle(line,
+            STTranslateTextSingle(line, forceNonSystem,
                 ^(NSString *one, NSString *oneError) {
                 if (one.length) {
                     NSString *flat = [[one
@@ -2120,4 +2154,16 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
         next = step;
         step();
     });
+}
+
+void STTranslateText(NSString *text, STTranslateCompletion completion) {
+    STTranslateTextInternal(text, NO, completion);
+}
+
+// 全屏原位翻译：见头文件。系统翻译自动换非系统兜底链拿回
+// 译文贴回原文位置（含逐行对齐/逐段补译同一口径），其它
+// 服务与 STTranslateText 一致。
+void STTranslateTextInPlace(NSString *text,
+                            STTranslateCompletion completion) {
+    STTranslateTextInternal(text, YES, completion);
 }

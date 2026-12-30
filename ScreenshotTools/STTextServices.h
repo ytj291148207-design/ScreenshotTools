@@ -26,6 +26,15 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
+// 全屏原位翻译专用：译文必须回传才能贴回原文位置，系统翻译
+// 弹窗不回传译文，故服务选「系统翻译」时自动换能回传译文的
+// 非系统兜底链（DeepL→Google→百度/有道，填了密钥才试后两家）
+// 原位覆盖，不弹系统弹窗，也不改用户在设置里选的服务；选
+// 其它服务时与 STTranslateText 完全一致。选区翻译/OCR 卡片/
+// 翻译测试/Sileo 长按选系统翻译仍走下方系统弹窗，不受影响。
+FOUNDATION_EXPORT void STTranslateTextInPlace(
+    NSString *text, STTranslateCompletion completion);
+
 // 系统翻译弹窗（选词菜单「翻译」那个系统 sheet）：把 text
 // 全选进隐藏 UITextView 再触发系统 _translate: 动作，由系统
 // 自己呈现翻译弹窗。弹窗不回传译文、目标语言由弹窗自身决定
@@ -35,7 +44,8 @@ FOUNDATION_EXPORT void STTranslateText(NSString *text,
 // 当前进程 key window 的 top VC 视图。返回 YES 只代表系统
 // 动作已触发，不代表弹窗一定弹出或翻译成功（真机看弹窗
 // 本身）；NO 为文本为空/无挂靠视图/系统动作不可用，调用方
-// 须明说失败，不许悄悄回退其它翻译服务掩盖。
+// 须明说失败，不许悄悄回退其它翻译服务掩盖（全屏原位翻译
+// 例外：见 STTranslateTextInPlace，夕熙定自动换能译服务）。
 FOUNDATION_EXPORT BOOL STPresentSystemTranslationPopup(
     NSString *text, UIView * _Nullable sourceView);
 

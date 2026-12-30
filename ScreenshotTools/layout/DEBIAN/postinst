@@ -101,9 +101,94 @@ for D in "$SHARED"/*/; do
       migrate_assets "${D%/}" "$ASSETS/套壳素材/$NAME" ;;
   esac
 done
+# 「图标素材」夹常驻命名说明（与 STShared.h STCustomIconGuideText
+# 逐字一致，改一处同步另一处）：装完在 Filza 里立刻能看到怎么命名，
+# 不用等先开设置；运行时 STEnsureAssetFolders 会自愈补回/更新。
+cat > "$ASSETS/图标素材/00-命名说明.txt" <<'ST_ICON_GUIDE_EOF' 2>/dev/null
+截图工具 · 图标素材命名说明
+
+把 PNG 图片直接放进本文件夹，英文名或中文名都可以。例如：编辑图标可改名为 edit.png，也可以改名为 编辑.png。
+中文名就是下表右侧的功能名加 .png，例如 复制.png、套壳.png、长截图.png；英文名按下表左侧，大小写要一致。英文名和中文名同时存在时，优先使用英文名。
+
+使用说明：
+1. 建议使用正方形透明 PNG，144×144 或更大。直接丢文件不会自动裁切，非正方形图片可能被拉伸。
+2. 同名功能共用一张图，改一处会同步到其他界面。例如 frame.png 同时用于动作条、底部条和贴图菜单的「套壳」。
+3. 编辑界面的 mk 开头图标相互独立，不与动作条、底部条同名图标同步。编辑界面的复制、保存、套壳若用中文名，要写成 编辑-复制.png、编辑-保存.png、编辑-套壳.png；直接写 复制.png、保存.png、套壳.png 指的是动作条、底部条、贴图菜单。编辑界面其他图标直接用中文名即可，例如 移动.png、涂鸦.png、已套壳.png。
+4. 放好后重新触发截图或重新打开对应界面即可生效；没生效时检查文件权限是否为 644、所有者是否为 mobile。
+5. 不想用了，删除对应英文名或中文名 PNG 即可；也可以在「设置 → 图标更改」里恢复默认，英文名和中文名会一起清除。
+6. 也可以在「设置 → 图标更改」里从相册或文件选图，插件会自动按英文名存到本文件夹，并清除同一功能的旧中文名文件，避免旧图残留。
+7. 本说明由插件自动生成；删除后，下次点「素材跳转」、保存自定义图标或重新安装会自动补回。「全部恢复默认图标」不会删除本说明。
+
+【动作条】
+pin.png          贴图
+copy.png         复制
+save.png         保存
+share.png        分享
+edit.png         编辑
+frame.png        套壳
+ocr.png          OCR
+qrcode.png       扫码
+history.png      历史
+close.png        关闭
+link.png         URL
+translate.png    翻译
+ai.png           AI（键盘侠）
+aitext.png       取字（键盘侠）
+aitranslate.png  翻译（键盘侠）
+kbshot.png       截图（键盘侠）
+
+【底部条】
+camera.png       截图
+frame.png        套壳
+longshot.png     长截图
+ocr.png          OCR
+close.png        关闭
+edit.png         编辑
+translate.png    翻译
+ai.png           AI（键盘侠）
+aitext.png       取字（键盘侠）
+aitranslate.png  翻译（键盘侠）
+kbshot.png       截图（键盘侠）
+
+【贴图长按菜单】
+copy.png         复制
+save.png         保存
+share.png        分享
+edit.png         编辑
+frame.png        套壳
+ocr.png          OCR
+qrcode.png       扫码
+shadow.png       阴影
+close.png        关闭此图
+trash.png        关闭全部
+
+【编辑界面】
+mkMove.png       移动
+mkDoodle.png     涂鸦
+mkArrow.png      箭头
+mkMosaic.png     打码
+mkRect.png       方框
+mkHighlight.png  高亮
+mkText.png       文字
+mkMagnifier.png  放大镜
+mkEditCrop.png   裁切
+mkUndo.png       撤销
+mkRedo.png       重做
+mkCopy.png       复制
+editorFrame.png  套壳
+editorCheck.png  已套壳
+mkSave.png       保存
+mkCancel.png     取消
+
+【OCR 卡片补充】
+copy.png         复制原文 / 复制译文 / 选中复制
+translate.png    翻译
+moveh.png        看原文 / 看译文（中文名：看原文.png 或 看译文.png）
+ST_ICON_GUIDE_EOF
 chown -R mobile:mobile "$ASSETS" 2>/dev/null
 chmod 755 "$ASSETS" "$ASSETS/套壳素材" "$ASSETS/水印素材" \
   "$ASSETS/历史贴图" "$ASSETS/图标素材" "$ASSETS/BGM" 2>/dev/null
+chmod 644 "$ASSETS/图标素材/00-命名说明.txt" 2>/dev/null
 
 TOOL="${JB}/usr/bin/stocrtool"
 PLIST_DIR="${JB}/Library/LaunchDaemons"
