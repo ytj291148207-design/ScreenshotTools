@@ -344,6 +344,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 #define ST_BUTTON_GLOW_TIER_KEY CFSTR("STButtonGlowTier")
 #define ST_BUTTON_ICON_COLOR_KEY CFSTR("STButtonIconCustomColor")
 #define ST_BUTTON_ICON_SCALE_KEY CFSTR("STButtonIconScale")
+#define ST_CARD_CORNER_RADIUS_KEY CFSTR("STActionCardCornerRadius")
 // 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
 // 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
@@ -427,6 +428,14 @@ static inline CGFloat STButtonIconScale(void) {
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ICON_SCALE_KEY, ST_DOMAIN));
     CGFloat scale = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 1.0;
     return MAX(0.6, MIN(1.4, scale));
+}
+// 动作卡片/底部条背景圆弧半径（口味调节滑杆 0–36pt，默认 24 现值；
+// 0 = 方角，36 = 大圆弧，底部条高 56 超过半高自然成胶囊端）。
+static inline CGFloat STActionCardCornerRadius(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_CARD_CORNER_RADIUS_KEY, ST_DOMAIN));
+    CGFloat radius = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 24.0;
+    return MAX(0.0, MIN(36.0, radius));
 }
 // 九档炫光实色（相位流动）：辉光阴影/选择器描边用实色，图标本体用
 // 渐变蒙版渲染。图案色作 template tint 在真机只渲染成近白色，禁用。
@@ -737,7 +746,8 @@ typedef NS_ENUM(NSInteger, STTranslateService) {
     STTranslateServiceYoudao = 2, // 有道翻译
     STTranslateServiceBaidu = 3,  // 百度翻译
     STTranslateServiceSystem = 4, // 系统翻译（系统弹窗，失败不回退）
-    STTranslateServiceDeepL = 5   // DeepL（免API，网页免费接口，失败回退 Google）
+    STTranslateServiceDeepL = 5,  // DeepL（免API，网页免费接口，失败回退 Google）
+    STTranslateServiceTencent = 6 // 腾讯翻译（免API，TranSmart 网页接口，免密钥）
 };
 typedef NS_ENUM(NSInteger, STTranslateTarget) {
     STTranslateTargetZhHans = 0,  // 简体中文
@@ -781,7 +791,7 @@ static inline STTranslateService STTranslateServiceValue(void) {
     // 保证翻译入口永远有服务可用，不再报「未开启」出不了译文。
     NSInteger value = STPrefInteger(ST_TRANSLATE_SERVICE_KEY,
                                     STTranslateServiceGoogle,
-                                    STTranslateServiceDeepL);
+                                    STTranslateServiceTencent);
     return value <= 0 ? STTranslateServiceGoogle
                       : (STTranslateService)value;
 }
@@ -792,7 +802,7 @@ static inline NSArray<NSString *> *STOCRServiceTitles(void) {
     return @[@"系统 Vision", @"百度 OCR", @"腾讯 OCR"];
 }
 static inline NSArray<NSString *> *STTranslateServiceTitles(void) {
-    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）"];
+    return @[@"关闭", @"Google（免API）", @"有道翻译", @"百度翻译", @"系统翻译", @"DeepL（免API）", @"腾讯翻译（免API）"];
 }
 static inline NSArray<NSString *> *STTranslateTargetTitles(void) {
     return @[@"简体中文", @"English", @"日本語", @"한국어", @"繁體中文",

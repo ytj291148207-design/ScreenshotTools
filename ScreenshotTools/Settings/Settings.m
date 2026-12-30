@@ -2328,9 +2328,9 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 动作卡片组：背景颜色 + 按键图标炫光 + 动作/底部图标颜色 + 图标大小；
-    // 选区框组：框颜色 + 选区框样式 + 选区框发光。
-    return section == 0 ? 4 : 3;
+    // 动作卡片组：背景颜色 + 按键图标炫光 + 动作/底部图标颜色 + 图标大小
+    // + 背景圆弧；选区框组：框颜色 + 选区框样式 + 选区框发光。
+    return section == 0 ? 5 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片";
@@ -2401,6 +2401,21 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         CGFloat size = 26.0 * scale;
         preview.frame = CGRectMake((38.0 - size) / 2.0, (38.0 - size) / 2.0, size, size);
     }
+    STPost(ST_CHANGED);
+}
+- (void)cardCornerRadiusSliderChanged:(UISlider *)slider {
+    CGFloat radius = MAX(0.0, MIN(36.0, lround(slider.value)));
+    slider.value = (float)radius; // 1pt 步进吸附
+    CFPreferencesSetAppValue(ST_CARD_CORNER_RADIUS_KEY,
+        (__bridge CFPropertyListRef)@(radius), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    // 实时预览：pt 数与样本卡片圆弧同步（样本高 34 按卡片高 106 等比缩）。
+    UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:903];
+    if (valueLabel)
+        valueLabel.text = [NSString stringWithFormat:@"%dpt", (int)radius];
+    UIView *preview = [slider.superview viewWithTag:902];
+    if (preview)
+        preview.layer.cornerRadius = radius * 34.0 / 106.0;
     STPost(ST_CHANGED);
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -2520,6 +2535,41 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
+    if (path.section == 0 && path.row == 4) {
+        // 背景圆弧：0 方角–36 大圆弧，默认 24；样本卡片实时预览。
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"背景圆弧";
+        content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemOrangeColor);
+        cell.contentConfiguration = content;
+        CGFloat radius = STActionCardCornerRadius();
+        UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 188, 38)];
+        UIView *preview = [[UIView alloc] initWithFrame:CGRectMake(0, 2, 52, 34)];
+        preview.tag = 902;
+        preview.backgroundColor = STActionCardBackgroundColor();
+        preview.layer.cornerRadius = radius * 34.0 / 106.0;
+        preview.layer.cornerCurve = kCACornerCurveContinuous;
+        preview.layer.borderWidth = 0.5;
+        preview.layer.borderColor = UIColor.separatorColor.CGColor;
+        preview.userInteractionEnabled = NO;
+        [box addSubview:preview];
+        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(56, 3, 86, 32)];
+        slider.minimumValue = 0;
+        slider.maximumValue = 36;
+        slider.value = (float)radius;
+        [slider addTarget:self action:@selector(cardCornerRadiusSliderChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        [box addSubview:slider];
+        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(144, 3, 44, 32)];
+        value.tag = 903;
+        value.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+        value.textColor = UIColor.secondaryLabelColor;
+        value.textAlignment = NSTextAlignmentRight;
+        value.text = [NSString stringWithFormat:@"%dpt", (int)lround(radius)];
+        [box addSubview:value];
+        cell.accessoryView = box;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -2535,6 +2585,7 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
         CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_ICON_SCALE_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_CARD_CORNER_RADIUS_KEY, NULL, ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];
@@ -3143,7 +3194,13 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
             strong.testRunning = NO;
             [strong.tableView reloadData];
             if (success) {
-                STShowTestAlert(strong, @"祝你天天开心", nil, @"识别成功");
+                // 回退说明不许吞：百度/腾讯没填密钥或失败回退
+                // 系统 Vision 时 message 带原因，测试成功也明说，
+                // 免得看着像云端没密钥也能识别（夕熙定回退要
+                // 给说明）。真走选的服务时 message 为 nil 不变。
+                STShowTestAlert(strong, @"祝你天天开心",
+                                message.length ? message : nil,
+                                @"识别成功");
             } else {
                 NSString *reason = message.length ? message
                     : (text.length ? @"未识别出「祝你天天开心」"
@@ -3178,13 +3235,14 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 }
 @end
 
-// 翻译服务显示顺序：系统翻译/百度翻译/有道翻译/DeepL（免API）/
-// Google（免API）。枚举值不变，只改行序映射。
+// 翻译服务显示顺序：系统翻译/百度翻译/有道翻译/
+// 腾讯翻译（免API）/DeepL（免API）/Google（免API）。
+// 枚举值不变，只改行序映射。
 static NSInteger STTranslateServiceForRow(NSInteger row) {
     static const NSInteger order[] = {
         STTranslateServiceSystem, STTranslateServiceBaidu,
-        STTranslateServiceYoudao, STTranslateServiceDeepL,
-        STTranslateServiceGoogle
+        STTranslateServiceYoudao, STTranslateServiceTencent,
+        STTranslateServiceDeepL, STTranslateServiceGoogle
     };
     if (row < 0 || row >= (NSInteger)(sizeof(order) / sizeof(order[0])))
         return STTranslateServiceGoogle;
@@ -3219,7 +3277,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/DeepL/Google，
+        // 服务列表删「关闭」（枚举 0），显示顺序系统/百度/有道/腾讯/DeepL/Google，
         // 行号经 STTranslateServiceForRow 映射到枚举值。
         case 0: return (NSInteger)STTranslateServiceTitles().count - 1;
         case 1: return 1;
@@ -3249,15 +3307,17 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
-            // 显示顺序系统/百度/有道/DeepL/Google，图标颜色跟服务走不跟行走。
+            // 显示顺序系统/百度/有道/腾讯/DeepL/Google，图标颜色跟服务走不跟行走。
             NSInteger service = STTranslateServiceForRow(path.row);
             NSArray<NSString *> *icons = @[@"translate", @"book",
-                                           @"cloud", @"translate", @"translate"];
+                                           @"cloud", @"translate", @"translate",
+                                           @"translate"];
             NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
                                            UIColor.systemPinkColor,
                                            UIColor.systemOrangeColor,
                                            UIColor.systemGreenColor,
-                                           UIColor.systemTealColor];
+                                           UIColor.systemTealColor,
+                                           UIColor.systemIndigoColor];
             return STServiceChoiceCell(STTranslateServiceTitles()[(NSUInteger)service],
                                        service == STTranslateServiceValue(),
                                        icons[(NSUInteger)(service - 1)],

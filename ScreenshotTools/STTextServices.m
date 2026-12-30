@@ -461,7 +461,17 @@ void STOCRRecognizeBoxes(UIImage *image, STOCRBoxesCompletion completion) {
                 (unsigned long)segments.count]);
         });
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(segments, segments.count ? nil
+            // 全屏翻译需文字坐标，固定走系统 Vision：选了
+            // 百度/腾讯 OCR 也明说未走云端，不静默换路
+            // （夕熙定回退要给说明）。选系统 Vision 无提示。
+            NSString *notice = nil;
+            if (segments.count &&
+                STOCRServiceValue() != STOCRServiceVision)
+                notice = [NSString stringWithFormat:
+                    @"全屏翻译需文字坐标，已用系统 Vision 识别，未走%@",
+                    STOCRServiceTitles()[(NSUInteger)
+                        STOCRServiceValue()]];
+            completion(segments, segments.count ? notice
                 : (err ?: @"未识别到文字"));
         });
     });
@@ -1282,9 +1292,8 @@ static void STBaiduTranslateRaw(NSString *text, STTranslateCompletion completion
 // 全屏整段翻不出、单独选词走系统弹窗却能翻，就是这条链全
 // 挂），腾讯域名国内直达。非官方接口，失败报给兜底链换
 // DeepL/Google/百度/有道并把原因报给用户，不静默掩盖。
-// 内部服务号 6 不进设置列表（STShared 枚举/标题不动），
-// 只作兜底链与全屏自动换服务的主服务。
-#define STTranslateServiceTranSmart ((STTranslateService)6)
+// 设置列表「腾讯翻译（免API）」选中后即以它为主服务；
+// 同时作兜底链与全屏自动换服务的主服务。
 static NSString *STTranSmartTargetCode(STTranslateTarget target) {
     switch (target) {
         case STTranslateTargetZhHans: return @"zh";
@@ -2034,7 +2043,7 @@ static NSString *STTranslateServiceName(STTranslateService service) {
         case STTranslateServiceYoudao: return @"有道翻译";
         case STTranslateServiceBaidu: return @"百度翻译";
         case STTranslateServiceDeepL: return @"DeepL";
-        case 6: return @"腾讯翻译";
+        case STTranslateServiceTencent: return @"腾讯翻译";
         default: return @"翻译服务";
     }
 }
@@ -2043,7 +2052,7 @@ static BOOL STTranslateServiceUsable(STTranslateService service) {
     switch ((NSInteger)service) {
         case STTranslateServiceGoogle:
         case STTranslateServiceDeepL:
-        case 6: // 腾讯 TranSmart
+        case STTranslateServiceTencent: // 腾讯 TranSmart
             return YES; // 免 API 无需密钥
         case STTranslateServiceBaidu:
             return STPrefString(ST_TRANSLATE_BAIDU_APP_ID_KEY).length &&
@@ -2063,7 +2072,7 @@ static void STTranslateRaw(STTranslateService service, NSString *text,
         case STTranslateServiceYoudao: STYoudaoTranslateRaw(text, completion); break;
         case STTranslateServiceBaidu: STBaiduTranslateRaw(text, completion); break;
         case STTranslateServiceDeepL: STDeepLTranslateRaw(text, completion); break;
-        case 6: STTranSmartTranslateRaw(text, completion); break;
+        case STTranslateServiceTencent: STTranSmartTranslateRaw(text, completion); break;
         default:
             STTranslateFinish(completion, nil, @"翻译服务未开启，请在设置→翻译服务开启");
             break;
@@ -2076,7 +2085,7 @@ static void STTranslateNonSystem(NSString *text,
     if (!gSTTranslateServiceFailedAt)
         gSTTranslateServiceFailedAt = [NSMutableDictionary dictionary];
     NSArray<NSNumber *> *candidates = @[
-        @(primary), @(STTranslateServiceTranSmart),
+        @(primary), @(STTranslateServiceTencent),
         @(STTranslateServiceDeepL), @(STTranslateServiceGoogle),
         @(STTranslateServiceBaidu), @(STTranslateServiceYoudao)];
     NSMutableArray<NSNumber *> *usable = [NSMutableArray array];
@@ -2261,7 +2270,7 @@ static void STTranslateTextSingle(NSString *text,
         // 翻译（免密钥、国内直达）为主服务进非系统兜底链，
         // 失败再换 DeepL→Google→百度/有道（填了密钥才试）。
         // 只影响本次全屏翻译，不改设置里选的「系统翻译」。
-        service = STTranslateServiceTranSmart;
+        service = STTranslateServiceTencent;
     }
     if (service == STTranslateServiceOff) service = STTranslateServiceGoogle;
     STTranslateNonSystem(text, service, completion);

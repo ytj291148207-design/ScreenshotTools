@@ -84,12 +84,22 @@ static UIImage *STOCRToolbarIcon(NSString *key) {
 // 同风格）：Solar Bold Duotone 带底砖、AlwaysOriginal 不染色，
 // 配色同设置图标映射（复制蓝/翻译绿/关闭红/看原文蓝）。
 // 用户自定义图标优先原色显示，不被双调盖掉。
-// OCR 卡片内层底统一一层（夕熙定：照 HammerIt，整卡一层
-// 背景，预览原文/选中预览/图标底跟文字区同一层叠底）：
-// 系统白 60% 半透叠（深色自动黑），文本区/选中预览/图标键
-// 全走这一个颜色，不再各写各的透明度看着不一样。
+// OCR 卡片背景照 HammerIt 反汇编原参数：整卡只有一层
+// UIVisualEffectView 毛玻璃（blurEffectView 全卡 frame、
+// 最先 addSubview），内层不再叠白——文本区/选中预览
+// 容器底全透明，毛玻璃直接透出来；只有词块/按钮是
+// 实色块浮在毛玻璃上（appearance 背景 whiteColor 纯白、
+// darkAppearance 背景 RGB 0.392 灰、alpha 1）。旧版在
+// 毛玻璃上再叠系统白 60%（文本区/预览/图标键），整卡
+// 糊成奶白、看不出毛玻璃，真机反馈不像 HammerIt。
+// 此色只给图标键底（同词块实色），文本区/预览不用。
 static UIColor *STOCRTextOverlayColor(void) {
-    return [UIColor.systemBackgroundColor colorWithAlphaComponent:0.60];
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:0.392 alpha:1.0]
+            : UIColor.whiteColor;
+    }];
 }
 // 逐词未选中词块底（夕熙定：照 HammerIt 逐词图，每个词
 // 一块更白的背景）：比文本区 60% 叠底明显更白；深色模式
@@ -106,9 +116,11 @@ static NSString * const STOCRWordSelectedAttributeName =
 static UIColor *STOCRWordChipColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
+        // HammerIt appearance/darkAppearance 实色：浅色纯白、
+        // 深色 RGB 0.392 灰，alpha 均为 1（反汇编实证）。
         return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor.whiteColor colorWithAlphaComponent:0.22]
-            : [UIColor.whiteColor colorWithAlphaComponent:0.92];
+            ? [UIColor colorWithWhite:0.392 alpha:1.0]
+            : UIColor.whiteColor;
     }];
 }
 
@@ -480,6 +492,7 @@ static const char STOCRLongPressKey; // 翻译图标长按时刻，防松手误�
 static const char STOCRFreeSelPaintKey; // 整段自由选区已涂深蓝底白字范围，防重入/恢复标蓝
 static const char STOCRPreviewExpandedKey; // 选中预览展开态（点按预览切换）
 static const char STOCRPreviewLayoutTimerKey; // 整段选区变化防抖：拖把手期间冻结预览高，稳定后自适应
+static const char STOCRTextStackKey; // 正文 TextKit 栈保活（storage+layoutManager 挂 tv 上，免释放后正文空白）
 
 // ------------------------------------------------ 工具函数
 
@@ -1122,7 +1135,7 @@ static const CGFloat STCardButtonW = 54.0;
     _cardSizeLabel = nil; _cardHistoryButton = nil;
     _cardCloseButton = nil; _cardDivider = nil;
     _bar = [[UIView alloc] initWithFrame:CGRectZero];
-    _bar.layer.cornerRadius = 24;
+    _bar.layer.cornerRadius = STActionCardCornerRadius();
     _bar.layer.cornerCurve = kCACornerCurveContinuous;
     _bar.layer.shadowColor = UIColor.blackColor.CGColor;
     _bar.layer.shadowOpacity = 0.18;
@@ -1130,7 +1143,7 @@ static const CGFloat STCardButtonW = 54.0;
     _bar.layer.shadowOffset = CGSizeMake(0, 4);
     _bar.hidden = YES;
     _cardClip = [[UIView alloc] initWithFrame:CGRectZero];
-    _cardClip.layer.cornerRadius = 24;
+    _cardClip.layer.cornerRadius = STActionCardCornerRadius();
     _cardClip.layer.cornerCurve = kCACornerCurveContinuous;
     _cardClip.clipsToBounds = YES;
     [_bar addSubview:_cardClip];
@@ -1413,6 +1426,11 @@ static const char STGlowOriginalImageKey;
         if ([frame getRed:&r green:&g blue:&b alpha:&a])
             accent = [UIColor colorWithRed:r * 0.55 green:g * 0.55 blue:b * 0.55 alpha:1];
     }
+    // 背景圆弧跟随口味调节（0 方角–36 大圆弧），卡片/裁剪层/底部条同值。
+    CGFloat cardRadius = STActionCardCornerRadius();
+    _bar.layer.cornerRadius = cardRadius;
+    _cardClip.layer.cornerRadius = cardRadius;
+    _bottomBar.layer.cornerRadius = cardRadius;
     _cardClip.backgroundColor = cardBG;
     _cardSizeLabel.textColor = accent;
     _cardDivider.backgroundColor = [fg colorWithAlphaComponent:0.12];
@@ -1480,7 +1498,7 @@ static const char STGlowOriginalImageKey;
 - (void)buildBottomBar {
     if (_instant) return;
     _bottomBar = [[UIView alloc] initWithFrame:CGRectZero];
-    _bottomBar.layer.cornerRadius = 24; // 与动作卡片同圆角/背景色（applyAppearance）
+    _bottomBar.layer.cornerRadius = STActionCardCornerRadius(); // 与动作卡片同圆角/背景色（applyAppearance）
     _bottomBar.layer.cornerCurve = kCACornerCurveContinuous;
     _bottomBar.layer.shadowColor = UIColor.blackColor.CGColor;
     _bottomBar.layer.shadowOpacity = 0.18;
@@ -2924,6 +2942,7 @@ static BOOL STEditorIsOpen(void) {
     BOOL _systemTranslatePopupUp; // 系统翻译弹窗已触发（SB 全局窗保活，见 stPresentSystemTranslationPopup）
     NSUInteger _systemTranslatePopupToken; // 弹窗看守代次，防旧看守误清新弹窗标记
     NSString *_systemTranslatePopupText; // 本次弹窗原文（看守超时未弹时重试一次用，弹窗关/失败即清）
+    NSDictionary *_systemTranslateDispatchPending; // SB 派发系统翻译弹窗给宿主后等 ack 的载荷（token/text）
     UIView *_scanLineView;    // OCR/扫码红色扫描线容器（不挡触摸）
     UIView *_translateOverlayView; // 底部全屏翻译原位覆盖层
     NSString *_translateOwnerBundleID; // 全屏翻译所属前台 App（切走即关译文，不恢复）
@@ -4151,6 +4170,24 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (!text.length) return NO;
     if (![self stIsSpringBoardProcess])
         return STPresentSystemTranslationPopup(text, sourceView);
+    // 选区直达（无本地面板在场）且前台是真 App：派发给宿主
+    // 进程触发。根因：_translate: 在 SpringBoard 进程里触发
+    // 系统翻译 UI 不呈现（#367 无弹窗、#370 看守超时报「打开
+    // 失败」；设 key window/第一响应者/重试都试过，没用——
+    // SB 不是普通 App 进程，系统翻译呈现不认它）；而宿主进程
+    // 同一触发能弹（OCR 卡片/设置测试/Sileo 长按真机已证）。
+    // 照 OCR 真 sheet 的派发路：偏好域载荷 + Darwin 通知，
+    // 宿主在自己 top VC 上触发并回 ack；1.2 秒无 ack（宿主未
+    // 注入/正忙）退回 SB 本地触发兜底，不无声消失。本地面板
+    // 在场（桌面兜底卡片内点翻译）不派发，弹窗须盖卡片。
+    if (!_panelView) {
+        NSString *owner = [self stFrontmostBundleID];
+        if (owner.length &&
+            ![owner isEqualToString:@"com.apple.springboard"] &&
+            [self stSystemTranslateDispatchToHostApp:owner
+                                                text:text])
+            return YES; // 已派发，等 ack / 超时兜底
+    }
     if (![self ensureWindow]) return NO;
     if (_window.rootViewController.presentedViewController)
         return NO; // 已有弹窗在场不叠系统翻译弹窗
@@ -4172,6 +4209,169 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     [self stWatchSystemTranslationPopup:token seenPresented:NO
                                waited:0 retried:NO];
     return YES;
+}
+
+// 派发系统翻译弹窗给前台宿主 App（同 OCR 真 sheet 派发路）：
+// 载荷写偏好域、Darwin 通知叫醒宿主，宿主触发后回 ack，
+// SB 清载荷。1.2 秒无 ack 退回 SB 本地触发（桌面同路），
+// 本地再失败由看守明说，不回退其它服务掩盖。载荷含原文，
+// ack/超时后立即清键，不在偏好里留存。
+- (BOOL)stSystemTranslateDispatchToHostApp:(NSString *)owner
+                                      text:(NSString *)text {
+    NSString *token = NSUUID.UUID.UUIDString;
+    NSDictionary *payload = @{
+        @"token": token, @"target": owner, @"text": text,
+        @"time": @([NSDate date].timeIntervalSince1970),
+    };
+    CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupPayload"),
+        (__bridge CFPropertyListRef)payload, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    _systemTranslateDispatchPending = @{@"token": token, @"text": text};
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.netskao.screenshottools.systranslatepopup"),
+        NULL, NULL, YES);
+    STDiagLog([NSString stringWithFormat:
+        @"system translate popup dispatch target=%@", owner]);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        NSDictionary *pending = strong->_systemTranslateDispatchPending;
+        if (![pending[@"token"] isEqualToString:token]) return;
+        strong->_systemTranslateDispatchPending = nil;
+        [strong stSystemTranslateClearPayload];
+        STDiagLog(@"system translate popup no ack, local fallback");
+        // 退回 SB 本地触发：走原保活+看守路，失败明说。
+        if (![strong ensureWindow] ||
+            strong->_window.rootViewController.presentedViewController) {
+            [strong showToast:@"系统翻译弹窗打开失败"];
+            return;
+        }
+        strong->_systemTranslatePopupUp = YES;
+        strong->_systemTranslatePopupText = [pending[@"text"] copy];
+        NSUInteger watchToken = ++strong->_systemTranslatePopupToken;
+        [strong->_window makeKeyAndVisible];
+        if (!STPresentSystemTranslationPopup(pending[@"text"],
+                                             [strong rootView])) {
+            strong->_systemTranslatePopupUp = NO;
+            strong->_systemTranslatePopupText = nil;
+            [strong refreshWindowVisibility];
+            [strong showToast:@"系统翻译弹窗打开失败"];
+            return;
+        }
+        [strong stWatchSystemTranslationPopup:watchToken
+                              seenPresented:NO waited:0 retried:NO];
+    });
+    return YES;
+}
+
+- (void)stSystemTranslateClearPayload {
+    CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupPayload"),
+                             NULL, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
+
+// 宿主 ack：已在宿主进程触发，取消兜底并清载荷。ack 通知
+// 本身即信号（宿主触发成功后才发），token 对不上多半是宿主
+// 沙盒写偏好失败，仍认 ack，免兜底再触发一次叠弹窗。
+- (void)stSystemTranslatePopupAcked {
+    if (!_systemTranslateDispatchPending) return;
+    _systemTranslateDispatchPending = nil;
+    [self stSystemTranslateClearPayload];
+    [_toastLabel removeFromSuperview];
+    _toastLabel = nil;
+    ++_toastToken;
+    [self refreshWindowVisibility];
+    STDiagLog(@"system translate popup acked");
+}
+
+// 宿主进程收到派发：校验目标是自己、载荷新鲜（15 秒内）、
+// App 在前台，在自己 top VC 视图上触发系统翻译弹窗（与
+// OCR 卡片内点翻译同一触发路，真机已证能弹），成功回 ack。
+// 触发后宿主侧看守 presented 链：1.5 秒没挂上重试一次，
+// 仍没挂上在宿主内 toast 明说失败，不无声消失。
+- (void)handleSystemTranslatePopupDarwin {
+    if ([self stIsSpringBoardProcess]) return;
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSDictionary *payload = CFBridgingRelease(
+        CFPreferencesCopyAppValue(
+            CFSTR("STSystemTranslatePopupPayload"), ST_DOMAIN));
+    if (![payload isKindOfClass:[NSDictionary class]]) return;
+    NSString *target = payload[@"target"];
+    NSString *token = payload[@"token"];
+    NSString *text = payload[@"text"];
+    NSTimeInterval time = [payload[@"time"] doubleValue];
+    if (![target isEqualToString:
+            NSBundle.mainBundle.bundleIdentifier] ||
+        ![token isKindOfClass:[NSString class]] || !token.length ||
+        ![text isKindOfClass:[NSString class]] || !text.length ||
+        fabs([NSDate date].timeIntervalSince1970 - time) > 15)
+        return;
+    if (UIApplication.sharedApplication.applicationState !=
+        UIApplicationStateActive)
+        return;
+    UIViewController *top = [self stHostTopViewController];
+    if (!top.view) return;
+    if (!STPresentSystemTranslationPopup(text, top.view)) return;
+    CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupAckToken"),
+        (__bridge CFPropertyListRef)token, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.netskao.screenshottools.systranslatepopup.ack"),
+        NULL, NULL, YES);
+    [self stHostWatchSystemTranslationPopup:text retried:NO
+                                     waited:0 seenPresented:NO];
+}
+
+// 宿主侧弹窗看守：系统弹窗挂在 top VC 的 presented 链上。
+// 见过挂上即收工（关闭归系统）；1.5 秒没挂上重试触发一次；
+// 3.5 秒仍没挂上 toast 明说失败。看守期间切走 App 不误报
+// （applicationState 非 Active 直接收工）。
+- (void)stHostWatchSystemTranslationPopup:(NSString *)text
+                                  retried:(BOOL)retried
+                                   waited:(NSTimeInterval)waited
+                            seenPresented:(BOOL)seenPresented {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        if (UIApplication.sharedApplication.applicationState !=
+            UIApplicationStateActive)
+            return;
+        UIViewController *top = [strong stHostTopViewController];
+        // top 已是系统翻译弹窗本身或其下有 presented = 已挂上；
+        // 见过挂上后消失 = 用户已关，收工不重试（免关了又弹）。
+        BOOL presented = top.presentedViewController != nil ||
+            [NSStringFromClass(top.class)
+                containsString:@"Translation"];
+        if (presented || seenPresented) return;
+        NSTimeInterval total = waited + 0.5;
+        if (!retried && total >= 1.5) {
+            STDiagLog(@"system translate popup host retry trigger");
+            STPresentSystemTranslationPopup(text, top.view);
+            [strong stHostWatchSystemTranslationPopup:text
+                                              retried:YES
+                                               waited:total
+                                        seenPresented:NO];
+            return;
+        }
+        if (total >= 3.5) {
+            STDiagLog(@"system translate popup host not presented");
+            [strong stHostShowToast:@"系统翻译弹窗打开失败"
+                           progress:NO];
+            return;
+        }
+        [strong stHostWatchSystemTranslationPopup:text
+                                          retried:retried
+                                           waited:total
+                                    seenPresented:NO];
+    });
 }
 
 // 弹窗看守：每 0.5 秒查全局窗根 VC 的 presented 链。见过
@@ -5364,8 +5564,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     blur.tag = 9002;
     blur.userInteractionEnabled = NO;
     [card addSubview:blur];
-    // 卡内只再叠一层：文本区/选中预览/图标键共用
-    // STOCRTextOverlayColor 同一层底（见下），外框不再叠。
+    // 卡内不再叠底：文本区/选中预览透明、词块/图标键实色
+    // 浮在毛玻璃上（HammerIt 原参数，见 STOCRTextOverlayColor）。
     CGFloat cardW = frame.size.width;
     if (!hostSheet) {
         // 本地兜底把手 + 上下滑拖动（真 sheet 用系统把手）。
@@ -6247,11 +6447,19 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             if (message.length) [strong showToast:message];
             return;
         }
+        // OCR 回退说明（百度/腾讯没密钥或失败回退系统
+        // Vision）不许在翻译路上被吞：各分支提示都带上它
+        // （夕熙定回退要给说明，测试/实际识别一致）。
+        NSString *ocrNotice = message.length ? message : nil;
         if (STTranslateServiceValue() == STTranslateServiceOff) {
             [strong hideScanLine];
             strong->_ocrInFlight = NO;
             [strong showOCRResult:text translated:nil
-                           notice:@"翻译服务未开启，请在设置→翻译服务开启"];
+                           notice:ocrNotice
+                ? [NSString stringWithFormat:
+                    @"%@；翻译服务未开启，请在设置→翻译服务开启",
+                    ocrNotice]
+                : @"翻译服务未开启，请在设置→翻译服务开启"];
             return;
         }
         if (STTranslateServiceValue() == STTranslateServiceSystem) {
@@ -6269,8 +6477,14 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                 [strong->_toastLabel removeFromSuperview];
                 strong->_toastLabel = nil;
                 ++strong->_toastToken;
+                // OCR 回退说明照常给：胶囊提示不抢系统弹窗
+                // 呈现（弹窗在上、胶囊在下短暂露出）。
+                if (ocrNotice) [strong showProgressToast:ocrNotice];
             } else {
-                [strong showToast:@"系统翻译弹窗打开失败"];
+                [strong showToast:ocrNotice
+                    ? [NSString stringWithFormat:
+                        @"%@；系统翻译弹窗打开失败", ocrNotice]
+                    : @"系统翻译弹窗打开失败"];
             }
             return;
         }
@@ -6283,10 +6497,17 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             // 译文随结果一起进 sheet：默认显示译文，标题行看
             // 原文键亮起，翻译按钮切为复制译文；失败原因随
             // sheet 提示，不在 SpringBoard 另弹盖住宿主 sheet。
+            // OCR 回退说明与翻译提示合并，不互相吞。
+            NSString *notice = errorMessage.length ? errorMessage
+                : (result.length ? nil : @"翻译失败");
+            if (ocrNotice)
+                notice = notice.length
+                    ? [NSString stringWithFormat:@"%@；%@",
+                        ocrNotice, notice]
+                    : ocrNotice;
             [strong2 showOCRResult:text
                         translated:result.length ? result : nil
-                            notice:errorMessage.length ? errorMessage
-                                : (result.length ? nil : @"翻译失败")];
+                            notice:notice];
         });
     });
 }
@@ -7473,14 +7694,28 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             [todo addObject:seg];
             [texts addObject:text];
         }
+        // OCR 换路说明（选了百度/腾讯 OCR 时全屏固定走
+        // 系统 Vision 取坐标）不许吞：与翻译提示合并显示。
+        NSString *ocrNotice = (segments.count && message.length)
+            ? message : nil;
+        NSString *(^withOCRNotice)(NSString *) =
+            ^NSString *(NSString *other) {
+            if (!ocrNotice) return other;
+            return other.length
+                ? [NSString stringWithFormat:@"%@；%@",
+                    ocrNotice, other]
+                : ocrNotice;
+        };
         if (!todo.count) {
             strong->_ocrInFlight = NO;
             // 等待期已滑后台/切走：关译文且不把提示带到别的 App。
             BOOL ownerLeft = [strong stTranslateOwnerLeft];
             [strong hideTranslateOverlay]; // 撤等待期拦截层
             if (!ownerLeft)
-                [strong showToast:message.length ? message
-                    : @"屏幕文字已是目标语言，无需翻译"];
+                [strong showToast:withOCRNotice(segments.count
+                    ? @"屏幕文字已是目标语言，无需翻译"
+                    : (message.length ? message
+                        : @"屏幕文字已是目标语言，无需翻译"))];
             return;
         }
         NSString *joined = [texts componentsJoinedByString:@"\n"];
@@ -7512,8 +7747,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                     [strong2 hideTranslateOverlay];
                     return;
                 }
-                if (error.length)
-                    [strong2 showToast:error];
+                if (error.length || ocrNotice)
+                    [strong2 showToast:withOCRNotice(error)];
                 [strong2 showTranslateOverlaySegments:todo
                     translations:lines image:image inRect:rect];
                 return;
@@ -7527,7 +7762,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 BOOL ownerLeft = [strong2 stTranslateOwnerLeft];
                 [strong2 hideTranslateOverlay]; // 撤等待期拦截层
                 if (!ownerLeft)
-                    [strong2 showToast:error.length ? error : @"翻译失败"];
+                    [strong2 showToast:withOCRNotice(
+                        error.length ? error : @"翻译失败")];
                 return;
             }
             // 逐段补译：串行递归，单段失败留原文不挡其余。
@@ -7551,11 +7787,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                         [s hideTranslateOverlay]; // 已切走不带译文过去
                     } else if (!segSucceeded) {
                         [s hideTranslateOverlay];
-                        [s showToast:segError.length ? segError
-                            : @"翻译失败"];
+                        [s showToast:withOCRNotice(
+                            segError.length ? segError
+                                : @"翻译失败")];
                     } else {
-                        if (segError.length)
-                            [s showToast:segError];
+                        if (segError.length || ocrNotice)
+                            [s showToast:withOCRNotice(segError)];
                         [s showTranslateOverlaySegments:todo
                             translations:out image:image inRect:rect];
                     }
@@ -9193,14 +9430,34 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     [modeSeg addTarget:self action:@selector(ocrSelectModeChanged:)
       forControlEvents:UIControlEventValueChanged];
     [card addSubview:modeSeg];
+    // 逐词词块专用 LayoutManager（圆角块+间隔缝绘制）必须
+    // 走正规 TextKit 栈构造（storage->layoutManager->container
+    // ->initWithFrame:textContainer:）。#370 用
+    // replaceLayoutManager 硬换 UITextView 自建栈的
+    // layoutManager，真机正文整段/逐行/逐词全不画字、只剩
+    // 白底（预览框没换所以占位字正常，#367 换之前正文
+    // 正常）——硬换后新 layoutManager 与 textStorage 的
+    // 连接不成立，glyph 根本没画。容器宽跟随文本视图、
+    // 高不跟随（长文本滚动），与系统自建栈口径一致。
+    NSTextStorage *ocrStorage = [[NSTextStorage alloc] init];
+    STOCRWordChipLayoutManager *ocrLayoutManager =
+        [[STOCRWordChipLayoutManager alloc] init];
+    [ocrStorage addLayoutManager:ocrLayoutManager];
+    NSTextContainer *ocrContainer = [[NSTextContainer alloc]
+        initWithSize:CGSizeMake(cardBounds.size.width - 32,
+                                CGFLOAT_MAX)];
+    ocrContainer.widthTracksTextView = YES;
+    ocrContainer.heightTracksTextView = NO;
+    [ocrLayoutManager addTextContainer:ocrContainer];
     UITextView *tv = [[UITextView alloc]
         initWithFrame:CGRectMake(16, 158, cardBounds.size.width - 32,
-                                 cardBounds.size.height - 158 - 16)];
-    // 逐词词块专用 LayoutManager（圆角块+间隔缝绘制）；
-    // 只换 layoutManager，UITextView 自建的 textStorage/
-    // textContainer 尺寸与滚动口径全保留，整段/逐行不受影响。
-    [tv.textContainer replaceLayoutManager:
-        [[STOCRWordChipLayoutManager alloc] init]];
+                                 cardBounds.size.height - 158 - 16)
+        textContainer:ocrContainer];
+    // 栈保活：storage/layoutManager 挂 tv 关联对象，卡片
+    // 在场期间不释放，免局部变量出作用域后正文又变空白。
+    objc_setAssociatedObject(tv, &STOCRTextStackKey,
+        @[ocrStorage, ocrLayoutManager],
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     tv.tag = 9101;
     tv.editable = NO;
     tv.selectable = YES;
@@ -9218,6 +9475,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     };
     tv.delegate = self; // 整段点链接弹窗打开/复制，逐行/逐词只选中不跳转
     tv.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
+    // 正文色双保险：attributed 已带 labelColor，textColor 再
+    // 明写一遍，免任何路径重标注漏前景色时默认色在白叠底
+    // 上看不见（浅色黑字/深色白字跟系统）。
+    tv.textColor = UIColor.labelColor;
     tv.attributedText = [self stOCRAttributedText:text
         wordChips:[self stOCRSelectMode] == 2];
     objc_setAssociatedObject(tv, &STOCRSelectModeKey,
@@ -9252,9 +9513,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selectPan.delegate = self; // 只做收触摸范围/模式门控
     [card addGestureRecognizer:selectPan];
     tv.selectable = [self stOCRSelectMode] == 0;
-    // 文字展示照 HammerIt 布局但不要线条框住：文本区白底叠
-    // （系统白半透，深色自动黑），无边框线，靠白底分层。
-    tv.backgroundColor = STOCRTextOverlayColor();
+    // 文本区容器底透明（HammerIt flowView 无叠底）：整段/
+    // 逐行黑字直接落在毛玻璃上，逐词靠纯白词块分层。
+    tv.backgroundColor = UIColor.clearColor;
     // 长文本滚动条常开、指示条贴右缘不压文字；打开卡片
     // 闪一下提示能滚。直接上下滑即滚，不用找滚动条。
     tv.showsVerticalScrollIndicator = YES;
@@ -9283,7 +9544,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 上方，整行可上下拉卡片。
     UIView *bar = [[UIView alloc] initWithFrame:CGRectZero];
     bar.tag = 9109;
-    bar.backgroundColor = UIColor.clearColor; // 无边线，预览同层叠底
+    bar.backgroundColor = UIColor.clearColor; // 透明，毛玻璃透出
     bar.layer.cornerRadius = 14;
     bar.layer.cornerCurve = kCACornerCurveContinuous;
     bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -9329,7 +9590,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
          (long)llround(fontSlider.value)], CGRectZero, 9126)];
 
     // 复制选中键（标题行、看原文左边，默认隐藏、有选中文字
-    // 才出现）：与整行图标同款（同层叠底+蓝双调图标+注释），
+    // 才出现）：与整行图标同款（实色底+蓝双调图标+注释），
     // 逐行/逐词注释带「复制N行/N词」计数，整段注释「复制选中」。
     // 位置由 stOCRLayoutToolbarInCard 按可见键依次排。
     UIButton *selCopy = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -9338,7 +9599,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     [selCopy setImage:STOCRDuotoneIcon(@"copy", UIColor.systemBlueColor)
              forState:UIControlStateNormal];
     selCopy.tintColor = UIColor.systemBlueColor;
-    selCopy.backgroundColor = STOCRTextOverlayColor(); // 图标底=文字区同层叠底
+    selCopy.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
     selCopy.layer.cornerRadius = 10;
     selCopy.layer.cornerCurve = kCACornerCurveContinuous;
     selCopy.accessibilityLabel = @"复制选中文字";
@@ -9358,10 +9619,15 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     selPreview.font = [UIFont systemFontOfSize:[self stOCRFontSize]];
     selPreview.text = @"选中文字在此处预览";
     selPreview.textColor = UIColor.secondaryLabelColor;
-    selPreview.backgroundColor = STOCRTextOverlayColor(); // 与文本区同层叠底、无边线
+    // 预览照 HammerIt previewField 原参数：透明底 + 灰色
+    // 50% 边框（grayColor alpha 0.5）、边框宽 1、圆角 10，
+    // 毛玻璃从预览框里透出来，不再叠白底。
+    selPreview.backgroundColor = UIColor.clearColor;
     selPreview.layer.cornerRadius = 10;
     selPreview.layer.cornerCurve = kCACornerCurveContinuous;
-    selPreview.layer.borderWidth = 0;
+    selPreview.layer.borderWidth = 1;
+    selPreview.layer.borderColor =
+        [UIColor.grayColor colorWithAlphaComponent:0.5].CGColor;
     selPreview.editable = NO;
     selPreview.selectable = NO;
     selPreview.scrollEnabled = YES;
@@ -9388,7 +9654,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     copy.frame = CGRectMake(12, 14, 42, 34);
     [copy setImage:STOCRDuotoneIcon(@"copy", UIColor.systemBlueColor)
           forState:UIControlStateNormal];
-    copy.backgroundColor = STOCRTextOverlayColor(); // 图标底=文字区同层叠底
+    copy.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
     copy.layer.cornerRadius = 10;
     copy.layer.cornerCurve = kCACornerCurveContinuous;
     copy.accessibilityLabel = translateOn ? @"复制原文" : @"复制全部";
@@ -9410,7 +9676,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [translate setImage:STOCRDuotoneIcon(@"translate",
                                              UIColor.systemGreenColor)
                    forState:UIControlStateNormal];
-        translate.backgroundColor = STOCRTextOverlayColor(); // 图标底=文字区同层叠底
+        translate.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
         translate.layer.cornerRadius = 10;
         translate.layer.cornerCurve = kCACornerCurveContinuous;
         translate.accessibilityLabel = @"翻译";
@@ -9441,7 +9707,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 forState:UIControlStateNormal];
         toggle.hidden = YES;
         toggle.enabled = NO;
-        toggle.backgroundColor = STOCRTextOverlayColor(); // 图标底=文字区同层叠底
+        toggle.backgroundColor = STOCRTextOverlayColor(); // 图标键实色底（HammerIt 按钮白块）
         toggle.layer.cornerRadius = 10;
         toggle.layer.cornerCurve = kCACornerCurveContinuous;
         toggle.accessibilityLabel = @"看原文";
@@ -9818,6 +10084,14 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 CFSTR("com.netskao.screenshottools.ocrhostsheet"),
                 NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
+            // 选区系统翻译弹窗派发：宿主进程触发 _translate:
+            // （SB 进程触发系统不呈现，见 stPresentSystem-
+            // TranslationPopup 根因注释）。
+            CFNotificationCenterAddObserver(
+                darwin, NULL, STSnapDarwinCallback,
+                CFSTR("com.netskao.screenshottools.systranslatepopup"),
+                NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
             return;
         }
         NSArray<NSString *> *names = @[
@@ -9829,6 +10103,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             @"com.netskao.screenshottools.snap.history",
             (__bridge NSString *)ST_SCROLLSHOT_ALIVE,
             @"com.netskao.screenshottools.ocrhostsheet.ack",
+            @"com.netskao.screenshottools.systranslatepopup.ack",
         ];
         for (NSString *name in names) {
             CFNotificationCenterAddObserver(
@@ -9940,6 +10215,16 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     if ([event isEqualToString:
             @"com.netskao.screenshottools.ocrhostsheet.ack"]) {
         [self stOCRHostSheetAcked];
+        return;
+    }
+    if ([event isEqualToString:
+            @"com.netskao.screenshottools.systranslatepopup"]) {
+        [self handleSystemTranslatePopupDarwin];
+        return;
+    }
+    if ([event isEqualToString:
+            @"com.netskao.screenshottools.systranslatepopup.ack"]) {
+        [self stSystemTranslatePopupAcked];
         return;
     }
     if ([event isEqualToString:(__bridge NSString *)ST_SCROLLSHOT_ALIVE]) {
