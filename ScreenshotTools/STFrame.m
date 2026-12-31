@@ -306,6 +306,161 @@ BOOL STReadFrameFolder(NSURL *folder, NSData **outPNG, NSData **outCFG) {
     return YES;
 }
 
+// ------------------------------------------------ 滚动长截图素材兼容
+// manifest.json 结构（长截图素材包）：键=平铺 PNG 文件名，值含
+// model/color/family/size[宽,高]/screen[x0,y0,x1,y1]（壳像素坐标），
+// 缩略图在 thumbs/<同名 PNG>。只认统一目录一份，不扫旧候选目录
+// （旧目录是长截图插件自己的兜底，截图工具不掺和）。
+static BOOL STScrollshotNumberArray(id value, NSUInteger count) {
+    if (![value isKindOfClass:NSArray.class] ||
+        ((NSArray *)value).count != count) return NO;
+    for (id n in (NSArray *)value)
+        if (![n isKindOfClass:NSNumber.class]) return NO;
+    return YES;
+}
+NSArray<NSDictionary *> *STScrollshotFrameItems(void) {
+    NSString *root = STScrollshotMockupFolder();
+    NSData *data = [NSData dataWithContentsOfFile:
+        [root stringByAppendingPathComponent:@"manifest.json"]];
+    id json = data.length ? [NSJSONSerialization JSONObjectWithData:data
+        options:0 error:nil] : nil;
+    if (![json isKindOfClass:NSDictionary.class]) return @[];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
+    // 文件名排序遍历：同名去重时留哪套结果确定，不随字典序漂移。
+    NSArray<NSString *> *files = [[(NSDictionary *)json allKeys]
+        sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    for (NSString *file in files) {
+        // 只认平铺 PNG：带路径分隔/隐藏文件/非 png 一律剔除，
+        // 防 manifest 写出目录外路径。
+        if (![file isKindOfClass:NSString.class] || !file.length ||
+            [file hasPrefix:@"."] || [file containsString:@"/"] ||
+            ![file.pathExtension.lowercaseString isEqualToString:@"png"])
+            continue;
+        id value = [(NSDictionary *)json objectForKey:file];
+        if (![value isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *entry = value;
+        if (!STScrollshotNumberArray(entry[@"size"], 2) ||
+            !STScrollshotNumberArray(entry[@"screen"], 4)) continue;
+        double w = [((NSArray *)entry[@"size"])[0] doubleValue];
+        double h = [((NSArray *)entry[@"size"])[1] doubleValue];
+        double x0 = [((NSArray *)entry[@"screen"])[0] doubleValue];
+        double y0 = [((NSArray *)entry[@"screen"])[1] doubleValue];
+        double x1 = [((NSArray *)entry[@"screen"])[2] doubleValue];
+        double y1 = [((NSArray *)entry[@"screen"])[3] doubleValue];
+        if (w < 16 || h < 16 || w > 8192 || h > 8192 ||
+            x0 < 0 || y0 < 0 || x1 > w || y1 > h ||
+            x1 - x0 < 16 || y1 - y0 < 16) continue;
+        NSString *pngPath = [root stringByAppendingPathComponent:file];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:pngPath isDirectory:&isDir] || isDir)
+            continue;
+        NSString *model = [entry[@"model"] isKindOfClass:NSString.class]
+            ? entry[@"model"] : @"";
+        NSString *color = [entry[@"color"] isKindOfClass:NSString.class]
+            ? entry[@"color"] : @"";
+        NSString *name = model.length
+            ? (color.length ? [NSString stringWithFormat:@"%@ · %@", model, color]
+                            : model)
+            : file.stringByDeletingPathExtension;
+        if ([seenNames containsObject:name]) continue; // 同名去重
+        [seenNames addObject:name];
+        NSString *family = [entry[@"family"] isKindOfClass:NSString.class]
+            ? entry[@"family"] : @"";
+        [items addObject:@{
+            @"id": STFrameIdentifierForFolderName(
+                [@"scrollshot:" stringByAppendingString:file]),
+            @"name": name, @"model": model, @"color": color,
+            @"family": family, @"file": file, @"pngPath": pngPath,
+            @"thumbPath": [[root stringByAppendingPathComponent:@"thumbs"]
+                stringByAppendingPathComponent:file],
+            @"size": entry[@"size"], @"screen": entry[@"screen"],
+        }];
+    }
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                    NSDictionary *b) {
+        NSInteger fa = [a[@"family"] isEqualToString:@"iPhone"] ? 0
+            : ([a[@"family"] isEqualToString:@"iPad"] ? 1 : 2);
+        NSInteger fb = [b[@"family"] isEqualToString:@"iPhone"] ? 0
+            : ([b[@"family"] isEqualToString:@"iPad"] ? 1 : 2);
+        if (fa != fb) return fa < fb ? NSOrderedAscending : NSOrderedDescending;
+        NSComparisonResult r = [a[@"model"] compare:b[@"model"]
+            options:NSNumericSearch];
+        if (r != NSOrderedSame) return r;
+        r = [a[@"color"] compare:b[@"color"]];
+        if (r != NSOrderedSame) return r;
+        return [a[@"file"] compare:b[@"file"]];
+    }];
+    return items;
+}
+UIImage *STScrollshotFrameThumbnail(NSDictionary *item) {
+    NSString *file = item[@"file"];
+    if (!file.length) return nil;
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 220;
+    });
+    UIImage *cached = [cache objectForKey:file];
+    if (cached) return cached;
+    NSString *thumbPath = item[@"thumbPath"];
+    UIImage *img = thumbPath.length
+        ? [UIImage imageWithContentsOfFile:thumbPath] : nil;
+    if (!img) {
+        NSString *pngPath = item[@"pngPath"];
+        CGImageSourceRef src = pngPath.length ? CGImageSourceCreateWithURL(
+            (__bridge CFURLRef)[NSURL fileURLWithPath:pngPath], NULL) : NULL;
+        if (src) {
+            NSDictionary *opts = @{
+                (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @240,
+            };
+            CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+                src, 0, (__bridge CFDictionaryRef)opts);
+            if (thumb) {
+                img = [UIImage imageWithCGImage:thumb];
+                CGImageRelease(thumb);
+            }
+            CFRelease(src);
+        }
+    }
+    if (img) [cache setObject:img forKey:file];
+    return img;
+}
+// 按 id 找长截图素材并读出 PNG + 合成 CFG（screen 矩形即 quad 四角）。
+// manifest size 与 PNG 实际像素不一致时 screen 按比例换算，
+// 不让过期 manifest 把屏幕区贴偏。
+static BOOL STReadScrollshotFrame(NSString *uuid, NSData **outPNG,
+                                  NSData **outCFG) {
+    NSDictionary *found = nil;
+    for (NSDictionary *item in STScrollshotFrameItems())
+        if ([item[@"id"] isEqualToString:uuid]) { found = item; break; }
+    if (!found) return NO;
+    NSData *png = STReadFile([NSURL fileURLWithPath:found[@"pngPath"]],
+                             ST_PNG_LIMIT);
+    UIImage *shell = png.length ? STReadPNG(png, 0) : nil;
+    if (!shell) return NO;
+    double mw = [((NSArray *)found[@"size"])[0] doubleValue];
+    double mh = [((NSArray *)found[@"size"])[1] doubleValue];
+    double sx = shell.size.width / mw, sy = shell.size.height / mh;
+    double x0 = [((NSArray *)found[@"screen"])[0] doubleValue] * sx;
+    double y0 = [((NSArray *)found[@"screen"])[1] doubleValue] * sy;
+    double x1 = [((NSArray *)found[@"screen"])[2] doubleValue] * sx;
+    double y1 = [((NSArray *)found[@"screen"])[3] doubleValue] * sy;
+    NSString *cfgText = [NSString stringWithFormat:
+        @"tl=%.12g,%.12g\ntr=%.12g,%.12g\nbr=%.12g,%.12g\nbl=%.12g,%.12g\n",
+        x0, y0, x1, y0, x1, y1, x0, y1];
+    NSData *cfg = [cfgText dataUsingEncoding:NSUTF8StringEncoding];
+    STQuad quad;
+    if (!STDecodeConfig(cfg, shell.size.width, shell.size.height,
+                        &quad, NULL, NULL)) return NO;
+    if (outPNG) *outPNG = png;
+    if (outCFG) *outCFG = cfg;
+    return YES;
+}
+
 NSString *STSelectedFrame(void) {
     return [STActiveFrame openWithError:NULL].identifier;
 }
@@ -323,7 +478,10 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
         uuid=identifier?[[NSUUID alloc] initWithUUIDString:identifier].UUIDString:nil;
         if (!uuid) return STSelectError(error,1,@"请选择一套有效素材。");
         NSURL *folder=STFrameFolder(uuid);
-        if (!folder || !STReadFrameFolder(folder,&png,&cfg))
+        // 自有素材文件夹优先；找不到再按长截图素材 id 解析
+        // （manifest 平铺 PNG + screen 合成 CFG），发布口径一致。
+        if ((!folder || !STReadFrameFolder(folder,&png,&cfg)) &&
+            !STReadScrollshotFrame(uuid,&png,&cfg))
             return STSelectError(error,2,@"这套素材文件夹里缺少 PNG 或 CFG，未切换。");
         shell=STReadPNG(png,0);
         if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL))
@@ -478,6 +636,123 @@ BOOL STRotateShellForAspect(CGFloat shotAspect, UIImage **overlay, STQuad *q,
     return YES;
 }
 
+// ------------------------------------------------ 透明通道蒙版开口
+// 壳图屏幕开口是透明的，机身轮廓外也是透明的，单看 alpha 分不清；
+// 从屏幕区中心在 quad 包围矩形内对 alpha<128 做连通域填充，填到的
+// 才是真开口（刘海/灵动岛不透明，自然排除）。擦除蒙版 alpha：
+// 开口内 = 壳图 alpha（抗锯齿边缘半透保留）；开口外且壳图透明
+// （圆角外/轮廓外）= 255 擦掉原图；开口外但壳图不透明（岛/边框）
+// = 0 不擦（壳图盖上即可，长图顶段盖不到岛时也不挖透明洞）。
+// 合成时原图先方框满屏贴 quad，再 destination-out 擦开口外，
+// 最后壳图盖上——方壳满屏、圆壳跟壳，不猜圆角半径。长截图素材
+// 的 screen 矩形与自有 cfg quad 同走此路。开口连通域太小（壳图
+// 无透明开口/半透玻璃盖住）返回 nil，调用方回退原合成不擦。
+static CGImageRef STCreateEraseMask(CGImageRef frame, int x0, int y0,
+                                    int x1, int y1) {
+    size_t W = CGImageGetWidth(frame), H = CGImageGetHeight(frame);
+    if (!W || !H || W * H > 20000000 || x1 <= x0 || y1 <= y0 ||
+        x0 < 0 || y0 < 0 || x1 > (int)W || y1 > (int)H) return NULL;
+    size_t screenArea = (size_t)(x1 - x0) * (size_t)(y1 - y0);
+    uint8_t *buf = calloc(W * H * 4, 1);
+    uint8_t *visited = calloc(W * H, 1);
+    uint32_t *stack = malloc(screenArea * sizeof(uint32_t));
+    if (!buf || !visited || !stack) {
+        free(buf); free(visited); free(stack);
+        return NULL;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, W, H, 8, W * 4, cs,
+                                             kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(buf); free(visited); free(stack); return NULL; }
+    // bitmap buffer 首行 = 壳图顶行（与长截图插件实测同一约定）。
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)W, (CGFloat)H), frame);
+    CGContextRelease(ctx);
+    int seedX = (x0 + x1) / 2, seedY = (y0 + y1) / 2;
+    if (buf[((size_t)seedY * W + (size_t)seedX) * 4 + 3] >= 128) {
+        seedX = -1;
+        int midY = (y0 + y1) / 2, midX = (x0 + x1) / 2;
+        for (int x = x0; x < x1 && seedX < 0; x++)
+            if (buf[((size_t)midY * W + (size_t)x) * 4 + 3] < 128) {
+                seedX = x; seedY = midY;
+            }
+        for (int y = y0; y < y1 && seedX < 0; y++)
+            if (buf[((size_t)y * W + (size_t)midX) * 4 + 3] < 128) {
+                seedX = midX; seedY = y;
+            }
+        if (seedX < 0) { free(buf); free(visited); free(stack); return NULL; }
+    }
+    size_t sp = 0, count = 0;
+    size_t seed = (size_t)seedY * W + (size_t)seedX;
+    visited[seed] = 1;
+    stack[sp++] = (uint32_t)seed;
+    while (sp > 0) {
+        size_t idx = stack[--sp];
+        count++;
+        long x = (long)(idx % W), y = (long)(idx / W);
+        const long dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+        for (int i = 0; i < 4; i++) {
+            long nx = x + dx[i], ny = y + dy[i];
+            // 只在 quad 包围矩形内填充：轮廓外透明区填不到，不漏角。
+            if (nx < x0 || nx >= x1 || ny < y0 || ny >= y1) continue;
+            size_t n = (size_t)ny * W + (size_t)nx;
+            if (visited[n] || buf[n * 4 + 3] >= 128) continue;
+            visited[n] = 1;
+            stack[sp++] = (uint32_t)n;
+        }
+    }
+    free(stack);
+    if (count < screenArea / 5) { free(buf); free(visited); return NULL; }
+    for (size_t i = 0; i < W * H; i++) {
+        uint8_t a = buf[i * 4 + 3];
+        buf[i * 4] = 0; buf[i * 4 + 1] = 0; buf[i * 4 + 2] = 0;
+        buf[i * 4 + 3] = visited[i] ? a : (a < 128 ? 255 : 0);
+    }
+    free(visited);
+    cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef outCtx = CGBitmapContextCreate(buf, W, H, 8, W * 4, cs,
+                                                kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!outCtx) { free(buf); return NULL; }
+    CGImageRef mask = CGBitmapContextCreateImage(outCtx);
+    CGContextRelease(outCtx);
+    free(buf);
+    return mask;
+}
+// 蒙版内存缓存：键含壳图指针（LRU 素材缓存指针稳定）+ 尺寸 + quad，
+// 换素材/旋转壳图指针变即重算；失败（无开口）也缓存空标记，
+// 不每次合成重扫像素。预热时提前算，点套壳不等待连通域填充。
+static UIImage *STEraseMaskForShell(UIImage *overlay, STQuad q) {
+    if (!overlay.CGImage) return nil;
+    CGFloat w = CGImageGetWidth(overlay.CGImage);
+    CGFloat h = CGImageGetHeight(overlay.CGImage);
+    double minX = q.p[0].x, maxX = q.p[0].x, minY = q.p[0].y, maxY = q.p[0].y;
+    for (int i = 1; i < 4; i++) {
+        minX = fmin(minX, q.p[i].x); maxX = fmax(maxX, q.p[i].x);
+        minY = fmin(minY, q.p[i].y); maxY = fmax(maxY, q.p[i].y);
+    }
+    int x0 = MAX(0, (int)floor(minX)), y0 = MAX(0, (int)floor(minY));
+    int x1 = MIN((int)w, (int)ceil(maxX)), y1 = MIN((int)h, (int)ceil(maxY));
+    if (x1 - x0 < 16 || y1 - y0 < 16) return nil;
+    static NSCache<NSString *, id> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 4;
+    });
+    NSString *key = [NSString stringWithFormat:@"%p|%.0fx%.0f|%d,%d,%d,%d",
+        overlay, w, h, x0, y0, x1, y1];
+    id cached = [cache objectForKey:key];
+    if (cached) return cached == NSNull.null ? nil : cached;
+    CGImageRef maskCG = STCreateEraseMask(overlay.CGImage, x0, y0, x1, y1);
+    UIImage *mask = maskCG
+        ? [UIImage imageWithCGImage:maskCG scale:1
+                        orientation:UIImageOrientationUp] : nil;
+    if (maskCG) CGImageRelease(maskCG);
+    [cache setObject:mask ?: NSNull.null forKey:key];
+    return mask;
+}
+
 static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, BOOL region);
 // 整屏截图套壳：cfg+png 原合成，整屏图精确贴合屏幕区，不做填充改造。
 UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
@@ -555,6 +830,33 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, B
     if (!background) return nil;
     CGFloat outW=ceil(w*scale), outH=ceil(h*scale);
     CGRect canvas=CGRectMake(0,0,outW,outH);
+    // 透明通道蒙版开口：壳图有透明开口时原图方框满屏后擦掉开口外
+    // （圆角外不露原图、方壳满屏）；无开口回退原合成。带 blendMode
+    // 绘制擦除，普通 drawInRect 忽略混合模式会把蒙版涂黑。
+    UIImage *mask=STEraseMaskForShell(overlay,q);
+    if (mask) {
+        CGImageRef bgCG=[context createCGImage:
+            [background imageByCroppingToRect:canvas] fromRect:canvas];
+        if (bgCG) {
+            UIImage *bg=[UIImage imageWithCGImage:bgCG];
+            CGImageRelease(bgCG);
+            UIGraphicsImageRendererFormat *fmt=
+                [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale=1; fmt.opaque=NO;
+            fmt.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
+            UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(outW,outH) format:fmt];
+            UIImage *output=[renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                (void)ctx;
+                [bg drawInRect:canvas];
+                [mask drawInRect:canvas
+                       blendMode:kCGBlendModeDestinationOut alpha:1.0];
+                [overlay drawInRect:canvas];
+            }];
+            if (output.CGImage) return output;
+        }
+    }
     CIImage *shell=[CIImage imageWithCGImage:overlay.CGImage];
     if (scale!=1) shell=[shell imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
     // 原合成：屏幕图透视贴合 cfg 屏幕区，壳 PNG 叠上；壳外透明区
@@ -772,6 +1074,29 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
             CGContextRestoreGState(cg);
         }
         CGContextRestoreGState(cg);
+        // 透明通道蒙版开口：内容方框满屏后擦上下圆角外（中段侧边
+        // 由平铺壳带盖住）；蒙版不透明区不擦，灵动岛不挖透明洞。
+        UIImage *mask = STEraseMaskForShell(overlay, q);
+        if (mask.CGImage) {
+            CGFloat eraseH = screen.size.height / 2.0;
+            struct { CGFloat srcY; CGFloat dstY; } slices[2] = {
+                { screen.origin.y, topH },
+                { screen.origin.y + eraseH, bottomY - eraseH * k },
+            };
+            for (int i = 0; i < 2; i++) {
+                CGImageRef piece = CGImageCreateWithImageInRect(mask.CGImage,
+                    CGRectMake(screen.origin.x, slices[i].srcY,
+                               screen.size.width, eraseH));
+                if (!piece) continue;
+                [[UIImage imageWithCGImage:piece scale:1
+                               orientation:UIImageOrientationUp]
+                    drawInRect:CGRectMake(screen.origin.x * k, slices[i].dstY,
+                                          screen.size.width * k, eraseH * k)
+                     blendMode:kCGBlendModeDestinationOut alpha:1.0];
+                CGImageRelease(piece);
+            }
+            (void)mask; // 保活到擦除完成
+        }
         // 壳三段叠上：顶/底原样，中段安静带平铺（末带裁剪不压扁）。
         if (topImg) [topImg drawInRect:CGRectMake(0, 0, outW, topH)];
         CGFloat bandOutH = bandH * k;
@@ -843,7 +1168,11 @@ void STPrewarmActiveFrame(void) {
             if (frame.kind == STFrameBuiltin) {
                 STBuiltinFrameShell(NULL, NULL);
             } else if (frame.kind == STFrameCustom) {
-                [frame loadShell:NULL quad:NULL reason:NULL];
+                UIImage *shell = nil;
+                STQuad quad;
+                // 连透明通道蒙版一起预热，点套壳不等待连通域填充。
+                if ([frame loadShell:&shell quad:&quad reason:NULL] && shell)
+                    STEraseMaskForShell(shell, quad);
             }
         }
     });

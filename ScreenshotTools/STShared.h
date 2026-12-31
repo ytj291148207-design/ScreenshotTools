@@ -28,6 +28,12 @@ static inline NSString *STAssetRootFolder(void) {
 static inline NSString *STFrameLibraryFolder(void) {
     return [STAssetRootFolder() stringByAppendingPathComponent:@"套壳素材"];
 }
+// 滚动长截图素材（与长截图插件共用一份，夕熙定统一目录）：
+// manifest.json + 平铺 PNG + thumbs/。截图工具在套壳功能里
+// 单独入口列出，不与自有套壳素材混排。
+static inline NSString *STScrollshotMockupFolder(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"滚动长截图素材"];
+}
 static inline NSString *STWatermarkLibraryFolder(void) {
     return [STAssetRootFolder() stringByAppendingPathComponent:@"水印素材"];
 }
@@ -140,14 +146,15 @@ static inline void STEnsureCustomIconGuide(void) {
         [expected writeToFile:path atomically:YES])
         chmod(path.fileSystemRepresentation, 0644);
 }
-// 建齐素材根+五夹（755 跨进程可读）并补齐图标命名说明；
+// 建齐素材根+六夹（755 跨进程可读）并补齐图标命名说明；
 // 已存在不动作，失败静默（沙盒进程可能建不了，
 // postinst/设置/SpringBoard 会建）。
 static inline void STEnsureAssetFolders(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *dirs = @[STAssetRootFolder(),
-        STFrameLibraryFolder(), STWatermarkLibraryFolder(),
-        STHistoryFolder(), STCustomIconFolder(), STBGMFolderPath()];
+        STFrameLibraryFolder(), STScrollshotMockupFolder(),
+        STWatermarkLibraryFolder(), STHistoryFolder(),
+        STCustomIconFolder(), STBGMFolderPath()];
     for (NSString *dir in dirs) {
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
                        attributes:@{NSFilePosixPermissions: @0755}

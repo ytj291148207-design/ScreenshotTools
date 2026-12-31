@@ -289,7 +289,8 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
     dispatch_once(&once, ^{
         tableNames = [NSSet setWithArray:@[
             @"STTriggerModeController", @"STFrameSettingsController",
-            @"STFrameLibraryController", @"STWatermarkSettingsController",
+            @"STFrameLibraryController", @"STScrollshotFrameLibraryController",
+            @"STWatermarkSettingsController",
             @"STWatermarkLibraryController",
             @"STEditorToolsSettingsController",
             @"STActionBarSettingsController",
@@ -849,6 +850,108 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 @end
 
+// 长截图素材单独入口：列滚动长截图素材（manifest 平铺素材），
+// 不与自有套壳素材混排；点选即选用为当前套壳（发布口径与自有
+// 素材一致），共享素材只读——不在这里删除/重命名/重新定位。
+@interface STScrollshotFrameLibraryController : STSettingsTableController
+@property(nonatomic, strong) NSArray<NSDictionary *> *items;
+@property(nonatomic, copy) NSString *selection;
+@end
+@implementation STScrollshotFrameLibraryController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"长截图素材";
+    self.tableView.rowHeight = 70;
+    STMigrateLegacyAssetFoldersIfNeeded();
+    STEnsureAssetFolders();
+    self.selection = STSelectedFrame();
+    self.items = STScrollshotFrameItems();
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 每次回来重扫：素材包刚解压进统一目录不用杀设置。
+    self.selection = STSelectedFrame();
+    self.items = STScrollshotFrameItems();
+    [self.tableView reloadData];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table
+    numberOfRowsInSection:(NSInteger)section {
+    return self.items.count ? (NSInteger)self.items.count : 1;
+}
+- (UITableViewCell *)tableView:(UITableView *)table
+    cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *c = cell.defaultContentConfiguration;
+    if (!self.items.count) {
+        c.text = @"未找到长截图素材";
+        c.secondaryText = @"把素材包解压到 /var/mobile/截图工具/滚动长截图素材";
+        c.image = STSettingIconNamedTinted(@"gallery", 26.0,
+                                           UIColor.systemTealColor);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.contentConfiguration = c;
+        return cell;
+    }
+    NSDictionary *item = self.items[path.row];
+    BOOL on = [self.selection isEqual:item[@"id"]];
+    c.text = item[@"name"];
+    c.secondaryText = on ? @"当前正在使用" : @"点击选用";
+    UIImage *thumb = STScrollshotFrameThumbnail(item);
+    if (thumb) {
+        c.image = thumb;
+        c.imageProperties.maximumSize = CGSizeMake(48, 48);
+        c.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
+        c.imageProperties.cornerRadius = 10.0;
+    } else {
+        c.image = STSettingIconNamed(on ? @"check" : @"circle", 26.0);
+        c.imageProperties.tintColor = on ? UIColor.systemBlueColor
+                                         : UIColor.tertiaryLabelColor;
+    }
+    c.textProperties.color = on ? UIColor.systemBlueColor
+                                : UIColor.labelColor;
+    if (on) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
+    cell.contentConfiguration = c;
+    return cell;
+}
+- (void)tableView:(UITableView *)table
+    didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (!self.items.count) return;
+    NSString *uid = self.items[path.row][@"id"];
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    [spinner startAnimating];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithCustomView:spinner];
+    self.tableView.userInteractionEnabled = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *error = nil;
+            BOOL ok = STSetSelectedFrame(uid, &error);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.navigationItem.rightBarButtonItem = nil;
+                self.tableView.userInteractionEnabled = YES;
+                self.selection = STSelectedFrame();
+                if (ok && [self.selection isEqual:uid]) STPost(ST_CHANGED);
+                else {
+                    UIAlertController *alert = [UIAlertController
+                        alertControllerWithTitle:@"截图工具"
+                        message:error.localizedDescription
+                            ?: @"无法确认当前套壳，请重新选择。"
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                        style:UIAlertActionStyleDefault handler:nil]];
+                    [self presentViewController:alert animated:YES
+                                     completion:nil];
+                }
+                [self.tableView reloadData];
+            });
+        }
+    });
+}
+@end
+
 @implementation STFrameSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -893,7 +996,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"result", @"bgm", @"askBGM", @"frameNoKeep"];
+    if (section == 0) return @[@"frame", @"scrollshot", @"result", @"bgm", @"askBGM", @"frameNoKeep"];
     // URL套壳/URL编辑已移入「URL链接」页，本页只剩录屏套壳三行。
     return @[@"rec", @"recNoKeep", @"mute"];
 }
@@ -914,6 +1017,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if ([mode isEqualToString:@"frame"]) {
         content.text = @"套壳选择";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemIndigoColor);
+        cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"scrollshot"]) {
+        content.text = @"长截图素材";
+        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"result"]) {
         content.text = @"套壳结果";
@@ -957,6 +1064,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:library animated:YES];
+    } else if ([mode isEqualToString:@"scrollshot"]) {
+        STScrollshotFrameLibraryController *library = [[STScrollshotFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
     } else if ([mode isEqualToString:@"result"]) {
         UIAlertController *sheet = [UIAlertController

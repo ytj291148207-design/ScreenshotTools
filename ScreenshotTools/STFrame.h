@@ -48,6 +48,19 @@ FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrameLong(UIImage *image);
 // 任意线程可调、重复调用无副作用（素材未变时只做一次 stat 比对）。
 FOUNDATION_EXPORT void STPrewarmActiveFrame(void);
 
+// ------------------------------------------------ 滚动长截图素材兼容
+// 读 /var/mobile/截图工具/滚动长截图素材 的 manifest.json + 平铺 PNG +
+// thumbs/，单独成列（不与自有套壳素材混排）。每项字典键：
+// id（由文件名派生的稳定 UUID，STSetSelectedFrame 可直接选用）、
+// name（model · color）、file、pngPath、thumbPath、family、
+// size[2]、screen[4]（屏幕区 x0,y0,x1,y1，壳像素坐标）。
+// 同名去重（同显示名只留文件名排序第一套）；manifest 缺失/损坏、
+// PNG 不存在、screen 越界的项直接剔除。排序 iPhone→iPad→其它，
+// 组内 model 数字序、color 序，与长截图插件一致。
+FOUNDATION_EXPORT NSArray<NSDictionary *> *STScrollshotFrameItems(void);
+// 缩略图：优先 thumbs/<file>，无则 ImageIO 现场生成（不整图解码）。
+FOUNDATION_EXPORT UIImage *STScrollshotFrameThumbnail(NSDictionary *item);
+
 @interface STActiveFrame : NSObject
 @property(nonatomic,readonly) STFrameKind kind;
 @property(nonatomic,readonly) NSString *identifier;
