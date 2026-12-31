@@ -597,7 +597,7 @@ static BOOL STHandleScreenshotIntercept(void) {
     // 同一次手势可能先后命中两个入口（外层调内层）：0.8s 内只处理一次。
     if (now - gSTLastInterceptTime < 0.8) return YES;
     gSTLastInterceptTime = now;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    void (^run)(void) = ^{
         if ([STFreezeSelectController isCropActive]) {
             // 会话中再次触发 = 取消框选（toggle），不叠层。
             [STFreezeSelectController cancelCrop];
@@ -620,7 +620,10 @@ static BOOL STHandleScreenshotIntercept(void) {
                 STShowURLToast(@"无法获取当前画面", NO);
             }
         });
-    });
+    };
+    // 截屏入口 hook 在主线程：同步直达省一帧排队。
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
     return YES;
 }
 
@@ -654,7 +657,7 @@ static BOOL STCustomTriggerDeviceLocked(void) {
 }
 
 static void STTriggerCustomScreenshot(NSString *source) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    void (^run)(void) = ^{
         STSyncPreferences();
         if (!STMasterEnabled() || STCustomTriggerDeviceLocked()) return;
         CFTimeInterval now = CACurrentMediaTime();
@@ -679,7 +682,9 @@ static void STTriggerCustomScreenshot(NSString *source) {
             else
                 STShowURLToast(@"无法获取当前画面", NO);
         });
-    });
+    };
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
 }
 
 // ---- 实体键：锁屏长按 ----
@@ -916,7 +921,7 @@ void STHandleURLKind(NSInteger kind) {
 
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    void (^run)(void) = ^{
         CFStringRef key = (__bridge CFStringRef)event;
         if (CFEqual(key, ST_CHANGED)) {
             CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -939,7 +944,11 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_URL_STANDARD)) STHandleURLKind(5);
         else if (CFEqual(key, ST_URL_INSTANT)) STHandleURLKind(6);
         else if (CFEqual(key, ST_URL_FREEZE)) STHandleURLKind(7);
-    });
+    };
+    // Darwin 回调本就在主 runloop：URL 呼出同步直达省一帧
+    // 排队（照 Snapper 通知即呼出），非主线程才派发。
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
 }
 // 鱿鱼手势内置 Snapper3 动作：真机实证它发通知前先查
 // Snapper3 是否安装，没装直接 toast「"Snapper3" not installed」

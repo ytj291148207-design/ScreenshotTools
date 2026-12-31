@@ -373,6 +373,22 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @implementation STSettingsTableController {
     UIUserInterfaceStyle _lastInterfaceStyle;
 }
+// PSListController 不是 UITableViewController：真机（iOS 16.3.1）
+// 只有 table、没有 tableView，Theos 头文件却声明了 tableView，
+// 编译能过、运行时 doesNotRecognizeSelector 崩（2027-01-01
+// Preferences .ips，首页 viewDidLoad 取 self.tableView 处）。
+// 子页代码全按 UITableViewController 写 self.tableView，这里
+// 补上转发到 table；table 未建时从 view 层级兜底找。
+- (UITableView *)tableView {
+    UITableView *table = self.table;
+    if (table || !self.isViewLoaded) return table;
+    if ([self.view isKindOfClass:UITableView.class])
+        return (UITableView *)self.view;
+    for (UIView *sub in self.view.subviews)
+        if ([sub isKindOfClass:UITableView.class])
+            return (UITableView *)sub;
+    return nil;
+}
 - (void)st_applySemanticColors {
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
@@ -458,6 +474,18 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // 编辑/点选在基类给安全默认，防 PSListController 按空
 // specifier 数组取行越界，各页自己的实现照常覆盖。
 - (NSArray *)specifiers { return @[]; }
+// 数据源安全默认同理：不给的话 PSListController 按空
+// specifiers 算组数=0，漏写 numberOfSections 的子页会空白。
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section { return 0; }
+- (UITableViewCell *)tableView:(UITableView *)tableView
+    cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+}
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     return tableView.rowHeight;
@@ -582,6 +610,17 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 
 @implementation ScreenshotToolsSettingsController
+// 同基类：PSListController 真机无 tableView，只有 table。
+- (UITableView *)tableView {
+    UITableView *table = self.table;
+    if (table || !self.isViewLoaded) return table;
+    if ([self.view isKindOfClass:UITableView.class])
+        return (UITableView *)self.view;
+    for (UIView *sub in self.view.subviews)
+        if ([sub isKindOfClass:UITableView.class])
+            return (UITableView *)sub;
+    return nil;
+}
 - (PSSpecifier *)st_linkNamed:(NSString *)name
                          icon:(NSString *)icon
                          tint:(UIColor *)tint
@@ -762,7 +801,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.4";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
     badge.text = [NSString stringWithFormat:@"v%@", version];
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);

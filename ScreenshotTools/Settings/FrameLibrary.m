@@ -128,6 +128,18 @@ static void STMigrateLegacyFrameFolders(void) {
 @end
 
 @implementation STFrameLibraryController
+// PSListController 真机无 tableView、只有 table（.ips 实证），
+// 本页按 UITableViewController 写 self.tableView，补转发。
+- (UITableView *)tableView {
+    UITableView *table = self.table;
+    if (table || !self.isViewLoaded) return table;
+    if ([self.view isKindOfClass:UITableView.class])
+        return (UITableView *)self.view;
+    for (UIView *sub in self.view.subviews)
+        if ([sub isKindOfClass:UITableView.class])
+            return (UITableView *)sub;
+    return nil;
+}
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title=@"套壳素材";
     STMigrateLegacyAssetFoldersIfNeeded();

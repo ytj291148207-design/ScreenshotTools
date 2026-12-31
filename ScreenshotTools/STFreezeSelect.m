@@ -1239,6 +1239,12 @@ static void STStoreSelection(CGRect rect) {
 - (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image
                          mode:(STSnapMode)mode instant:(BOOL)instant;
 - (void)presentAnimated;
+// 常驻预建（照 Snapper cropOverlay 复用）：空闲时预先建好整棵
+// 框选层（含底部条+动作卡片+图标解析），触发只挂载上屏。
+- (void)prebuildActionBar;
+- (void)adoptImage:(UIImage *)image mode:(STSnapMode)mode
+           instant:(BOOL)instant;
+- (void)applyAppearance;
 // 历史/OCR 面板打开时隐藏底部常驻条，面板关闭后恢复。
 - (void)setBottomBarHidden:(BOOL)hidden;
 // 后台预生成当前炫光档位各图标 24 相位图进缓存（防重复，主线程只取快照）。
@@ -1334,7 +1340,8 @@ static void STStoreSelection(CGRect rect) {
 - (instancetype)initWithFrame:(CGRect)frame image:(UIImage *)image
                          mode:(STSnapMode)mode instant:(BOOL)instant {
     if ((self = [super initWithFrame:frame])) {
-        _image = image; _mode = mode; _instant = instant;
+        self.hidden = NO;
+    _image = image; _mode = mode; _instant = instant;
         _buttonIconScale = STButtonIconScale(); _buttonDisplayMode = STButtonDisplayMode(); _selectionGlow = YES;
         // alpha 0.01 的底色保证合成器把触摸路由给本窗口（run #268 经验）；
         // 触发后整屏先压暗（见 updateLayers），触摸层保留不回归。
@@ -1964,6 +1971,7 @@ static const char STGlowOriginalImageKey;
 
 - (void)layoutBottomBar {
     if (!_bottomBar) return;
+    if (_instant) { _bottomBar.hidden = YES; return; }
     CGRect footprint = [self bottomBarFrame];
     // 布局签名未变直接返回：拖动每帧 updateLayers/yield 都
     // 调到这里，旧版每帧遍历全部按键重设 frame/enabled。
@@ -2069,6 +2077,27 @@ static const char STGlowOriginalImageKey;
     // 例外「截图」：已拉框带选区框+动作按键入镜，未拉框纯净原生截图，
     // 由 handleAction 按 hasSelection 分流（rect 仍传整屏）。
     if (self.onAction) self.onAction(sender.tag, self.bounds);
+}
+
+- (void)prebuildActionBar {
+    if (!_bar) { [self buildBar]; [self applyAppearance]; }
+}
+// 预建层被触发领用：只换模式/定格图并复位首帧状态，整棵
+// 视图树（底部条/卡片/图标）已建好，不再同步重建。
+- (void)adoptImage:(UIImage *)image mode:(STSnapMode)mode
+           instant:(BOOL)instant {
+    _image = image; _mode = mode; _instant = instant;
+    _bg.image = image;
+    _bg.hidden = (mode == STSnapStandard);
+    _hasSel = NO; _sel = CGRectZero; _dragging = NO;
+    _bottomBarYielded = NO; _bottomBarPanelHidden = NO;
+    _lastBottomFootprint = CGRectNull;
+    if (_bottomBar) {
+        _bottomBar.alpha = 1;
+        _bottomBar.hidden = instant;
+    }
+    if (_bar) _bar.hidden = YES;
+    [self updateLayers];
 }
 
 - (void)presentAnimated {
@@ -3354,9 +3383,14 @@ static void STSnapDarwinCallback(CFNotificationCenterRef center, void *observer,
                                  CFStringRef name, const void *object,
                                  CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // Darwin 回调本就在主 runloop：同步直达省一帧排队（照
+    // Snapper 通知即呼出），非主线程才派发。
+    if ([NSThread isMainThread])
         [[STSnapManager shared] handleDarwinEvent:event];
-    });
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[STSnapManager shared] handleDarwinEvent:event];
+        });
 }
 
 // 水印/套壳素材加载串行锁：STWatermarkLoadImage 与 STBuiltinFrameShell
@@ -3396,6 +3430,9 @@ static BOOL STEditorIsOpen(void) {
     STPassthroughView *_pinContainer;
     NSMutableArray<STSnapPinView *> *_pins;
     STCropView *_cropView;
+    STCropView *_standbyCrop;    // 常驻预建框选层（照 Snapper 复用 cropOverlay）
+    CGSize _standbySize;         // 预建时的会话尺寸，触发尺寸不符则弃用现建
+    BOOL _standbyScheduled;
     UIImage *_sessionImage;
     CGSize _sessionBoundsSize;   // 会话坐标尺寸（横屏时为横屏尺寸，与窗口竖屏尺寸互换）
     CGFloat _sessionRotation;    // 横屏会话框选层旋转角（0 竖屏，±π/2 横屏）
@@ -3824,6 +3861,54 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 
 // ---------- 框选会话 ----------
 
+// 常驻预建：Snapper 的 cropOverlay 是窗口 ivar 复用，呼出只
+// setFrame+addSubview+forceActionViewToDisplay，整棵视图树与
+// 图标在启动/上次会话后就建好；本插件旧版每次触发同步新建
+// STCropView（8 图层+底部条约 11 键图标解析+applyAppearance
+// 遍历+动作卡片延后建），首帧前全堵主线程，这就是呼出总比
+// Snapper 慢一截的根源。改为空闲预建一份全新框选层待命，
+// 触发领用只挂载；用完即弃、会话结束后再预建下一份（不复用
+// 用过的层，免选区/炫光/手势状态残留）。设置变更（ST_CHANGED）
+// 弃掉重建，免图标/顺序/颜色过期；深浅模式变化领用时补刷。
+- (void)scheduleStandbyCrop {
+    if (_standbyCrop || _standbyScheduled || _cropView) return;
+    if (![NSProcessInfo.processInfo.processName
+            isEqualToString:@"SpringBoard"]) return;
+    _standbyScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        strong->_standbyScheduled = NO;
+        if (strong->_standbyCrop || strong->_cropView) return;
+        CGSize size = strong->_sessionBoundsSize;
+        if (size.width < 1 || size.height < 1)
+            size = strong->_window ? strong->_window.bounds.size
+                                   : UIScreen.mainScreen.bounds.size;
+        if (size.width < 1 || size.height < 1) return;
+        if (![strong ensureWindow]) return;
+        STCropView *crop = [[STCropView alloc]
+            initWithFrame:CGRectMake(0, 0, size.width, size.height)
+                    image:nil mode:STSnapStandard instant:NO];
+        [crop prebuildActionBar];
+        STExcludeFromSnapshotRecursive(crop);
+        // 挂进隐藏窗口待命（照 Snapper 常驻窗口）：trait 跟随
+        // 系统深浅，首帧颜色不靠领用时补刷；hidden 不吃触摸、
+        // 不上屏，窗口可见性仍由 refreshWindowVisibility 管。
+        crop.hidden = YES;
+        [[strong rootView] addSubview:crop];
+        strong->_standbyCrop = crop;
+        strong->_standbySize = size;
+    });
+}
+- (void)dropStandbyCrop {
+    [_standbyCrop removeFromSuperview];
+    _standbyCrop = nil;
+    _standbySize = CGSizeZero;
+}
+
 - (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
               onFinish:(void (^)(UIImage *, CGRect))onFinish
               onCancel:(void (^)(void))onCancel {
@@ -3881,10 +3966,30 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     _sessionMode = snapMode;
     _sessionOnFinish = [onFinish copy];
     _sessionOnCancel = [onCancel copy];
-    STCropView *crop = [[STCropView alloc]
-        initWithFrame:CGRectMake(0, 0, sessionSize.width, sessionSize.height)
-                image:image mode:snapMode
-              instant:(snapMode == STSnapInstant)];
+    STCropView *crop = nil;
+    BOOL fromStandby = NO;
+    if (_standbyCrop &&
+        CGSizeEqualToSize(_standbySize, sessionSize)) {
+        crop = _standbyCrop;
+        _standbyCrop = nil;
+        _standbySize = CGSizeZero;
+        fromStandby = YES;
+        crop.frame = CGRectMake(0, 0, sessionSize.width,
+                                sessionSize.height);
+        crop.transform = CGAffineTransformIdentity;
+        // 预建后切过深浅模式：领用时补刷外观（同模式零成本）。
+        if (crop.traitCollection.userInterfaceStyle !=
+            _window.traitCollection.userInterfaceStyle)
+            [crop applyAppearance];
+        [crop adoptImage:image mode:snapMode
+                 instant:(snapMode == STSnapInstant)];
+    } else {
+        if (_standbyCrop) [self dropStandbyCrop]; // 尺寸不符弃用
+        crop = [[STCropView alloc]
+            initWithFrame:CGRectMake(0, 0, sessionSize.width, sessionSize.height)
+                    image:image mode:snapMode
+                  instant:(snapMode == STSnapInstant)];
+    }
     if (rotation != 0) {
         crop.autoresizingMask = UIViewAutoresizingNone;
         crop.center = CGPointMake(bounds.size.width / 2,
@@ -3901,7 +4006,8 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         STNormalizedAngle(_viewerRotation - _sessionRotation);
     _cropView = crop;
     [[self rootView] addSubview:crop]; // 框选层在贴图之上
-    STExcludeFromSnapshotRecursive(crop); // 抓屏时排除框选层（边框不进图）
+    // 预建层已整树标过排除；现建层才需现标（抓屏边框不进图）。
+    if (!fromStandby) STExcludeFromSnapshotRecursive(crop);
     [self refreshWindowVisibility];
     [crop presentAnimated];
     if (snapMode == STSnapStandard && !image.CGImage) {
@@ -4067,6 +4173,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     _cropView = nil;
     [self clearSession];
     [self refreshWindowVisibility];
+    [self scheduleStandbyCrop]; // 空闲预建下一份，呼出只挂载
     if (notify && onCancel) onCancel();
 }
 
@@ -4079,6 +4186,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     crop.userInteractionEnabled = NO; // 淡出期间不再吃触摸
     [self clearSession];
     if (!crop) { [self refreshWindowVisibility]; return; }
+    [self scheduleStandbyCrop];
     if (animated) {
         // 压暗层立即移除：淡出会盖在贴图上让贴图短暂变暗/偏移感。
         [crop removeFromSuperview];
@@ -11642,6 +11750,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             @"com.netskao.screenshottools.ocrhostsheet.ack",
             @"com.netskao.screenshottools.systranslatepopup.ack",
             @"com.netskao.screenshottools.systranslatepopup.fail",
+            (__bridge NSString *)ST_CHANGED,
         ];
         for (NSString *name in names) {
             CFNotificationCenterAddObserver(
@@ -11664,6 +11773,13 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             usingBlock:^(NSNotification *note) {
                 [[STSnapManager shared] handleLockScreen];
             }];
+        // 启动空闲预建首份框选层（延后避开开机忙碌期），
+        // 第一次呼出也只挂载、不现建。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [[STSnapManager shared] scheduleStandbyCrop];
+        });
     });
 }
 
@@ -11775,6 +11891,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         _scrollshotPingPending = NO;
         _scrollshotPingToken++; // 作废预检超时
         [self startScrollshotLinkage];
+        return;
+    }
+    if ([event isEqualToString:(__bridge NSString *)ST_CHANGED]) {
+        // 设置变了：预建层图标/顺序/颜色可能过期，弃掉空闲重建。
+        [self dropStandbyCrop];
+        [self scheduleStandbyCrop];
         return;
     }
     if ([event hasPrefix:@"com.apple.springboard.lock"]) {
