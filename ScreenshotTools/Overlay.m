@@ -8,6 +8,7 @@
 #import "STAlbumSaver.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+extern CFNotificationCenterRef CFNotificationCenterGetDistributedCenter(void);
 #include <dlfcn.h>
 #include <string.h>
 
