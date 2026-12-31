@@ -8,6 +8,7 @@ UIImage *STIconNamedSized(NSString *name, CGFloat pointSize);
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ImageIO/ImageIO.h>
 #import "WatermarkZip.h"
 #import "STBaiduTutorialImage.h"
 #import "STBaiduOCRTutorialImage.h"
@@ -1045,14 +1046,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self st_ensureSpecifiers];
     // 关于组（第三组）：源头像行进越狱源、QQ交流群点按
-    // 直接进群（qun.qq.com 分享链接，无二维码页）、投喂开支付宝链接。
+    // 直接进群（qm.qq.com 分享链接，无二维码页）、投喂开支付宝链接。
     if (indexPath.section == 2) {
         if (indexPath.row == 0)
             [self st_openAboutURL:@"https://ntonia-ios.github.io/repo/"
                             title:@"Ntonia"];
         else if (indexPath.row == 1)
             [self st_openAboutURL:
-                @"https://qun.qq.com/universal-share/share?ac=1&authKey=WEvl1OuTMb2FHy5ffMww8UuTpVjsZrexoH%2BmhCOB3ZOdbeAg3ExW25hdX9UlKCc1&busi_data=eyJncm91cENvZGUiOiIyMzc1ODYxMzEiLCJ0b2tlbiI6Im5aUHRNKzJqZHQrdHZWTlUrU3hRclBPK0RtSlVERHY3Tk5MU2pBYWNUdGY0akVLMWlEdFMrNldickRoK2tSNGEiLCJ1aW4iOiIyOTExNDgyMDcifQ%3D%3D&data=B5D1Cv_c3walHSTZMlW6pl0yQNBEDpvNf89CMLyAkqmDpvwKAEqDmI18a81jiivAf6B4DyR6nisIjOTkl3bFtg&svctype=4&tempid=h5_group_info"
+                @"https://qm.qq.com/q/Nqj1K7RQe4"
                             title:@"QQ交流群"];
         else if (indexPath.row == 2)
             [self st_openAboutURL:
@@ -1192,9 +1193,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.0";
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
-    badge.text = [NSString stringWithFormat:@"v%@", version];
+    badge.text = @"v1.0";
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;
@@ -1280,27 +1280,23 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-// 关于组行外观照参考图：左侧 48pt 圆形图（越狱源头像/
-// QQ 群头像/投喂无图透明占位），粗体名+灰色副标题，
-// 右侧指南针圆标。图片只解码/绘制一次静态缓存。
+// 关于组行外观：左侧 26pt 图与设置图标同大同圆角
+// （圆角半径=边长*0.28，与 STSettingIconNamedTinted 底砖
+// 一致）：越狱源头像/QQ 群头像/投喂 GIF 动画，粗体名+
+// 灰色副标题，右侧指南针圆标。图片只解码/绘制一次静态缓存。
 - (NSArray<UIImage *> *)st_aboutRowImages {
     static NSArray<UIImage *> *images;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        CGFloat size = 48.0;
+        CGFloat size = 26.0;
+        CGFloat radius = size * 0.28;
         UIGraphicsImageRendererFormat *fmt =
             [UIGraphicsImageRendererFormat defaultFormat];
         fmt.scale = UIScreen.mainScreen.scale;
         fmt.opaque = NO;
-        // 头像：base64 解码后中心裁正方形、圆形裁剪。
-        UIImage *(^circularAvatar)(const char *) =
-            ^UIImage *(const char *base64) {
-            NSData *data = [[NSData alloc]
-                initWithBase64EncodedString:
-                    [NSString stringWithUTF8String:base64]
-                                      options:0];
-            UIImage *raw = data.length
-                ? [UIImage imageWithData:data] : nil;
+        // 单帧：中心裁正方形、设置图标同圆角裁剪。
+        UIImage *(^roundedFrame)(UIImage *) =
+            ^UIImage *(UIImage *raw) {
             if (!raw) return nil;
             UIGraphicsImageRenderer *renderer =
                 [[UIGraphicsImageRenderer alloc]
@@ -1308,8 +1304,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             return [renderer imageWithActions:
                 ^(UIGraphicsImageRendererContext *ctx) {
                 CGRect rect = CGRectMake(0, 0, size, size);
-                [[UIBezierPath bezierPathWithOvalInRect:rect]
-                    addClip];
+                [[UIBezierPath bezierPathWithRoundedRect:rect
+                    cornerRadius:radius] addClip];
                 CGFloat side = MIN(raw.size.width, raw.size.height);
                 CGFloat scale = size / MAX(side, 1.0);
                 CGSize drawn = CGSizeMake(raw.size.width * scale,
@@ -1320,12 +1316,64 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                     drawn.width, drawn.height)];
             }];
         };
+        UIImage *(^roundedAvatar)(const char *) =
+            ^UIImage *(const char *base64) {
+            NSData *data = [[NSData alloc]
+                initWithBase64EncodedString:
+                    [NSString stringWithUTF8String:base64]
+                                      options:0];
+            UIImage *raw = data.length
+                ? [UIImage imageWithData:data] : nil;
+            return roundedFrame(raw);
+        };
+        // 投喂 GIF：ImageIO 逐帧解码、逐帧同圆角，组动画图
+        // 循环播放（总时长按各帧 DelayTime 累加）。
+        UIImage *(^animatedGIF)(const char *) =
+            ^UIImage *(const char *base64) {
+            NSData *data = [[NSData alloc]
+                initWithBase64EncodedString:
+                    [NSString stringWithUTF8String:base64]
+                                      options:0];
+            if (!data.length) return nil;
+            CGImageSourceRef src = CGImageSourceCreateWithData(
+                (__bridge CFDataRef)data, NULL);
+            if (!src) return nil;
+            size_t count = CGImageSourceGetCount(src);
+            NSMutableArray<UIImage *> *frames =
+                [NSMutableArray arrayWithCapacity:count];
+            NSTimeInterval duration = 0;
+            for (size_t i = 0; i < count; i++) {
+                CGImageRef cg = CGImageSourceCreateImageAtIndex(
+                    src, i, NULL);
+                if (!cg) continue;
+                UIImage *frame = roundedFrame(
+                    [UIImage imageWithCGImage:cg]);
+                CGImageRelease(cg);
+                if (frame) [frames addObject:frame];
+                NSDictionary *props = CFBridgingRelease(
+                    CGImageSourceCopyPropertiesAtIndex(src, i, NULL));
+                NSDictionary *gif = props[
+                    (__bridge NSString *)kCGImagePropertyGIFDictionary];
+                NSNumber *delay = gif[(__bridge NSString *)
+                    kCGImagePropertyGIFUnclampedDelayTime]
+                    ?: gif[(__bridge NSString *)
+                    kCGImagePropertyGIFDelayTime];
+                duration += delay.doubleValue > 0.01
+                    ? delay.doubleValue : 0.1;
+            }
+            CFRelease(src);
+            if (!frames.count) return nil;
+            if (frames.count == 1) return frames.firstObject;
+            return [UIImage animatedImageWithImages:frames
+                duration:duration > 0 ? duration : frames.count * 0.1];
+        };
         UIImage *avatar =
-            circularAvatar(STDeveloperAvatarImageBase64);
+            roundedAvatar(STDeveloperAvatarImageBase64);
         UIImage *qqAvatar =
-            circularAvatar(STQQGroupAvatarImageBase64);
-        // QQ 群头像解码失败才退品牌蓝圆字标兜底。
-        // 投喂不显示支付宝字标，透明占位保文字对齐。
+            roundedAvatar(STQQGroupAvatarImageBase64);
+        UIImage *feed = animatedGIF(STFeedGIFImageBase64);
+        // QQ 群头像解码失败才退品牌蓝圆角字标兜底；
+        // 投喂 GIF 解码失败退透明占位保文字对齐。
         UIImage *(^badge)(NSString *, UIColor *, CGFloat) =
             ^UIImage *(NSString *text, UIColor *bg, CGFloat fontSize) {
             UIGraphicsImageRenderer *renderer =
@@ -1335,7 +1383,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                 ^(UIGraphicsImageRendererContext *ctx) {
                 CGRect rect = CGRectMake(0, 0, size, size);
                 [bg setFill];
-                [[UIBezierPath bezierPathWithOvalInRect:rect] fill];
+                [[UIBezierPath bezierPathWithRoundedRect:rect
+                    cornerRadius:radius] fill];
                 NSDictionary *attrs = @{
                     NSFontAttributeName: [UIFont
                         systemFontOfSize:fontSize
@@ -1351,13 +1400,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         };
         UIImage *qq = badge(@"QQ",
             [UIColor colorWithRed:0.07 green:0.62 blue:0.95 alpha:1.0],
-            19.0);
+            10.0);
         UIGraphicsImageRenderer *blankRenderer =
             [[UIGraphicsImageRenderer alloc]
                 initWithSize:CGSizeMake(size, size) format:fmt];
         UIImage *blank = [blankRenderer imageWithActions:
             ^(UIGraphicsImageRendererContext *ctx) { (void)ctx; }];
-        images = @[avatar ?: qq, qqAvatar ?: qq, blank];
+        images = @[avatar ?: qq, qqAvatar ?: qq, feed ?: blank];
     });
     return images;
 }
@@ -1408,7 +1457,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 2) return 68.0;
+    if (indexPath.section == 2) return 48.0;
     // PSListController 未必实现行高代理，落空调用会闪退；
     // 没实现就用表格默认行高（与不重写时系统口径一致）。
     if ([PSListController instancesRespondToSelector:
@@ -1438,18 +1487,17 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSArray<NSString *> *row = titles[MIN(indexPath.row, 2)];
     content.text = row[0];
     content.textProperties.font = [UIFont
-        systemFontOfSize:17.0 weight:UIFontWeightBold];
+        systemFontOfSize:15.0 weight:UIFontWeightBold];
     content.textProperties.color = UIColor.labelColor;
     content.secondaryText = row[1];
     content.secondaryTextProperties.font =
-        [UIFont systemFontOfSize:13.0];
+        [UIFont systemFontOfSize:12.0];
     content.secondaryTextProperties.color =
         UIColor.secondaryLabelColor;
     content.image = [self st_aboutRowImages][MIN(indexPath.row, 2)];
-    content.imageProperties.maximumSize = CGSizeMake(48, 48);
-    content.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
-    content.imageProperties.cornerRadius = 24.0;
-    content.imageToTextPadding = 14.0;
+    content.imageProperties.maximumSize = CGSizeMake(26, 26);
+    content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
+    content.imageProperties.cornerRadius = 26.0 * 0.28;
     cell.contentConfiguration = content;
     UIImageView *compass = [[UIImageView alloc]
         initWithImage:[self st_aboutCompassImage]];
