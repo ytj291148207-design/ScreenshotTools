@@ -5,7 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <string.h>
-extern void STPrewarmAllFrameDecodedCaches(void); // STFrame 落盘解码缓存补齐
+extern "C" void STPrewarmAllFrameDecodedCaches(void); // STFrame 落盘解码缓存补齐
 
 static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 SpringBoard 表现为 Active（键盘需要）
 
