@@ -2042,24 +2042,40 @@ static BOOL STTranslateResultIsUntranslatedOriginal(
     return NO;
 }
 
+// pin（全屏整页翻译传，非空）：整页钉住同一家服务。首块
+// 实际成功的是哪家就记进 pin[@"service"]，后续块优先用它，
+// 不让兜底链逐块换服务——同一词在不同块被不同服务译成
+// 不同说法（获取→Get/Obtain/Fetch）就是这么来的。钉住的
+// 服务中途失败仍走兜底链，成功后改钉新服务。卡片/选区/
+// 测试传 nil，行为不变。
 static void STTranslateNonSystem(NSString *text,
                                  STTranslateService primary,
                                  STTranslateTarget target,
                                  BOOL bypassFailureCache,
+                                 NSMutableDictionary *pin,
                                  STTranslateCompletion completion) {
     if (!gSTTranslateServiceFailedAt)
         gSTTranslateServiceFailedAt = [NSMutableDictionary dictionary];
-    NSArray<NSNumber *> *candidates = @[
+    STTranslateService pinned = pin[@"service"]
+        ? (STTranslateService)[pin[@"service"] integerValue]
+        : STTranslateServiceOff;
+    // 钉住的服务排第一（它就是本页实际在用的服务），其余
+    // 顺序与旧兜底链一致。
+    NSMutableArray<NSNumber *> *candidates = [NSMutableArray array];
+    if (pinned != STTranslateServiceOff) [candidates addObject:@(pinned)];
+    [candidates addObjectsFromArray:@[
         @(primary), @(STTranslateServiceDeepL),
         @(STTranslateServiceYoudaoFree), @(STTranslateServiceGoogle),
-        @(STTranslateServiceBaidu), @(STTranslateServiceYoudao)];
+        @(STTranslateServiceBaidu), @(STTranslateServiceYoudao)]];
     NSMutableArray<NSNumber *> *usable = [NSMutableArray array];
     for (NSNumber *candidate in candidates) {
         STTranslateService service = (STTranslateService)candidate.integerValue;
         if ([usable containsObject:candidate]) continue;
         // 主服务没填密钥也先试（失败原因要报「未填密钥」）；
         // 兜底的百度/有道没填密钥直接跳过，不浪费往返。
-        if (service != primary && !STTranslateServiceUsable(service)) continue;
+        // 钉住的服务刚成功过，不按可用性跳过。
+        if (service != primary && service != pinned &&
+            !STTranslateServiceUsable(service)) continue;
         [usable addObject:candidate];
     }
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
@@ -2073,7 +2089,11 @@ static void STTranslateNonSystem(NSString *text,
         }
         [order addObject:candidate];
     }
-    BOOL primarySkipped = ![order containsObject:@(primary)];
+    // 钉住的服务就是本页主服务：它成功不报「已用某服务」，
+    // 它被失败缓存跳过时兜底成功也不重复报原因。
+    STTranslateService effectivePrimary =
+        pinned != STTranslateServiceOff ? pinned : primary;
+    BOOL primarySkipped = ![order containsObject:@(effectivePrimary)];
     if (!order.count) { // 全刚失败过：手动重试照常全试
         order = usable;
         primarySkipped = NO;
@@ -2118,7 +2138,8 @@ static void STTranslateNonSystem(NSString *text,
             if (translated.length) {
                 [gSTTranslateServiceFailedAt
                     removeObjectForKey:@(service)];
-                if (service == primary || primarySkipped) {
+                if (pin) pin[@"service"] = @(service);
+                if (service == effectivePrimary || primarySkipped) {
                     // 主服务成功照常；主服务刚失败被跳过、兜底
                     // 成功时不重复报原因（首次失败那次已报过），
                     // 免全屏逐行每行都弹一遍。
@@ -2162,15 +2183,17 @@ static void STTranslateTextSingle(NSString *text,
                                   BOOL forceNonSystem,
                                   BOOL bypassFailureCache,
                                   STTranslateTarget target,
+                                  NSMutableDictionary *pin,
                                   STTranslateCompletion completion);
 static void STTranslateTextChunked(NSString *text,
                                    BOOL forceNonSystem,
                                    BOOL bypassFailureCache,
                                    STTranslateTarget target,
+                                   NSMutableDictionary *pin,
                                    STTranslateCompletion completion) {
     if (text.length <= 1200) {
         STTranslateTextSingle(text, forceNonSystem,
-                              bypassFailureCache, target, completion);
+                              bypassFailureCache, target, pin, completion);
         return;
     }
     NSMutableArray<NSString *> *pieces = [NSMutableArray array];
@@ -2223,7 +2246,7 @@ static void STTranslateTextChunked(NSString *text,
         }
         NSString *piece = pieces[idx++];
         STTranslateTextSingle(piece, forceNonSystem,
-                              bypassFailureCache, target,
+                              bypassFailureCache, target, pin,
             ^(NSString *one, NSString *oneError) {
             if (one.length) {
                 [out addObject:[one stringByTrimmingCharactersInSet:
@@ -2245,6 +2268,7 @@ static void STTranslateTextSingle(NSString *text,
                                   BOOL forceNonSystem,
                                   BOOL bypassFailureCache,
                                   STTranslateTarget target,
+                                  NSMutableDictionary *pin,
                                   STTranslateCompletion completion) {
     STTranslateService service = STTranslateServiceValue();
     if (service == STTranslateServiceSystem) {
@@ -2268,7 +2292,346 @@ static void STTranslateTextSingle(NSString *text,
     if (service == STTranslateServiceOff ||
         service == STTranslateServiceTencent) // 已删占位，防旧偏好
         service = STTranslateServiceGoogle;
-    STTranslateNonSystem(text, service, target, bypassFailureCache, completion);
+    STTranslateNonSystem(text, service, target, bypassFailureCache, pin,
+                         completion);
+}
+
+// 全屏整页翻译（夕熙 2026-12-31 定版）：整页判定语言、
+// 整页带上下文一次请求、再按段贴回，同一词译法一致。
+// 旧逻辑逐段/逐块孤立翻译：块在中英边界被切碎、译文行
+// 数对不上就逐行重译、兜底链逐块换服务，同一界面「获取」
+// 能译出 Get/Obtain/Fetch 三种。新口径：
+// 1. 整页判定：自动中英先看整页哪种语言占优。少数语言
+//    占比不超过 1/4（中文页夹英文品牌词、英文页夹少量
+//    中文）整页一个目标一次翻完，少数段随整页走（已是
+//    目标语言的段服务原样返回）；真混排（少数超过 1/4）
+//    按语言分两组，每组全部段按阅读序拼成一整块带上下
+//    文翻译，不再中英交替切碎。固定目标语言整页一目标。
+// 2. 段序号标记：每段前加 [n]，整页一次请求（超 1200
+//    字才按段边界切块，标记号连续），译文按标记拆回各
+//    段——服务把短行合并/拆行也不错位，不再因行数对不
+//    上退化成逐行孤立重译；标记丢失的段才逐段补译。
+// 3. 同一段文字整页只译一次，重复段复用同一译文；整页
+//    钉住同一家服务（见 STTranslateNonSystem 的 pin）。
+// 入参 lines 为整页全部段（含已是目标语言/数字段，作上
+// 下文），出参与 lines 等行数，调用方只贴需译的段。
+static NSString *STFlattenTranslatedLine(NSString *text) {
+    NSString *flat = [[text
+        stringByReplacingOccurrencesOfString:@"\r\n" withString:@" "]
+        stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    flat = [flat stringByReplacingOccurrencesOfString:@"\r"
+                                           withString:@" "];
+    return [flat stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceCharacterSet];
+}
+
+// 按 [n] 标记拆译文：标记号 -> 该段译文（压成一行）。
+// 同号重复出现只认首个，后出现的同号多半是正文里的
+// 字面 [n]。标记被服务吃掉的段不在表里，调用方补译。
+static NSDictionary<NSNumber *, NSString *> *
+STParseMarkedTranslation(NSString *result) {
+    NSMutableDictionary<NSNumber *, NSString *> *map =
+        [NSMutableDictionary dictionary];
+    if (!result.length) return map;
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"\\[(\\d{1,4})\\]"
+                             options:0 error:nil];
+    NSArray<NSTextCheckingResult *> *matches = [re
+        matchesInString:result options:0
+                  range:NSMakeRange(0, result.length)];
+    for (NSUInteger i = 0; i < matches.count; i++) {
+        NSTextCheckingResult *match = matches[i];
+        NSNumber *num = @([[result substringWithRange:
+            [match rangeAtIndex:1]] integerValue]);
+        if (map[num]) continue;
+        NSUInteger start = NSMaxRange(match.range);
+        NSUInteger end = i + 1 < matches.count
+            ? matches[i + 1].range.location : result.length;
+        NSString *piece = STFlattenTranslatedLine([result
+            substringWithRange:NSMakeRange(start, end - start)]);
+        if (piece.length) map[num] = piece;
+    }
+    return map;
+}
+
+static void STTranslatePageInPlace(NSArray<NSString *> *lines,
+                                   STTranslateTarget configured,
+                                   BOOL forceNonSystem,
+                                   BOOL bypassFailureCache,
+                                   STTranslateCompletion completion) {
+    NSCharacterSet *ws = NSCharacterSet.whitespaceCharacterSet;
+    NSMutableArray<NSString *> *trimmed =
+        [NSMutableArray arrayWithCapacity:lines.count];
+    for (NSString *line in lines)
+        [trimmed addObject:[line stringByTrimmingCharactersInSet:ws]];
+    NSMutableArray<NSString *> *out = [lines mutableCopy];
+    NSMutableSet<NSNumber *> *succeededRows = [NSMutableSet set];
+    NSMutableDictionary *pin = [NSMutableDictionary dictionary];
+    __block NSUInteger succeeded = 0;
+    __block NSString *firstError = nil;
+    void (^noteError)(NSString *) = ^(NSString *error) {
+        if (!firstError.length && error.length) firstError = error;
+    };
+
+    // ---- 整页判定语言并分组 ----
+    // 每组：@{target, rows}，rows 为段下标（阅读序）。
+    NSMutableArray<NSDictionary *> *groups = [NSMutableArray array];
+    if (configured != STTranslateTargetAutoZhEn) {
+        NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+        for (NSUInteger i = 0; i < lines.count; i++)
+            if (trimmed[i].length) [rows addObject:@(i)];
+        [groups addObject:@{@"target": @(configured), @"rows": rows}];
+    } else {
+        NSMutableArray<NSNumber *> *zhRows = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *otherRows = [NSMutableArray array];
+        NSUInteger zhWeight = 0, otherWeight = 0;
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            if (!trimmed[i].length) continue;
+            if (STTextIsChineseDominant(trimmed[i])) {
+                [zhRows addObject:@(i)];
+                zhWeight += trimmed[i].length;
+            } else {
+                [otherRows addObject:@(i)];
+                otherWeight += trimmed[i].length;
+            }
+        }
+        NSUInteger total = zhWeight + otherWeight;
+        NSUInteger minority = MIN(zhWeight, otherWeight);
+        if (!total || minority * 4 <= total) {
+            // 一页基本一种语言：整页一个目标，少数段随整页
+            // 走上下文，已是目标语言的段原样返回，不切碎。
+            NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+            for (NSUInteger i = 0; i < lines.count; i++)
+                if (trimmed[i].length) [rows addObject:@(i)];
+            [groups addObject:@{
+                @"target": @(zhWeight >= otherWeight
+                    ? STTranslateTargetEnglish
+                    : STTranslateTargetZhHans),
+                @"rows": rows}];
+        } else {
+            // 真混排：同语言段全部拼成一整块（阅读序），
+            // 各组一个目标、整块上下文，不中英交替切碎。
+            NSDictionary *zhGroup = @{
+                @"target": @(STTranslateTargetEnglish),
+                @"rows": zhRows};
+            NSDictionary *otherGroup = @{
+                @"target": @(STTranslateTargetZhHans),
+                @"rows": otherRows};
+            if (zhWeight >= otherWeight) {
+                [groups addObject:zhGroup];
+                [groups addObject:otherGroup];
+            } else {
+                [groups addObject:otherGroup];
+                [groups addObject:zhGroup];
+            }
+        }
+    }
+
+    // ---- 组内去重 + 按段边界切块成 job ----
+    // job：@{target, rows(唯一段), nums(标记号，与 rows
+    // 对位；单段超长 job nums 为空走无标记切句路)}。
+    // dupOf：重复段下标 -> 唯一段下标，译完复制同一译文。
+    NSMutableArray<NSDictionary *> *jobs = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, NSNumber *> *dupOf =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *group in groups) {
+        NSMutableDictionary<NSString *, NSNumber *> *seen =
+            [NSMutableDictionary dictionary];
+        NSMutableArray<NSNumber *> *uniqueRows = [NSMutableArray array];
+        for (NSNumber *row in group[@"rows"]) {
+            NSNumber *first = seen[trimmed[row.unsignedIntegerValue]];
+            if (first) {
+                dupOf[row] = first;
+            } else {
+                seen[trimmed[row.unsignedIntegerValue]] = row;
+                [uniqueRows addObject:row];
+            }
+        }
+        STTranslateTarget target =
+            (STTranslateTarget)[group[@"target"] integerValue];
+        NSMutableArray<NSNumber *> *chunkRows = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *chunkNums = [NSMutableArray array];
+        __block NSUInteger chunkLen = 0;
+        NSUInteger marker = 0;
+        void (^flushChunk)(void) = ^{
+            if (!chunkRows.count) return;
+            [jobs addObject:@{@"target": @(target),
+                              @"rows": [chunkRows copy],
+                              @"nums": [chunkNums copy]}];
+            [chunkRows removeAllObjects];
+            [chunkNums removeAllObjects];
+            chunkLen = 0;
+        };
+        for (NSNumber *row in uniqueRows) {
+            marker++;
+            NSUInteger lineLen =
+                trimmed[row.unsignedIntegerValue].length;
+            if (lineLen > 1100) {
+                // 单段超长：自成无标记 job 走切句路，不拖
+                // 整页标记块撞服务单次上限。
+                flushChunk();
+                [jobs addObject:@{@"target": @(target),
+                                  @"rows": @[row],
+                                  @"nums": @[]}];
+                continue;
+            }
+            // 标记 [n] 占约 6 字，一块封顶 1200（DeepL 免
+            // 接口上限 1500、Google GET 长度都避开）。
+            if (chunkRows.count && chunkLen + lineLen + 7 > 1200)
+                flushChunk();
+            [chunkRows addObject:row];
+            [chunkNums addObject:@(marker)];
+            chunkLen += lineLen + 7;
+        }
+        flushChunk();
+    }
+    STDiagLog([NSString stringWithFormat:
+        @"translate page lines=%lu groups=%lu jobs=%lu dups=%lu",
+        (unsigned long)lines.count, (unsigned long)groups.count,
+        (unsigned long)jobs.count, (unsigned long)dupOf.count]);
+
+    // 逐段补译（标记丢失/整块失败时才走）：目标用整页判
+    // 定的组目标，不逐段翻转；服务仍钉整页那家。
+    void (^translateRows)(NSArray<NSNumber *> *, STTranslateTarget,
+                          void (^)(void)) =
+    ^(NSArray<NSNumber *> *rows, STTranslateTarget target,
+      void (^done)(void)) {
+        __block NSUInteger rowIdx = 0;
+        __block void (^nextRow)(void) = nil;
+        void (^rowStep)(void) = ^{
+            __attribute__((objc_precise_lifetime))
+                void (^keepAlive)(void) = nextRow;
+            (void)keepAlive;
+            if (rowIdx >= rows.count) {
+                nextRow = nil;
+                done();
+                return;
+            }
+            NSUInteger cur = rows[rowIdx++].unsignedIntegerValue;
+            STTranslateTextChunked(trimmed[cur], forceNonSystem,
+                                   bypassFailureCache, target, pin,
+                ^(NSString *one, NSString *oneError) {
+                if (one.length) {
+                    out[cur] = STFlattenTranslatedLine(one);
+                    [succeededRows addObject:@(cur)];
+                    succeeded++;
+                }
+                noteError(oneError);
+                if (nextRow) nextRow();
+            });
+        };
+        nextRow = rowStep;
+        rowStep();
+    };
+
+    __block NSUInteger jobIdx = 0;
+    __block void (^nextJob)(void) = nil;
+    void (^jobStep)(void) = ^{
+        __attribute__((objc_precise_lifetime))
+            void (^keepAlive)(void) = nextJob;
+        (void)keepAlive;
+        if (jobIdx >= jobs.count) {
+            // 重复段复用唯一段译文：同一段文字整页同译法。
+            for (NSNumber *dup in dupOf) {
+                NSNumber *first = dupOf[dup];
+                if ([succeededRows containsObject:first])
+                    out[dup.unsignedIntegerValue] =
+                        out[first.unsignedIntegerValue];
+            }
+            STDiagLog([NSString stringWithFormat:
+                @"translate page done ok=%lu service=%@",
+                (unsigned long)succeeded,
+                pin[@"service"] ? STTranslateServiceName(
+                    (STTranslateService)[pin[@"service"] integerValue])
+                    : @"none"]);
+            if (!succeeded) {
+                STTranslateFinish(completion, nil,
+                    firstError.length ? firstError : @"翻译失败");
+            } else {
+                STTranslateFinish(completion,
+                    [out componentsJoinedByString:@"\n"], firstError);
+            }
+            nextJob = nil;
+            return;
+        }
+        NSDictionary *job = jobs[jobIdx++];
+        STTranslateTarget target =
+            (STTranslateTarget)[job[@"target"] integerValue];
+        NSArray<NSNumber *> *rows = job[@"rows"];
+        NSArray<NSNumber *> *nums = job[@"nums"];
+        void (^advance)(void) = ^{ if (nextJob) nextJob(); };
+        if (!nums.count) { // 单段超长无标记 job
+            translateRows(rows, target, advance);
+            return;
+        }
+        NSMutableArray<NSString *> *marked =
+            [NSMutableArray arrayWithCapacity:rows.count];
+        for (NSUInteger i = 0; i < rows.count; i++)
+            [marked addObject:[NSString stringWithFormat:@"[%@] %@",
+                nums[i], trimmed[rows[i].unsignedIntegerValue]]];
+        STTranslateTextSingle(
+            [marked componentsJoinedByString:@"\n"],
+            forceNonSystem, bypassFailureCache, target, pin,
+            ^(NSString *result, NSString *errorMessage) {
+            noteError(errorMessage);
+            NSDictionary<NSNumber *, NSString *> *byMarker =
+                STParseMarkedTranslation(result);
+            NSMutableArray<NSNumber *> *missing =
+                [NSMutableArray array];
+            for (NSUInteger i = 0; i < rows.count; i++) {
+                NSString *piece = byMarker[nums[i]];
+                NSUInteger cur = rows[i].unsignedIntegerValue;
+                if (piece.length) {
+                    out[cur] = piece;
+                    [succeededRows addObject:@(cur)];
+                    succeeded++;
+                } else {
+                    [missing addObject:@(cur)];
+                }
+            }
+            if (!missing.count) {
+                advance();
+                return;
+            }
+            if (missing.count == rows.count && result.length) {
+                // 标记全被吃掉但行数对得上：按行对位贴回
+                // （剥掉行首残留标记），不逐行孤立重译。
+                NSString *body = result;
+                while ([body hasSuffix:@"\n"])
+                    body = [body substringToIndex:body.length - 1];
+                NSArray<NSString *> *resultLines =
+                    [body componentsSeparatedByString:@"\n"];
+                if (resultLines.count == rows.count) {
+                    NSRegularExpression *lead = [NSRegularExpression
+                        regularExpressionWithPattern:
+                            @"^\\s*\\[\\d{1,4}\\]\\s*"
+                                             options:0 error:nil];
+                    for (NSUInteger i = 0; i < rows.count; i++) {
+                        NSString *line = [lead
+                            stringByReplacingMatchesInString:resultLines[i]
+                                                     options:0
+                                                       range:NSMakeRange(0, resultLines[i].length)
+                                                withTemplate:@""];
+                        NSUInteger cur = rows[i].unsignedIntegerValue;
+                        out[cur] = STFlattenTranslatedLine(line);
+                        [succeededRows addObject:@(cur)];
+                        succeeded++;
+                    }
+                    advance();
+                    return;
+                }
+            }
+            // 只补译标记丢失/整块失败的段，其余段已带整页
+            // 上下文译好，不整块推倒逐行重来。
+            STDiagLog([NSString stringWithFormat:
+                @"translate page chunk missing=%lu/%lu, per-line fill",
+                (unsigned long)missing.count,
+                (unsigned long)rows.count]);
+            translateRows(missing, target, advance);
+        });
+    };
+    nextJob = jobStep;
+    jobStep();
 }
 
 // 逐行对齐：原文几行，译文就几行，短行不合并。各家服务
@@ -2280,12 +2643,10 @@ static void STTranslateTextSingle(NSString *text,
 // 块整翻失败也逐行重试（旧逻辑整段全失败直接报错，几十行
 // 一行都翻不出），逐行单行失败留该行原文不挡其余，全失败
 // 才报失败，失败原因随译文报出不静默。
-// autoPerLine：自动中英的解析粒度。YES=全屏原位翻译，入参
-// 是段间换行拼成的多段文本，逐段（逐行）解析有效目标，
-// 中文段译英文、英文/其它段译简中，同屏混排各译各的；
-// NO=卡片/选区/测试，整段文本解析一次，全文一个
-// 有效目标，分块与逐行重试不中途翻转。选固定语言时两路
-// 有效目标恒为所选语言，粒度不影响结果。
+// autoPerLine：YES=全屏原位翻译，走上方整页翻译（整页
+// 判定语言、整页带上下文、标记拆回贴段）；NO=卡片/选区/
+// 测试，整段文本解析一次自动中英，分块与逐行重试不中途
+// 翻转。
 static void STTranslateTextInternal(NSString *text,
                                     BOOL forceNonSystem,
                                     BOOL bypassFailureCache,
@@ -2311,50 +2672,38 @@ static void STTranslateTextInternal(NSString *text,
         STTranslateEffectiveTargetForText(configured, normalized);
     if (lines.count < 2 || nonEmpty < 2) {
         STTranslateTextChunked(normalized, forceNonSystem,
-                               bypassFailureCache, wholeTarget,
+                               bypassFailureCache, wholeTarget, nil,
                                completion);
         return;
     }
-    // 切块：连续行累计约 1000 字一块，单行超长自成一块
-    // （块内逐行时再走 Chunked 切句）。全屏自动中英时块不
-    // 跨有效目标边界：中文段与英文段分块合并请求，各块一个
-    // 目标，不退化成逐段串行请求；空行不触发分界。
+    if (autoPerLine) {
+        // 全屏：整页判定+整页上下文+标记贴回（见上方）。
+        STTranslatePageInPlace(lines, configured, forceNonSystem,
+                               bypassFailureCache, completion);
+        return;
+    }
+    // 切块（卡片/选区/测试路）：连续行累计约 1000 字一块，
+    // 单行超长自成一块（块内逐行时再走 Chunked 切句），
+    // 全文一个有效目标。全屏路已在上方整页翻译返回。
     NSMutableArray<NSArray<NSNumber *> *> *chunks =
         [NSMutableArray array];
     NSMutableArray<NSNumber *> *chunkTargets =
         [NSMutableArray array];
     NSMutableArray<NSNumber *> *chunk = [NSMutableArray array];
     NSUInteger chunkLen = 0;
-    NSInteger chunkTarget = -1;
     for (NSUInteger i = 0; i < lines.count; i++) {
-        NSString *trimmedLine = [lines[i]
-            stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceCharacterSet]];
-        STTranslateTarget lineTarget = autoPerLine
-            ? STTranslateEffectiveTargetForText(configured, trimmedLine)
-            : wholeTarget;
-        BOOL targetBreak = autoPerLine &&
-            configured == STTranslateTargetAutoZhEn &&
-            chunkTarget >= 0 && trimmedLine.length &&
-            lineTarget != (STTranslateTarget)chunkTarget;
-        if (chunk.count &&
-            (chunkLen + lines[i].length > 1000 || targetBreak)) {
+        if (chunk.count && chunkLen + lines[i].length > 1000) {
             [chunks addObject:[chunk copy]];
-            [chunkTargets addObject:@(chunkTarget >= 0
-                ? chunkTarget : (NSInteger)wholeTarget)];
+            [chunkTargets addObject:@(wholeTarget)];
             chunk = [NSMutableArray array];
             chunkLen = 0;
-            chunkTarget = -1;
         }
         [chunk addObject:@(i)];
         chunkLen += lines[i].length + 1;
-        if (trimmedLine.length && chunkTarget < 0)
-            chunkTarget = lineTarget;
     }
     if (chunk.count) {
         [chunks addObject:[chunk copy]];
-        [chunkTargets addObject:@(chunkTarget >= 0
-            ? chunkTarget : (NSInteger)wholeTarget)];
+        [chunkTargets addObject:@(wholeTarget)];
     }
 
     NSMutableArray<NSString *> *out =
@@ -2388,11 +2737,7 @@ static void STTranslateTextInternal(NSString *text,
                 return;
             }
             STTranslateTextChunked(line, forceNonSystem,
-                                   bypassFailureCache,
-                                   autoPerLine
-                                       ? STTranslateEffectiveTargetForText(
-                                             configured, line)
-                                       : wholeTarget,
+                                   bypassFailureCache, wholeTarget, nil,
                 ^(NSString *one, NSString *oneError) {
                 if (one.length) {
                     NSString *flat = [[one
@@ -2448,7 +2793,7 @@ static void STTranslateTextInternal(NSString *text,
         }
         STTranslateTextChunked(
             [chunkLines componentsJoinedByString:@"\n"],
-            forceNonSystem, bypassFailureCache, blockTarget,
+            forceNonSystem, bypassFailureCache, blockTarget, nil,
             ^(NSString *result, NSString *errorMessage) {
             NSString *trimmed = result;
             while ([trimmed hasSuffix:@"\n"])
@@ -2497,6 +2842,7 @@ void STTranslateTextForTest(NSString *text,
 // 服务与 STTranslateText 一致。
 void STTranslateTextInPlace(NSString *text,
                             STTranslateCompletion completion) {
-    // 全屏逐段解析自动中英（段间换行分隔）。
+    // 全屏整页翻译：整页判定+整页上下文+标记贴回（段间
+    // 换行分隔，见 STTranslatePageInPlace）。
     STTranslateTextInternal(text, YES, NO, YES, completion);
 }

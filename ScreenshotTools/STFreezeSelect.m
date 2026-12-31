@@ -1481,17 +1481,14 @@ static const CGFloat STCardButtonW = 54.0;
     [_cardClip addSubview:_cardSizeLabel];
 
     NSUInteger hiddenMask = STActionBarHiddenMask();
-    if (!(hiddenMask & (1u << STActionHistory))) {
-        _cardHistoryButton = [self cardHeaderButtonWithIcon:@"history"
-                                                      title:@"历史" action:STActionHistory];
-        [_cardClip addSubview:_cardHistoryButton];
-    }
-    if (!(hiddenMask & (1u << STActionCloseCrop))) {
-        _cardCloseButton = [self cardHeaderButtonWithIcon:@"close"
-                                                    title:nil action:STActionCloseCrop];
-        _cardCloseButton.accessibilityLabel = @"关闭";
-        [_cardClip addSubview:_cardCloseButton];
-    }
+    // 历史/关闭固定顶行：不在动作按键页开关/排序，恒显示。
+    _cardHistoryButton = [self cardHeaderButtonWithIcon:@"history"
+                                                  title:@"历史" action:STActionHistory];
+    [_cardClip addSubview:_cardHistoryButton];
+    _cardCloseButton = [self cardHeaderButtonWithIcon:@"close"
+                                                title:nil action:STActionCloseCrop];
+    _cardCloseButton.accessibilityLabel = @"关闭";
+    [_cardClip addSubview:_cardCloseButton];
     _cardDivider = [[UIView alloc] initWithFrame:CGRectZero];
     _cardDivider.userInteractionEnabled = NO;
     [_cardClip addSubview:_cardDivider];
@@ -2059,13 +2056,17 @@ static const char STGlowOriginalImageKey;
             [strong startButtonGlowAnimation];
         });
     }
-    _dim.opacity = 0;
-    [UIView animateWithDuration:0.22 animations:^{ self->_dim.opacity = 1; }];
+    // 入场不淡入：压暗+底部条首帧到位（照 Snapper 触发即出）。
+    // 旧版 dim 0.22s/bottomBar 0.2s 淡入，真机视频逐帧可见
+    // 底部条粉白闪 ~5 帧才实色，观感即「闪一下、拉起慢」
+    // （2026-12-31 鱿鱼手势对比 Snapper3 左下上滑）。
+    [_dim removeAllAnimations];
+    _dim.opacity = 1;
     if (!_instant) {
         [self layoutBottomBar]; // 底部常驻条与动作条一起入场
         if (_bottomBar && !_bottomBar.hidden && !_bottomBarYielded) {
-            _bottomBar.alpha = 0;
-            [UIView animateWithDuration:0.2 animations:^{ self->_bottomBar.alpha = 1; }];
+            [_bottomBar.layer removeAllAnimations];
+            _bottomBar.alpha = 1;
         }
         if (_hasSel) [self showBar]; // 动作条有选区后才出现；关闭走底部条/点外取消
         else [self hideBar];
@@ -7857,6 +7858,24 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     // 保留。切走期间译完时若按当前前台重新认主，译文就会
     // 显示到别的 App 上（正是要防的带走）；正常切走时等待
     // 层已被轮询/手势起手销毁、回调作废，走不到这里。
+    // 译文与原文相同的段不盖贴片：整页翻译时少数语言段/
+    // 专有名词原样返回，盖一层同文贴片只会换字体糊原文。
+    if (segments.count && segments.count == translations.count) {
+        NSMutableArray<NSDictionary *> *keepSegs = [NSMutableArray array];
+        NSMutableArray<NSString *> *keepTexts = [NSMutableArray array];
+        NSCharacterSet *ws = NSCharacterSet.whitespaceCharacterSet;
+        for (NSUInteger i = 0; i < segments.count; i++) {
+            NSString *orig = [segments[i][@"t"] ?: @""
+                stringByTrimmingCharactersInSet:ws];
+            NSString *tran = [translations[i] ?: @""
+                stringByTrimmingCharactersInSet:ws];
+            if ([orig isEqualToString:tran]) continue;
+            [keepSegs addObject:segments[i]];
+            [keepTexts addObject:translations[i]];
+        }
+        segments = keepSegs;
+        translations = keepTexts;
+    }
     NSString *prevOwner = _translateOwnerBundleID;
     BOOL hadOverlay = _translateOverlayView != nil;
     [self hideTranslateOverlay];
@@ -8399,11 +8418,19 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if (!strong || generation != strong->_ocrGeneration) return;
         NSMutableArray<NSDictionary *> *todo = [NSMutableArray array];
         NSMutableArray<NSString *> *texts = [NSMutableArray array];
-        for (NSDictionary *seg in segments) {
-            NSString *text = seg[@"t"];
+        // 整页全部段（含已是目标语言/数字段）都送翻译作上
+        // 下文（整页判定+整页一次请求，见
+        // STTranslatePageInPlace），贴回时只贴需译段，
+        // 已是目标语言的段不盖贴片、不动原文呈现。
+        NSMutableArray<NSString *> *allTexts = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *todoIndices = [NSMutableArray array];
+        for (NSUInteger i = 0; i < segments.count; i++) {
+            NSString *text = segments[i][@"t"] ?: @"";
+            [allTexts addObject:text];
             if (!STSegmentNeedsTranslate(text)) continue;
-            [todo addObject:seg];
+            [todo addObject:segments[i]];
             [texts addObject:text];
+            [todoIndices addObject:@(i)];
         }
         // OCR 换路说明（选了百度/腾讯 OCR 时全屏固定走
         // 系统 Vision 取坐标）不许吞：与翻译提示合并显示。
@@ -8429,7 +8456,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                         : @"屏幕文字已是目标语言，无需翻译"))];
             return;
         }
-        NSString *joined = [texts componentsJoinedByString:@"\n"];
+        NSString *joined = [allTexts componentsJoinedByString:@"\n"];
         if (STTranslateServiceValue() == STTranslateServiceSystem) {
             // 全屏翻译选系统翻译：系统弹窗不回传译文、贴不
             // 回原文位置（夕熙：这样就无法贴译文），不弹弹窗，
@@ -8442,19 +8469,49 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             // 兜底换服务的原因照常随 error toast 明说。
             [strong showToast:@"Apple Translate（弹窗）无法原位贴译文，已走 Apple Translate（原生）翻译中…"];
         }
-        // 合并一次请求：段间换行分隔。译文回行数与段数一致
-        // 直接对位；不一致逐段补译（慢但不错位）。
+        // 整页一次请求：全部段段间换行分隔送入，译文按段
+        // 标记拆回、与全部段等行数，再抽需译段贴回；行数
+        // 对不上才逐段补译需译段（慢但不错位）。
         STTranslateTextInPlace(joined, ^(NSString *result, NSString *error) {
             STSnapManager *strong2 = weakSelf;
             if (!strong2 || generation != strong2->_ocrGeneration) return;
-            NSArray<NSString *> *lines = result.length
+            NSArray<NSString *> *allLines = result.length
                 ? [result componentsSeparatedByString:@"\n"] : @[];
+            NSArray<NSString *> *lines = nil;
+            if (allLines.count == segments.count) {
+                NSMutableArray<NSString *> *picked =
+                    [NSMutableArray arrayWithCapacity:todo.count];
+                for (NSNumber *idx in todoIndices)
+                    [picked addObject:allLines[idx.unsignedIntegerValue]];
+                lines = picked;
+            }
             if (lines.count == todo.count) {
                 strong2->_ocrInFlight = NO;
                 if ([strong2 stTranslateOwnerLeft]) {
                     // 等待期已滑后台/切走（轮询还没来得及关）：
                     // 直接关译文，不把译文/提示带到别的 App。
                     [strong2 hideTranslateOverlay];
+                    return;
+                }
+                // 整页译文与原文全同（整页已是目标语言）：
+                // 不上空白覆盖层，明说无需翻译。
+                BOOL anyDifferent = NO;
+                NSCharacterSet *ws =
+                    NSCharacterSet.whitespaceCharacterSet;
+                for (NSUInteger i = 0; i < lines.count; i++) {
+                    if (![[lines[i]
+                            stringByTrimmingCharactersInSet:ws]
+                            isEqualToString:[texts[i]
+                                stringByTrimmingCharactersInSet:ws]]) {
+                        anyDifferent = YES;
+                        break;
+                    }
+                }
+                if (!anyDifferent) {
+                    [strong2 hideTranslateOverlay];
+                    [strong2 showToast:withOCRNotice(error.length
+                        ? error
+                        : @"屏幕文字已是目标语言，无需翻译")];
                     return;
                 }
                 if (error.length || ocrNotice)
@@ -8464,8 +8521,9 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 return;
             }
             if (!result.length) {
-                // 整段全失败：STTranslateTextInPlace 内已分块+
-                // 逐行重试过，再逐段重跑同一条链只会重复超时
+                // 整页全失败：STTranslateTextInPlace 内已整页
+                // 请求+标记丢失段补译过，再逐段重跑同一条链
+                // 只会重复超时
                 // （旧逻辑几十段串行重跑、全屏永远翻不完）。
                 // 直接撤等待层并把原因报出来，不静默留原文。
                 strong2->_ocrInFlight = NO;

@@ -72,6 +72,11 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle" \
 # 用户素材根 /var/mobile/截图工具/ 五夹（套壳素材/水印素材/历史贴图/
 # 图标素材/BGM）：建齐、mobile 可写，并把旧素材复制过来（只补缺失、
 # 不覆盖、不删源；运行时 STMigrateLegacyAssetFoldersIfNeeded 同口径兜底）。
+# 迁移只做一次（内部标记 $SHARED/legacy-assets-migrated，与运行时
+# STLegacyAssetMigrationMarkerPath 同一路径）：旧逻辑每次重装都重跑
+# 「只补缺失」，UUID 套壳夹复制进素材库后被改名成素材名、目标随即
+# 缺失，下次重装又复制一份并生成「5 2」「5 3」…序号副本，用户删掉
+# 的素材也会复活。标记写下后重装只建夹、不再补复制。
 ASSETS="/var/mobile/截图工具"
 OLD_ASSETS="/var/mobile/Documents/截图工具素材"
 for D in "套壳素材" "水印素材" "历史贴图" "图标素材" "BGM"; do
@@ -83,24 +88,29 @@ migrate_assets() {
   mkdir -p "$2" 2>/dev/null
   cp -Rn "$1/." "$2/" 2>/dev/null
 }
-migrate_assets "$OLD_ASSETS/套壳素材" "$ASSETS/套壳素材"
-migrate_assets "$OLD_ASSETS/水印素材" "$ASSETS/水印素材"
-migrate_assets "$OLD_ASSETS/BGM素材" "$ASSETS/BGM"
-migrate_assets "$OLD_ASSETS/BGM" "$ASSETS/BGM"
-migrate_assets "$OLD_ASSETS/历史记录" "$ASSETS/历史贴图"
-migrate_assets "$OLD_ASSETS/历史贴图" "$ASSETS/历史贴图"
-migrate_assets "$OLD_ASSETS/图标素材" "$ASSETS/图标素材"
-migrate_assets "$SHARED/watermark_library" "$ASSETS/水印素材"
-migrate_assets "$SHARED/custom-icons" "$ASSETS/图标素材"
-migrate_assets "/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" "$ASSETS/BGM"
-# 更旧的 Preferences frames 里 UUID 命名的套壳素材夹
-for D in "$SHARED"/*/; do
-  NAME="$(basename "$D")"
-  case "$NAME" in
-    ????????-????-????-????-????????????)
-      migrate_assets "${D%/}" "$ASSETS/套壳素材/$NAME" ;;
-  esac
-done
+if [ ! -f "$SHARED/legacy-assets-migrated" ]; then
+  migrate_assets "$OLD_ASSETS/套壳素材" "$ASSETS/套壳素材"
+  migrate_assets "$OLD_ASSETS/水印素材" "$ASSETS/水印素材"
+  migrate_assets "$OLD_ASSETS/BGM素材" "$ASSETS/BGM"
+  migrate_assets "$OLD_ASSETS/BGM" "$ASSETS/BGM"
+  migrate_assets "$OLD_ASSETS/历史记录" "$ASSETS/历史贴图"
+  migrate_assets "$OLD_ASSETS/历史贴图" "$ASSETS/历史贴图"
+  migrate_assets "$OLD_ASSETS/图标素材" "$ASSETS/图标素材"
+  migrate_assets "$SHARED/watermark_library" "$ASSETS/水印素材"
+  migrate_assets "$SHARED/custom-icons" "$ASSETS/图标素材"
+  migrate_assets "/var/mobile/Library/Preferences/com.netskao.screenshottools.bgm" "$ASSETS/BGM"
+  # 更旧的 Preferences frames 里 UUID 命名的套壳素材夹
+  for D in "$SHARED"/*/; do
+    NAME="$(basename "$D")"
+    case "$NAME" in
+      ????????-????-????-????-????????????)
+        migrate_assets "${D%/}" "$ASSETS/套壳素材/$NAME" ;;
+    esac
+  done
+  echo 1 > "$SHARED/legacy-assets-migrated" 2>/dev/null
+  chown mobile:mobile "$SHARED/legacy-assets-migrated" 2>/dev/null
+  chmod 644 "$SHARED/legacy-assets-migrated" 2>/dev/null
+fi
 # 「图标素材」夹常驻命名说明（与 STShared.h STCustomIconGuideText
 # 逐字一致，改一处同步另一处）：装完在 Filza 里立刻能看到怎么命名，
 # 不用等先开设置；运行时 STEnsureAssetFolders 会自愈补回/更新。

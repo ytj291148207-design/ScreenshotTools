@@ -9,6 +9,8 @@
 #import <errno.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/mman.h>
+#import <fcntl.h>
 #import <unistd.h>
 
 // libroot's arm64e slice is unavailable with the Linux lld toolchain, so
@@ -154,6 +156,154 @@ static void STFrameCacheStore(NSString *path, const STFrameCacheKey *key,
     }
 }
 
+
+// ------------------------------------------------ 落盘解码缓存
+// 内存 LRU 跨不了进程：导入在设置进程解码，套壳在 SpringBoard
+// 用，重启/重装后内存缓存全空、第一次套壳还得现解 PNG。故解码
+// 结果落盘一份原始 BGRA（预乘，与 prepareForDisplay 同格式）：
+// 导入/选定时写（导入即选定，走 STSetSelectedFrame），安装后
+// 桌面启动/打开套壳素材页时扫一遍、没解码的补齐
+// （STPrewarmAllFrameDecodedCaches）。套壳时 mmap 直接用，
+// 不解 PNG、不整图拷贝，页缓存由系统管。文件名 =
+// uuid + PNG 内容哈希：素材换图必换名，旧缓存不会串话；
+// 孤儿文件在补齐扫描时清掉。失败一律回退现解 PNG，不阻断套壳。
+typedef struct {
+    uint32_t magic;    // 'STDC'
+    uint32_t width;
+    uint32_t height;
+    uint32_t rowBytes;
+    uint64_t reserved;
+} STDecodedCacheHeader;
+#define ST_DECODED_CACHE_MAGIC 0x53544443u
+
+static NSString *STDecodedCacheFolder(void) {
+    NSString *folder = [STSharedSupportFolder()
+        stringByAppendingPathComponent:@"decoded-frames"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:folder]) {
+        [fm createDirectoryAtPath:folder withIntermediateDirectories:YES
+                       attributes:@{NSFilePosixPermissions: @0755} error:nil];
+    }
+    return folder;
+}
+static NSString *STDecodedCachePath(NSString *uuid, NSData *png) {
+    if (!uuid.length || !png.length) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(png.bytes, (CC_LONG)png.length, digest);
+    NSMutableString *hash = [NSMutableString stringWithCapacity:16];
+    for (int i = 0; i < 8; i++) [hash appendFormat:@"%02x", digest[i]];
+    return [STDecodedCacheFolder() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@-%@.rgba", uuid, hash]];
+}
+// 同步写（调用方保证不在主线程/套壳热路径）：已存在直接跳过。
+static void STWriteDecodedCacheSync(NSString *uuid, NSData *png,
+                                    UIImage *shell) {
+    NSString *path = STDecodedCachePath(uuid, png);
+    CGImageRef cg = shell.CGImage;
+    if (!path || !cg) return;
+    if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (!w || !h || w > 8192 || h > 8192) return;
+    size_t rowBytes = w * 4;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, rowBytes, space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst |
+        (CGBitmapInfo)kCGBitmapByteOrder32Little);
+    if (space) CGColorSpaceRelease(space);
+    if (!ctx) return;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    NSMutableData *data = [NSMutableData dataWithLength:
+        sizeof(STDecodedCacheHeader) + rowBytes * h];
+    STDecodedCacheHeader *header = data.mutableBytes;
+    header->magic = ST_DECODED_CACHE_MAGIC;
+    header->width = (uint32_t)w;
+    header->height = (uint32_t)h;
+    header->rowBytes = (uint32_t)rowBytes;
+    memcpy((uint8_t *)data.mutableBytes + sizeof(STDecodedCacheHeader),
+           CGBitmapContextGetData(ctx), rowBytes * h);
+    CGContextRelease(ctx);
+    NSString *tmp = [path stringByAppendingFormat:@".tmp-%d", getpid()];
+    if ([data writeToFile:tmp atomically:NO]) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm removeItemAtPath:path error:nil];
+        if ([fm moveItemAtPath:tmp toPath:path error:nil])
+            [fm setAttributes:@{NSFilePosixPermissions: @0644}
+                 ofItemAtPath:path error:nil];
+        else
+            [fm removeItemAtPath:tmp error:nil];
+    }
+}
+// 异步写：导入/选定/首次套壳都不等落盘；同路径进行中去重。
+static void STWriteDecodedCache(NSString *uuid, NSData *png, UIImage *shell) {
+    NSString *path = STDecodedCachePath(uuid, png);
+    if (!path || !shell) return;
+    if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
+    static NSMutableSet<NSString *> *inFlight;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inFlight = [NSMutableSet set]; });
+    @synchronized (inFlight) {
+        if ([inFlight containsObject:path]) return;
+        [inFlight addObject:path];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            STWriteDecodedCacheSync(uuid, png, shell);
+            @synchronized (inFlight) { [inFlight removeObject:path]; }
+        }
+    });
+}
+typedef struct { void *base; size_t length; } STDecodedMapping;
+static void STDecodedMappingRelease(void *info, const void *data, size_t size) {
+    (void)data; (void)size;
+    STDecodedMapping *mapping = info;
+    if (mapping) {
+        munmap(mapping->base, mapping->length);
+        free(mapping);
+    }
+}
+// mmap 读缓存：校验头与文件大小，任何不一致返回 nil 回退现解。
+static UIImage *STLoadDecodedCache(NSString *uuid, NSData *png) {
+    NSString *path = STDecodedCachePath(uuid, png);
+    if (!path) return nil;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return nil;
+    struct stat st;
+    STDecodedCacheHeader header;
+    BOOL ok = !fstat(fd, &st) &&
+        st.st_size > (off_t)sizeof(header) &&
+        pread(fd, &header, sizeof(header), 0) == (ssize_t)sizeof(header) &&
+        header.magic == ST_DECODED_CACHE_MAGIC &&
+        header.width && header.height &&
+        header.width <= 8192 && header.height <= 8192 &&
+        header.rowBytes == header.width * 4 &&
+        st.st_size == (off_t)(sizeof(header) +
+                              (size_t)header.rowBytes * header.height);
+    if (!ok) { close(fd); return nil; }
+    size_t length = (size_t)st.st_size;
+    void *base = mmap(NULL, length, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return nil;
+    STDecodedMapping *mapping = malloc(sizeof(*mapping));
+    if (!mapping) { munmap(base, length); return nil; }
+    mapping->base = base;
+    mapping->length = length;
+    CGDataProviderRef provider = CGDataProviderCreateWithData(mapping,
+        (uint8_t *)base + sizeof(header), length - sizeof(header),
+        STDecodedMappingRelease);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef cg = provider ? CGImageCreate(header.width, header.height,
+        8, 32, header.rowBytes, space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst |
+        (CGBitmapInfo)kCGBitmapByteOrder32Little,
+        provider, NULL, false, kCGRenderingIntentDefault) : NULL;
+    if (space) CGColorSpaceRelease(space);
+    if (provider) CGDataProviderRelease(provider);
+    if (!cg) return nil;
+    UIImage *shell = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return shell;
+}
+
 @interface STActiveFrame ()
 - (BOOL)loadShell:(UIImage **)outShell quad:(STQuad *)outQuad
            reason:(NSString **)outReason;
@@ -209,7 +359,14 @@ static void STFrameCacheStore(NSString *path, const STFrameCacheKey *key,
         if (result) {
             NSLog(@"[ScreenshotTools] frame read bytes failed %d",result);
         } else {
-            shell=STReadPNG(png,0);
+            // 先用落盘解码缓存（mmap，不解 PNG）；没有才现解，
+            // 解完异步落盘，下次（含重启/重装后）直接命中。
+            NSString *uuid=[NSString stringWithUTF8String:_header.uuid];
+            shell=STLoadDecodedCache(uuid,png);
+            if (!shell) {
+                shell=STReadPNG(png,0);
+                if (shell) STWriteDecodedCache(uuid,png,shell);
+            }
             NSString *reason=nil;
             if (shell && STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,&reason)) {
                 ok=YES;
@@ -403,9 +560,21 @@ UIImage *STScrollshotFrameThumbnail(NSDictionary *item) {
         cache = [NSCache new];
         cache.countLimit = 220;
     });
-    UIImage *cached = [cache objectForKey:file];
-    if (cached) return cached;
+    // 缓存键带源文件大小+修改时间：Filza 里删掉再放同名新素材
+    // 不能命中旧缩略图；源文件已被删时不拿缓存冒充素材还在。
     NSString *thumbPath = item[@"thumbPath"];
+    NSString *sourcePath = thumbPath.length &&
+        [NSFileManager.defaultManager fileExistsAtPath:thumbPath]
+        ? thumbPath : item[@"pngPath"];
+    NSDictionary *attrs = sourcePath.length
+        ? [NSFileManager.defaultManager
+              attributesOfItemAtPath:sourcePath error:nil] : nil;
+    if (!attrs) return nil;
+    NSString *key = [NSString stringWithFormat:@"%@|%llu|%.0f", file,
+        attrs.fileSize,
+        attrs.fileModificationDate.timeIntervalSince1970];
+    UIImage *cached = [cache objectForKey:key];
+    if (cached) return cached;
     UIImage *img = thumbPath.length
         ? [UIImage imageWithContentsOfFile:thumbPath] : nil;
     if (!img) {
@@ -426,7 +595,7 @@ UIImage *STScrollshotFrameThumbnail(NSDictionary *item) {
             CFRelease(src);
         }
     }
-    if (img) [cache setObject:img forKey:file];
+    if (img) [cache setObject:img forKey:key];
     return img;
 }
 // 按 id 找长截图素材并读出 PNG + 合成 CFG（screen 矩形即 quad 四角）。
@@ -511,6 +680,9 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
             STFrameCacheStore(STActivePath(),&key,shell,quad);
             [STFrameCacheLock() unlock];
         }
+        // 导入/选定即解码落盘：SpringBoard 套壳时 mmap 命中，
+        // 不用等第一次套壳现解（导入走 storePNG->choose->此处）。
+        STWriteDecodedCache(uuid,png,shell);
     }
     return YES;
 }
@@ -1173,6 +1345,69 @@ void STPrewarmActiveFrame(void) {
                 // 连透明通道蒙版一起预热，点套壳不等待连通域填充。
                 if ([frame loadShell:&shell quad:&quad reason:NULL] && shell)
                     STEraseMaskForShell(shell, quad);
+            }
+        }
+    });
+}
+
+
+// 安装后补齐：扫自有套壳素材，没落盘解码缓存的后台逐套解码
+// 落盘（已有的跳过），顺带清掉已删素材的孤儿缓存。桌面启动
+// （%ctor 延后）与打开套壳素材页时调用；utility 队列串行跑，
+// 不抢前台。长截图素材不全扫（可能上百套），选定那套由
+// STSetSelectedFrame 落盘。重复调用只做 stat 比对，近乎零成本。
+void STPrewarmAllFrameDecodedCaches(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.netskao.screenshottools.decoded-cache",
+                                      DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    });
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            STPrewarmActiveFrame();
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *root = STFrameLibraryFolder();
+            NSMutableSet<NSString *> *valid = [NSMutableSet set];
+            NSString *active = STSelectedFrame();
+            if (active.length && ![active isEqualToString:ST_BUILTIN_ID])
+                [valid addObject:active];
+            for (NSString *name in [fm contentsOfDirectoryAtPath:root
+                                                           error:nil]) {
+                if ([name hasPrefix:@"."]) continue;
+                NSString *folder = [root stringByAppendingPathComponent:name];
+                BOOL isDir = NO;
+                if (![fm fileExistsAtPath:folder isDirectory:&isDir] || !isDir)
+                    continue;
+                NSData *png = nil, *cfg = nil;
+                if (!STReadFrameFolder([NSURL fileURLWithPath:folder
+                                                   isDirectory:YES],
+                                       &png, &cfg))
+                    continue;
+                NSString *uuid = STFrameIdentifierForFolderName(name);
+                if (!uuid) continue;
+                [valid addObject:uuid];
+                NSString *path = STDecodedCachePath(uuid, png);
+                if (!path || [fm fileExistsAtPath:path]) continue;
+                UIImage *shell = STReadPNG(png, 0);
+                STQuad quad;
+                if (shell && STDecodeConfig(cfg, shell.size.width,
+                                            shell.size.height,
+                                            &quad, NULL, NULL))
+                    STWriteDecodedCacheSync(uuid, png, shell);
+            }
+            NSString *cacheFolder = STDecodedCacheFolder();
+            for (NSString *file in [fm contentsOfDirectoryAtPath:cacheFolder
+                                                           error:nil]) {
+                if (![file hasSuffix:@".rgba"]) continue;
+                NSString *uuid = file.length > 36
+                    ? [file substringToIndex:36] : nil;
+                if (!uuid || ![valid containsObject:uuid])
+                    [fm removeItemAtPath:
+                        [cacheFolder stringByAppendingPathComponent:file]
+                                   error:nil];
             }
         }
     });

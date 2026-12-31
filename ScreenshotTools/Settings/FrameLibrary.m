@@ -11,6 +11,7 @@
 #import "../STIcons.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
+extern void STPrewarmAllFrameDecodedCaches(void); // STFrame 落盘解码缓存补齐
 
 // 素材文件夹名清洗：去掉 / : 等非法字符、限制长度；不能是 UUID（避免与旧版素材/UUID 目录混淆）。
 static NSString *STSanitizeFrameFolderName(NSString *name) {
@@ -34,6 +35,13 @@ static BOOL STFrameFolderHasAssets(NSURL *folder) {
     }
     return png && cfg;
 }
+// 两套素材内容是否完全一致（配对 PNG+CFG 逐字节相同）。
+static BOOL STFrameFoldersIdentical(NSURL *a, NSURL *b) {
+    NSData *pngA = nil, *cfgA = nil, *pngB = nil, *cfgB = nil;
+    if (!STReadFrameFolder(a, &pngA, &cfgA) ||
+        !STReadFrameFolder(b, &pngB, &cfgB)) return NO;
+    return [pngA isEqualToData:pngB] && [cfgA isEqualToData:cfgB];
+}
 // 旧版素材文件夹名是 UUID、名字存在 name.txt 里：迁移成“文件夹名 = 素材名”，与手动放进 Filza 的方式一致。
 static void STMigrateLegacyFrameFolders(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -48,13 +56,25 @@ static void STMigrateLegacyFrameFolders(void) {
         NSData *text = STReadFile([url URLByAppendingPathComponent:@"name.txt"], 1024);
         NSString *display = text.length ? [[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] : nil;
         display = STSanitizeFrameFolderName(display.length ? display : @"未命名套壳");
+        NSString *oldID = [[NSUUID alloc] initWithUUIDString:folderName.uppercaseString].UUIDString;
+        // 同名同内容已在库里 = 这套早已迁移过、这份 UUID 夹是
+        // 旧迁移逻辑反复补复制的副本：直接清掉副本，不再改名
+        // 生成「5 2」「5 3」…序号重复素材。内容不同才走下面
+        // 的重名加序号（真的是另一套同名素材）。
+        NSURL *existing = [root URLByAppendingPathComponent:display isDirectory:YES];
+        if ([fm fileExistsAtPath:existing.path] &&
+            STFrameFoldersIdentical(url, existing)) {
+            [fm removeItemAtURL:url error:nil];
+            if ([[STSelectedFrame() uppercaseString] isEqualToString:oldID])
+                STSetSelectedFrame(STFrameIdentifierForFolderName(display), NULL);
+            continue;
+        }
         NSString *candidate = display;
         NSInteger suffix = 2;
         while ([fm fileExistsAtPath:[root URLByAppendingPathComponent:candidate].path]) {
             candidate = [NSString stringWithFormat:@"%@ %ld", display, (long)suffix++];
         }
         NSURL *target = [root URLByAppendingPathComponent:candidate isDirectory:YES];
-        NSString *oldID = [[NSUUID alloc] initWithUUIDString:folderName.uppercaseString].UUIDString;
         if (![fm moveItemAtURL:url toURL:target error:nil]) continue;
         [fm removeItemAtURL:[target URLByAppendingPathComponent:@"name.txt"] error:nil];
         if ([[STSelectedFrame() uppercaseString] isEqualToString:oldID])
@@ -109,15 +129,40 @@ static void STMigrateLegacyFrameFolders(void) {
 
 @implementation STFrameLibraryController
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.title=@"套壳选择";
+    [super viewDidLoad]; self.title=@"套壳素材";
     STMigrateLegacyAssetFoldersIfNeeded();
     self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
     self.scopedInputURLs=[NSMutableArray array];
     STMigrateLegacyFrameFolders();
+    STPrewarmAllFrameDecodedCaches(); // 没解码缓存的素材后台补齐
     self.selection=STSelectedFrame();
     if(!self.selection){ STSetSelectedFrame(ST_BUILTIN_ID,NULL); self.selection=STSelectedFrame(); }
     [self reloadItems];
+    // 切去 Filza 删/加素材再切回设置：本页还停在导航栈顶，
+    // 系统不会再走 viewWillAppear，items 还是切走前的旧列表
+    // （删掉的重复素材照样显示）。回前台必须重扫素材夹。
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(refreshFrameLibraryFromDisk)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+// 从磁盘重扫素材列表 + 当前使用标记。viewWillAppear（从长截图
+// 素材子页选定返回、自有素材/内置不再是当前）与回前台（Filza
+// 里删/加/改名后切回来）共用；只读扫描，不跑迁移，免把用户
+// 刚删的素材又补复制回来。
+- (void)refreshFrameLibraryFromDisk {
+    if (!self.isViewLoaded) return;
+    self.selection=STSelectedFrame();
+    [self reloadItems];
+    [self.tableView reloadData];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshFrameLibraryFromDisk];
 }
 // 扫描素材文件夹：文件夹名 = 素材名；只要文件夹里有 png + cfg 就是一套素材（可直接在 Filza 里丢文件夹进来）。
 - (void)reloadItems {
@@ -135,9 +180,12 @@ static void STMigrateLegacyFrameFolders(void) {
     }
     [self.items sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES]]];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return section ? self.items.count+1 : 3;
+    // 第 0 组只有「长截图素材」功能入口一行（素材文件不与自有
+    // 素材混列，点进去单独列滚动长截图素材）；第 1 组导入三行；
+    // 第 2 组内置 + 自有素材。
+    return section==0 ? 1 : (section==1 ? 3 : self.items.count+1);
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -145,6 +193,12 @@ static void STMigrateLegacyFrameFolders(void) {
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;
     if (!path.section) {
+        c.text=@"长截图素材";
+        c.secondaryText=@"滚动长截图的素材，选定即当前套壳";
+        c.image=STSettingIconNamed(@"gallery", 26.0);
+        c.imageProperties.tintColor=UIColor.systemTealColor;
+        cell.accessoryView=STDisclosureAccessoryView();
+    } else if (path.section==1) {
         NSArray<NSString *> *titles=@[@"只选 PNG，生成 CFG",@"导入 PNG + CFG",@"导入 ZIP 素材包"];
         NSArray<NSString *> *subtitles=@[@"从相册或文件选图，手动拖动四角定位",@"同时选择同名或配对的 PNG 和 CFG",@"直接选 ZIP，自动列出里面所有套壳"];
         NSArray<UIColor *> *tints=@[UIColor.systemBlueColor,UIColor.systemIndigoColor,UIColor.systemTealColor];
@@ -229,7 +283,14 @@ static void STMigrateLegacyFrameFolders(void) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
+    if (!path.section) {
+        // 长截图素材页在 Settings.m 里，按类名建免跨文件头文件耦合。
+        Class cls=NSClassFromString(@"STScrollshotFrameLibraryController");
+        if (cls) [self.navigationController pushViewController:
+            [(UITableViewController *)[cls alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+        return;
+    }
+    if (path.section==2) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
     if (path.row == 0) {
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"只选 PNG，生成 CFG" message:@"选择图片来源" preferredStyle:UIAlertControllerStyleActionSheet];
         [sheet addAction:[UIAlertAction actionWithTitle:@"从系统相册选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self pickPNGFromAlbum]; }]];
@@ -422,6 +483,29 @@ static void STMigrateLegacyFrameFolders(void) {
 - (UIImage *)thumbnailForFrameItem:(NSDictionary *)item {
     NSString *uid=item[@"id"];
     NSString *key=uid?:@"__builtin__";
+    if (uid) {
+        // 缓存键带壳图文件大小+修改时间：Filza 里删掉再放同名
+        // 新素材（id 由文件夹名派生、不变）不能命中旧缩略图；
+        // 文件夹已被删时直接无图，不拿缓存冒充素材还在。
+        NSURL *folder=STFrameFolder(uid);
+        if (!folder) return nil;
+        NSString *pngName=nil;
+        for (NSString *n in [NSFileManager.defaultManager
+                 contentsOfDirectoryAtPath:folder.path error:nil]) {
+            if (![n.pathExtension.lowercaseString isEqualToString:@"png"])
+                continue;
+            if ([n isEqualToString:@"frame.png"]) { pngName=n; break; }
+            if (!pngName) pngName=n;
+        }
+        if (!pngName) return nil;
+        NSDictionary *attrs=[NSFileManager.defaultManager
+            attributesOfItemAtPath:
+                [folder.path stringByAppendingPathComponent:pngName]
+                             error:nil];
+        key=[NSString stringWithFormat:@"%@|%llu|%.0f", uid,
+            attrs.fileSize,
+            attrs.fileModificationDate.timeIntervalSince1970];
+    }
     static NSCache<NSString *, UIImage *> *cache;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ cache=[NSCache new]; cache.countLimit=48; });
@@ -472,7 +556,7 @@ static void STMigrateLegacyFrameFolders(void) {
     [self presentViewController:a animated:YES completion:nil];
 }
 - (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)path {
-    if (!path.section || !path.row) return;
+    if (path.section!=2 || !path.row) return;
     NSDictionary *item=self.items[path.row-1];
     UIAlertController *sheet=[UIAlertController alertControllerWithTitle:item[@"name"]?:@"套壳素材" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf=self;
@@ -560,6 +644,20 @@ static void STMigrateLegacyFrameFolders(void) {
     NSString *folderName=STSanitizeFrameFolderName(name);
     NSURL *dir=old?STFrameFolder(old):nil;
     if (!dir) {
+        // 重复导入同一套（同名且 PNG+CFG 逐字节一致）：复用已有
+        // 素材并选用，不再生成「名字 2」序号副本。内容不同才
+        // 走下面的重名加序号。
+        NSURL *existing=[root URLByAppendingPathComponent:folderName isDirectory:YES];
+        NSData *existPNG=nil,*existCFG=nil;
+        if ([fm fileExistsAtPath:existing.path] &&
+            STReadFrameFolder(existing,&existPNG,&existCFG) &&
+            [existPNG isEqualToData:png] && [existCFG isEqualToData:cfg]) {
+            [self.navigationController popToViewController:self animated:YES];
+            [self reloadItems];
+            [self.tableView reloadData];
+            [self choose:STFrameIdentifierForFolderName(folderName) completion:nil];
+            return;
+        }
         // 新素材：文件夹名 = 素材名（重名自动加序号）
         NSString *candidate=folderName; NSInteger suffix=2;
         while ([fm fileExistsAtPath:[root URLByAppendingPathComponent:candidate].path])
@@ -596,10 +694,10 @@ static void STMigrateLegacyFrameFolders(void) {
     [self choose:newID completion:nil];
 }
 - (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)path {
-    return path.section==1 && path.row>0;
+    return path.section==2 && path.row>0;
 }
 - (void)tableView:(UITableView *)table commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
-    if (style!=UITableViewCellEditingStyleDelete || !path.section || !path.row) return;
+    if (style!=UITableViewCellEditingStyleDelete || path.section!=2 || !path.row) return;
     [self confirmDeleteFrameItem:self.items[path.row-1]];
 }
 @end

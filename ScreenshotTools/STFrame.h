@@ -47,6 +47,8 @@ FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrameLong(UIImage *image);
 // 会话开始时调用，之后 applyOnce/readOverlayImage 直接命中缓存。
 // 任意线程可调、重复调用无副作用（素材未变时只做一次 stat 比对）。
 FOUNDATION_EXPORT void STPrewarmActiveFrame(void);
+// 扫自有套壳素材补齐落盘解码缓存（安装后/打开素材页调用，后台串行）。
+FOUNDATION_EXPORT void STPrewarmAllFrameDecodedCaches(void);
 
 // ------------------------------------------------ 滚动长截图素材兼容
 // 读 /var/mobile/截图工具/滚动长截图素材 的 manifest.json + 平铺 PNG +

@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <string.h>
+extern void STPrewarmAllFrameDecodedCaches(void); // STFrame 落盘解码缓存补齐
 
 static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 SpringBoard 表现为 Active（键盘需要）
 
@@ -478,8 +479,12 @@ static void STInstallExtraURLHooks(void) {
 // 真机实证：插件子页回桌面后重开设置，系统只恢复到系统设置
 // 首页，插件首页那层也被重置掉，要重新找插件点进去才恢复
 // 子页。设置 bundle 那时还没加载、恢复代码没机会跑；tweak
-// 经 UIKit 过滤本就注入设置进程，由这里在设置回前台时把
-// 插件首页推回去，子页链恢复仍走 Settings.m 的保存路径。
+// 经 UIKit 过滤本就注入设置进程，由这里在设置露脸前
+// （WillEnterForeground/冷启动 DidFinishLaunching）把插件
+// 首页+子页全链一次 setViewControllers 落位。旧逻辑挂
+// DidBecomeActive 才推首页、首页 appear 再恢复子页，系统
+// 设置首页先露一帧、插件首页再闪一帧（真机实证怪怪的）；
+// 露脸前一次落全链，重开就是离开时那页，不闪、不推。
 // 只在保存路径非空且半小时内（时间戳由 Settings.m 保存时
 // 写、进后台刷新）才推：隔天开设置找 Wi-Fi 不被拽进插件；
 // 手动退出插件/返回插件首页时路径已被清，不会误推。栈里
@@ -487,18 +492,52 @@ static void STInstallExtraURLHooks(void) {
 // （Wi-Fi 等，栈深 >1）一律不动。
 static BOOL gSTSettingsRestoreAttempted;
 static NSInteger gSTSettingsRestoreTries;
-static BOOL STSettingsSavedPathIsFresh(void) {
+static NSArray<NSString *> *STSettingsFreshSavedPath(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     id path = CFBridgingRelease(CFPreferencesCopyAppValue(
         CFSTR("STSettingsNavPath"), ST_DOMAIN));
     if (![path isKindOfClass:NSArray.class] || ![path count])
-        return NO;
+        return nil;
     id savedAt = CFBridgingRelease(CFPreferencesCopyAppValue(
         CFSTR("STSettingsNavSavedAt"), ST_DOMAIN));
-    if (![savedAt isKindOfClass:NSNumber.class]) return NO;
+    if (![savedAt isKindOfClass:NSNumber.class]) return nil;
     NSTimeInterval age = [NSDate date].timeIntervalSince1970 -
         [savedAt doubleValue];
-    return age >= 0 && age < 30 * 60;
+    return (age >= 0 && age < 30 * 60) ? path : nil;
+}
+// 子页白名单与 Settings.m STSettingsNavControllerForName
+// 同口径（那边是首页 appear 时的兜底恢复）：表格页
+// insetGrouped、普通页 init，不可恢复页截断停上一层。
+// 两处名单必须同步改，漏一处这边落位就少一层。
+static UIViewController *STSettingsPageForName(NSString *name) {
+    static NSSet<NSString *> *tableNames;
+    static NSSet<NSString *> *plainNames;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tableNames = [NSSet setWithArray:@[
+            @"STTriggerModeController", @"STFrameSettingsController",
+            @"STFrameLibraryController",
+            @"STScrollshotFrameLibraryController",
+            @"STWatermarkSettingsController",
+            @"STWatermarkLibraryController",
+            @"STEditorToolsSettingsController",
+            @"STActionBarSettingsController",
+            @"STBottomBarSettingsController",
+            @"STTranslateSettingsController", @"STOCRSettingsController",
+            @"STURLLinksSettingsController",
+            @"STAppearanceSettingsController",
+            @"STCustomIconSettingsController"]];
+        plainNames = [NSSet setWithArray:@[
+            @"STButtonGlowTierController", @"STBaiduTutorialController",
+            @"STBaiduOCRTutorialController"]];
+    });
+    Class cls = NSClassFromString(name);
+    if (!cls) return nil;
+    if ([tableNames containsObject:name])
+        return [(UITableViewController *)[cls alloc]
+            initWithStyle:UITableViewStyleInsetGrouped];
+    if ([plainNames containsObject:name]) return [[cls alloc] init];
+    return nil;
 }
 // 设置 bundle 未加载时手动加载：jbroot 从本 dylib 自身路径
 // 推导（无根 /var/jb、隐根随机 jbroot、rootful 空前缀同一
@@ -576,27 +615,40 @@ static UINavigationController *STSettingsRootNav(void) {
 }
 static void STSettingsRestoreAttempt(void) {
     if (gSTSettingsRestoreAttempted) return;
-    if (!STSettingsSavedPathIsFresh()) {
+    NSArray<NSString *> *path = STSettingsFreshSavedPath();
+    if (!path) {
         gSTSettingsRestoreAttempted = YES;
         return;
     }
     UINavigationController *nav = STSettingsRootNav();
-    // 窗口/导航还没建好或顶上有弹窗（密码等）：等重试再推，
-    // 免把恢复机会一次耗掉；但重试封顶，用户已点进系统子页
-    // （Wi-Fi 等）就放弃本次，不在之后回首页时又把人拽走。
+    // 窗口/导航还没建好或顶上有弹窗（密码等）：等下一时机
+    // 重试，免把恢复机会一次耗掉；但重试封顶，用户已点进
+    // 系统子页（Wi-Fi 等）就放弃本次，不在之后回首页时又
+    // 把人拽走。重试只挂露脸前/刚露脸的通知，不再延时
+    // 0.3/0.8s 推——延时推正是界面已露出来后闪一下。
     if (!nav || nav.topViewController.presentedViewController) {
-        if (++gSTSettingsRestoreTries >= 3)
+        if (++gSTSettingsRestoreTries >= 4)
             gSTSettingsRestoreAttempted = YES;
         return;
     }
     Class cls = STSettingsHomeClass();
     if (!cls) return;
-    gSTSettingsRestoreAttempted = YES;
     UIViewController *home = [[cls alloc] init];
     if (!home) return;
-    // 不带动画直接落位，首页 appear 时按保存链恢复子页，
-    // 观感就是重开设置直接回到离开时的子页。
-    [nav pushViewController:home animated:NO];
+    gSTSettingsRestoreAttempted = YES;
+    // 首页+子页全链一次落位：不先推首页再等它 appear 恢复
+    // 子页（中间帧就是闪）。子页 appear 时按当时栈重存
+    // 同一条链，保存不丢；首页不是栈顶，它的恢复不触发。
+    NSMutableArray<UIViewController *> *stack =
+        [nav.viewControllers mutableCopy];
+    [stack addObject:home];
+    for (id name in path) {
+        if (![name isKindOfClass:NSString.class]) break;
+        UIViewController *next = STSettingsPageForName(name);
+        if (!next) break; // 不可恢复页截断，停在上一层
+        [stack addObject:next];
+    }
+    [nav setViewControllers:stack animated:NO];
 }
 static void STInstallSettingsRestore(void) {
     if (![NSBundle.mainBundle.bundleIdentifier
@@ -609,19 +661,26 @@ static void STInstallSettingsRestore(void) {
             gSTSettingsRestoreAttempted = NO;
             gSTSettingsRestoreTries = 0;
         }];
-    [center addObserverForName:UIApplicationDidBecomeActiveNotification
-        object:nil queue:NSOperationQueue.mainQueue
-        usingBlock:^(__unused NSNotification *note) {
-            // 冷启动回前台时窗口可能还没建好，稍后重试两次；
-            // 已推回/路径不新鲜时尝试函数直接返回，零副作用。
-            STSettingsRestoreAttempt();
-            for (NSNumber *delay in @[@0.3, @0.8])
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                        STSettingsRestoreAttempt();
-                    });
-        }];
+    // 主时机露脸前：回桌面重开走 WillEnterForeground（转场
+    // 还没露界面），杀进程冷启动走 DidFinishLaunching（启动
+    // 图还盖着）。此刻落位，第一帧就是离开时那页。
+    // DidBecomeActive 只作兜底（前两个时机导航没建好时），
+    // 立即试、不延时；已落位/路径不新鲜时直接返回零副作用。
+    for (NSNotificationName name in @[
+            UIApplicationWillEnterForegroundNotification,
+            UIApplicationDidFinishLaunchingNotification,
+            UIApplicationDidBecomeActiveNotification]) {
+        [center addObserverForName:name object:nil
+            queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) {
+                STSettingsRestoreAttempt();
+                // 同一轮 runloop 内导航刚建好一半时下一轮再试，
+                // 仍赶在露脸/转场完成前，不用延时推。
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    STSettingsRestoreAttempt();
+                });
+            }];
+    }
 }
 
 %ctor {
@@ -664,6 +723,13 @@ static void STInstallSettingsRestore(void) {
                 %init(STFluidSwitcherAppearHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
+            // 安装/重装后桌面起来：延后后台补齐套壳素材解码缓存，
+            // 不等第一次套壳现解；不抢 respring 前台。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(3 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                STPrewarmAllFrameDecodedCaches();
+            });
         }
     }
 }

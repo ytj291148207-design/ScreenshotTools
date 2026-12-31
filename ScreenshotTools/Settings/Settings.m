@@ -198,8 +198,10 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 // 还有一层（真机实证）：子页回桌面后重开设置，系统只恢复
 // 到系统设置首页、插件首页那层也没了，要重新找插件点进去
 // 才恢复子页。本 bundle 那时还没被加载、代码根本没机会跑，
-// 所以由注入设置进程的 tweak（Tweak.xm）在设置回前台时先
-// 把插件首页推回去，子页再走这里的恢复。保存时一并记时间
+// 所以由注入设置进程的 tweak（Tweak.xm）在设置露脸前把
+// 插件首页+子页全链一次落位（挂 DidBecomeActive 分两步
+// 推会闪系统首页/插件首页，真机实证已改）；这里的恢复只
+// 作手动点进插件时的兜底。保存时一并记时间
 // 戳，tweak 只在半小时内自动推回，隔天开设置找 Wi-Fi 不
 // 被拽进插件；手动退出/返回首页时时间戳随路径一起清。
 #define ST_SETTINGS_NAV_PATH_KEY CFSTR("STSettingsNavPath")
@@ -279,7 +281,8 @@ static void STSettingsNavClear(void) {
                              ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 可恢复子页白名单：表格页按 insetGrouped 建、普通页直接
+// 可恢复子页白名单（Tweak.xm STSettingsPageForName 同一份
+// 名单，改这里必须同步那边）：表格页按 insetGrouped 建、普通页直接
 // init。需带图/文件才能开的预览页（水印预览/结果预览）
 // 不恢复，链到它为止截断，停在上一层。
 static UIViewController *STSettingsNavControllerForName(NSString *name) {
@@ -501,7 +504,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (CFStringRef)hiddenKey;
 - (NSArray<NSNumber *> *)savedOrder;
 - (void)saveOrder:(NSArray<NSNumber *> *)order;
-- (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（底部条不含固定关闭）
+- (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（动作条不含顶行历史/关闭，底部条不含固定关闭）
 - (NSArray<NSString *> *)actionIconNames; // 与 actionTitles 同序的 MingCute 图标名
 - (BOOL)hasActionURLKey; // 动作按键页有 URL 键可点行填写链接（底部页无）
 @end
@@ -850,8 +853,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 @end
 
-// 长截图素材单独入口：列滚动长截图素材（manifest 平铺素材），
-// 不与自有套壳素材混排；点选即选用为当前套壳（发布口径与自有
+// 长截图素材入口在「套壳素材」页内（FrameLibrary.m 第 0 组
+// 一行功能选项），不在套壳功能页与套壳素材平级；点进去单独
+// 列滚动长截图素材（manifest 平铺素材），素材文件不与自有
+// 套壳素材混排/堆放；点选即选用为当前套壳（发布口径与自有
 // 素材一致），共享素材只读——不在这里删除/重命名/重新定位。
 @interface STScrollshotFrameLibraryController : STSettingsTableController
 @property(nonatomic, strong) NSArray<NSDictionary *> *items;
@@ -866,13 +871,27 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     STEnsureAssetFolders();
     self.selection = STSelectedFrame();
     self.items = STScrollshotFrameItems();
+    // 切去 Filza 删/解压素材再切回设置：本页还停在导航栈顶，
+    // 系统不会再走 viewWillAppear，items 还是切走前的旧列表。
+    // 回前台必须重扫统一目录。
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(refreshScrollshotLibraryFromDisk)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+- (void)refreshScrollshotLibraryFromDisk {
+    if (!self.isViewLoaded) return;
+    self.selection = STSelectedFrame();
+    self.items = STScrollshotFrameItems();
+    [self.tableView reloadData];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     // 每次回来重扫：素材包刚解压进统一目录不用杀设置。
-    self.selection = STSelectedFrame();
-    self.items = STScrollshotFrameItems();
-    [self.tableView reloadData];
+    [self refreshScrollshotLibraryFromDisk];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table
@@ -996,7 +1015,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"scrollshot", @"result", @"bgm", @"askBGM", @"frameNoKeep"];
+    if (section == 0) return @[@"frame", @"result", @"bgm", @"askBGM", @"frameNoKeep"];
     // URL套壳/URL编辑已移入「URL链接」页，本页只剩录屏套壳三行。
     return @[@"rec", @"recNoKeep", @"mute"];
 }
@@ -1015,12 +1034,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
-        content.text = @"套壳选择";
+        content.text = @"套壳素材";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemIndigoColor);
-        cell.accessoryView = STDisclosureAccessoryView();
-    } else if ([mode isEqualToString:@"scrollshot"]) {
-        content.text = @"长截图素材";
-        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"result"]) {
         content.text = @"套壳结果";
@@ -1064,9 +1079,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:library animated:YES];
-    } else if ([mode isEqualToString:@"scrollshot"]) {
-        STScrollshotFrameLibraryController *library = [[STScrollshotFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:library animated:YES];
     } else if ([mode isEqualToString:@"result"]) {
         UIAlertController *sheet = [UIAlertController
@@ -2119,10 +2131,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @implementation STActionBarSettingsController
 - (NSString *)barTitle { return @"动作按键"; }
 - (NSArray<NSString *> *)actionTitles {
+    // 按按键 id 索引（8 历史/9 关闭固定卡片顶行，不在本页列出，仅占位保索引）
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
              @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
 }
-- (NSInteger)buttonCount { return ST_ACTION_BAR_COUNT; }
+- (NSInteger)buttonCount { return 14; } // 可调 14 键（不含顶行历史/关闭）
 - (BOOL)hasActionURLKey { return YES; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
@@ -2136,16 +2149,15 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     STActionBarSaveOrder(order);
 }
 - (NSArray<NSString *> *)actionIconNames {
-    // 图标 key（STSettingIconNamedTinted 的 Solar 双调图标）。
+    // 图标 key（STSettingIconNamedTinted 的 Solar 双调图标），按按键 id
+    // 索引（8 history/9 close 顶行固定不列出，仅占位保索引）。
     return @[@"pin", @"copy", @"save", @"share", @"edit",
              @"frame", @"ocr", @"qrcode", @"history", @"close",
              @"link", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
 }
 - (NSArray<NSNumber *> *)allActionIDs {
-    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
-    for (NSInteger i = 0; i < ST_ACTION_BAR_COUNT; i++)
-        [ids addObject:@(i)];
-    return ids;
+    return @[@0, @1, @2, @3, @4, @5, @6, @7,
+             @10, @11, @12, @13, @14, @15]; // 不含顶行历史 8/关闭 9
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -3869,8 +3881,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 0: return (NSInteger)STTranslateServiceTitles().count - 2;
         case 1: return 1;
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
-        case 3: return 3; // 有道翻译：appKey/appSecret/获取API
-        case 4: return 4; // 百度翻译：APP ID/密钥/获取API/注册教程
+        case 3: return 4; // 百度翻译：APP ID/密钥/获取API/注册教程
+        case 4: return 3; // 有道翻译：appKey/appSecret/获取API
         default: return 2;
     }
 }
@@ -3879,9 +3891,9 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 0: return @"翻译服务";
         case 1: return @"翻译测试";
         case 2: return @"目标语言";
-        case 3: return @"有道翻译密钥";
-        case 4: return @"百度翻译密钥";
-        default: return @"百度翻译密钥";
+        case 3: return @"百度翻译密钥";
+        case 4: return @"有道翻译密钥";
+        default: return @"有道翻译密钥";
     }
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -3930,18 +3942,18 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             cell.accessoryView = STDisclosureAccessoryView();
             return cell;
         }
-        case 3:
-            if (path.row == 2) return STGetAPICell();
-            return path.row == 0
-                ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
-                : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
-        default: {
+        case 3: {
             if (path.row == 2) return STGetAPICell();
             if (path.row == 3) return STBaiduTutorialCell(@"注册教程");
             return path.row == 0
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
                 : STServiceSecretCell(@"密钥", ST_TRANSLATE_BAIDU_SECRET_KEY);
         }
+        default:
+            if (path.row == 2) return STGetAPICell();
+            return path.row == 0
+                ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
+                : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
     }
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -4025,14 +4037,6 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         }
         case 3:
             if (path.row == 2) {
-                STOpenGetAPIURL(self, @"有道智云",
-                    @"https://ai.youdao.com/");
-                return;
-            }
-            STFocusSecretField(table, path);
-            return;
-        case 4:
-            if (path.row == 2) {
                 STOpenGetAPIURL(self, @"百度翻译开放平台",
                     @"https://fanyi-api.baidu.com/");
                 return;
@@ -4042,6 +4046,14 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                     [STBaiduTutorialController new];
                 [self.navigationController pushViewController:tutorial
                                                      animated:YES];
+                return;
+            }
+            STFocusSecretField(table, path);
+            return;
+        case 4:
+            if (path.row == 2) {
+                STOpenGetAPIURL(self, @"有道智云",
+                    @"https://ai.youdao.com/");
                 return;
             }
             STFocusSecretField(table, path);

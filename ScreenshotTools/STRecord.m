@@ -793,7 +793,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     UIImage *shell = nil;
     STQuad quad;
     if (active && [active readOverlayImage:&shell quad:&quad]) return YES;
-    if (message) *message = @"请先在「套壳选择」中选用一套自定义素材。";
+    if (message) *message = @"请先在「套壳素材」中选用一套自定义素材。";
     return NO;
 }
 

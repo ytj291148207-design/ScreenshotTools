@@ -436,15 +436,16 @@ static NSArray<NSString *> *STToolSupportedLanguages(NSString *spec,
             }
     }
     NSMutableArray<NSString *> *out = [NSMutableArray array];
-    // 自动档 "*": 只跑主路四语种（简中>繁中>英文>越南语）。
+    // 自动档 "*": 只跑主路四语种，优先中英，随后越南语、繁体
+    // （简中>英文>越南语>繁中，2026-12-31 主人定序）。
     // 原先系统全部语种一起上：十几个模型逐个加载+互抢，多文字
-    // 选区一趟数秒（真机英文整段约 7 秒）；日/韩排在中文后本就
-    // 进不了脚本模型、靠探针路整图重跑，泰/俄/阿同理空结果探针，
-    // 其余拉丁语系英文+越南语（带声调）已覆盖。中文排前防拉丁
-    // 模型抢中文。
+    // 选区一趟数秒（真机英文整段约 7 秒）；韩/日排在中文后本就
+    // 进不了脚本模型、靠探针路（韩>日）整图/裁剪重跑，泰/俄/阿
+    // 同理空结果探针，其余拉丁语系英文+越南语（带声调）已覆盖。
+    // 简中排首防拉丁模型抢中文，英文紧随其后优先于越南语/繁体。
     if ([spec isEqualToString:@"*"] && supported.count) {
-        NSArray<NSString *> *priority = @[@"zh-Hans", @"zh-Hant",
-            @"en-US", @"vi-VN"];
+        NSArray<NSString *> *priority = @[@"zh-Hans", @"en-US",
+            @"vi-VN", @"zh-Hant"];
         for (NSString *wanted in priority) {
             for (NSString *lang in supported) {
                 if (([lang isEqualToString:wanted] ||
@@ -1018,9 +1019,10 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     STToolKeepAlive(request);
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     request.revision = revision;
-    // 多语言混排按优先级：中文在前防拉丁模型抢中文，越南语等
-    // 在后认带声调拉丁字（自动档主路四语种中文排前；单选档所选
-    // 第一+中英兜底，规格由客户端 STDaemonLanguage 组装）。
+    // 多语言混排按优先级：简中>英文>越南语>繁中，韩/日等靠
+    // 探针（韩>日>泰>俄>阿）。简中在前防拉丁模型抢中文，英文
+    // 紧随优先，越南语认带声调拉丁字；单选档所选第一+中英兜底，
+    // 规格由客户端 STDaemonLanguage 组装。
     request.recognitionLanguages = langs;
     // 关语言修正：截图是 UI 文案/专名/数字/中英混排，语言模型
     // 会把生僻字、英文、代码「修正」成常见词，是错字来源之一；
@@ -1123,9 +1125,10 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                 NSMutableArray<NSDictionary *> *items =
                     STToolOCRItems(request, CGRectMake(0, 0, 1, 1));
                 BOOL didSplice = NO;
+                // 探针定序韩>日，与整图/缺段探针一致。
                 NSArray<NSArray *> *scriptSpecs = @[
-                    @[@"ja-JP", @"ja", @(partialKana)],
-                    @[@"ko-KR", @"ko", @(partialHangul)]];
+                    @[@"ko-KR", @"ko", @(partialHangul)],
+                    @[@"ja-JP", @"ja", @(partialKana)]];
                 for (NSArray *spec in scriptSpecs) {
                     if (![spec[2] boolValue]) continue;
                     BOOL isKana = [spec[1] isEqualToString:@"ja"];
@@ -2618,8 +2621,9 @@ static void *STToolPrewarmThread(void *unused) {
         request.revision = revision;
         // 预热常用多语言模型（不预热全部语种，免启动加载十几个模型
         // 拖慢守护/占内存；自动档其余语种首用时系统按需加载）。
+        // 预热顺序与识别定序一致：简中>英文>越南语>繁中>韩>日。
         request.recognitionLanguages = STToolSupportedLanguages(
-            @"zh-Hans,zh-Hant,en-US,vi-VN,ja-JP,ko-KR", revision);
+            @"zh-Hans,en-US,vi-VN,zh-Hant,ko-KR,ja-JP", revision);
         request.usesLanguageCorrection = NO;
         if ([request respondsToSelector:@selector(setUsesCPUOnly:)])
             ((void (*)(id, SEL, BOOL))objc_msgSend)(request,

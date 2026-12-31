@@ -922,11 +922,57 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_URL_FREEZE)) STHandleURLKind(7);
     });
 }
+// 鱿鱼手势内置 Snapper3 动作：它发 Snapper3 的分布式通知
+// （com.jontelang.snapper3.*，CC 模块同口径）。主人不装 Snapper3，
+// 本插件直接接这些入口呼出自己：open/force.open=标准、
+// instant/forceinstant.open=即时、freeze/forcefreeze.open=冻结、
+// history=历史。分布式与 Darwin 两路都听，0.8s 去重防双路重复触发
+// 把刚进的框选 toggle 掉。不看 URL 链接开关（鱿鱼动作即明确触发），
+// 只认插件总开关。
+static void STSnapperNotify(CFNotificationCenterRef center, void *observer,
+                            CFStringRef name, const void *object,
+                            CFDictionaryRef info) {
+    NSString *event = [(__bridge NSString *)name copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static CFTimeInterval lastSnapper = 0;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - lastSnapper < 0.8) return;
+        lastSnapper = now;
+        STSyncPreferences();
+        if (!STMasterEnabled()) return;
+        if ([event hasSuffix:@".instant"] ||
+            [event hasSuffix:@"forceinstant.open"])
+            STRunURLCropModeAction(2);
+        else if ([event hasSuffix:@".freeze"] ||
+                 [event hasSuffix:@"forcefreeze.open"])
+            STRunURLCropModeAction(3);
+        else if ([event hasSuffix:@".history"])
+            [STFreezeSelectController showHistory];
+        else
+            STRunURLCropModeAction(1);
+    });
+}
 void STInstallScreenshotOverlayObservers(void) {
     STInstallScreenshotInterceptHooks(); // 仅 SpringBoard 调用本函数
     STInstallCustomTriggers(); // 锁屏长按（默认关）
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
+    CFStringRef snapper[] = {
+        CFSTR("com.jontelang.snapper3.open"),
+        CFSTR("com.jontelang.snapper3.instant"),
+        CFSTR("com.jontelang.snapper3.freeze"),
+        CFSTR("com.jontelang.snapper3.force.open"),
+        CFSTR("com.jontelang.snapper3.forceinstant.open"),
+        CFSTR("com.jontelang.snapper3.forcefreeze.open"),
+        CFSTR("com.jontelang.snapper3.history"),
+    };
+    for (size_t i = 0; i < sizeof(snapper)/sizeof(snapper[0]); i++) {
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDistributedCenter(), NULL,
+            STSnapperNotify, snapper[i], NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+        STListen(snapper[i], STSnapperNotify);
+    }
     STWriteSharedFlagsMirror();
 }

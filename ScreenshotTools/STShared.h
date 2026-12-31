@@ -314,18 +314,41 @@ static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
 // 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动）。
+// 历史（8）/关闭（9）固定在动作卡片顶行（尺寸右侧）：不可隐藏、
+// 不可排序，动作按键设置页不列出（与底部条关闭同口径）；id 保留
+// 占位兼容旧顺序/隐藏位，STActionBarOrder/HiddenMask 统一过滤，
+// 旧偏好里关掉的历史/关闭也恢复顶行显示。其余 14 键可开关+排序。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
 #define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
 #define ST_ACTION_BAR_COUNT 16
+#define ST_ACTION_BAR_HISTORY_ID 8 // 卡片顶行历史（固定，不在动作按键页列出）
+#define ST_ACTION_BAR_CLOSE_ID 9 // 卡片顶行关闭（固定，不在动作按键页列出）
 #define ST_ACTION_BAR_URL_ID 10 // 动作 URL 键 id（点按/长按链接独立于首页 URL链接）
 static inline NSUInteger STActionBarHiddenMask(void) {
-    return STBarHiddenMask(ST_ACTION_BAR_HIDDEN_KEY, ST_ACTION_BAR_COUNT);
+    NSUInteger mask = STBarHiddenMask(ST_ACTION_BAR_HIDDEN_KEY,
+                                      ST_ACTION_BAR_COUNT);
+    mask &= ~((1u << ST_ACTION_BAR_HISTORY_ID) |
+              (1u << ST_ACTION_BAR_CLOSE_ID));
+    // 旧偏好只留历史/关闭、工具键全关时回退工具键全显，
+    // 避免卡片只剩顶行（设置页关最后一个工具键本就拒绝）。
+    NSUInteger toolMask = (NSUInteger)((1u << ST_ACTION_BAR_COUNT) - 1u) &
+        ~((1u << ST_ACTION_BAR_HISTORY_ID) |
+          (1u << ST_ACTION_BAR_CLOSE_ID));
+    if ((mask & toolMask) == toolMask) mask = 0;
+    return mask;
 }
 static inline NSArray<NSNumber *> *STActionBarOrder(void) {
-    return STBarOrder(ST_ACTION_BAR_ORDER_KEY, ST_ACTION_BAR_COUNT);
+    NSMutableArray<NSNumber *> *order =
+        [STBarOrder(ST_ACTION_BAR_ORDER_KEY, ST_ACTION_BAR_COUNT) mutableCopy];
+    [order removeObject:@(ST_ACTION_BAR_HISTORY_ID)]; // 顶行固定，不进工具行顺序
+    [order removeObject:@(ST_ACTION_BAR_CLOSE_ID)];
+    return order;
 }
 static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
-    STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, order);
+    NSMutableArray<NSNumber *> *full = [order mutableCopy];
+    [full removeObject:@(ST_ACTION_BAR_HISTORY_ID)]; // 历史/关闭不回写旧顺序
+    [full removeObject:@(ST_ACTION_BAR_CLOSE_ID)];
+    STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, full);
 }
 // 底部常驻条按键：0截图 1套壳 2长截图 3OCR 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）
 // （新键补末尾，旧顺序兼容）。原 4URL 已删除：id 4
@@ -1547,13 +1570,28 @@ static inline NSString *STWatermarkPath(void) {
     return [STSharedSupportFolder() stringByAppendingPathComponent:@"watermark.png"];
 }
 #define ST_WATERMARK_ACTIVE_KEY CFSTR("STWatermarkActiveFile")
-// 把旧版素材复制到新素材根 /var/mobile/截图工具/ 五夹（幂等、
-// 只复制不删除、已有不覆盖）：旧根 /var/mobile/Documents/截图工具素材
+// 把旧版素材复制到新素材根 /var/mobile/截图工具/ 五夹（只复制
+// 不删除、已有不覆盖）：旧根 /var/mobile/Documents/截图工具素材
 // 下的套壳/水印/BGM素材/历史记录，以及更旧的 Preferences frames
 // 里的 UUID 套壳夹、watermark_library、custom-icons 与 .bgm 目录。
 // postinst 安装时也会做同一迁移，装完不用先开设置素材就在。
+// 迁移只做一次：内部标记文件写下后永不再跑。旧逻辑每次开设置/
+// 重装都重跑「只补缺失」——UUID 套壳夹复制进素材库后会被
+// STMigrateLegacyFrameFolders 改名成素材名，目标 UUID 夹随即
+// 缺失，下次又复制一份、改名时重名加序号，越积越多（5、5 2、
+// 5 3…）；用户删掉的素材也会被旧根补复制回来。标记在内部
+// Preferences frames 目录（与 postinst 同一路径），不在用户素材
+// 根里，用户删素材不会误删标记；标记被清掉时至多重跑一次，
+// FrameLibrary 的同内容去重兜底不再生成序号副本。
+static inline NSString *STLegacyAssetMigrationMarkerPath(void) {
+    return @"/var/mobile/Library/Preferences/"
+           @"com.netskao.screenshottools.frames/legacy-assets-migrated";
+}
 static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
     STEnsureAssetFolders();
+    NSFileManager *markerFM = NSFileManager.defaultManager;
+    NSString *marker = STLegacyAssetMigrationMarkerPath();
+    if ([markerFM fileExistsAtPath:marker]) return;
     NSString *oldRoot = @"/var/mobile/Documents/截图工具素材";
     STCopyMissingAssetItems(
         [oldRoot stringByAppendingPathComponent:@"套壳素材"],
@@ -1606,6 +1644,15 @@ static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
             [fm copyItemAtPath:src toPath:dst error:nil];
     }
     STEnsureAssetFolders();
+    // 写一次性标记：之后开设置/重装都不再从旧目录补复制，
+    // 用户在新素材根删掉的素材不会复活、UUID 夹不会反复生成。
+    [fm createDirectoryAtPath:marker.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES
+                         attributes:@{NSFilePosixPermissions: @0755}
+                              error:nil];
+    if ([@"1\n" writeToFile:marker atomically:YES
+                    encoding:NSUTF8StringEncoding error:nil])
+        chmod(marker.fileSystemRepresentation, 0644);
 }
 static inline NSArray<NSString *> *STWatermarkLibraryFiles(void) {
     NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:STWatermarkLibraryFolder() error:nil];
