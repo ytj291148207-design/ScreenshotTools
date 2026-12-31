@@ -524,6 +524,7 @@ static UIViewController *STSettingsPageForName(NSString *name) {
             @"STActionBarSettingsController",
             @"STBottomBarSettingsController",
             @"STTranslateSettingsController", @"STOCRSettingsController",
+            @"STAISettingsController",
             @"STURLLinksSettingsController",
             @"STAppearanceSettingsController",
             @"STCustomIconSettingsController"]];

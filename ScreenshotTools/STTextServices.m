@@ -1785,74 +1785,108 @@ BOOL STPresentSystemTranslationPopup(NSString *text, UIView *sourceView) {
     // 免两个选区抢系统动作。
     [gSTSystemPopupTextView removeFromSuperview];
     gSTSystemPopupTextView = nil;
-    UITextView *textView = [[UITextView alloc] initWithFrame:
-        CGRectMake(CGRectGetMidX(host.bounds),
-                   CGRectGetMidY(host.bounds), 1, 1)];
-    textView.text = clean;
-    textView.editable = NO;
-    textView.selectable = YES;
-    textView.scrollEnabled = NO;
-    textView.dataDetectorTypes = UIDataDetectorTypeNone;
-    textView.backgroundColor = UIColor.clearColor;
-    textView.textColor = UIColor.clearColor;
-    textView.tintColor = UIColor.clearColor;
-    textView.userInteractionEnabled = NO;
-    textView.accessibilityElementsHidden = YES;
-    if (![textView respondsToSelector:translateAction]) {
-        STDiagLog(@"system translate popup no _translate: action");
-        return NO;
-    }
-    [host addSubview:textView];
-    [host layoutIfNeeded];
-    // 系统翻译动作认第一响应者与 key window：选区翻译在
-    // SpringBoard 全局窗触发时，框选退出后窗口已交还 key、
-    // 隐藏文本框也不是第一响应者，_translate: 会被系统静默
-    // 吞掉（OCR 卡片/设置页在宿主 key window 里才弹得出）。
-    // 触发前先把挂靠窗口设为 key 并让文本框成为第一响应者
-    // 再全选；不可编辑时若成不了第一响应者，临时开 editable
-    // 并给空 inputView 保底（不弹键盘，文字/选区仍全透明）。
-    if (host.window && !host.window.isKeyWindow)
-        [host.window makeKeyAndVisible];
-    BOOL firstResponder = [textView becomeFirstResponder];
-    if (!firstResponder) {
-        textView.inputView =
-            [[UIView alloc] initWithFrame:CGRectZero];
-        textView.editable = YES;
-        firstResponder = [textView becomeFirstResponder];
-    }
-    [textView selectAll:nil];
-    textView.selectedRange = NSMakeRange(0, clean.length);
-    BOOL canPerform = [textView canPerformAction:translateAction
-                                       withSender:nil];
-    STDiagLog([NSString stringWithFormat:
-        @"system translate popup trigger len=%lu can=%d fr=%d key=%d process=%@",
-        (unsigned long)clean.length, canPerform, firstResponder,
-        host.window.isKeyWindow,
-        NSProcessInfo.processInfo.processName ?: @"?"]);
-    // canPerformAction 在选区语言不受支持时可能为 NO，但
-    // 动作本身仍可能弹语言选择；照常触发，成败以弹窗为准，
-    // 不在这里替系统判死刑。触发异常则明说失败。
-    @try {
-        ((void (*)(id, SEL, id))objc_msgSend)(textView,
-                                              translateAction, nil);
-    } @catch (NSException *exception) {
-        [textView removeFromSuperview];
+    // 选区整页 OCR 原文可达数千字、多语种混排，_translate:
+    // 对超长选区会抛异常（宿主进程触发即 return NO、ack
+    // 不回，SB 等满超时才报打开失败，2026-12-31 备忘录整页
+    // 选区视频）。触发抛异常时按 2000/800 字截断重试（截到
+    // 换行处不断句），短文本只试一次、行为不变。
+    NSUInteger limits[] = {clean.length, 2000, 800};
+    for (int attempt = 0; attempt < 3; attempt++) {
+        NSUInteger limit = limits[attempt];
+        if (attempt > 0 && clean.length <= limit) break;
+        NSString *chunk = clean;
+        if (clean.length > limit) {
+            chunk = [clean substringToIndex:limit];
+            NSRange nl = [chunk rangeOfString:@"\n"
+                                      options:NSBackwardsSearch];
+            if (nl.location != NSNotFound && nl.location > limit / 2)
+                chunk = [chunk substringToIndex:nl.location];
+        }
+        UITextView *textView = [[UITextView alloc] initWithFrame:
+            CGRectMake(CGRectGetMidX(host.bounds),
+                       CGRectGetMidY(host.bounds), 1, 1)];
+        textView.text = chunk;
+        textView.editable = NO;
+        textView.selectable = YES;
+        textView.scrollEnabled = NO;
+        textView.dataDetectorTypes = UIDataDetectorTypeNone;
+        textView.backgroundColor = UIColor.clearColor;
+        textView.textColor = UIColor.clearColor;
+        textView.tintColor = UIColor.clearColor;
+        textView.userInteractionEnabled = NO;
+        textView.accessibilityElementsHidden = YES;
+        if (![textView respondsToSelector:translateAction]) {
+            STDiagLog(@"system translate popup no _translate: action");
+            return NO;
+        }
+        [host addSubview:textView];
+        [host layoutIfNeeded];
+        // 系统翻译动作认第一响应者与 key window：选区翻译在
+        // SpringBoard 全局窗触发时，框选退出后窗口已交还 key、
+        // 隐藏文本框也不是第一响应者，_translate: 会被系统静默
+        // 吞掉（OCR 卡片/设置页在宿主 key window 里才弹得出）。
+        // 触发前先把挂靠窗口设为 key 并让文本框成为第一响应者
+        // 再全选；不可编辑时若成不了第一响应者，临时开 editable
+        // 并给空 inputView 保底（不弹键盘，文字/选区仍全透明）。
+        if (host.window && !host.window.isKeyWindow)
+            [host.window makeKeyAndVisible];
+        BOOL firstResponder = [textView becomeFirstResponder];
+        if (!firstResponder) {
+            textView.inputView =
+                [[UIView alloc] initWithFrame:CGRectZero];
+            textView.editable = YES;
+            firstResponder = [textView becomeFirstResponder];
+        }
+        [textView selectAll:nil];
+        textView.selectedRange = NSMakeRange(0, chunk.length);
+        if (textView.selectedRange.length == 0 && chunk.length) {
+            // 选区没落上（宿主已有编辑第一响应者抢占等）：
+            // 开 editable 再抢一次第一响应者并重选，空选区
+            // 触发 _translate: 只会被系统吞掉。
+            textView.inputView =
+                [[UIView alloc] initWithFrame:CGRectZero];
+            textView.editable = YES;
+            firstResponder = [textView becomeFirstResponder];
+            [textView selectAll:nil];
+            textView.selectedRange = NSMakeRange(0, chunk.length);
+        }
+        BOOL canPerform = [textView canPerformAction:translateAction
+                                           withSender:nil];
         STDiagLog([NSString stringWithFormat:
-            @"system translate popup exception %@",
-            exception.name ?: @"?"]);
-        return NO;
+            @"system translate popup trigger len=%lu attempt=%d "
+            @"can=%d fr=%d sel=%lu key=%d process=%@",
+            (unsigned long)chunk.length, attempt, canPerform,
+            firstResponder,
+            (unsigned long)textView.selectedRange.length,
+            host.window.isKeyWindow,
+            NSProcessInfo.processInfo.processName ?: @"?"]);
+        // canPerformAction 在选区语言不受支持时可能为 NO，但
+        // 动作本身仍可能弹语言选择；照常触发，成败以弹窗为准，
+        // 不在这里替系统判死刑。触发异常则截断重试（见上）。
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(textView,
+                                                  translateAction, nil);
+        } @catch (NSException *exception) {
+            [textView removeFromSuperview];
+            STDiagLog([NSString stringWithFormat:
+                @"system translate popup exception %@ len=%lu",
+                exception.name ?: @"?",
+                (unsigned long)chunk.length]);
+            continue;
+        }
+        gSTSystemPopupTextView = textView;
+        NSUInteger token = ++gSTSystemPopupToken;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (gSTSystemPopupToken != token) return;
+            [gSTSystemPopupTextView resignFirstResponder];
+            [gSTSystemPopupTextView removeFromSuperview];
+            gSTSystemPopupTextView = nil;
+        });
+        return YES;
     }
-    gSTSystemPopupTextView = textView;
-    NSUInteger token = ++gSTSystemPopupToken;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(3.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (gSTSystemPopupToken != token) return;
-        [gSTSystemPopupTextView resignFirstResponder];
-        [gSTSystemPopupTextView removeFromSuperview];
-        gSTSystemPopupTextView = nil;
-    });
-    return YES;
+    return NO;
 }
 
 // Apple Translate（原生）只走 stocrtool 守护进程，不再在宿主
@@ -2845,4 +2879,304 @@ void STTranslateTextInPlace(NSString *text,
     // 全屏整页翻译：整页判定+整页上下文+标记贴回（段间
     // 换行分隔，见 STTranslatePageInPlace）。
     STTranslateTextInternal(text, YES, NO, YES, completion);
+}
+
+// ------------------------------------------------ AI服务（中转站）
+// OpenAI 兼容接口：GET /v1/models 拉模型、POST
+// /v1/chat/completions stream=true 流式问答。地址填根地址
+// （https://中转站）或带 /v1、甚至误填完整
+// /v1/chat/completions 都归一到 .../v1，免用户对格式。
+
+static NSString *STAINormalizedBaseURL(void) {
+    NSString *base = STAIBaseURL();
+    if (!base.length) return nil;
+    while ([base hasSuffix:@"/"])
+        base = [base substringToIndex:base.length - 1];
+    for (NSString *suffix in @[@"/chat/completions", @"/models"]) {
+        if ([base hasSuffix:suffix]) {
+            base = [base substringToIndex:base.length - suffix.length];
+            while ([base hasSuffix:@"/"])
+                base = [base substringToIndex:base.length - 1];
+            break;
+        }
+    }
+    if (![base hasSuffix:@"/v1"]) base = [base stringByAppendingString:@"/v1"];
+    NSURL *url = [NSURL URLWithString:base];
+    if (!url.host.length ||
+        !([url.scheme isEqualToString:@"https"] ||
+          [url.scheme isEqualToString:@"http"]))
+        return nil;
+    return base;
+}
+
+// 缺配置明说缺哪项（needModel=NO 时拉模型列表不要求已选模型）。
+static NSString *STAIMissingConfigMessage(BOOL needModel) {
+    if (!STAIBaseURL().length)
+        return @"未填写 AI 服务地址，请在设置→AI服务填写中转站地址";
+    if (!STAINormalizedBaseURL())
+        return @"AI 服务地址无效，请在设置→AI服务检查中转站地址";
+    if (!STAIAPIKey().length)
+        return @"未填写 AI 服务密钥，请在设置→AI服务填写密钥";
+    if (needModel && !STAIModel().length)
+        return @"未选择 AI 模型，请在设置→AI服务获取模型后选择";
+    return nil;
+}
+
+static NSMutableURLRequest *STAIRequest(NSString *path) {
+    NSString *base = STAINormalizedBaseURL();
+    if (!base) return nil;
+    NSURL *url = [NSURL URLWithString:[base stringByAppendingString:path]];
+    if (!url) return nil;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    [request setValue:[NSString stringWithFormat:@"Bearer %@", STAIAPIKey()]
+        forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    return request;
+}
+
+// 中转站错误体取原因：{error:{message}} / {message} / {detail}。
+static NSString *STAIErrorMessage(NSData *data, NSInteger status) {
+    id json = STJSONParse(data);
+    if ([json isKindOfClass:[NSDictionary class]]) {
+        id error = ((NSDictionary *)json)[@"error"];
+        if ([error isKindOfClass:[NSDictionary class]]) {
+            NSString *message = STJSONStringValue(
+                ((NSDictionary *)error)[@"message"]);
+            if (message.length) return message;
+        }
+        NSString *message = STJSONStringValue(error);
+        if (!message.length)
+            message = STJSONStringValue(((NSDictionary *)json)[@"message"]);
+        if (!message.length)
+            message = STJSONStringValue(((NSDictionary *)json)[@"detail"]);
+        if (message.length) return message;
+    }
+    return [NSString stringWithFormat:@"AI 服务请求失败（HTTP %ld）",
+            (long)status];
+}
+
+void STAIFetchModels(STAIModelsCompletion completion) {
+    NSString *missing = STAIMissingConfigMessage(NO);
+    if (missing) { completion(nil, missing); return; }
+    NSMutableURLRequest *request = STAIRequest(@"/models");
+    if (!request) { completion(nil, @"AI 服务地址无效"); return; }
+    request.HTTPMethod = @"GET";
+    STHTTPPerform(request, ^(NSData *data, NSInteger status,
+                             NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (errorMessage.length) { completion(nil, errorMessage); return; }
+            if (status != 200) {
+                completion(nil, STAIErrorMessage(data, status));
+                return;
+            }
+            id json = STJSONParse(data);
+            NSMutableArray<NSString *> *models = [NSMutableArray array];
+            id list = [json isKindOfClass:[NSDictionary class]]
+                ? ((NSDictionary *)json)[@"data"] : nil;
+            if ([list isKindOfClass:[NSArray class]]) {
+                for (id item in (NSArray *)list) {
+                    NSString *modelID = [item isKindOfClass:[NSDictionary class]]
+                        ? STJSONStringValue(((NSDictionary *)item)[@"id"])
+                        : STJSONStringValue(item);
+                    if (modelID.length &&
+                        ![models containsObject:modelID])
+                        [models addObject:modelID];
+                }
+            }
+            if (!models.count) {
+                completion(nil, @"中转站未返回模型列表");
+                return;
+            }
+            [models sortUsingSelector:@selector(localizedStandardCompare:)];
+            completion(models, nil);
+        });
+    });
+}
+
+NSDictionary *STAIUserMessage(NSString *text, UIImage *image) {
+    NSString *prompt = text.length ? text : @"描述这张图片。";
+    if (!image.CGImage)
+        return @{@"role": @"user", @"content": prompt};
+    // 长边封顶 2048 再 JPEG：选区原图直发体积大、首字慢，
+    // 2048 看图答题/取字足够（不缩到伤小字）。
+    UIImage *send = image;
+    CGFloat longEdge = MAX(image.size.width, image.size.height);
+    if (longEdge > 2048) {
+        CGFloat scale = 2048.0 / longEdge;
+        CGSize size = CGSizeMake(MAX(1, image.size.width * scale),
+                                 MAX(1, image.size.height * scale));
+        UIGraphicsImageRendererFormat *fmt =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = 1;
+        fmt.opaque = YES;
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+        send = [renderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *ctx) {
+            [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+    }
+    NSData *jpeg = UIImageJPEGRepresentation(send, 0.85);
+    if (!jpeg.length)
+        return @{@"role": @"user", @"content": prompt};
+    NSString *uri = [NSString stringWithFormat:
+        @"data:image/jpeg;base64,%@",
+        [jpeg base64EncodedStringWithOptions:0]];
+    return @{@"role": @"user", @"content": @[
+        @{@"type": @"text", @"text": prompt},
+        @{@"type": @"image_url",
+          @"image_url": @{@"url": uri}},
+    ]};
+}
+
+// 流式代理：SSE 逐行解析 choices[0].delta.content 增量。
+// 非 200 时整包收错误体，结束时取原因明说，不把错误 JSON
+// 当回答流出去。取消（关卡片）不回调。
+@interface STAIStreamDelegate : NSObject <NSURLSessionDataDelegate>
+@property(nonatomic, copy) STAIStreamDelta onDelta;
+@property(nonatomic, copy) STAIStreamDone onDone;
+@property(nonatomic, strong) NSMutableData *buffer;
+@property(nonatomic, strong) NSMutableData *errorData;
+@property(nonatomic) NSInteger status;
+@property(nonatomic) BOOL finished;
+@end
+
+static NSMutableSet<STAIStreamDelegate *> *STAIActiveStreams(void) {
+    static NSMutableSet *streams;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ streams = [NSMutableSet set]; });
+    return streams;
+}
+
+@implementation STAIStreamDelegate
+- (void)emitDelta:(NSString *)delta {
+    if (!delta.length || !self.onDelta) return;
+    STAIStreamDelta onDelta = self.onDelta;
+    dispatch_async(dispatch_get_main_queue(), ^{ onDelta(delta); });
+}
+- (void)processLine:(NSString *)line {
+    NSString *trimmed = [line stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (![trimmed hasPrefix:@"data:"]) return;
+    NSString *payload = [[trimmed substringFromIndex:5]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet];
+    if (!payload.length || [payload isEqualToString:@"[DONE]"]) return;
+    id json = STJSONParse([payload dataUsingEncoding:NSUTF8StringEncoding]);
+    if (![json isKindOfClass:[NSDictionary class]]) return;
+    id choices = ((NSDictionary *)json)[@"choices"];
+    if (![choices isKindOfClass:[NSArray class]] ||
+        ![(NSArray *)choices count]) return;
+    id first = [(NSArray *)choices firstObject];
+    if (![first isKindOfClass:[NSDictionary class]]) return;
+    // 流式走 delta.content；个别中转站不流式整包回 message.content。
+    for (NSString *key in @[@"delta", @"message"]) {
+        id part = ((NSDictionary *)first)[key];
+        if (![part isKindOfClass:[NSDictionary class]]) continue;
+        NSString *content = STJSONStringValue(
+            ((NSDictionary *)part)[@"content"]);
+        if (content.length) { [self emitDelta:content]; return; }
+    }
+}
+- (void)processBuffer:(BOOL)flush {
+    while (YES) {
+        NSRange newline = [self.buffer rangeOfData:
+            [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
+            options:0 range:NSMakeRange(0, self.buffer.length)];
+        if (newline.location == NSNotFound) break;
+        NSData *lineData = [self.buffer subdataWithRange:
+            NSMakeRange(0, newline.location)];
+        [self.buffer replaceBytesInRange:
+            NSMakeRange(0, newline.location + 1)
+            withBytes:NULL length:0];
+        NSString *line = [[NSString alloc] initWithData:lineData
+            encoding:NSUTF8StringEncoding];
+        if (line) [self processLine:line];
+    }
+    if (flush && self.buffer.length) {
+        NSString *line = [[NSString alloc] initWithData:self.buffer
+            encoding:NSUTF8StringEncoding];
+        self.buffer.length = 0;
+        if (line) [self processLine:line];
+    }
+}
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))handler {
+    self.status = [response isKindOfClass:NSHTTPURLResponse.class]
+        ? ((NSHTTPURLResponse *)response).statusCode : 0;
+    handler(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    if (self.status != 200) { [self.errorData appendData:data]; return; }
+    [self.buffer appendData:data];
+    [self processBuffer:NO];
+}
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    if (self.finished) return;
+    self.finished = YES;
+    [session finishTasksAndInvalidate];
+    BOOL cancelled = error.code == NSURLErrorCancelled;
+    NSString *message = nil;
+    if (!cancelled) {
+        if (self.status != 200)
+            message = STAIErrorMessage(self.errorData, self.status);
+        else if (error)
+            message = error.localizedDescription ?: @"AI 服务请求失败";
+        else
+            [self processBuffer:YES];
+    }
+    STAIStreamDone onDone = self.onDone;
+    self.onDelta = nil;
+    self.onDone = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [STAIActiveStreams() removeObject:self];
+        if (!cancelled && onDone) onDone(message);
+    });
+}
+@end
+
+NSURLSessionDataTask *STAIChatStream(NSArray<NSDictionary *> *messages,
+                                     STAIStreamDelta onDelta,
+                                     STAIStreamDone onDone) {
+    NSString *missing = STAIMissingConfigMessage(YES);
+    if (missing) { if (onDone) onDone(missing); return nil; }
+    NSMutableURLRequest *request = STAIRequest(@"/chat/completions");
+    if (!request) {
+        if (onDone) onDone(@"AI 服务地址无效");
+        return nil;
+    }
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 120;
+    NSDictionary *body = @{
+        @"model": STAIModel(),
+        @"messages": messages ?: @[],
+        @"stream": @YES,
+    };
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body
+        options:0 error:nil];
+    if (!request.HTTPBody.length) {
+        if (onDone) onDone(@"AI 请求组装失败");
+        return nil;
+    }
+    STAIStreamDelegate *delegate = [STAIStreamDelegate new];
+    delegate.onDelta = onDelta;
+    delegate.onDone = onDone;
+    delegate.buffer = [NSMutableData data];
+    delegate.errorData = [NSMutableData data];
+    [STAIActiveStreams() addObject:delegate];
+    NSURLSessionConfiguration *config =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 120;
+    config.timeoutIntervalForResource = 600;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config
+        delegate:delegate delegateQueue:nil];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+    [task resume];
+    return task;
 }

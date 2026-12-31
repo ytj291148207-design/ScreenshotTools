@@ -83,7 +83,7 @@ static inline NSString *STCustomIconGuideText(void) {
         @"close.png        关闭\n"
         @"link.png         URL\n"
         @"translate.png    翻译\n"
-        @"ai.png           AI（键盘侠）\n"
+        @"ai.png           AI / AI（键盘侠）\n"
         @"aitext.png       取字（键盘侠）\n"
         @"aitranslate.png  翻译（键盘侠）\n"
         @"kbshot.png       截图（键盘侠）\n"
@@ -313,14 +313,14 @@ static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)order, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动）。
+// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动）16AI（AI服务中转站）。
 // 历史（8）/关闭（9）固定在动作卡片顶行（尺寸右侧）：不可隐藏、
 // 不可排序，动作按键设置页不列出（与底部条关闭同口径）；id 保留
 // 占位兼容旧顺序/隐藏位，STActionBarOrder/HiddenMask 统一过滤，
-// 旧偏好里关掉的历史/关闭也恢复顶行显示。其余 14 键可开关+排序。
+// 旧偏好里关掉的历史/关闭也恢复顶行显示。其余 15 键可开关+排序。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
 #define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
-#define ST_ACTION_BAR_COUNT 16
+#define ST_ACTION_BAR_COUNT 17
 #define ST_ACTION_BAR_HISTORY_ID 8 // 卡片顶行历史（固定，不在动作按键页列出）
 #define ST_ACTION_BAR_CLOSE_ID 9 // 卡片顶行关闭（固定，不在动作按键页列出）
 #define ST_ACTION_BAR_URL_ID 10 // 动作 URL 键 id（点按/长按链接独立于首页 URL链接）
@@ -777,6 +777,11 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 #define ST_TRANSLATE_YOUDAO_APP_SECRET_KEY CFSTR("STTranslateYoudaoAppSecret")
 #define ST_TRANSLATE_BAIDU_APP_ID_KEY CFSTR("STTranslateBaiduAppId")
 #define ST_TRANSLATE_BAIDU_SECRET_KEY CFSTR("STTranslateBaiduSecret")
+// AI服务（中转站，OpenAI 兼容接口）：地址/密钥/模型只存本机
+// CFPreferences 同域；框选图与问题发到用户填的中转站地址。
+#define ST_AI_BASE_URL_KEY CFSTR("STAIBaseURL")
+#define ST_AI_API_KEY_KEY CFSTR("STAIAPIKey")
+#define ST_AI_MODEL_KEY CFSTR("STAIModel")
 typedef NS_ENUM(NSInteger, STOCRService) {
     STOCRServiceVision = 0,   // 系统 Vision 本地（默认）
     STOCRServiceBaidu = 1,    // 百度 OCR
@@ -830,6 +835,9 @@ static inline NSString *STPrefString(CFStringRef key) {
     if (![value isKindOfClass:NSString.class]) return @"";
     return [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
+static inline NSString *STAIBaseURL(void) { return STPrefString(ST_AI_BASE_URL_KEY); }
+static inline NSString *STAIAPIKey(void) { return STPrefString(ST_AI_API_KEY_KEY); }
+static inline NSString *STAIModel(void) { return STPrefString(ST_AI_MODEL_KEY); }
 static inline STOCRService STOCRServiceValue(void) {
     return (STOCRService)STPrefInteger(ST_OCR_SERVICE_KEY, STOCRServiceVision, STOCRServiceTencent);
 }

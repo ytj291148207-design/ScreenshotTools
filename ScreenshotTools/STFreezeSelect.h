@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)present;
 + (void)beginWithImage:(UIImage *)image pinImmediately:(BOOL)pin;
 + (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode;
+// 标准模式先上屏后抓兜底图（触发首帧不等整屏抓图）。
++ (void)beginStandardCrop;
 // 框选会话是否进行中（截屏入口拦截时判断：会话中再触发=取消）。
 + (BOOL)isCropActive;
 + (void)cancelCrop;

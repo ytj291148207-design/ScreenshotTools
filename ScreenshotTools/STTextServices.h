@@ -68,6 +68,36 @@ typedef void (^STScanCompletion)(NSArray<NSString *> *payloads,
                                  NSString * _Nullable message);
 FOUNDATION_EXPORT void STScanBarcodes(UIImage *image, STScanCompletion completion);
 
+// AI服务（中转站，OpenAI 兼容接口）：地址/密钥/模型来自
+// STShared.h 偏好（设置页「AI服务」）。地址填中转站根地址或
+// 带 /v1 均可，内部归一到 .../v1。未填地址/密钥/模型时
+// completion 直接报缺哪项，不发请求、不回退其它服务掩盖。
+
+// 自动获取模型列表：GET {地址}/v1/models。models 为模型 id
+// 数组（失败 nil），errorMessage 为失败原因。主线程回调。
+typedef void (^STAIModelsCompletion)(
+    NSArray<NSString *> * _Nullable models,
+    NSString * _Nullable errorMessage);
+FOUNDATION_EXPORT void STAIFetchModels(STAIModelsCompletion completion);
+
+// 流式问答：POST {地址}/v1/chat/completions（stream=true）。
+// messages 为 OpenAI 格式消息数组（调用方组装，含图片
+// image_url data URI 时模型须支持看图）。onDelta 在主线程
+// 逐段回调增量文本；onDone 主线程回调一次，errorMessage
+// nil 为成功（中途失败已收到的增量不撤回，原因随 onDone
+// 明说）。返回 task 供取消（关卡片时 cancel，取消后不再
+// 回调）；配置缺失时返回 nil 并同步走 onDone 报错。
+typedef void (^STAIStreamDelta)(NSString *delta);
+typedef void (^STAIStreamDone)(NSString * _Nullable errorMessage);
+FOUNDATION_EXPORT NSURLSessionDataTask * _Nullable STAIChatStream(
+    NSArray<NSDictionary *> *messages,
+    STAIStreamDelta onDelta, STAIStreamDone onDone);
+
+// 组装一条带图 user 消息（JPEG 压缩、长边封顶 2048，
+// data URI 内嵌）；image 为 nil 时纯文本消息。
+FOUNDATION_EXPORT NSDictionary *STAIUserMessage(
+    NSString * _Nullable text, UIImage * _Nullable image);
+
 // 守护进程链路诊断（设置页识别/翻译测试用）：共享目录、心跳
 // 年龄与 pid、目录可写探针、stocrtool/postinst/diag 日志尾部，
 // 每步状态一行，断点在哪一步一目了然。

@@ -299,6 +299,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STActionBarSettingsController",
             @"STBottomBarSettingsController",
             @"STTranslateSettingsController", @"STOCRSettingsController",
+            @"STAISettingsController",
             @"STURLLinksSettingsController",
             @"STAppearanceSettingsController",
             @"STCustomIconSettingsController"]];
@@ -461,6 +462,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
+@end
+@interface STAISettingsController : STSettingsTableController
+@property(nonatomic) BOOL testRunning;
+@property(nonatomic) BOOL modelsLoading;
+@property(nonatomic, strong) NSArray<NSString *> *models; // 获取到的模型列表（内存）
 @end
 // 百度教程长图查看页：全屏滚动 + 捏合/双击缩放。翻译注册教程
 // 与 OCR 获取教程共用查看器，子类只换标题/长图/无障碍文案；
@@ -717,11 +723,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 // 首页两组卡片（夕熙定）：第一组 插件开关/触发模式/套壳功能/水印功能/
-// 编辑工具/动作按键/底部按键/翻译服务/OCR服务（9 行）；
+// 编辑工具/动作按键/底部按键/翻译服务/OCR服务/AI服务（10 行）；
 // 第二组 URL链接/口味调节/图标更改/素材跳转（4 行）。
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 1) return 4;
-    return 9;
+    return 10;
 }
 // 素材跳转：首页图标更改下面一行，点按跳到素材根目录
 // /var/mobile/截图工具/，套壳/水印/历史/图标/BGM 五夹一眼看全。
@@ -782,6 +788,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         else if (path.row == 6) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 7) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 8) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        else if (path.row == 9) next = [[STAISettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     } else if (path.section == 1) {
         if (path.row == 0) next = [[STURLLinksSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         else if (path.row == 1) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
@@ -827,9 +834,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             content.text = @"翻译服务";
             content.image = STSettingIconNamedTinted(@"translate", 26.0, UIColor.systemGreenColor);
             cell.accessoryView = STDisclosureAccessoryView();
-        } else {
+        } else if (path.row == 8) {
             content.text = @"OCR服务";
             content.image = STSettingIconNamedTinted(@"ocr", 26.0, UIColor.systemBlueColor);
+            cell.accessoryView = STDisclosureAccessoryView();
+        } else {
+            content.text = @"AI服务";
+            content.image = STSettingIconNamedTinted(@"magic", 26.0, UIColor.systemPurpleColor);
             cell.accessoryView = STDisclosureAccessoryView();
         }
     } else if (path.section == 1) {
@@ -2133,9 +2144,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（8 历史/9 关闭固定卡片顶行，不在本页列出，仅占位保索引）
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）", @"AI"];
 }
-- (NSInteger)buttonCount { return 14; } // 可调 14 键（不含顶行历史/关闭）
+- (NSInteger)buttonCount { return 15; } // 可调 15 键（不含顶行历史/关闭）
 - (BOOL)hasActionURLKey { return YES; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
@@ -2153,11 +2164,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // 索引（8 history/9 close 顶行固定不列出，仅占位保索引）。
     return @[@"pin", @"copy", @"save", @"share", @"edit",
              @"frame", @"ocr", @"qrcode", @"history", @"close",
-             @"link", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
+             @"link", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot",
+             @"ai"]; // AI（AI服务）与 AI（键盘侠）共用 ai 图标/自定义图
 }
 - (NSArray<NSNumber *> *)allActionIDs {
     return @[@0, @1, @2, @3, @4, @5, @6, @7,
-             @10, @11, @12, @13, @14, @15]; // 不含顶行历史 8/关闭 9
+             @10, @11, @12, @13, @14, @15, @16]; // 不含顶行历史 8/关闭 9
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -3416,6 +3428,58 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     return cell;
 }
 
+// 明文行（AI服务地址/模型）：与密钥行同布局无小眼睛，
+// 输入框更宽；保存口径同密钥行（编辑结束写入、清空删除）。
+static UITableViewCell *STServiceTextCell(NSString *title, CFStringRef key,
+                                          NSString *icon, UIColor *color,
+                                          NSString *placeholder,
+                                          UIKeyboardType keyboard) {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = title;
+    content.textProperties.color = UIColor.labelColor;
+    content.image = STSettingIconNamedTinted(icon, 26.0, color);
+    cell.contentConfiguration = content;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UITextField *field = [[UITextField alloc] init];
+    field.tag = 7701;
+    field.accessibilityIdentifier = (__bridge NSString *)key;
+    field.text = STPrefString(key);
+    field.attributedPlaceholder = [[NSAttributedString alloc]
+        initWithString:placeholder
+            attributes:@{NSForegroundColorAttributeName:
+                             UIColor.secondaryLabelColor}];
+    field.textColor = UIColor.labelColor;
+    field.backgroundColor = UIColor.secondarySystemFillColor;
+    field.layer.cornerRadius = 8;
+    field.font = [UIFont systemFontOfSize:14];
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.keyboardType = keyboard;
+    field.returnKeyType = UIReturnKeyDone;
+    field.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)];
+    field.leftViewMode = UITextFieldViewModeAlways;
+    [field addTarget:[STSecretFieldHandler shared]
+              action:@selector(editingEnded:)
+    forControlEvents:UIControlEventEditingDidEnd];
+    [field addTarget:[STSecretFieldHandler shared]
+              action:@selector(returnPressed:)
+    forControlEvents:UIControlEventEditingDidEndOnExit];
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:field];
+    [NSLayoutConstraint activateConstraints:@[
+        [field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor
+                                           constant:-12],
+        [field.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [field.widthAnchor constraintEqualToAnchor:cell.contentView.widthAnchor
+                                        multiplier:0.52],
+        [field.heightAnchor constraintEqualToConstant:36],
+    ]];
+    return cell;
+}
+
 static void STFocusSecretField(UITableView *table, NSIndexPath *path) {
     UITableViewCell *cell = [table cellForRowAtIndexPath:path];
     UITextField *field = (UITextField *)[cell.contentView viewWithTag:7701];
@@ -3675,11 +3739,13 @@ static UIImage *STOCRTestImage(void) {
     }];
 }
 
-static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
+static UITableViewCell *STServiceActionCell(NSString *title,
+                                            NSString *runningTitle,
+                                            BOOL running) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = running ? @"测试中…" : title;
+    content.text = running ? runningTitle : title;
     content.textProperties.color = running ? UIColor.secondaryLabelColor
                                            : UIColor.systemBlueColor;
     content.image = STSettingIconNamedTinted(@"check", 26.0,
@@ -3695,6 +3761,10 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
         cell.accessoryView = STDisclosureAccessoryView();
     }
     return cell;
+}
+
+static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
+    return STServiceActionCell(title, @"测试中…", running);
 }
 
 @implementation STOCRSettingsController
@@ -4070,6 +4140,118 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 }
 @end
 
+// ------------------------------------------------ AI服务（中转站）
+// 地址/密钥/模型手填，模型也可点「获取模型」自动拉中转站
+// /v1/models 列表点选；运行测试发一句纯文本验证通不通。
+@implementation STAISettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"AI服务";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return 3; // 地址/密钥/模型
+        case 1: return 1 + (NSInteger)self.models.count; // 获取模型 + 列表
+        default: return 1; // 运行测试
+    }
+}
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return @"中转站";
+        case 1: return @"模型列表";
+        default: return @"AI测试";
+    }
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    if (section == 0)
+        return @"地址填中转站根地址或带 /v1 均可。框选图与问题会发到该地址。";
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    switch (path.section) {
+        case 0:
+            if (path.row == 0)
+                return STServiceTextCell(@"地址", ST_AI_BASE_URL_KEY,
+                    @"url", UIColor.systemOrangeColor,
+                    @"https://中转站地址", UIKeyboardTypeURL);
+            if (path.row == 1)
+                return STServiceSecretCell(@"密钥", ST_AI_API_KEY_KEY);
+            return STServiceTextCell(@"模型", ST_AI_MODEL_KEY,
+                @"magic", UIColor.systemPurpleColor,
+                @"点此填写或下方获取", UIKeyboardTypeDefault);
+        case 1: {
+            if (path.row == 0)
+                return STServiceActionCell(@"获取模型", @"获取中…", self.modelsLoading);
+            NSString *model = self.models[(NSUInteger)path.row - 1];
+            return STServiceChoiceCell(model,
+                [model isEqualToString:STAIModel()],
+                @"magic", UIColor.systemPurpleColor, nil);
+        }
+        default:
+            return STServiceTestCell(@"运行测试", self.testRunning);
+    }
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    // 点行先收键盘，免地址/密钥/模型编辑未落盘就拉模型/测试。
+    [self.view endEditing:YES];
+    __weak typeof(self) weakSelf = self;
+    if (path.section == 0) {
+        STFocusSecretField(table, path);
+        return;
+    }
+    if (path.section == 1 && path.row > 0) {
+        NSString *model = self.models[(NSUInteger)path.row - 1];
+        CFPreferencesSetAppValue(ST_AI_MODEL_KEY,
+            (__bridge CFPropertyListRef)model, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [table reloadData];
+        return;
+    }
+    if (path.section == 1) {
+        if (self.modelsLoading) return;
+        self.modelsLoading = YES;
+        [table reloadData];
+        STAIFetchModels(^(NSArray<NSString *> *models,
+                          NSString *errorMessage) {
+            STAISettingsController *strong = weakSelf;
+            if (!strong) return;
+            strong.modelsLoading = NO;
+            if (models.count) strong.models = models;
+            [strong.tableView reloadData];
+            if (!models.count)
+                STShowTestAlert(strong, @"获取模型失败",
+                    errorMessage.length ? errorMessage : @"未返回模型列表",
+                    @"确定");
+        });
+        return;
+    }
+    // 运行测试：纯文本一句流式收完，成功显示回复、失败明说原因。
+    if (self.testRunning) return;
+    self.testRunning = YES;
+    [table reloadData];
+    NSMutableString *reply = [NSMutableString string];
+    STAIChatStream(@[STAIUserMessage(@"你好，请用一句话回复。", nil)],
+        ^(NSString *delta) { [reply appendString:delta]; },
+        ^(NSString *errorMessage) {
+            STAISettingsController *strong = weakSelf;
+            if (!strong) return;
+            strong.testRunning = NO;
+            [strong.tableView reloadData];
+            if (reply.length)
+                STShowTestAlert(strong, nil, reply, @"测试成功");
+            else
+                STShowTestAlert(strong, @"测试失败",
+                    errorMessage.length ? errorMessage : @"未返回回复",
+                    @"确定");
+        });
+}
+@end
+
 // ------------------------------------------------ URL链接（套壳/编辑/历史/翻译/标准模式/即时模式/冻结模式）
 @implementation STURLLinksSettingsController
 - (void)viewDidLoad {
@@ -4314,7 +4496,8 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
           @[@"OCR", @"ocr"], @[@"扫码", @"qrcode"], @[@"历史", @"history"],
           @[@"关闭", @"close"], @[@"URL", @"link"], @[@"翻译", @"translate"],
           @[@"AI（键盘侠）", @"ai"], @[@"取字（键盘侠）", @"aitext"],
-          @[@"翻译（键盘侠）", @"aitranslate"], @[@"截图（键盘侠）", @"kbshot"]],
+          @[@"翻译（键盘侠）", @"aitranslate"], @[@"截图（键盘侠）", @"kbshot"],
+          @[@"AI", @"ai"]],
         @[@[@"截图", @"camera"], @[@"套壳", @"frame"], @[@"长截图", @"longshot"],
           @[@"OCR", @"ocr"], @[@"关闭", @"close"],
           @[@"编辑", @"edit"], @[@"翻译", @"translate"],

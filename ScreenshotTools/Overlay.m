@@ -466,8 +466,14 @@ static void STRunURLCropModeAction(NSInteger mode) {
     // 立即出框选（对齐 Snapper 触发即出）；冻结/即时定格图
     // 要干净，只等一帧多让菜单开始收起（原固定 0.08s 五帧，
     // 是触发不顺的主感来源）。
+    if (mode == 1) {
+        // 标准先上屏后抓兜底图，同步直达不排队（dispatch_after 0
+        // 也白等一轮 runloop，真机晚 Snapper 约 6 帧）。
+        [STFreezeSelectController beginStandardCrop];
+        return;
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)((mode == 1 ? 0.0 : 0.03) * NSEC_PER_SEC)),
+        (int64_t)(0.03 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if ([STFreezeSelectController isCropActive]) return;
         UIImage *shot = STURLCreateScreenImage();
@@ -480,7 +486,11 @@ static void STRunURLCropModeAction(NSInteger mode) {
 
 static void STRunURLEditAction(void) {
     NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
-    if (triggerMode >= 1) {
+    if (triggerMode == 1) {
+        [STFreezeSelectController beginStandardCrop];
+        return;
+    }
+    if (triggerMode > 1) {
         UIImage *shot = STURLCreateScreenImage();
         if (!shot || !shot.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
         [STFreezeSelectController beginWithImage:shot mode:triggerMode];
@@ -596,8 +606,12 @@ static BOOL STHandleScreenshotIntercept(void) {
         // 标准模式立即出（背景不显示、动作时重抓）；冻结/即时
         // 只等 0.03s 让手势 UI 开始收起。系统快门闪光不会
         // 发生（原实现未调用），无需等闪光。
+        if (triggerMode == 1) {
+            [STFreezeSelectController beginStandardCrop];
+            return;
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)((triggerMode == 1 ? 0.0 : 0.03) * NSEC_PER_SEC)),
+            (int64_t)(0.03 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIImage *shot = STURLCreateScreenImage();
             if (shot && shot.CGImage) {
@@ -652,8 +666,12 @@ static void STTriggerCustomScreenshot(NSString *source) {
         }
         NSInteger mode = STLockLongMode(); // 锁屏长按独立模式，默认标准
         NSLog(@"[ScreenshotTools] custom trigger: %@", source);
+        if (mode == 1) {
+            [STFreezeSelectController beginStandardCrop];
+            return;
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)((mode == 1 ? 0.0 : 0.03) * NSEC_PER_SEC)),
+            (int64_t)(0.03 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIImage *shot = STURLCreateScreenImage();
             if (shot && shot.CGImage)
@@ -934,7 +952,7 @@ static void STSnapperNotify(CFNotificationCenterRef center, void *observer,
                             CFStringRef name, const void *object,
                             CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    void (^run)(void) = ^{
         static CFTimeInterval lastSnapper = 0;
         CFTimeInterval now = CACurrentMediaTime();
         if (now - lastSnapper < 0.8) return;
@@ -951,7 +969,11 @@ static void STSnapperNotify(CFNotificationCenterRef center, void *observer,
             [STFreezeSelectController showHistory];
         else
             STRunURLCropModeAction(1);
-    });
+    };
+    // 分布式/Darwin 回调本就在主 runloop：同步直达省一帧排队，
+    // 非主线程才派发。
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
 }
 void STInstallScreenshotOverlayObservers(void) {
     STInstallScreenshotInterceptHooks(); // 仅 SpringBoard 调用本函数

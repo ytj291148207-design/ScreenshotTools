@@ -566,6 +566,7 @@ typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionEdit, STActionFrame, STActionOCR, STActionScan, STActionHistory,
     STActionCloseCrop, STActionURL = 10, STActionTranslate, STActionAI,
     STActionAIText, STActionAITranslate, STActionKbShot,
+    STActionRelayAI = 16, // AI（AI服务中转站，选区图发中转站流式回卡片）
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
@@ -1411,7 +1412,9 @@ static void STStoreSelection(CGRect rect) {
         _branch.hidden = YES;
         [self.layer addSublayer:_branch];
 
-        [self buildBar];
+        // 动作卡片首帧不显示（无选区）：建卡约 14 键+图标解析
+        // 不堵触发首帧，presentAnimated 后下一 runloop 再建
+        // （showBar 兜底同步建）。底部条首帧要显示，照常建。
         [self buildBottomBar];
         [self applyAppearance];
 
@@ -1501,11 +1504,11 @@ static const CGFloat STCardButtonW = 54.0;
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
                                     @"URL", @"翻译", @"AI", @"取字", @"翻译",
-                                    @"截图"];
+                                    @"截图", @"AI"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close",
                                    @"link", @"translate", @"ai", @"aitext",
-                                   @"aitranslate", @"kbshot"];
+                                   @"aitranslate", @"kbshot", @"ai"];
     // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建；
     // 历史/关闭已在顶行，工具行跳过（全关时 mask 回退全显）。
     NSUInteger slot = 0;
@@ -2056,6 +2059,17 @@ static const char STGlowOriginalImageKey;
             [strong startButtonGlowAnimation];
         });
     }
+    if (!_bar && !_instant) {
+        __weak typeof(self) weakBarSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STCropView *strong = weakBarSelf;
+            if (!strong || strong->_bar || strong->_instant) return;
+            [strong buildBar];
+            [strong applyAppearance];
+            if (strong->_hasSel) [strong showBar];
+            else [strong layoutBarAnimated:NO];
+        });
+    }
     // 入场不淡入：压暗+底部条首帧到位（照 Snapper 触发即出）。
     // 旧版 dim 0.22s/bottomBar 0.2s 淡入，真机视频逐帧可见
     // 底部条粉白闪 ~5 帧才实色，观感即「闪一下、拉起慢」
@@ -2354,6 +2368,7 @@ static const char STGlowOriginalImageKey;
 
 - (void)showBar {
     if (_instant || !_hasSel) { [self hideBar]; return; }
+    if (!_bar) { [self buildBar]; [self applyAppearance]; }
     BOOL wasHidden = _bar.hidden;
     if (wasHidden) {
         [_bar.layer removeAllAnimations];
@@ -3402,6 +3417,13 @@ static BOOL STEditorIsOpen(void) {
     BOOL _scrollshotPingPending;
     NSUInteger _scrollshotPingToken;
     BOOL _scrollshotAlertUp; // 未装弹窗在场，防连点重复弹窗
+    // AI服务卡片：选区图 + 多轮消息（首轮带图、追问纯文本），
+    // 流式增量逐段进卡片；关卡片取消 task 并作废代次。
+    UIImage *_aiImage;
+    NSMutableArray<NSDictionary *> *_aiMessages;
+    NSMutableString *_aiLastAnswer;
+    NSURLSessionDataTask *_aiTask;
+    NSUInteger _aiGeneration;
 }
 
 + (instancetype)shared {
@@ -3751,7 +3773,10 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 - (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode
               onFinish:(void (^)(UIImage *, CGRect))onFinish
               onCancel:(void (^)(void))onCancel {
-    if (!image.CGImage) return;
+    // 标准模式背景不显示、动作时重抓：触发图可为空，先上屏
+    // 压暗+底部条，兜底图上屏后再抓（见下方），不让整屏抓图
+    // +黑检堵首帧（真机视频白色条晚 Snapper 约 6 帧/0.2s）。
+    if (mode != STSnapStandard && !image.CGImage) return;
     if (![self prepareWindowForCurrentInterface]) return;
     [self dismissPanel];
     [self hideTranslateOverlay];
@@ -3784,8 +3809,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     // 观看者方向恒等于内容方向：chrome/面板/弹窗跟内容，
     // 不跟物理握持；中途转手机不转 chrome。
     _viewerRotation = rotation;
-    image = STSessionDisplayImage(image, sessionSize, rotation);
-    if (STImageIsMostlyBlack(image)) {
+    if (snapMode != STSnapStandard)
+        image = STSessionDisplayImage(image, sessionSize, rotation);
+    if (snapMode != STSnapStandard && STImageIsMostlyBlack(image)) {
         // 触发图本身黑：框选层还没上屏，立即重抓一次（冻结/即时靠它裁图）。
         UIImage *retry = STSessionDisplayImage(STCaptureScreenNow(),
                                                   sessionSize, rotation);
@@ -3824,6 +3850,22 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     STExcludeFromSnapshotRecursive(crop); // 抓屏时排除框选层（边框不进图）
     [self refreshWindowVisibility];
     [crop presentAnimated];
+    if (snapMode == STSnapStandard && !image.CGImage) {
+        // 兜底图（动作重抓两次黑图时裁它）：上屏后延一拍再抓，
+        // 框选层已标 snapshot 排除，压暗/底部条不进图。
+        NSUInteger gen = _sessionGeneration;
+        __weak typeof(self) weakStd = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakStd;
+            if (!strong || strong->_sessionGeneration != gen ||
+                !strong->_cropView || strong->_sessionImage) return;
+            UIImage *shot = STCaptureScreenNow();
+            if (shot.CGImage && !STImageIsMostlyBlack(shot))
+                strong->_sessionImage = shot;
+        });
+    }
     // 预热延后 0.8s：套壳/水印/历史/炫光后台渲染不与触发首帧
     // 和用户立即拉框抢 CPU（utility 队列在 SB 里照样占核）。
     __weak STCropView *weakCrop = crop;
@@ -4286,6 +4328,23 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 else
                     [strong runTranslate:crop inRect:[strong windowRectFromSessionRect:rect]];
                 break;
+            case STActionRelayAI: {
+                // AI（AI服务）：未配置留在框选会话明说缺哪项，
+                // 不白退出；配置齐才退框选开卡片发图。
+                if (!STAIBaseURL().length || !STAIAPIKey().length ||
+                    !STAIModel().length) {
+                    [strong refreshWindowVisibility];
+                    [strong showToast:!STAIBaseURL().length
+                        ? @"未填写 AI 服务地址，请在设置→AI服务填写"
+                        : !STAIAPIKey().length
+                        ? @"未填写 AI 服务密钥，请在设置→AI服务填写"
+                        : @"未选择 AI 模型，请在设置→AI服务获取模型后选择"];
+                    break;
+                }
+                [strong exitCropAnimated:NO];
+                [strong runAI:crop];
+                break;
+            }
             case STActionAI:
             case STActionAIText:
             case STActionAITranslate: {
@@ -4642,7 +4701,8 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         if (owner.length &&
             ![owner isEqualToString:@"com.apple.springboard"] &&
             [self stSystemTranslateDispatchToHostApp:owner
-                                                text:text])
+                                                text:text
+                                             retried:NO])
             return YES; // 已派发，等 ack / 超时兜底
     }
     if (![self ensureWindow]) return NO;
@@ -4668,13 +4728,40 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     return YES;
 }
 
+// SB 本地触发兜底（桌面/宿主两次派发都无 ack/宿主回报
+// 失败）：走原保活+看守路，失败明说，不回退其它服务掩盖。
+- (void)stSystemTranslateLocalFallback:(NSString *)text {
+    if (![self ensureWindow] ||
+        _window.rootViewController.presentedViewController) {
+        [self showToast:@"Apple Translate（弹窗）打开失败"];
+        return;
+    }
+    _systemTranslatePopupUp = YES;
+    _systemTranslatePopupText = [text copy];
+    NSUInteger watchToken = ++_systemTranslatePopupToken;
+    [_window makeKeyAndVisible];
+    if (!STPresentSystemTranslationPopup(text, [self rootView])) {
+        _systemTranslatePopupUp = NO;
+        _systemTranslatePopupText = nil;
+        [self refreshWindowVisibility];
+        [self showToast:@"Apple Translate（弹窗）打开失败"];
+        return;
+    }
+    [self stWatchSystemTranslationPopup:watchToken
+                          seenPresented:NO waited:0 retried:NO];
+}
+
 // 派发系统翻译弹窗给前台宿主 App（同 OCR 真 sheet 派发路）：
 // 载荷写偏好域、Darwin 通知叫醒宿主，宿主触发后回 ack，
-// SB 清载荷。1.2 秒无 ack 退回 SB 本地触发（桌面同路），
-// 本地再失败由看守明说，不回退其它服务掩盖。载荷含原文，
+// SB 清载荷。无 ack 先重派一次（通知丢失/载荷竞态/宿主
+// 当时正忙），两次无 ack 才退回 SB 本地触发；宿主触发
+// 失败会回报 fail，SB 立即重派/兜底，不再等满 1.2 秒
+// 超时才报打开失败（2026-12-31 选区弹窗视频：宿主未回
+// ack，SB 等 1.2+看守 3.5 秒才弹失败框）。载荷含原文，
 // ack/超时后立即清键，不在偏好里留存。
 - (BOOL)stSystemTranslateDispatchToHostApp:(NSString *)owner
-                                      text:(NSString *)text {
+                                      text:(NSString *)text
+                                   retried:(BOOL)retried {
     NSString *token = NSUUID.UUID.UUIDString;
     NSDictionary *payload = @{
         @"token": token, @"target": owner, @"text": text,
@@ -4683,13 +4770,17 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupPayload"),
         (__bridge CFPropertyListRef)payload, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    _systemTranslateDispatchPending = @{@"token": token, @"text": text};
+    _systemTranslateDispatchPending = @{
+        @"token": token, @"text": text, @"owner": owner,
+        @"retried": @(retried),
+    };
     CFNotificationCenterPostNotification(
         CFNotificationCenterGetDarwinNotifyCenter(),
         CFSTR("com.netskao.screenshottools.systranslatepopup"),
         NULL, NULL, YES);
     STDiagLog([NSString stringWithFormat:
-        @"system translate popup dispatch target=%@", owner]);
+        @"system translate popup dispatch target=%@ len=%lu retried=%d",
+        owner, (unsigned long)text.length, retried]);
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(1.2 * NSEC_PER_SEC)),
@@ -4698,29 +4789,17 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         if (!strong) return;
         NSDictionary *pending = strong->_systemTranslateDispatchPending;
         if (![pending[@"token"] isEqualToString:token]) return;
+        if (![pending[@"retried"] boolValue]) {
+            STDiagLog(@"system translate popup no ack, redispatch");
+            [strong stSystemTranslateDispatchToHostApp:pending[@"owner"]
+                                                  text:pending[@"text"]
+                                               retried:YES];
+            return;
+        }
         strong->_systemTranslateDispatchPending = nil;
         [strong stSystemTranslateClearPayload];
-        STDiagLog(@"system translate popup no ack, local fallback");
-        // 退回 SB 本地触发：走原保活+看守路，失败明说。
-        if (![strong ensureWindow] ||
-            strong->_window.rootViewController.presentedViewController) {
-            [strong showToast:@"Apple Translate（弹窗）打开失败"];
-            return;
-        }
-        strong->_systemTranslatePopupUp = YES;
-        strong->_systemTranslatePopupText = [pending[@"text"] copy];
-        NSUInteger watchToken = ++strong->_systemTranslatePopupToken;
-        [strong->_window makeKeyAndVisible];
-        if (!STPresentSystemTranslationPopup(pending[@"text"],
-                                             [strong rootView])) {
-            strong->_systemTranslatePopupUp = NO;
-            strong->_systemTranslatePopupText = nil;
-            [strong refreshWindowVisibility];
-            [strong showToast:@"Apple Translate（弹窗）打开失败"];
-            return;
-        }
-        [strong stWatchSystemTranslationPopup:watchToken
-                              seenPresented:NO waited:0 retried:NO];
+        STDiagLog(@"system translate popup no ack x2, local fallback");
+        [strong stSystemTranslateLocalFallback:pending[@"text"]];
     });
     return YES;
 }
@@ -4745,6 +4824,24 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     STDiagLog(@"system translate popup acked");
 }
 
+// 宿主回报触发失败：未重派过立即重派一次（宿主 top VC
+// 当时正忙/触发抛异常截断重试仍失败），已重派则清载荷
+// 走 SB 本地兜底，不等无 ack 超时。
+- (void)stSystemTranslatePopupFailed {
+    NSDictionary *pending = _systemTranslateDispatchPending;
+    if (!pending) return;
+    STDiagLog(@"system translate popup host reported fail");
+    if (![pending[@"retried"] boolValue]) {
+        [self stSystemTranslateDispatchToHostApp:pending[@"owner"]
+                                            text:pending[@"text"]
+                                         retried:YES];
+        return;
+    }
+    _systemTranslateDispatchPending = nil;
+    [self stSystemTranslateClearPayload];
+    [self stSystemTranslateLocalFallback:pending[@"text"]];
+}
+
 // 宿主进程收到派发：校验目标是自己、载荷新鲜（15 秒内）、
 // App 在前台，在自己 top VC 视图上触发系统翻译弹窗（与
 // OCR 卡片内点翻译同一触发路，真机已证能弹），成功回 ack。
@@ -4756,23 +4853,59 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     NSDictionary *payload = CFBridgingRelease(
         CFPreferencesCopyAppValue(
             CFSTR("STSystemTranslatePopupPayload"), ST_DOMAIN));
-    if (![payload isKindOfClass:[NSDictionary class]]) return;
+    if (![payload isKindOfClass:[NSDictionary class]]) {
+        // 所有注入进程都会收到通知，载荷读不到只记日志
+        // （目标进程读不到时 SB 无 ack 重派兜底），不回报
+        // fail，免非目标进程误触发 SB 重派。
+        STDiagLog(@"system translate popup host no payload");
+        return;
+    }
     NSString *target = payload[@"target"];
     NSString *token = payload[@"token"];
     NSString *text = payload[@"text"];
     NSTimeInterval time = [payload[@"time"] doubleValue];
     if (![target isEqualToString:
-            NSBundle.mainBundle.bundleIdentifier] ||
-        ![token isKindOfClass:[NSString class]] || !token.length ||
-        ![text isKindOfClass:[NSString class]] || !text.length ||
-        fabs([NSDate date].timeIntervalSince1970 - time) > 15)
+            NSBundle.mainBundle.bundleIdentifier]) {
+        STDiagLog([NSString stringWithFormat:
+            @"system translate popup host not target=%@ self=%@",
+            target ?: @"?",
+            NSBundle.mainBundle.bundleIdentifier ?: @"?"]);
         return;
+    }
+    // 以下已确认是目标宿主：失败一律回报 fail 让 SB 立即
+    // 重派/兜底，并记日志定位（旧版全静默 return，SB 只能
+    // 等满超时报打开失败，无从分辨哪一步断的）。
+    void (^reportFail)(NSString *) = ^(NSString *reason) {
+        STDiagLog([NSString stringWithFormat:
+            @"system translate popup host fail %@", reason]);
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFSTR("com.netskao.screenshottools.systranslatepopup.fail"),
+            NULL, NULL, YES);
+    };
+    if (![token isKindOfClass:[NSString class]] || !token.length ||
+        ![text isKindOfClass:[NSString class]] || !text.length) {
+        reportFail(@"bad payload");
+        return;
+    }
+    if (fabs([NSDate date].timeIntervalSince1970 - time) > 15) {
+        reportFail(@"stale payload");
+        return;
+    }
     if (UIApplication.sharedApplication.applicationState !=
-        UIApplicationStateActive)
+        UIApplicationStateActive) {
+        reportFail(@"not active");
         return;
+    }
     UIViewController *top = [self stHostTopViewController];
-    if (!top.view) return;
-    if (!STPresentSystemTranslationPopup(text, top.view)) return;
+    if (!top.view) {
+        reportFail(@"no top view");
+        return;
+    }
+    if (!STPresentSystemTranslationPopup(text, top.view)) {
+        reportFail(@"present returned NO");
+        return;
+    }
     CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupAckToken"),
         (__bridge CFPropertyListRef)token, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -4780,6 +4913,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         CFNotificationCenterGetDarwinNotifyCenter(),
         CFSTR("com.netskao.screenshottools.systranslatepopup.ack"),
         NULL, NULL, YES);
+    STDiagLog(@"system translate popup host ack sent");
     [self stHostWatchSystemTranslationPopup:text retried:NO
                                      waited:0 seenPresented:NO];
 }
@@ -6242,6 +6376,8 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             grabber.frame = CGRectMake((cardW - 36) / 2, 6, 36, 5);
         if ([card viewWithTag:9109])
             [self stOCRLayoutToolbarInCard:card];
+        if ([card viewWithTag:9301])
+            [self stAILayoutCard:card];
         if (_historyGrid) {
             UICollectionViewFlowLayout *layout =
                 (UICollectionViewFlowLayout *)
@@ -6368,6 +6504,16 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 }
 
 - (void)dismissPanel {
+    // AI 卡片关闭/被新面板顶替：取消流式请求、清会话，
+    // 旧增量不再往已关卡片写（代次作废双保险）。
+    _aiGeneration++;
+    [_aiTask cancel];
+    _aiTask = nil;
+    _aiImage = nil;
+    _aiMessages = nil;
+    _aiLastAnswer = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:UIKeyboardWillChangeFrameNotification object:nil];
     [self stOCRStopPanelOwnerTracking];
     // 关面板（或新面板顶替，presentPanel 先走这里）作废进行中的
     // OCR/翻译回调：旧结果不再重开面板、不再 toast。注意 OCR 结果
@@ -6885,6 +7031,251 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     [_scanLineView removeFromSuperview];
     _scanLineView = nil;
     [self refreshWindowVisibility];
+}
+
+// ---------- AI服务（中转站）：选区图 + 输入框/预设，流式回卡片 ----------
+// 卡片走本地面板（不派发宿主）：流式增量与键盘输入都在
+// SpringBoard 全局窗内更新，关卡片即取消请求（dismissPanel）。
+// 多轮追问保留消息历史，图片只首轮带（省流量/首字快）。
+
+- (void)stAILayoutCard:(UIView *)card {
+    CGFloat w = card.bounds.size.width;
+    CGFloat h = card.bounds.size.height;
+    if (w < 1 || h < 1) return;
+    [[card viewWithTag:9305] setFrame:CGRectMake(16, 52, 64, 64)];
+    [[card viewWithTag:9306] setFrame:CGRectMake(90, 52, w - 106, 64)];
+    CGFloat presetW = (w - 32 - 24) / 4.0;
+    for (NSInteger i = 0; i < 4; i++)
+        [[card viewWithTag:9310 + i] setFrame:
+            CGRectMake(16 + i * (presetW + 8), 126, presetW, 34)];
+    [[card viewWithTag:9301] setFrame:
+        CGRectMake(16, 170, w - 32, MAX(60, h - 170 - 64))];
+    [[card viewWithTag:9302] setFrame:
+        CGRectMake(16, h - 52, w - 32 - 76, 40)];
+    [[card viewWithTag:9303] setFrame:
+        CGRectMake(w - 16 - 68, h - 52, 68, 40)];
+    [[card viewWithTag:9304] setFrame:
+        CGRectMake(w - 116, 10, 56, 36)];
+}
+
+- (void)runAI:(UIImage *)image {
+    if (!image.CGImage) { [self showToast:@"图片无效，无法 AI"]; return; }
+    STDiagLog(@"runAI tap");
+    CGFloat cardHeight = _window.bounds.size.height * 0.72;
+    UIView *card = [self presentPanelWithTitle:@"AI"
+                                    cardHeight:cardHeight];
+    if (!card) return;
+    // presentPanel 先 dismissPanel 清了 AI 状态，之后再装新会话。
+    _aiImage = image;
+    _aiMessages = [NSMutableArray array];
+    _aiLastAnswer = [NSMutableString string];
+    NSUInteger generation = ++_aiGeneration;
+
+    UIImageView *thumb = [[UIImageView alloc] initWithImage:image];
+    thumb.tag = 9305;
+    thumb.contentMode = UIViewContentModeScaleAspectFill;
+    thumb.clipsToBounds = YES;
+    thumb.layer.cornerRadius = 10;
+    thumb.layer.cornerCurve = kCACornerCurveContinuous;
+    [card addSubview:thumb];
+
+    UILabel *modelLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    modelLabel.tag = 9306;
+    modelLabel.numberOfLines = 0;
+    modelLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    modelLabel.textColor = UIColor.secondaryLabelColor;
+    modelLabel.text = [NSString stringWithFormat:@"模型：%@\n点预设或输入问题发送，回答流式显示。",
+                       STAIModel()];
+    [card addSubview:modelLabel];
+
+    UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
+    copy.tag = 9304;
+    [copy setTitle:@"复制" forState:UIControlStateNormal];
+    copy.titleLabel.font = [UIFont systemFontOfSize:15
+                                             weight:UIFontWeightSemibold];
+    [copy addTarget:self action:@selector(aiCopyTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:copy];
+
+    NSArray<NSString *> *presets = @[@"翻译", @"总结", @"答题", @"取字"];
+    for (NSInteger i = 0; i < (NSInteger)presets.count; i++) {
+        UIButton *preset = [UIButton buttonWithType:UIButtonTypeSystem];
+        preset.tag = 9310 + i;
+        [preset setTitle:presets[(NSUInteger)i]
+                forState:UIControlStateNormal];
+        preset.titleLabel.font = [UIFont systemFontOfSize:15
+                                                   weight:UIFontWeightMedium];
+        preset.backgroundColor = UIColor.secondarySystemFillColor;
+        preset.layer.cornerRadius = 17;
+        preset.layer.cornerCurve = kCACornerCurveContinuous;
+        [preset addTarget:self action:@selector(aiPresetTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:preset];
+    }
+
+    UITextView *answer = [[UITextView alloc] initWithFrame:CGRectZero];
+    answer.tag = 9301;
+    answer.editable = NO;
+    answer.selectable = YES;
+    answer.font = [UIFont systemFontOfSize:16];
+    answer.textColor = UIColor.labelColor;
+    answer.backgroundColor = UIColor.secondarySystemFillColor;
+    answer.layer.cornerRadius = 12;
+    answer.layer.cornerCurve = kCACornerCurveContinuous;
+    answer.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
+    answer.text = @"点预设或输入问题发送。";
+    [card addSubview:answer];
+
+    UITextField *input = [[UITextField alloc] initWithFrame:CGRectZero];
+    input.tag = 9302;
+    input.placeholder = @"输入问题…";
+    input.font = [UIFont systemFontOfSize:16];
+    input.textColor = UIColor.labelColor;
+    input.backgroundColor = UIColor.secondarySystemFillColor;
+    input.layer.cornerRadius = 12;
+    input.layer.cornerCurve = kCACornerCurveContinuous;
+    input.returnKeyType = UIReturnKeySend;
+    input.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)];
+    input.leftViewMode = UITextFieldViewModeAlways;
+    [input addTarget:self action:@selector(aiSendTapped:)
+        forControlEvents:UIControlEventEditingDidEndOnExit];
+    [card addSubview:input];
+
+    UIButton *send = [UIButton buttonWithType:UIButtonTypeSystem];
+    send.tag = 9303;
+    [send setTitle:@"发送" forState:UIControlStateNormal];
+    [send setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    send.titleLabel.font = [UIFont systemFontOfSize:16
+                                             weight:UIFontWeightSemibold];
+    send.backgroundColor = UIColor.systemBlueColor;
+    send.layer.cornerRadius = 12;
+    send.layer.cornerCurve = kCACornerCurveContinuous;
+    [send addTarget:self action:@selector(aiSendTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:send];
+
+    [self stAILayoutCard:card];
+    // 键盘升起把卡片上移避让，收起恢复居中（竖屏口径；
+    // 横屏观看旋转时按窗口坐标近似，不精确也不挡输入框）。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(aiKeyboardFrameChanged:)
+            name:UIKeyboardWillChangeFrameNotification object:nil];
+    (void)generation;
+}
+
+- (void)aiKeyboardFrameChanged:(NSNotification *)note {
+    UIView *card = [_panelView viewWithTag:9001];
+    if (!card || ![card viewWithTag:9301]) return;
+    CGRect keyboard = [note.userInfo[UIKeyboardFrameEndUserInfoKey]
+        CGRectValue];
+    CGFloat overlap = MAX(0, CGRectGetMaxY(_window.bounds) -
+                             keyboard.origin.y);
+    if (keyboard.origin.y >= CGRectGetMaxY(_window.bounds)) overlap = 0;
+    NSTimeInterval duration =
+        [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    CGFloat dimH = _panelView.bounds.size.height;
+    CGFloat targetY = (dimH - card.bounds.size.height) / 2 - overlap / 2;
+    targetY = MAX(8, targetY);
+    [UIView animateWithDuration:duration > 0 ? duration : 0.25
+                     animations:^{
+        CGRect frame = card.frame;
+        frame.origin.y = targetY;
+        card.frame = frame;
+    }];
+}
+
+- (UITextView *)aiAnswerView {
+    UIView *card = [_panelView viewWithTag:9001];
+    UITextView *answer = (UITextView *)[card viewWithTag:9301];
+    return [answer isKindOfClass:UITextView.class] ? answer : nil;
+}
+
+- (void)aiAppendTranscript:(NSString *)text {
+    UITextView *answer = [self aiAnswerView];
+    if (!answer || !text.length) return;
+    answer.text = [answer.text stringByAppendingString:text];
+    NSRange bottom = NSMakeRange(answer.text.length, 0);
+    [answer scrollRangeToVisible:bottom];
+}
+
+- (void)aiPresetTapped:(UIButton *)sender {
+    NSArray<NSString *> *prompts = @[
+        @"提取图片中的文字并翻译：中文译成英文，其余译成简体中文。只输出译文。",
+        @"总结图片内容，列出要点。",
+        @"解答图片中的题目，给出答案和简要过程。",
+        @"提取图片中的文字，保留段落，只输出文字。",
+    ];
+    NSInteger index = sender.tag - 9310;
+    if (index < 0 || index >= (NSInteger)prompts.count) return;
+    [self stAISendPrompt:prompts[(NSUInteger)index]];
+}
+
+- (void)aiSendTapped:(id)sender {
+    UIView *card = [_panelView viewWithTag:9001];
+    UITextField *input = (UITextField *)[card viewWithTag:9302];
+    NSString *prompt = [input.text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    input.text = nil;
+    [input resignFirstResponder];
+    [self stAISendPrompt:prompt.length ? prompt : @"描述这张图片。"];
+}
+
+- (void)aiCopyTapped:(UIButton *)sender {
+    if (!_aiLastAnswer.length) {
+        [self showToast:@"暂无回答可复制"];
+        return;
+    }
+    UIPasteboard.generalPasteboard.string = _aiLastAnswer;
+    [self showToast:@"已复制"];
+}
+
+- (void)stAISendPrompt:(NSString *)prompt {
+    if (_aiTask) return; // 回答中不叠新请求
+    UITextView *answer = [self aiAnswerView];
+    if (!answer || !_aiMessages) return;
+    BOOL firstTurn = _aiMessages.count == 0;
+    [_aiMessages addObject:STAIUserMessage(prompt,
+                                           firstTurn ? _aiImage : nil)];
+    [_aiLastAnswer setString:@""];
+    if (firstTurn) answer.text = @"";
+    [self aiAppendTranscript:
+        [NSString stringWithFormat:@"%@问：%@\n\n",
+            firstTurn ? @"" : @"\n\n", prompt]];
+    UIView *card = [_panelView viewWithTag:9001];
+    UIButton *send = (UIButton *)[card viewWithTag:9303];
+    send.enabled = NO;
+    [send setTitle:@"回答中…" forState:UIControlStateNormal];
+    NSUInteger generation = _aiGeneration;
+    __weak typeof(self) weakSelf = self;
+    _aiTask = STAIChatStream([_aiMessages copy],
+        ^(NSString *delta) {
+            STSnapManager *strong = weakSelf;
+            if (!strong || generation != strong->_aiGeneration) return;
+            [strong->_aiLastAnswer appendString:delta];
+            [strong aiAppendTranscript:delta];
+        },
+        ^(NSString *errorMessage) {
+            STSnapManager *strong = weakSelf;
+            if (!strong || generation != strong->_aiGeneration) return;
+            strong->_aiTask = nil;
+            UIView *doneCard = [strong->_panelView viewWithTag:9001];
+            UIButton *doneSend = (UIButton *)[doneCard viewWithTag:9303];
+            doneSend.enabled = YES;
+            [doneSend setTitle:@"发送" forState:UIControlStateNormal];
+            if (strong->_aiLastAnswer.length)
+                [strong->_aiMessages addObject:@{
+                    @"role": @"assistant",
+                    @"content": [strong->_aiLastAnswer copy]}];
+            if (errorMessage.length)
+                [strong aiAppendTranscript:
+                    [NSString stringWithFormat:@"\n\n⚠ %@", errorMessage]];
+            else if (!strong->_aiLastAnswer.length)
+                [strong aiAppendTranscript:@"\n\n⚠ AI 未返回回答"];
+        });
+    if (!_aiTask) { // 配置缺失同步报错已走 onDone，按钮状态已恢复
+        send.enabled = YES;
+        [send setTitle:@"发送" forState:UIControlStateNormal];
+    }
 }
 
 // ---------- OCR（服务见设置「OCR服务」）/ 扫码（stocrtool 守护进程） ----------
@@ -11196,6 +11587,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             (__bridge NSString *)ST_SCROLLSHOT_ALIVE,
             @"com.netskao.screenshottools.ocrhostsheet.ack",
             @"com.netskao.screenshottools.systranslatepopup.ack",
+            @"com.netskao.screenshottools.systranslatepopup.fail",
         ];
         for (NSString *name in names) {
             CFNotificationCenterAddObserver(
@@ -11319,6 +11711,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [self stSystemTranslatePopupAcked];
         return;
     }
+    if ([event isEqualToString:
+            @"com.netskao.screenshottools.systranslatepopup.fail"]) {
+        [self stSystemTranslatePopupFailed];
+        return;
+    }
     if ([event isEqualToString:(__bridge NSString *)ST_SCROLLSHOT_ALIVE]) {
         if (!_scrollshotPingPending) return; // 非预检期应答忽略
         _scrollshotPingPending = NO;
@@ -11338,6 +11735,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     else if ([event hasSuffix:@".snap.instant"]) mode = STSnapInstant;
     else if ([event hasSuffix:@".snap.freeze"]) mode = STSnapFreeze;
     if (mode == 0) return;
+    if (mode == STSnapStandard) {
+        [self beginWithImage:nil mode:mode onFinish:nil onCancel:nil];
+        return;
+    }
     // 抓屏前隐藏整窗，避免已有贴图进截图
     BOOL wasHidden = _window ? _window.hidden : YES;
     if (_window) _window.hidden = YES;
@@ -11388,6 +11789,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
 + (void)beginWithImage:(UIImage *)image mode:(NSInteger)mode {
     [[STSnapManager shared] beginWithImage:image mode:mode
+                                  onFinish:nil onCancel:nil];
+}
+
++ (void)beginStandardCrop {
+    [[STSnapManager shared] beginWithImage:nil mode:STSnapStandard
                                   onFinish:nil onCancel:nil];
 }
 
