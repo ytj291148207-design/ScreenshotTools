@@ -1422,7 +1422,7 @@ static NSString *const kSTIconData[] = {
 };
 
 static NSString *const kSTExtraIconNames[] = {
-    @"mkCancel", @"mkUndo", @"mkRedo", @"mkCopy", @"mkRect", @"mkHighlight", @"mkArrow", @"mkSave", @"mkMosaic", @"mkDoodle", @"mkText", @"mkMagnifier", @"mkEditCrop", @"chevronRight", @"url", @"magic", @"ocr", @"translate", @"palette", @"glow", @"pin", @"save", @"share", @"qrcode", @"history", @"close", @"camera", @"musicLibrary", @"musicNote", @"snowflake", @"cloud", @"key", @"book", @"mkMove"
+    @"mkCancel", @"mkUndo", @"mkRedo", @"mkCopy", @"mkRect", @"mkHighlight", @"mkArrow", @"mkSave", @"mkMosaic", @"mkDoodle", @"mkText", @"mkMagnifier", @"mkEditCrop", @"chevronRight", @"url", @"magic", @"ocr", @"translate", @"palette", @"glow", @"pin", @"save", @"share", @"qrcode", @"history", @"close", @"camera", @"musicLibrary", @"musicNote", @"snowflake", @"cloud", @"key", @"book", @"mkMove", @"stars"
 };
 static NSString *const kSTExtraIconData[] = {
     @"iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAIWElEQVR42u2d628WRRSHn7e0tCDFQKFYwZabiIDUTxhveI/R"
@@ -2422,6 +2422,36 @@ static NSString *const kSTExtraIconData[] = {
     @"6xRhPN0n8PtGgKYkcOMCVbV3e9nzuz4KqAoU1R0duPsMRAl+HwmwDAmSBkO9Sd8aq685gU1IEJXNj4UAy5KgtQqcRoDukSAK"
     @"m9/3UUCd0YGWsHPj/Br2/Qv5ZgtRgB+DBijTBO8I4OoEap3A0zGBH5MGcAk/BT4L/FzIgMQMfgb8G/+7mxgBTMwEmBgBTIwA"
     @"JkYAEyOAiRHAxAhgYgQwMQKYBJb/A1oNriMh5oSeAAAAAElFTkSuQmCC",
+    @"iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAABmJLR0QA/wD/AP+gvaeTAAAIfElEQVR4nO2daWxUVRSAv1LK1loq"
+    @"FWhdEQVcUARcWFQiuOCWKAajCfJHjUs0cQtGY/Qf/hWNcYtb4hZRoxEVERcEcQHcURQXlFUWkbWAbccfpyPTaacz897d3sz5kpNO"
+    @"6XDveeeed9dz7wVFURRFURRFURRFURRFURRFURQzdPetgNKRSkf5HADcAWwENjvKUymAbo7yOQapAYY7yk8pEFcOcFzbzyFAD0d5"
+    @"KgXgwgEOBAa1fe6J1gJB4aJjNhqoyPj9ZOBLB/kmkQZgBFCD9JeWAbttZmjbAfoAp2T928HAUOBny3knjVOB82jfMR8DPIs4gxVs"
+    @"NwGnI9V+NpMc5J0kGuhY+ADVwBQs2spmIRwKnJbjbwOBCRbzThonkXtI3oDUmlaw5QA1wOV0Pc9wJjI8VGSepCtqbWVsYyKoEbgK"
+    @"qMvzvQpkeFgB/GFBj9DpDRyJ2Otoui7k7UAvpDndCaRMKVGR/ysF0xMYB4yn+M7lr8B8YL1BfUJmJDCZzvtH+dgCvIIhW5lwgGrk"
+    @"gca2fY5KCvgRWAKswqCXB8ZRwDTi2X478AjQFFeZqEpUIbN6xyPtuOmm5G/ge2AFsM5w2r65HunYxWU+sChuIlEKrjuysDMCGICd"
+    @"jmRv4AhkEmlTm9hkGDLm7gtsBZot5jUZMzbbgbwgsYiiSDPwHvA70BpXgRykgD+Bd4FfLOUBMhT9AjHkHPY3P7dib4RkamZvl4lE"
+    @"4vYBqpGaYDRQH18ddgJfIVOg/xhIrytuAB4kd4f1NaStjt3OZnE2MkEWhxbgMQzMEJoaBaSHdBOJ5gh7kbdvYdtn21wBvED+558D"
+    @"XIIY3BRVwFRkOjwKLcA7wFITypjsvG1ClOoGHE7hzrUKeBr4CbOGzsV44HUKG6oORYZq8w3m3wp8h9hrL9LhTY/xc7EaWIM0h28B"
+    @"K00pY3IeIJNjEC/P52BfIm+Zrb5ENn2Br9m/PF0IKeACYK4NhdqYioyocjEbWG4jY1sdnRVIR7ErViPe7KrwAWZRXOGDvCRPkH9m"
+    @"Mw778vx9j62MbS4GfYZU652xD3gZN1V+mgnA9Ij/91BgpkFdsvmti7/tQ6p/K9hekn2Pzt/wz5BxrCt6Ao8Sr8m7DpnttMFycjvB"
+    @"PCx2jG1HBe9GQsIyZ772IG2azcmWbO5CVifjUAGMQpoD09PUKWTmsxXoh4wUNgBvA98azqsdtjqBmTQg059pliBtvysORqKP4qxT"
+    @"ZHIN8KShtLzjIipnA7A24/dlDvLMZCbmCj+dnrX1ede42hjSA1nz3gR86ChPkFXKhzFb01UjVfYHBtMseWqB+5BYQJcsQArLtDRR"
+    @"/HCy7BmGRAm74jLsFH5aXnT3KEqx9EA6fjYdIEX8RR3FErdjv/BTyHyGi5GUUgQHInFzLhwghawsKgHxAO4KP4XM4PVy8mRKXo5F"
+    @"5s5dOkAKuNvFwyn5mYv7wk8h4VmHO3g+pQum4Kfw0/Kc/UdUclGP7C7y6QCtwPm2H1TpSDXwPn4LPy2bkSBZxRETgW/wX/CZsg24"
+    @"GdnbEDxJm8ToB5wBnIVUt1Eja13wD7Ls/RGyJmEskNMkoTvAYGTD6Vhk2nU4yT1YYh2ylWsx8CkSEOsyKKZTQnKASiSaeDxS2Gci"
+    @"28NKld3IJphFwCdtP7e6VsKnA1QiJ4ikd8qMIf9BCaVMCxL+tRBpNt5HdgGXFH2Q2LzZiLf77rCFLP8CHwO3IVHJiWYIEpW7A/+G"
+    @"TaK0IDXC+YTVbOelD/AQ8gC+jVgqspiwRz//U4dsw/JtsFKUXUgnOWjewb+hSlm2AocUXBo5sBUVPBa431LaipCOQZgXJxFbkyq6"
+    @"KOKGyXETsOUAgyylq7RnUNwEbDmAtcONlXb8FTcBWw5g5PgSJS+x7WzLAd5AlkUVu8SOQrLlAE3InjzFHj8i28eDpRZpo3yPl0tV"
+    @"Liy8KPxxKf4NVYryajGF4Jvn8W+wUpK1mDmU0xl1SDiUb8OVgjQj4XCJ4wRkAcO3AZMuM4o1fEhMw78BkyyvYiEWwNURMSDhTr3Q"
+    @"PfVR+Bq4mPwHSgZPBfAS/t+mJMk64LAoxg6V3sDn+DdsEmQ3ua/eSzSNyFnBvg0csrQCV0Y1cBIYyf4r0FQ6yj3RTZscpqABo53J"
+    @"cyQs+jcOM/Bv8JBkIdHuE0w0j+Pf8CHISuCgmLZMJFXI0au+C8CnbEc2v5Yt9cidOL4Lwoe0ABfFN2HyOZHyHBncacJ4pcIt+C8Q"
+    @"l7KAMurxF0J3ymuSaLwZs0UjxNM2mklYxEsM1iKHQ3gjRAcAS3fkBcj3vhUI1QGMXIycALw/Z6gOUONbAUeYvMsoEqE6QKKCHmPg"
+    @"fdZPHcAv6gA5UAdwRKgO0JD/KyVBNZ77O6E6QKNvBRzi9VlDdYCBvhVwiDpAFpVAf99KOMSrs4foAAfhdr+Cb9QBsiiXDmCaAT4z"
+    @"D9EByqn9B60BOqAO4BB1AP+oA2RRbg6gfYAsvBrEA+oAWdT5VsAxNUgYnBdCdIByvDbG2zOH6AC1vhXwgLdnDtEBvFWHHvE28xmi"
+    @"sVsd57cEOXN/DfImjgPOJSE3f5YiX2A/Fr8JeIrc9/zWA3chTuFib0BJHQETlznYM/RG4D4KH3pVIad0LLOoUytluB28Kx7DvJFX"
+    @"AjcSr1qfBMxFCsy0UyoZXI054y4FpmO2rzMUmIUc4GRCxzcN6lYSHIZsD4tq0GbkZtIxlvVsBGYCW2LomgJusqxnInmG4g25HXkz"
+    @"BzvWtRopxCjnIa8ngM0hIdIf2R9YaDV/Lf53E1UgF2HPRk70zKf3HuAcL5omhAHIUC37FLF/kUK/F7luPkT6IX2Zt5Grc7ILfwme"
+    @"t4WnScLBBHXAKKQjtw3ZUet9U2URdAOGIbd89gB+AFb5VEhRFEVRFEVRFEVRFEVRlHLjP+fYBeftCIOpAAAAAElFTkSuQmCC",
 };
 
 static UIImage *STIconBaseImage(NSString *name) {

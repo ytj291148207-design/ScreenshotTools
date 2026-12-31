@@ -986,7 +986,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"OCR服务" icon:@"ocr"
                       tint:UIColor.systemBlueColor
                     detail:STOCRSettingsController.class],
-        [self st_linkNamed:@"AI服务" icon:@"magic"
+        [self st_linkNamed:@"AI服务" icon:@"stars"
                       tint:UIColor.systemPurpleColor
                     detail:STAISettingsController.class],
         [PSSpecifier groupSpecifierWithName:nil],
