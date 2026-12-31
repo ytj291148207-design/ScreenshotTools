@@ -1424,7 +1424,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                 initWithSize:CGSizeMake(size, size) format:fmt];
         image = [renderer imageWithActions:
             ^(UIGraphicsImageRendererContext *ctx) {
-            UIColor *color = UIColor.tertiaryLabelColor;
+            UIColor *color = UIColor.systemBlueColor;
             CGRect circle = CGRectInset(
                 CGRectMake(0, 0, size, size), 1.5, 1.5);
             UIBezierPath *ring =
@@ -1468,9 +1468,19 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView
     cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section != 2)
-        return [super tableView:tableView
+    if (indexPath.section != 2) {
+        UITableViewCell *cell = [super tableView:tableView
             cellForRowAtIndexPath:indexPath];
+        // 素材跳转是 PSButtonCell，系统不给右侧箭头；补上与
+        // 上方链接行一致的 disclosure 箭头（点按仍走
+        // didSelect 的 openAssetFolder，不进子页）。
+        if (indexPath.section == 1 && indexPath.row == 3) {
+            cell.accessoryView = nil;
+            cell.accessoryType =
+                UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
     static NSArray<NSArray<NSString *> *> *titles;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
