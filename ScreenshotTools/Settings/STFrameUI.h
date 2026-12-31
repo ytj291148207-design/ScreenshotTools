@@ -21,8 +21,13 @@ static inline void STPushSettingsChild(UIViewController *parent,
                               detail:child.class
                                 cell:PSLinkCell
                                 edit:Nil];
+        // 同首页 link 行：补 bundle，子页 PSListController
+        // 按 bundle 找 plist 时不至于找不到包闪退。
+        [specifier setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
         [(id)child setSpecifier:specifier];
     }
+    if ([child respondsToSelector:@selector(setParentController:)])
+        [(id)child setParentController:parent];
     [parent.navigationController pushViewController:child animated:YES];
 }
 

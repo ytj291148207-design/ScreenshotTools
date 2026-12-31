@@ -141,7 +141,11 @@ static void STMigrateLegacyFrameFolders(void) {
     return nil;
 }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.title=@"套壳素材";
+    [super viewDidLoad];
+    // 同子页基类：显式清空父类 specifier 数组，不重写
+    // getter 返回 @[]（父类 ivar 与 getter 不一致会闪退）。
+    [self setSpecifiers:[NSMutableArray array]];
+    self.title=@"套壳素材";
     STMigrateLegacyAssetFoldersIfNeeded();
     self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
@@ -192,7 +196,6 @@ static void STMigrateLegacyFrameFolders(void) {
     }
     [self.items sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES]]];
 }
-- (NSArray *)specifiers { return @[]; }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
     return table.rowHeight;
 }

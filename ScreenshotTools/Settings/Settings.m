@@ -416,8 +416,17 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // 子页不用 specifier 内容：父类 viewDidLoad 可能按
+    // specifier 的 bundle/plutil 去读 Root.plist（旧残留
+    // 文件），读到的数组与自定义数据源对不上。显式清空
+    // 父类数组，数据源全走各页自己的实现；不再重写
+    // specifiers getter 返回 @[]——父类内部读 ivar 与
+    // getter 不一致，点行 push 子页时闪退（2027-01-01
+    // 真机视频：首页点触发模式等行直接回桌面）。
+    [self setSpecifiers:[NSMutableArray array]];
     _lastInterfaceStyle = self.traitCollection.userInterfaceStyle;
     [self st_applySemanticColors];
+    [self.tableView reloadData];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -469,11 +478,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // 不了），但父类换成与 GameCard 同款 PSListController：
 // 父页 specifier 的 detail 指向本页、push 时系统给本页挂
 // specifier，Preferences 认这条父子链，回桌面重开设置
-// 不再把栈重置回插件首页。specifiers 本身不用（返回空，
-// 免父类去读不存在的 Root.plist）；数据源/行高/组标题/
+// 不再把栈重置回插件首页。specifiers 本身不用（viewDidLoad
+// 里显式 setSpecifiers 空数组）；数据源/行高/组标题/
 // 编辑/点选在基类给安全默认，防 PSListController 按空
 // specifier 数组取行越界，各页自己的实现照常覆盖。
-- (NSArray *)specifiers { return @[]; }
 // 数据源安全默认同理：不给的话 PSListController 按空
 // specifiers 算组数=0，漏写 numberOfSections 的子页会空白。
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -635,6 +643,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                             edit:Nil];
     UIImage *image = STSettingIconNamedTinted(icon, 26.0, tint);
     if (image) [specifier setProperty:image forKey:@"iconImage"];
+    // 子页挂上这个 specifier 后，PSListController 按
+    // bundle 属性找它自己的 plist；代码构建的 specifier
+    // 没带 bundle，子页加载时找不到包直接闪退。补齐与
+    // PreferenceLoader 入口 plist 同口径的 bundle 名。
+    [specifier setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
     return specifier;
 }
 // 不能重写 specifiers getter：PSListController 数据源读的是
@@ -657,6 +670,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIImage *power = STSettingIconNamedTinted(@"power", 26.0,
                                               UIColor.systemBlueColor);
     if (power) [master setProperty:power forKey:@"iconImage"];
+    [master setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
+    [master setProperty:@"STPluginEnabled" forKey:@"key"];
+    [master setProperty:@"com.netskao.screenshottools" forKey:@"defaults"];
     // 素材跳转：按钮行，点按跳 Filza 素材根目录（旧口径）。
     PSSpecifier *assets = [PSSpecifier
         preferenceSpecifierNamed:@"素材跳转"
@@ -670,6 +686,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIImage *folder = STSettingIconNamedTinted(@"folder", 26.0,
                                                UIColor.systemOrangeColor);
     if (folder) [assets setProperty:folder forKey:@"iconImage"];
+    [assets setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
     // 首页两组（夕熙定）：第一组 插件开关/触发模式/套壳功能/
     // 水印功能/编辑工具/动作按键/底部按键/翻译服务/OCR服务/
     // AI服务；第二组 URL链接/口味调节/图标更改/素材跳转。
@@ -718,8 +735,46 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     return self.stSpecifiers;
 }
 - (void)st_ensureSpecifiers {
-    if ([super specifiers].count == 0)
+    // 父类可能先把 bundle 里旧 Root.plist 的 specifier
+    // 读进来（count 非 0 但不是我们的行），只判空会把
+    // 旧行留住、开关/点行全对不上。只要不是我们构建的
+    // 数组就换成我们的。
+    if ([super specifiers] != (NSArray *)self.stSpecifiers)
         [self setSpecifiers:[self st_buildSpecifiers]];
+}
+// 点行自己 push，不走 PSListController 原生 didSelect：
+// 原生路按 specifier 的 detail/bundle 找子页 plist，
+// 代码构建的 specifier 信息不全时直接闪退（真机视频
+// 点触发模式/动作按键等行回桌面）。这里按行序取
+// detail 类手动实例化、挂 specifier+parent 再 push，
+// 父子链与原生挂法一致。
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [self st_ensureSpecifiers];
+    NSMutableArray<PSSpecifier *> *rows = [NSMutableArray array];
+    for (PSSpecifier *specifier in self.stSpecifiers)
+        if (specifier.name.length) [rows addObject:specifier];
+    NSUInteger flat = indexPath.section == 0
+        ? (NSUInteger)indexPath.row
+        : 10 + (NSUInteger)indexPath.row;
+    if (flat >= rows.count) return;
+    PSSpecifier *specifier = rows[flat];
+    if (flat == 0) return; // 插件开关行：开关自己处理
+    if (flat == rows.count - 1) { // 素材跳转
+        [self openAssetFolder];
+        return;
+    }
+    Class detail = Nil;
+    if ([specifier respondsToSelector:@selector(detailControllerClass)])
+        detail = [specifier detailControllerClass];
+    if (!detail) return;
+    UIViewController *child = [[detail alloc] init];
+    if ([child respondsToSelector:@selector(setSpecifier:)])
+        [(id)child setSpecifier:specifier];
+    if ([child respondsToSelector:@selector(setParentController:)])
+        [(id)child setParentController:self];
+    [self.navigationController pushViewController:child animated:YES];
 }
 - (void)st_didBecomeActive:(NSNotification *)notification {
     (void)notification;
