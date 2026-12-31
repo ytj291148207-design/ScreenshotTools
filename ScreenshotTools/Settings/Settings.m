@@ -556,6 +556,161 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (void)tableView:(UITableView *)tableView
     willDisplayFooterView:(UIView *)view
     forSection:(NSInteger)section {}
+// 私有组头/组脚标题对齐同理：父类按 groups[section] 取
+// specifier 的对齐属性，空数组越界（2027-01-01 04:49
+// .ips：viewDidLoad→reloadData→titleAlignmentForHeader
+// InSection→objectAtIndex 越界，补完高度后下一个露的
+// 就是它）。以下把 UITableViewDelegate/DataSource 其余
+// 可选代理在基类一并给安全默认，不许再落到父类按
+// specifier 取行/取组的实现，免得修一个露一个、每轮
+// 真机闪退才发现下一个。默认口径与不实现时系统行为
+// 一致：标题左对齐、高亮/选中放行、无索引条、无长按
+// 菜单；右滑删除按 canEdit 给（水印素材页真删除，
+// 其余页 canEdit=NO 无滑动动作，排序页不受影响）。
+- (NSTextAlignment)tableView:(UITableView *)tableView
+    titleAlignmentForHeaderInSection:(NSInteger)section {
+    return NSTextAlignmentLeft;
+}
+- (NSTextAlignment)tableView:(UITableView *)tableView
+    titleAlignmentForFooterInSection:(NSInteger)section {
+    return NSTextAlignmentLeft;
+}
+- (CGFloat)_tableView:(UITableView *)tableView
+    heightForCustomInSection:(NSInteger)section
+    isHeader:(BOOL)isHeader {
+    return isHeader
+        ? [self tableView:tableView heightForHeaderInSection:section]
+        : [self tableView:tableView heightForFooterInSection:section];
+}
+- (UIView *)_tableView:(UITableView *)tableView
+    viewForCustomInSection:(NSInteger)section
+    isHeader:(BOOL)isHeader { return nil; }
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return [self tableView:tableView heightForRowAtIndexPath:indexPath];
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView heightForHeaderInSection:section];
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForFooterInSection:(NSInteger)section {
+    return [self tableView:tableView heightForFooterInSection:section];
+}
+- (void)tableView:(UITableView *)tableView
+    didEndDisplayingCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (void)tableView:(UITableView *)tableView
+    didEndDisplayingHeaderView:(UIView *)view
+    forSection:(NSInteger)section {}
+- (void)tableView:(UITableView *)tableView
+    didEndDisplayingFooterView:(UIView *)view
+    forSection:(NSInteger)section {}
+- (BOOL)tableView:(UITableView *)tableView
+    shouldHighlightRowAtIndexPath:(NSIndexPath *)indexPath {
+    return YES;
+}
+- (void)tableView:(UITableView *)tableView
+    didHighlightRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (void)tableView:(UITableView *)tableView
+    didUnhighlightRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (NSIndexPath *)tableView:(UITableView *)tableView
+    willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath;
+}
+- (NSIndexPath *)tableView:(UITableView *)tableView
+    willDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath;
+}
+- (void)tableView:(UITableView *)tableView
+    didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (void)tableView:(UITableView *)tableView
+    willBeginEditingRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (void)tableView:(UITableView *)tableView
+    didEndEditingRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (NSString *)tableView:(UITableView *)tableView
+    titleForDeleteConfirmationButtonForRowAtIndexPath:
+    (NSIndexPath *)indexPath { return @"删除"; }
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    leadingSwipeActionsConfigurationForRowAtIndexPath:
+    (NSIndexPath *)indexPath { return nil; }
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:
+    (NSIndexPath *)indexPath {
+    if (![self tableView:tableView canEditRowAtIndexPath:indexPath])
+        return nil;
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *delete = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+        title:@"删除"
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completion)(BOOL)) {
+            [weakSelf tableView:tableView
+                commitEditingStyle:UITableViewCellEditingStyleDelete
+                forRowAtIndexPath:indexPath];
+            completion(YES);
+        }];
+    return [UISwipeActionsConfiguration
+        configurationWithActions:@[delete]];
+}
+- (BOOL)tableView:(UITableView *)tableView
+    shouldShowMenuForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return NO;
+}
+- (BOOL)tableView:(UITableView *)tableView
+    canPerformAction:(SEL)action
+    forRowAtIndexPath:(NSIndexPath *)indexPath
+    withSender:(id)sender { return NO; }
+- (void)tableView:(UITableView *)tableView
+    performAction:(SEL)action
+    forRowAtIndexPath:(NSIndexPath *)indexPath
+    withSender:(id)sender {}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+    point:(CGPoint)point { return nil; }
+- (UITargetedPreview *)tableView:(UITableView *)tableView
+    previewForHighlightingContextMenuWithConfiguration:
+    (UIContextMenuConfiguration *)configuration { return nil; }
+- (UITargetedPreview *)tableView:(UITableView *)tableView
+    previewForDismissingContextMenuWithConfiguration:
+    (UIContextMenuConfiguration *)configuration { return nil; }
+- (void)tableView:(UITableView *)tableView
+    willDisplayContextMenuWithConfiguration:
+    (UIContextMenuConfiguration *)configuration
+    animator:(id<UIContextMenuInteractionAnimating>)animator {}
+- (void)tableView:(UITableView *)tableView
+    willEndContextMenuWithConfiguration:
+    (UIContextMenuConfiguration *)configuration
+    animator:(id<UIContextMenuInteractionAnimating>)animator {}
+- (void)tableView:(UITableView *)tableView
+    willPerformPreviewActionForMenuWithConfiguration:
+    (UIContextMenuConfiguration *)configuration
+    animator:(id<UIContextMenuInteractionCommitAnimating>)animator {}
+- (BOOL)tableView:(UITableView *)tableView
+    canFocusRowAtIndexPath:(NSIndexPath *)indexPath { return YES; }
+- (void)tableView:(UITableView *)tableView
+    didUpdateFocusInContext:(UITableViewFocusUpdateContext *)context
+    withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {}
+- (NSIndexPath *)indexPathForPreferredFocusedViewInTableView:
+    (UITableView *)tableView { return nil; }
+- (BOOL)tableView:(UITableView *)tableView
+    shouldSpringLoadRowAtIndexPath:(NSIndexPath *)indexPath
+    withContext:(id<UISpringLoadedInteractionContext>)context {
+    return YES;
+}
+- (BOOL)tableView:(UITableView *)tableView
+    shouldBeginMultipleSelectionInteractionAtIndexPath:
+    (NSIndexPath *)indexPath { return NO; }
+- (void)tableView:(UITableView *)tableView
+    didBeginMultipleSelectionInteractionAtIndexPath:
+    (NSIndexPath *)indexPath {}
+- (void)tableViewDidEndMultipleSelectionInteraction:
+    (UITableView *)tableView {}
+- (NSArray<NSString *> *)sectionIndexTitlesForTableView:
+    (UITableView *)tableView { return nil; }
+- (NSInteger)tableView:(UITableView *)tableView
+    sectionForSectionIndexTitle:(NSString *)title
+    atIndex:(NSInteger)index { return index; }
 // 同理编辑类代理：父类按 indexPath 查 specifier，空数组
 // 必越界。滑动删除页（水印素材）只重写了 canEdit/commit，
 // editingStyle 落到父类一样崩，这里按 canEdit 给删除样式。

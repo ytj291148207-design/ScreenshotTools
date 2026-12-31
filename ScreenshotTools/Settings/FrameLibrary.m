@@ -222,6 +222,57 @@ static void STMigrateLegacyFrameFolders(void) {
 - (void)tableView:(UITableView *)table willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {}
 - (void)tableView:(UITableView *)table willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {}
 - (void)tableView:(UITableView *)table willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path {}
+// 私有标题对齐同理越界（2027-01-01 04:49 .ips），其余
+// 可选代理一并给安全默认，口径同子页基类，不许落到父类
+// 按 specifier 取行/取组。右滑删除按 canEdit（素材行）。
+- (NSTextAlignment)tableView:(UITableView *)table titleAlignmentForHeaderInSection:(NSInteger)section { return NSTextAlignmentLeft; }
+- (NSTextAlignment)tableView:(UITableView *)table titleAlignmentForFooterInSection:(NSInteger)section { return NSTextAlignmentLeft; }
+- (CGFloat)_tableView:(UITableView *)table heightForCustomInSection:(NSInteger)section isHeader:(BOOL)isHeader { return isHeader ? 18.0 : 8.0; }
+- (UIView *)_tableView:(UITableView *)table viewForCustomInSection:(NSInteger)section isHeader:(BOOL)isHeader { return nil; }
+- (CGFloat)tableView:(UITableView *)table estimatedHeightForRowAtIndexPath:(NSIndexPath *)path { return [self tableView:table heightForRowAtIndexPath:path]; }
+- (CGFloat)tableView:(UITableView *)table estimatedHeightForHeaderInSection:(NSInteger)section { return 18.0; }
+- (CGFloat)tableView:(UITableView *)table estimatedHeightForFooterInSection:(NSInteger)section { return 8.0; }
+- (void)tableView:(UITableView *)table didEndDisplayingCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path {}
+- (void)tableView:(UITableView *)table didEndDisplayingHeaderView:(UIView *)view forSection:(NSInteger)section {}
+- (void)tableView:(UITableView *)table didEndDisplayingFooterView:(UIView *)view forSection:(NSInteger)section {}
+- (BOOL)tableView:(UITableView *)table shouldHighlightRowAtIndexPath:(NSIndexPath *)path { return YES; }
+- (void)tableView:(UITableView *)table didHighlightRowAtIndexPath:(NSIndexPath *)path {}
+- (void)tableView:(UITableView *)table didUnhighlightRowAtIndexPath:(NSIndexPath *)path {}
+- (NSIndexPath *)tableView:(UITableView *)table willSelectRowAtIndexPath:(NSIndexPath *)path { return path; }
+- (NSIndexPath *)tableView:(UITableView *)table willDeselectRowAtIndexPath:(NSIndexPath *)path { return path; }
+- (void)tableView:(UITableView *)table didDeselectRowAtIndexPath:(NSIndexPath *)path {}
+- (void)tableView:(UITableView *)table willBeginEditingRowAtIndexPath:(NSIndexPath *)path {}
+- (void)tableView:(UITableView *)table didEndEditingRowAtIndexPath:(NSIndexPath *)path {}
+- (NSString *)tableView:(UITableView *)table titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)path { return @"删除"; }
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)table leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)path { return nil; }
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)table trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)path {
+    if (![self tableView:table canEditRowAtIndexPath:path]) return nil;
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *delete = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"删除"
+        handler:^(UIContextualAction *action, UIView *sourceView, void (^completion)(BOOL)) {
+            [weakSelf tableView:table commitEditingStyle:UITableViewCellEditingStyleDelete forRowAtIndexPath:path];
+            completion(YES);
+        }];
+    return [UISwipeActionsConfiguration configurationWithActions:@[delete]];
+}
+- (BOOL)tableView:(UITableView *)table shouldShowMenuForRowAtIndexPath:(NSIndexPath *)path { return NO; }
+- (BOOL)tableView:(UITableView *)table canPerformAction:(SEL)action forRowAtIndexPath:(NSIndexPath *)path withSender:(id)sender { return NO; }
+- (void)tableView:(UITableView *)table performAction:(SEL)action forRowAtIndexPath:(NSIndexPath *)path withSender:(id)sender {}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)table contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)path point:(CGPoint)point { return nil; }
+- (UITargetedPreview *)tableView:(UITableView *)table previewForHighlightingContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration { return nil; }
+- (UITargetedPreview *)tableView:(UITableView *)table previewForDismissingContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration { return nil; }
+- (void)tableView:(UITableView *)table willDisplayContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionAnimating>)animator {}
+- (void)tableView:(UITableView *)table willEndContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionAnimating>)animator {}
+- (void)tableView:(UITableView *)table willPerformPreviewActionForMenuWithConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionCommitAnimating>)animator {}
+- (BOOL)tableView:(UITableView *)table canFocusRowAtIndexPath:(NSIndexPath *)path { return YES; }
+- (void)tableView:(UITableView *)table didUpdateFocusInContext:(UITableViewFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {}
+- (NSIndexPath *)indexPathForPreferredFocusedViewInTableView:(UITableView *)table { return nil; }
+- (BOOL)tableView:(UITableView *)table shouldSpringLoadRowAtIndexPath:(NSIndexPath *)path withContext:(id<UISpringLoadedInteractionContext>)context { return YES; }
+- (BOOL)tableView:(UITableView *)table shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)path { return NO; }
+- (void)tableView:(UITableView *)table didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)path {}
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)table {}
+- (NSArray<NSString *> *)sectionIndexTitlesForTableView:(UITableView *)table { return nil; }
+- (NSInteger)tableView:(UITableView *)table sectionForSectionIndexTitle:(NSString *)title atIndex:(NSInteger)index { return index; }
 - (UITableViewCellEditingStyle)tableView:(UITableView *)table editingStyleForRowAtIndexPath:(NSIndexPath *)path {
     return [self tableView:table canEditRowAtIndexPath:path]
         ? UITableViewCellEditingStyleDelete
