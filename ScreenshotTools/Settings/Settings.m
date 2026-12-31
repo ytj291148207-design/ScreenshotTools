@@ -688,7 +688,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [super traitCollectionDidChange:previousTraitCollection];
     if (previousTraitCollection.userInterfaceStyle ==
         self.traitCollection.userInterfaceStyle) return;
-    dispatch_async(dispatch_get_main_queue(), {
+    dispatch_async(dispatch_get_main_queue(), ^{
         self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
         self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
         [self.tableView reloadData];
