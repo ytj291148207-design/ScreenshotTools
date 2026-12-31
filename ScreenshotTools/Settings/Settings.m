@@ -423,6 +423,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // specifiers getter 返回 @[]——父类内部读 ivar 与
     // getter 不一致，点行 push 子页时闪退（2027-01-01
     // 真机视频：首页点触发模式等行直接回桌面）。
+    // 注意崩溃点在 super viewDidLoad 内部的 reloadData，
+    // 早于下面这行清空：靠基类全覆盖 header/footer 高度
+    // 等代理方法挡住父类 groups[section] 越界，见下方
+    // heightForHeaderInSection 处注释，覆盖不能删。
     [self setSpecifiers:[NSMutableArray array]];
     _lastInterfaceStyle = self.traitCollection.userInterfaceStyle;
     [self st_applySemanticColors];
@@ -502,6 +506,86 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)tableView
     titleForFooterInSection:(NSInteger)section { return nil; }
+// 以下代理方法必须在基类全覆盖，不许落到 PSListController
+// 的实现：父类按 specifier 的组数组取 section（私有
+// _tableView:heightForCustomInSection:isHeader: 里
+// groups[section]），子页 specifiers 是空的、自定义数据源
+// 却报 1–5 组，super viewDidLoad 里 reloadData 一查
+// header 高度就数组越界闪退（2027-01-01 04:37 Preferences
+// .ips：PSListController viewDidLoad→reloadData→
+// heightForCustomInSection→NSArray objectAtIndex 越界，
+// 首页点任一子页行即回桌面）。高度口径照 grouped 系统
+// 设置：无标题组头 18pt、组脚 8pt 组间距；有标题按
+// footnote 字高算（长页脚自动换行不截断），不用
+// automaticDimension 猜标题组头/组脚的自适应结果；
+// view 返回 nil 走标题默认组头/组脚。
+- (CGFloat)st_heightForSectionTitle:(NSString *)title
+                          tableView:(UITableView *)tableView
+                             header:(BOOL)header {
+    if (!title.length) return header ? 18.0 : 8.0;
+    CGFloat width = tableView.bounds.size.width;
+    if (width < 100.0) width = UIScreen.mainScreen.bounds.size.width;
+    UIFont *font = [UIFont
+        preferredFontForTextStyle:UIFontTextStyleFootnote];
+    CGRect rect = [title boundingRectWithSize:
+        CGSizeMake(MAX(width - 32.0, 100.0), CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin
+        attributes:@{NSFontAttributeName: font} context:nil];
+    CGFloat height = ceil(rect.size.height) + (header ? 12.0 : 16.0);
+    return header ? MAX(height, 28.0) : height;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self st_heightForSectionTitle:
+        [self tableView:tableView titleForHeaderInSection:section]
+        tableView:tableView header:YES];
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    return [self st_heightForSectionTitle:
+        [self tableView:tableView titleForFooterInSection:section]
+        tableView:tableView header:NO];
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section { return nil; }
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section { return nil; }
+- (void)tableView:(UITableView *)tableView
+    willDisplayHeaderView:(UIView *)view
+    forSection:(NSInteger)section {}
+- (void)tableView:(UITableView *)tableView
+    willDisplayFooterView:(UIView *)view
+    forSection:(NSInteger)section {}
+// 同理编辑类代理：父类按 indexPath 查 specifier，空数组
+// 必越界。滑动删除页（水印素材）只重写了 canEdit/commit，
+// editingStyle 落到父类一样崩，这里按 canEdit 给删除样式。
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView
+    editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return [self tableView:tableView canEditRowAtIndexPath:indexPath]
+        ? UITableViewCellEditingStyleDelete
+        : UITableViewCellEditingStyleNone;
+}
+- (void)tableView:(UITableView *)tableView
+    commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+    forRowAtIndexPath:(NSIndexPath *)indexPath {}
+- (void)tableView:(UITableView *)tableView
+    moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
+    toIndexPath:(NSIndexPath *)destinationIndexPath {}
+- (NSIndexPath *)tableView:(UITableView *)tableView
+    targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)sourceIndexPath
+    toProposedIndexPath:(NSIndexPath *)proposedDestinationIndexPath {
+    return proposedDestinationIndexPath;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+    indentationLevelForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return 0;
+}
+- (BOOL)tableView:(UITableView *)tableView
+    shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
+    return NO;
+}
+- (void)tableView:(UITableView *)tableView
+    accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath {}
 - (BOOL)tableView:(UITableView *)tableView
     canEditRowAtIndexPath:(NSIndexPath *)indexPath { return NO; }
 - (BOOL)tableView:(UITableView *)tableView

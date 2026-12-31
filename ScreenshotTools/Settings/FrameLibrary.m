@@ -208,6 +208,31 @@ static void STMigrateLegacyFrameFolders(void) {
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
+// 本页不走子页基类，同款堵 PSListController 按 specifier
+// 组数组取 section 的代理实现：specifiers 为空、自定义
+// 数据源报 3 组，super viewDidLoad 的 reloadData 查
+// header 高度即 groups[section] 越界闪退（2027-01-01
+// 04:37 .ips）。无组标题，组头 18pt/组脚 8pt 间距，view 走
+// 默认；编辑样式按 canEdit 给删除（第 2 组素材行滑动
+// 删除），willDisplayCell 空实现挡父类按 specifier 取行。
+- (CGFloat)tableView:(UITableView *)table heightForHeaderInSection:(NSInteger)section { return 18.0; }
+- (CGFloat)tableView:(UITableView *)table heightForFooterInSection:(NSInteger)section { return 8.0; }
+- (UIView *)tableView:(UITableView *)table viewForHeaderInSection:(NSInteger)section { return nil; }
+- (UIView *)tableView:(UITableView *)table viewForFooterInSection:(NSInteger)section { return nil; }
+- (void)tableView:(UITableView *)table willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {}
+- (void)tableView:(UITableView *)table willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {}
+- (void)tableView:(UITableView *)table willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path {}
+- (UITableViewCellEditingStyle)tableView:(UITableView *)table editingStyleForRowAtIndexPath:(NSIndexPath *)path {
+    return [self tableView:table canEditRowAtIndexPath:path]
+        ? UITableViewCellEditingStyleDelete
+        : UITableViewCellEditingStyleNone;
+}
+- (void)tableView:(UITableView *)table moveRowAtIndexPath:(NSIndexPath *)source toIndexPath:(NSIndexPath *)destination {}
+- (NSIndexPath *)tableView:(UITableView *)table targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)source toProposedIndexPath:(NSIndexPath *)proposed {
+    return proposed;
+}
+- (NSInteger)tableView:(UITableView *)table indentationLevelForRowAtIndexPath:(NSIndexPath *)path { return 0; }
+- (BOOL)tableView:(UITableView *)table shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)path { return NO; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;
