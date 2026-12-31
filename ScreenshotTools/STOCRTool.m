@@ -2461,8 +2461,8 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
 // 首个整数、STDaemonHeartbeatVersion 取第二段；旧守护只有 pid
 // 一段，客户端读到无版本号即知是旧进程。注意版本号在多次
 // 编译间不变，区分新旧进程仍以 pid 变化为准（postinst 比对）。
-// 心跳第二段带构建标记 err1：包版本 1.0.3，客户端日志能一眼看出跑的是不是带 .err 强制校验的守护（旧守护心跳只有「pid 1.0.2」或只有 pid）。
-static const char *STToolVersion = "1.0.3-err1";
+// 心跳构建标识用于确认当前重启进程包含输出校验与裁图日志。
+static const char *STToolVersion = "1.0.4-crop2";
 
 static void STToolHeartbeat(void) {
     NSString *heartbeat = [STToolSharedDir()

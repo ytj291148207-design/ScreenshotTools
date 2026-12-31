@@ -274,6 +274,17 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
             *errorMessage = @"识别组件未运行，请重启设备或重新安装插件";
         return nil;
     }
+    NSString *version = STDaemonHeartbeatVersion();
+    if (![version isEqualToString:@"1.0.4-crop2"]) {
+        STDiagLog([NSString stringWithFormat:
+            @"daemon %@ wrong build %@ require 1.0.4-crop2",
+            type, version ?: @"(no version)"]);
+        if (errorMessage)
+            *errorMessage = [NSString stringWithFormat:
+                @"识别组件版本不匹配（%@），请重新安装并重启守护进程",
+                version ?: @"旧版"];
+        return nil;
+    }
     NSString *dir = STDaemonSharedDir();
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
         withIntermediateDirectories:YES attributes:nil error:nil];

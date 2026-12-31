@@ -639,7 +639,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     subtitle.textColor = UIColor.secondaryLabelColor;
     [meta addArrangedSubview:subtitle];
 
-    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.3";
+    NSString *version = [[NSBundle bundleForClass:self.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.4";
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
     badge.text = [NSString stringWithFormat:@"v%@", version];
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);

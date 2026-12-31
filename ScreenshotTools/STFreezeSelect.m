@@ -792,49 +792,70 @@ static BOOL STImageIsMostlyBlack(UIImage *image) {
 }
 
 // rect 为窗口坐标（点），boundsSize 为窗口尺寸；按像素比例裁剪并钳制边界。
+// 裁图前置声明：方向归一 + IOSurface 物化，再做像素裁切。
+static UIImage *STNormalizedScreenImage(UIImage *image, CGSize boundsSize);
+static UIImage *STNormalizedContentImage(UIImage *image, CGSize sessionSize,
+                                         CGFloat contentRotation);
 static UIImage *STCropImage(UIImage *image, CGRect rect, CGSize boundsSize) {
     if (!image.CGImage || boundsSize.width < 1 || boundsSize.height < 1) return nil;
     if (rect.size.width < 1 || rect.size.height < 1) return nil;
-    CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
-    CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
+    // 源码_3/4 的偏移绘制仍把大图送进 crop renderer，坐标原点受 UIKit
+    // 翻转 CTM 与 IOSurface-backed CGImage 影响；先按 session 方向归一，
+    // 再物化整图，最后由 CGImageCreateWithImageInRect 做像素坐标裁切。
+    // 测试页自绘 bitmap 不经过此截图输入链，因此测试成功不能证明动作键图像正确。
+    UIImage *materialized = STNormalizedContentImage(image, boundsSize, 0);
+    CGImageRef source = materialized.CGImage;
+    if (!source) return nil;
+    CGFloat pw = (CGFloat)CGImageGetWidth(source);
+    CGFloat ph = (CGFloat)CGImageGetHeight(source);
     if (pw < 1 || ph < 1) return nil;
-    CGRect px = CGRectMake(rect.origin.x / boundsSize.width * pw,
-                           rect.origin.y / boundsSize.height * ph,
-                           rect.size.width / boundsSize.width * pw,
-                           rect.size.height / boundsSize.height * ph);
-    // 向内取整：选区边框/手柄画在 rect 边缘上，向外取整会把边框像素裁进图里。
+    CGFloat scaleX = pw / boundsSize.width;
+    CGFloat scaleY = ph / boundsSize.height;
+    CGRect px = CGRectMake(rect.origin.x * scaleX,
+                           rect.origin.y * scaleY,
+                           rect.size.width * scaleX,
+                           rect.size.height * scaleY);
     CGFloat x0 = ceil(px.origin.x), y0 = ceil(px.origin.y);
-    CGFloat x1 = floor(px.origin.x + px.size.width);
-    CGFloat y1 = floor(px.origin.y + px.size.height);
+    CGFloat x1 = floor(CGRectGetMaxX(px));
+    CGFloat y1 = floor(CGRectGetMaxY(px));
     px = CGRectIntersection(CGRectMake(x0, y0, x1 - x0, y1 - y0),
                             CGRectMake(0, 0, pw, ph));
     if (px.size.width < 1 || px.size.height < 1) return nil;
-    CGFloat cropScale = pw / boundsSize.width;
-    CGSize cropSize = CGSizeMake(px.size.width / cropScale,
-                                 px.size.height / cropScale);
-    // 裁图必须整图偏移绘制，绝不能先 CGImageCreateWithImageInRect
-    // 切子图再 drawInRect：#384 起触发/重抓图不再整屏重绘、原样
-    // 是 IOSurface 后备，子图绘制出来是黑图（百度 OCR 与系统
-    // Vision 双双「未识别到文字」，而设置里运行识别测试用的是
-    // 自绘位图所以成功——2026-12-31 bug2）。整图 drawInRect 是
-    // 表面 blit、偏移后只落选区像素，独立位图照样脱离 IOSurface
-    // （贴图/编辑黑屏同理解决，run #268），且不付整屏重绘代价。
-    // 方向按像素坐标口径固定 Up，与旧子图行为一致。
-    UIImage *full = [UIImage imageWithCGImage:image.CGImage
-                                        scale:cropScale
+    CGImageRef cropped = CGImageCreateWithImageInRect(source, px);
+    if (!cropped) return nil;
+    CGFloat cropScale = scaleX;
+    UIImage *sub = [UIImage imageWithCGImage:cropped scale:cropScale
                                   orientation:UIImageOrientationUp];
+    CGImageRelease(cropped);
+    if (!sub.CGImage) return nil;
+    if (STImageIsMostlyBlack(sub)) {
+        STDiagLog([NSString stringWithFormat:
+            @"crop source mostly black rect=%@ bounds=%@ source=%zux%zu px=%@",
+            NSStringFromCGRect(rect), NSStringFromCGSize(boundsSize),
+            CGImageGetWidth(source), CGImageGetHeight(source),
+            NSStringFromCGRect(px)]);
+        return nil;
+    }
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = cropScale;
     fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:cropSize format:fmt];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGContextTranslateCTM(ctx.CGContext,
-                              -px.origin.x / cropScale,
-                              -px.origin.y / cropScale);
-        [full drawInRect:CGRectMake(0, 0, pw / cropScale,
-                                    ph / cropScale)];
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:sub.size format:fmt];
+    UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [[UIColor whiteColor] setFill];
+        CGContextFillRect(ctx.CGContext,
+            CGRectMake(0, 0, sub.size.width, sub.size.height));
+        [sub drawInRect:CGRectMake(0, 0, sub.size.width, sub.size.height)];
     }];
+    if (!result.CGImage || STImageIsMostlyBlack(result)) {
+        STDiagLog([NSString stringWithFormat:
+            @"crop invalid rect=%@ bounds=%@ source=%zux%zu px=%@ scales=%.3f/%.3f",
+            NSStringFromCGRect(rect), NSStringFromCGSize(boundsSize),
+            CGImageGetWidth(source), CGImageGetHeight(source),
+            NSStringFromCGRect(px), scaleX, scaleY]);
+        return nil;
+    }
+    return result;
 }
 
 // 把抓屏图归一化为 boundsSize（点）x 屏幕 scale、方向 Up 的图，
