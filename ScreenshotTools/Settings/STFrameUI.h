@@ -27,7 +27,7 @@ static inline void STPushSettingsChild(UIViewController *parent,
         [(id)child setSpecifier:specifier];
     }
     if ([child respondsToSelector:@selector(setParentController:)])
-        [(id)child setParentController:parent];
+        [(id)child setParentController:(id)parent];
     [parent.navigationController pushViewController:child animated:YES];
 }
 
