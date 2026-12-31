@@ -69,19 +69,57 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle"
-# 用户素材根 /var/mobile/截图工具/ 五夹（套壳素材/水印素材/历史贴图/
-# 图标素材/BGM）：建齐、mobile 可写，并把旧素材复制过来（只补缺失、
-# 不覆盖、不删源；运行时 STMigrateLegacyAssetFoldersIfNeeded 同口径兜底）。
+# 用户素材根 /var/mobile/ScreenshotTools/ 六夹（套壳素材/
+# 滚动长截图素材/水印素材/历史贴图/图标素材/BGM）：建齐、mobile
+# 可写，并把旧素材复制过来（只补缺失、不覆盖、不删源；运行时
+# STMigrateLegacyAssetFoldersIfNeeded 同口径兜底）。
+# 素材根改名（一次性，标记 $SHARED/asset-root-renamed 与运行时
+# STAssetRootRenameMarkerPath 同一路径）：旧根 /var/mobile/截图工具
+# 在新根不存在时整夹 mv 改名（真改名，Filza 里只剩新名）；新根
+# 已存在时只补缺失合并、旧根保留不删。必须在建新根之前做，
+# 顺序反了新根先成空夹就只能合并。标记写下后重装不再跑，
+# 用户删掉的素材不会被旧根补复制复活。
 # 迁移只做一次（内部标记 $SHARED/legacy-assets-migrated，与运行时
 # STLegacyAssetMigrationMarkerPath 同一路径）：旧逻辑每次重装都重跑
 # 「只补缺失」，UUID 套壳夹复制进素材库后被改名成素材名、目标随即
 # 缺失，下次重装又复制一份并生成「5 2」「5 3」…序号副本，用户删掉
 # 的素材也会复活。标记写下后重装只建夹、不再补复制。
-ASSETS="/var/mobile/截图工具"
+ASSETS="/var/mobile/ScreenshotTools"
+LEGACY_ROOT="/var/mobile/截图工具"
 OLD_ASSETS="/var/mobile/Documents/截图工具素材"
-for D in "套壳素材" "水印素材" "历史贴图" "图标素材" "BGM"; do
+if [ ! -f "$SHARED/asset-root-renamed" ]; then
+  if [ -d "$LEGACY_ROOT" ] && [ ! -e "$ASSETS" ]; then
+    if mv "$LEGACY_ROOT" "$ASSETS" 2>/dev/null; then
+      log "asset root renamed $LEGACY_ROOT -> $ASSETS"
+    else
+      log "asset root mv failed, merging copy-missing instead"
+      mkdir -p "$ASSETS" 2>/dev/null
+      cp -Rn "$LEGACY_ROOT/." "$ASSETS/" 2>/dev/null
+    fi
+  elif [ -d "$LEGACY_ROOT" ]; then
+    cp -Rn "$LEGACY_ROOT/." "$ASSETS/" 2>/dev/null
+    log "asset root merge copy-missing $LEGACY_ROOT -> $ASSETS (old kept)"
+  fi
+  echo 1 > "$SHARED/asset-root-renamed" 2>/dev/null
+  chown mobile:mobile "$SHARED/asset-root-renamed" 2>/dev/null
+  chmod 644 "$SHARED/asset-root-renamed" 2>/dev/null
+fi
+for D in "套壳素材" "滚动长截图素材" "水印素材" "历史贴图" "图标素材" "BGM" "缓存/套壳解码"; do
   mkdir -p "$ASSETS/$D" 2>/dev/null
 done
+# 落盘缓存统一收进素材根 缓存/分类子夹（历史贴图不是缓存、
+# 不动）：旧套壳解码缓存 $SHARED/decoded-frames 的 .rgba 只移
+# 缺失到 缓存/套壳解码、已有不覆盖，迁完清掉旧夹（缓存可
+# 重算，清掉不丢素材；运行时预热扫描同口径兜底）。
+if [ -d "$SHARED/decoded-frames" ]; then
+  for F in "$SHARED/decoded-frames"/*.rgba; do
+    [ -f "$F" ] || continue
+    DEST="$ASSETS/缓存/套壳解码/$(basename "$F")"
+    [ -e "$DEST" ] || mv "$F" "$DEST" 2>/dev/null
+  done
+  rm -rf "$SHARED/decoded-frames" 2>/dev/null
+  log "decoded cache migrated to $ASSETS/缓存/套壳解码"
+fi
 migrate_assets() {
   # $1 = 旧目录 $2 = 新目录；旧目录不存在直接跳过
   [ -d "$1" ] || return 0
@@ -115,7 +153,7 @@ fi
 # 逐字一致，改一处同步另一处）：装完在 Filza 里立刻能看到怎么命名，
 # 不用等先开设置；运行时 STEnsureAssetFolders 会自愈补回/更新。
 cat > "$ASSETS/图标素材/00-命名说明.txt" <<'ST_ICON_GUIDE_EOF' 2>/dev/null
-截图工具 · 图标素材命名说明
+ScreenshotTools · 图标素材命名说明
 
 把 PNG 图片直接放进本文件夹，英文名或中文名都可以。例如：编辑图标可改名为 edit.png，也可以改名为 编辑.png。
 中文名就是下表右侧的功能名加 .png，例如 复制.png、套壳.png、长截图.png；英文名按下表左侧，大小写要一致。英文名和中文名同时存在时，优先使用英文名。
@@ -196,8 +234,9 @@ translate.png    翻译
 moveh.png        看原文 / 看译文（中文名：看原文.png 或 看译文.png）
 ST_ICON_GUIDE_EOF
 chown -R mobile:mobile "$ASSETS" 2>/dev/null
-chmod 755 "$ASSETS" "$ASSETS/套壳素材" "$ASSETS/水印素材" \
-  "$ASSETS/历史贴图" "$ASSETS/图标素材" "$ASSETS/BGM" 2>/dev/null
+chmod 755 "$ASSETS" "$ASSETS/套壳素材" "$ASSETS/滚动长截图素材" \
+  "$ASSETS/水印素材" "$ASSETS/历史贴图" "$ASSETS/图标素材" \
+  "$ASSETS/BGM" "$ASSETS/缓存" "$ASSETS/缓存/套壳解码" 2>/dev/null
 chmod 644 "$ASSETS/图标素材/00-命名说明.txt" 2>/dev/null
 
 TOOL="${JB}/usr/bin/stocrtool"

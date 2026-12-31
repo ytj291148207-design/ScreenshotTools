@@ -18,11 +18,16 @@ static inline void STSyncPreferences(void) {
     lastSync = now;
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 用户素材根目录（夕熙定）：/var/mobile/截图工具/，下分
-// 套壳素材 / 水印素材 / 历史贴图 / 图标素材 / BGM 五个文件夹。
+// 用户素材根目录（夕熙定）：/var/mobile/ScreenshotTools/，下分
+// 套壳素材 / 滚动长截图素材 / 水印素材 / 历史贴图 / 图标素材 /
+// BGM 六个文件夹。旧根 /var/mobile/截图工具 由
+// STMigrateAssetRootRenameIfNeeded 一次性改名/合并过来（见下）。
 // 内部跨进程共享文件（OCR 守护 IPC、开关镜像、当前水印副本等）
 // 不在此目录，仍走各自的共享支持目录/Preferences，不随素材迁移。
 static inline NSString *STAssetRootFolder(void) {
+    return @"/var/mobile/ScreenshotTools";
+}
+static inline NSString *STLegacyAssetRootFolder(void) {
     return @"/var/mobile/截图工具";
 }
 static inline NSString *STFrameLibraryFolder(void) {
@@ -46,6 +51,21 @@ static inline NSString *STCustomIconFolder(void) {
 static inline NSString *STBGMFolderPath(void) {
     return [STAssetRootFolder() stringByAppendingPathComponent:@"BGM"];
 }
+// 落盘缓存统一收进素材根「缓存」夹、按分类分子夹（夕熙定）：
+// 用户在 Filza 里一眼能看到缓存占多少、删夹即清缓存（删了
+// 自动重建/重算，不丢素材）。历史贴图不是缓存，不进这里。
+// 内存缓存（LRU/NSCache）、临时文件、跨进程 IPC 文件
+// （active.stf/watermark.png/守护请求）不是落盘缓存，不收。
+static inline NSString *STCacheRootFolder(void) {
+    return [STAssetRootFolder() stringByAppendingPathComponent:@"缓存"];
+}
+static inline NSString *STCacheFolder(NSString *category) {
+    return [STCacheRootFolder() stringByAppendingPathComponent:category];
+}
+// 套壳素材解码缓存（.rgba 原始 BGRA，STFrame 落盘/mmap）。
+static inline NSString *STFrameDecodedCacheFolder(void) {
+    return STCacheFolder(@"套壳解码");
+}
 // 「图标素材」夹不能是空的（夕熙定）：用户在 Filza 里看到空夹
 // 不知道该怎么命名丢素材。夹内常驻一份命名说明，postinst 安装时
 // 先写一份（装完立刻可见），运行时 STEnsureAssetFolders 自愈补回/
@@ -56,7 +76,7 @@ static inline NSString *STCustomIconGuideFileName(void) {
 }
 static inline NSString *STCustomIconGuideText(void) {
     return
-        @"截图工具 · 图标素材命名说明\n"
+        @"ScreenshotTools · 图标素材命名说明\n"
         @"\n"
         @"把 PNG 图片直接放进本文件夹，英文名或中文名都可以。例如：编辑图标可改名为 edit.png，也可以改名为 编辑.png。\n"
         @"中文名就是下表右侧的功能名加 .png，例如 复制.png、套壳.png、长截图.png；英文名按下表左侧，大小写要一致。英文名和中文名同时存在时，优先使用英文名。\n"
@@ -146,15 +166,20 @@ static inline void STEnsureCustomIconGuide(void) {
         [expected writeToFile:path atomically:YES])
         chmod(path.fileSystemRepresentation, 0644);
 }
-// 建齐素材根+六夹（755 跨进程可读）并补齐图标命名说明；
+// 建齐素材根+六夹+缓存/套壳解码（755 跨进程可读）并补齐图标命名说明；
 // 已存在不动作，失败静默（沙盒进程可能建不了，
 // postinst/设置/SpringBoard 会建）。
+static inline void STMigrateAssetRootRenameIfNeeded(void);
 static inline void STEnsureAssetFolders(void) {
+    // 先做旧根改名迁移，再建新根：顺序反了新根先被建成空夹，
+    // 旧根只能合并复制、改名不干净。
+    STMigrateAssetRootRenameIfNeeded();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *dirs = @[STAssetRootFolder(),
         STFrameLibraryFolder(), STScrollshotMockupFolder(),
         STWatermarkLibraryFolder(), STHistoryFolder(),
-        STCustomIconFolder(), STBGMFolderPath()];
+        STCustomIconFolder(), STBGMFolderPath(),
+        STCacheRootFolder(), STFrameDecodedCacheFolder()];
     for (NSString *dir in dirs) {
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
                        attributes:@{NSFilePosixPermissions: @0755}
@@ -193,6 +218,53 @@ static inline void STCopyMissingAssetItems(NSString *srcDir,
                 chmod(dst.fileSystemRepresentation, 0644);
         }
     }
+}
+// 素材根改名迁移（一次性）：/var/mobile/截图工具 ->
+// /var/mobile/ScreenshotTools。新根不存在时整夹改名（真改名，
+// Filza 里只剩新名、素材一份不丢）；新根已被建出时只补复制
+// 缺失项合并、旧根保留不删（不覆盖、不删源，与旧素材迁移
+// 同口径）。标记在内部 Preferences frames 目录（与 postinst
+// 同一路径 $SHARED/asset-root-renamed），不在素材根里；标记
+// 写下后永不再跑，用户之后删掉的素材不会被旧根补复制复活，
+// 滚动长截图插件若仍在旧根建夹也不会被反复合并。postinst
+// 安装时先做同一迁移，运行时这里兜底（postinst 失败/手动
+// 拷文件时，开设置/触发建夹前先迁）。
+static inline NSString *STAssetRootRenameMarkerPath(void) {
+    return @"/var/mobile/Library/Preferences/"
+           @"com.netskao.screenshottools.frames/asset-root-renamed";
+}
+static inline void STMigrateAssetRootRenameIfNeeded(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *marker = STAssetRootRenameMarkerPath();
+        if ([fm fileExistsAtPath:marker]) return;
+        NSString *oldRoot = STLegacyAssetRootFolder();
+        NSString *newRoot = STAssetRootFolder();
+        BOOL oldIsDir = NO;
+        BOOL oldExists = [fm fileExistsAtPath:oldRoot
+                                  isDirectory:&oldIsDir] && oldIsDir;
+        if (oldExists) {
+            BOOL newIsDir = NO;
+            BOOL newExists = [fm fileExistsAtPath:newRoot
+                                      isDirectory:&newIsDir] && newIsDir;
+            if (!newExists &&
+                [fm moveItemAtPath:oldRoot toPath:newRoot error:nil]) {
+                chmod(newRoot.fileSystemRepresentation, 0755);
+            } else {
+                // 新根已存在（或整夹改名失败）：合并补缺失，
+                // 旧根保留，用户确认素材齐了可自行删旧夹。
+                STCopyMissingAssetItems(oldRoot, newRoot);
+            }
+        }
+        [fm createDirectoryAtPath:marker.stringByDeletingLastPathComponent
+            withIntermediateDirectories:YES
+                             attributes:@{NSFilePosixPermissions: @0755}
+                                  error:nil];
+        if ([@"1\n" writeToFile:marker atomically:YES
+                        encoding:NSUTF8StringEncoding error:nil])
+            chmod(marker.fileSystemRepresentation, 0644);
+    });
 }
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
@@ -1602,7 +1674,7 @@ static inline NSString *STWatermarkPath(void) {
     return [STSharedSupportFolder() stringByAppendingPathComponent:@"watermark.png"];
 }
 #define ST_WATERMARK_ACTIVE_KEY CFSTR("STWatermarkActiveFile")
-// 把旧版素材复制到新素材根 /var/mobile/截图工具/ 五夹（只复制
+// 把旧版素材复制到新素材根 /var/mobile/ScreenshotTools/ 各夹（只复制
 // 不删除、已有不覆盖）：旧根 /var/mobile/Documents/截图工具素材
 // 下的套壳/水印/BGM素材/历史记录，以及更旧的 Preferences frames
 // 里的 UUID 套壳夹、watermark_library、custom-icons 与 .bgm 目录。
@@ -1620,6 +1692,7 @@ static inline NSString *STLegacyAssetMigrationMarkerPath(void) {
            @"com.netskao.screenshottools.frames/legacy-assets-migrated";
 }
 static inline void STMigrateLegacyAssetFoldersIfNeeded(void) {
+    STMigrateAssetRootRenameIfNeeded();
     STEnsureAssetFolders();
     NSFileManager *markerFM = NSFileManager.defaultManager;
     NSString *marker = STLegacyAssetMigrationMarkerPath();
@@ -1740,7 +1813,7 @@ static inline NSArray<NSString *> *STWatermarkFallbackDirs(void) {
     if (sf.length) [dirs addObject:sf];
     [dirs addObject:@"/var/mobile/Library/Preferences/com.netskao.screenshottools.frames"];
     [dirs addObject:@"/var/tmp"];
-    // 素材根 /var/mobile/截图工具 不作回退目录：wm.cfg/标记是内部
+    // 素材根 /var/mobile/ScreenshotTools 不作回退目录：wm.cfg/标记是内部
     // 文件，不混进用户素材夹（旧根里的已由迁移补到 Preferences）。
     return dirs;
 }

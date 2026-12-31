@@ -51,7 +51,7 @@ FOUNDATION_EXPORT void STPrewarmActiveFrame(void);
 FOUNDATION_EXPORT void STPrewarmAllFrameDecodedCaches(void);
 
 // ------------------------------------------------ 滚动长截图素材兼容
-// 读 /var/mobile/截图工具/滚动长截图素材 的 manifest.json + 平铺 PNG +
+// 读 /var/mobile/ScreenshotTools/滚动长截图素材 的 manifest.json + 平铺 PNG +
 // thumbs/，单独成列（不与自有套壳素材混排）。每项字典键：
 // id（由文件名派生的稳定 UUID，STSetSelectedFrame 可直接选用）、
 // name（model · color）、file、pngPath、thumbPath、family、

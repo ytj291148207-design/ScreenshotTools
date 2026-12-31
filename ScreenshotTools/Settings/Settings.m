@@ -1549,7 +1549,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIListContentConfiguration *c = cell.defaultContentConfiguration;
     if (!self.items.count) {
         c.text = @"未找到长截图素材";
-        c.secondaryText = @"把素材包解压到 /var/mobile/截图工具/滚动长截图素材";
+        c.secondaryText = [NSString stringWithFormat:@"把素材包解压到 %@", STScrollshotMockupFolder()];
         c.image = STSettingIconNamedTinted(@"gallery", 26.0,
                                            UIColor.systemTealColor);
         cell.selectionStyle = UITableViewCellSelectionStyleNone;

@@ -177,8 +177,9 @@ typedef struct {
 #define ST_DECODED_CACHE_MAGIC 0x53544443u
 
 static NSString *STDecodedCacheFolder(void) {
-    NSString *folder = [STSharedSupportFolder()
-        stringByAppendingPathComponent:@"decoded-frames"];
+    // 统一落素材根 缓存/套壳解码（旧位置共享支持目录
+    // decoded-frames 由 postinst/预热扫描一次性迁走并清掉）。
+    NSString *folder = STFrameDecodedCacheFolder();
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:folder]) {
         [fm createDirectoryAtPath:folder withIntermediateDirectories:YES
@@ -1367,6 +1368,34 @@ void STPrewarmAllFrameDecodedCaches(void) {
     });
     dispatch_async(queue, ^{
         @autoreleasepool {
+            // 旧落盘缓存位置（共享支持目录 decoded-frames）迁到
+            // 素材根 缓存/套壳解码：只移缺失、已有不覆盖，迁完
+            // 清掉旧夹（缓存可重算，清掉不丢素材）。后台串行
+            // 队列里做，不挡套壳热路径；postinst 已迁过时这里
+            // 旧夹不存在、直接跳过。
+            {
+                NSFileManager *migFM = NSFileManager.defaultManager;
+                NSString *legacy = [STSharedSupportFolder()
+                    stringByAppendingPathComponent:@"decoded-frames"];
+                BOOL legacyIsDir = NO;
+                if ([migFM fileExistsAtPath:legacy
+                                isDirectory:&legacyIsDir] && legacyIsDir) {
+                    NSString *dest = STDecodedCacheFolder();
+                    for (NSString *file in
+                         [migFM contentsOfDirectoryAtPath:legacy
+                                                    error:nil]) {
+                        NSString *src = [legacy
+                            stringByAppendingPathComponent:file];
+                        NSString *dst = [dest
+                            stringByAppendingPathComponent:file];
+                        if ([file hasSuffix:@".rgba"] &&
+                            ![migFM fileExistsAtPath:dst])
+                            [migFM moveItemAtPath:src toPath:dst
+                                            error:nil];
+                    }
+                    [migFM removeItemAtPath:legacy error:nil];
+                }
+            }
             STPrewarmActiveFrame();
             NSFileManager *fm = NSFileManager.defaultManager;
             NSString *root = STFrameLibraryFolder();

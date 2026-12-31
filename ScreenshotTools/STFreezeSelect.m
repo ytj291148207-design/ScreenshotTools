@@ -5762,7 +5762,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // ---------- 历史 ----------
 
 - (NSString *)historyDirectory {
-    // 历史贴图在素材根「历史贴图」夹（/var/mobile/截图工具/历史贴图，
+    // 历史贴图在素材根「历史贴图」夹（/var/mobile/ScreenshotTools/历史贴图，
     // 必可写）：更旧目录在 <jb前缀>/Library/Application Support/
     // ScreenshotTools/snap-history，打包后常为 root 0755，
     // SpringBoard(mobile) 建不了目录写不了文件且失败全静默 -> 历史永远空。
