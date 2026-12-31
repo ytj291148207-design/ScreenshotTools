@@ -1,6 +1,6 @@
 Package: com.ntonia.screenshottools
 Name: 截图工具
-Version: 1.0.2
+Version: 1.0.3
 Architecture: iphoneos-arm64
 Description: 截图预览工具，有套壳、水印、编辑、拼图、长截图，录屏添加BGM等功能。作者Ntonia很懒，有问题反馈，有空再修复。
 Maintainer: Ntonia
