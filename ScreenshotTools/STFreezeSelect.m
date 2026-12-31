@@ -3509,7 +3509,8 @@ static BOOL STEditorIsOpen(void) {
     BOOL _systemTranslatePopupUp; // 系统翻译弹窗已触发（SB 全局窗保活，见 stPresentSystemTranslationPopup）
     NSUInteger _systemTranslatePopupToken; // 弹窗看守代次，防旧看守误清新弹窗标记
     NSString *_systemTranslatePopupText; // 本次弹窗原文（看守超时未弹时重试一次用，弹窗关/失败即清）
-    NSDictionary *_systemTranslateDispatchPending; // SB 派发系统翻译弹窗给宿主后等 ack 的载荷（token/text）
+    NSDictionary *_systemTranslateDispatchPending; // SB 派发系统翻译弹窗给宿主后等 ack 的载荷（token/text/onFail）
+    void (^_systemTranslatePopupFailBlock)(void); // SB 本地触发看守失败时的兜底（译文卡），无则 toast 明说
     UIView *_scanLineView;    // OCR/扫码红色扫描线容器（不挡触摸）
     UIView *_translateOverlayView; // 底部全屏翻译原位覆盖层
     NSString *_translateOwnerBundleID; // 全屏翻译所属前台 App（切走即关译文，不恢复）
@@ -4875,10 +4876,14 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // presented 链，弹窗关掉/超时未弹就清标记交还窗口可见性；
 // 宿主进程（OCR 真 sheet 内）直接挂卡片视图，层级跟宿主。
 - (BOOL)stPresentSystemTranslationPopup:(NSString *)text
-                             sourceView:(UIView *)sourceView {
+                             sourceView:(UIView *)sourceView
+                                 onFail:(void (^)(void))onFail {
     if (!text.length) return NO;
-    if (![self stIsSpringBoardProcess])
-        return STPresentSystemTranslationPopup(text, sourceView);
+    if (![self stIsSpringBoardProcess]) {
+        BOOL ok = STPresentSystemTranslationPopup(text, sourceView);
+        if (!ok && onFail) onFail();
+        return ok;
+    }
     // 选区直达（无本地面板在场）且前台是真 App：派发给宿主
     // 进程触发。根因：_translate: 在 SpringBoard 进程里触发
     // 系统翻译 UI 不呈现（#367 无弹窗、#370 看守超时报「打开
@@ -4886,21 +4891,35 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     // SB 不是普通 App 进程，系统翻译呈现不认它）；而宿主进程
     // 同一触发能弹（OCR 卡片/设置测试真机已证）。
     // 照 OCR 真 sheet 的派发路：偏好域载荷 + Darwin 通知，
-    // 宿主在自己 top VC 上触发并回 ack；1.2 秒无 ack（宿主未
-    // 注入/正忙）退回 SB 本地触发兜底，不无声消失。本地面板
-    // 在场（桌面兜底卡片内点翻译）不派发，弹窗须盖卡片。
-    if (!_panelView) {
+    // 宿主在自己 top VC 上触发并回 ack；无 ack（宿主未注入，
+    // 如 Filza/Sileo 等越狱 App 以 root 运行或注入被拦，载荷
+    // 根本没人接）不再退回 SB 本地触发——SB 进程触发系统不
+    // 呈现是已证死路，干等看守只会报「打开失败」（2027-01-01
+    // Filza 里译「套壳解码」四字实证）。改走 onFail：调用方
+    // 明说弹窗在此界面打不开、改用原生翻译译文卡，任何界面
+    // 都有译文，不无声消失也不冒充弹窗成功。本地面板在场
+    // （OCR 兜底卡内点翻译）同样先派发宿主，弹窗盖在宿主
+    // 界面上、卡片留在 SB 层，关弹窗回卡片。
+    {
         NSString *owner = [self stFrontmostBundleID];
         if (owner.length &&
             ![owner isEqualToString:@"com.apple.springboard"] &&
             [self stSystemTranslateDispatchToHostApp:owner
                                                 text:text
-                                             retried:NO])
-            return YES; // 已派发，等 ack / 超时兜底
+                                             retried:NO
+                                              onFail:onFail])
+            return YES; // 已派发，等 ack / 失败兜底
     }
-    if (![self ensureWindow]) return NO;
-    if (_window.rootViewController.presentedViewController)
-        return NO; // 已有弹窗在场不叠系统翻译弹窗
+    _systemTranslatePopupFailBlock = [onFail copy];
+    if (![self ensureWindow] ||
+        _window.rootViewController.presentedViewController) {
+        // 窗口起不来/已有弹窗在场：同样走兜底译文卡，
+        // 不无声 return 把译文丢了。
+        void (^fail)(void) = _systemTranslatePopupFailBlock;
+        _systemTranslatePopupFailBlock = nil;
+        if (fail) fail();
+        return NO;
+    }
     _systemTranslatePopupUp = YES;
     _systemTranslatePopupText = [text copy];
     NSUInteger token = ++_systemTranslatePopupToken;
@@ -4913,7 +4932,10 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (!ok) {
         _systemTranslatePopupUp = NO;
         _systemTranslatePopupText = nil;
+        void (^fail)(void) = _systemTranslatePopupFailBlock;
+        _systemTranslatePopupFailBlock = nil;
         [self refreshWindowVisibility];
+        if (fail) fail();
         return NO;
     }
     [self stWatchSystemTranslationPopup:token seenPresented:NO
@@ -4921,27 +4943,14 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     return YES;
 }
 
-// SB 本地触发兜底（桌面/宿主两次派发都无 ack/宿主回报
-// 失败）：走原保活+看守路，失败明说，不回退其它服务掩盖。
-- (void)stSystemTranslateLocalFallback:(NSString *)text {
-    if (![self ensureWindow] ||
-        _window.rootViewController.presentedViewController) {
-        [self showToast:@"Apple Translate（弹窗）打开失败"];
-        return;
-    }
-    _systemTranslatePopupUp = YES;
-    _systemTranslatePopupText = [text copy];
-    NSUInteger watchToken = ++_systemTranslatePopupToken;
-    [_window makeKeyAndVisible];
-    if (!STPresentSystemTranslationPopup(text, [self rootView])) {
-        _systemTranslatePopupUp = NO;
-        _systemTranslatePopupText = nil;
-        [self refreshWindowVisibility];
-        [self showToast:@"Apple Translate（弹窗）打开失败"];
-        return;
-    }
-    [self stWatchSystemTranslationPopup:watchToken
-                          seenPresented:NO waited:0 retried:NO];
+// 宿主接不到弹窗（未注入/root 运行/触发失败）时的收尾：
+// 不再走 SB 本地触发死路，直接执行调用方兜底（明说 +
+// 原生翻译译文卡）；无兜底才 toast 明说打开失败。
+- (void)stSystemTranslateLocalFallback:(NSString *)text
+                                onFail:(void (^)(void))onFail {
+    (void)text;
+    if (onFail) { onFail(); return; }
+    [self showToast:@"Apple Translate（弹窗）打开失败"];
 }
 
 // 派发系统翻译弹窗给前台宿主 App（同 OCR 真 sheet 派发路）：
@@ -4954,7 +4963,8 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // ack/超时后立即清键，不在偏好里留存。
 - (BOOL)stSystemTranslateDispatchToHostApp:(NSString *)owner
                                       text:(NSString *)text
-                                   retried:(BOOL)retried {
+                                   retried:(BOOL)retried
+                                    onFail:(void (^)(void))onFail {
     NSString *token = NSUUID.UUID.UUIDString;
     NSDictionary *payload = @{
         @"token": token, @"target": owner, @"text": text,
@@ -4963,10 +4973,20 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupPayload"),
         (__bridge CFPropertyListRef)payload, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    _systemTranslateDispatchPending = @{
-        @"token": token, @"text": text, @"owner": owner,
-        @"retried": @(retried),
-    };
+    // 双通道载荷：偏好域经 cfprefsd，沙盒 App 可读；root
+    // 运行的越狱 App（Filza 等）读的是 root 的偏好域、读不
+    // 到 mobile 写的载荷，再落一份共享文件（644）供其读。
+    [payload writeToFile:[self stSystemTranslatePayloadPath]
+              atomically:YES];
+    chmod([self stSystemTranslatePayloadPath].fileSystemRepresentation,
+          0644);
+    NSMutableDictionary *pending = [NSMutableDictionary dictionary];
+    pending[@"token"] = token;
+    pending[@"text"] = text;
+    pending[@"owner"] = owner;
+    pending[@"retried"] = @(retried);
+    if (onFail) pending[@"onFail"] = [onFail copy];
+    _systemTranslateDispatchPending = pending;
     CFNotificationCenterPostNotification(
         CFNotificationCenterGetDarwinNotifyCenter(),
         CFSTR("com.netskao.screenshottools.systranslatepopup"),
@@ -4982,39 +5002,77 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         if (!strong) return;
         NSDictionary *pending = strong->_systemTranslateDispatchPending;
         if (![pending[@"token"] isEqualToString:token]) return;
+        if ([pending[@"acked"] boolValue]) return; // 宿主已接，等呈现结果
         if (![pending[@"retried"] boolValue]) {
             STDiagLog(@"system translate popup no ack, redispatch");
             [strong stSystemTranslateDispatchToHostApp:pending[@"owner"]
                                                   text:pending[@"text"]
-                                               retried:YES];
+                                               retried:YES
+                                                onFail:pending[@"onFail"]];
             return;
         }
         strong->_systemTranslateDispatchPending = nil;
         [strong stSystemTranslateClearPayload];
-        STDiagLog(@"system translate popup no ack x2, local fallback");
-        [strong stSystemTranslateLocalFallback:pending[@"text"]];
+        STDiagLog(@"system translate popup no ack x2, fallback card");
+        [strong stSystemTranslateLocalFallback:pending[@"text"]
+                                        onFail:pending[@"onFail"]];
     });
     return YES;
+}
+
+- (NSString *)stSystemTranslatePayloadPath {
+    return @"/var/mobile/Library/Preferences/"
+           @"com.netskao.screenshottools.frames/"
+           @"system-translate-payload.plist";
 }
 
 - (void)stSystemTranslateClearPayload {
     CFPreferencesSetAppValue(CFSTR("STSystemTranslatePopupPayload"),
                              NULL, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
+    [[NSFileManager defaultManager]
+        removeItemAtPath:[self stSystemTranslatePayloadPath]
+                   error:nil];
 }
 
 // 宿主 ack：已在宿主进程触发，取消兜底并清载荷。ack 通知
 // 本身即信号（宿主触发成功后才发），token 对不上多半是宿主
 // 沙盒写偏好失败，仍认 ack，免兜底再触发一次叠弹窗。
 - (void)stSystemTranslatePopupAcked {
-    if (!_systemTranslateDispatchPending) return;
-    _systemTranslateDispatchPending = nil;
+    NSDictionary *pending = _systemTranslateDispatchPending;
+    if (!pending) return;
+    if ([pending[@"acked"] boolValue]) {
+        // 第二次 ack = 宿主看守确认弹窗已呈现，收工清载荷。
+        _systemTranslateDispatchPending = nil;
+        [self stSystemTranslateClearPayload];
+        STDiagLog(@"system translate popup presented");
+        return;
+    }
+    // 第一次 ack = 宿主已触发。先留 pending 等呈现结果：
+    // 呈现了宿主再 ack 一次，3.5 秒没呈现宿主回报 fail，
+    // SB 走兜底译文卡——旧版 ack 即收工，弹窗实际没弹时
+    // 只剩宿主一句 toast，译文丢了。5 秒无下文（看守漏判
+    // 等）静默清掉，不误兜底叠卡片到已弹的弹窗上。
+    NSMutableDictionary *next = [pending mutableCopy];
+    next[@"acked"] = @YES;
+    _systemTranslateDispatchPending = next;
     [self stSystemTranslateClearPayload];
     [_toastLabel removeFromSuperview];
     _toastLabel = nil;
     ++_toastToken;
     [self refreshWindowVisibility];
     STDiagLog(@"system translate popup acked");
+    NSString *token = pending[@"token"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        if ([strong->_systemTranslateDispatchPending[@"token"]
+                isEqualToString:token])
+            strong->_systemTranslateDispatchPending = nil;
+    });
 }
 
 // 宿主回报触发失败：未重派过立即重派一次（宿主 top VC
@@ -5024,15 +5082,18 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     NSDictionary *pending = _systemTranslateDispatchPending;
     if (!pending) return;
     STDiagLog(@"system translate popup host reported fail");
-    if (![pending[@"retried"] boolValue]) {
+    if (![pending[@"acked"] boolValue] &&
+        ![pending[@"retried"] boolValue]) {
         [self stSystemTranslateDispatchToHostApp:pending[@"owner"]
                                             text:pending[@"text"]
-                                         retried:YES];
+                                         retried:YES
+                                          onFail:pending[@"onFail"]];
         return;
     }
     _systemTranslateDispatchPending = nil;
     [self stSystemTranslateClearPayload];
-    [self stSystemTranslateLocalFallback:pending[@"text"]];
+    [self stSystemTranslateLocalFallback:pending[@"text"]
+                                  onFail:pending[@"onFail"]];
 }
 
 // 宿主进程收到派发：校验目标是自己、载荷新鲜（15 秒内）、
@@ -5046,6 +5107,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     NSDictionary *payload = CFBridgingRelease(
         CFPreferencesCopyAppValue(
             CFSTR("STSystemTranslatePopupPayload"), ST_DOMAIN));
+    if (![payload isKindOfClass:[NSDictionary class]])
+        payload = [NSDictionary dictionaryWithContentsOfFile:
+            [self stSystemTranslatePayloadPath]];
     if (![payload isKindOfClass:[NSDictionary class]]) {
         // 所有注入进程都会收到通知，载荷读不到只记日志
         // （目标进程读不到时 SB 无 ack 重派兜底），不回报
@@ -5108,17 +5172,39 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         NULL, NULL, YES);
     STDiagLog(@"system translate popup host ack sent");
     [self stHostWatchSystemTranslationPopup:text retried:NO
-                                     waited:0 seenPresented:NO];
+                                     waited:0 seenPresented:NO
+                                chainBefore:[self stHostPresentedChain]];
 }
 
 // 宿主侧弹窗看守：系统弹窗挂在 top VC 的 presented 链上。
 // 见过挂上即收工（关闭归系统）；1.5 秒没挂上重试触发一次；
 // 3.5 秒仍没挂上 toast 明说失败。看守期间切走 App 不误报
 // （applicationState 非 Active 直接收工）。
+- (NSSet<UIViewController *> *)stHostPresentedChain {
+    NSMutableSet<UIViewController *> *chain = [NSMutableSet set];
+    UIViewController *vc = [self stHostTopViewController];
+    // stHostTopViewController 已走到链顶，向上沿 presenting
+    // 收集整条链作快照，看守时比对有没有新 VC 挂上来。
+    while (vc) {
+        [chain addObject:vc];
+        vc = vc.presentingViewController;
+    }
+    return chain;
+}
+
+// 宿主侧弹窗看守：旧版拿 top.presentedViewController 判
+// 呈现，但 top 本身就是沿 presented 链走到的链顶、该值
+// 恒 nil，只剩类名含 Translation 一条判据，弹窗被导航/
+// hosting 容器包住就漏判：已弹还重试触发、3.5 秒误报失败。
+// 改比对触发前 presented 链快照，有新 VC 挂上即已呈现，
+// 回报 SB 收工；1.5 秒没挂上重试触发一次；3.5 秒仍没挂
+// 上回报 fail，SB 明说并改用原生翻译译文卡，不在宿主
+// 只 toast 一句把译文丢了。看守期间切走 App 不误报。
 - (void)stHostWatchSystemTranslationPopup:(NSString *)text
                                   retried:(BOOL)retried
                                    waited:(NSTimeInterval)waited
-                            seenPresented:(BOOL)seenPresented {
+                            seenPresented:(BOOL)seenPresented
+                              chainBefore:(NSSet *)chainBefore {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -5128,33 +5214,51 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         if (UIApplication.sharedApplication.applicationState !=
             UIApplicationStateActive)
             return;
-        UIViewController *top = [strong stHostTopViewController];
-        // top 已是系统翻译弹窗本身或其下有 presented = 已挂上；
-        // 见过挂上后消失 = 用户已关，收工不重试（免关了又弹）。
-        BOOL presented = top.presentedViewController != nil ||
-            [NSStringFromClass(top.class)
-                containsString:@"Translation"];
-        if (presented || seenPresented) return;
+        NSSet *chain = [strong stHostPresentedChain];
+        BOOL presented = seenPresented;
+        if (!presented) {
+            for (UIViewController *vc in chain) {
+                if (![chainBefore containsObject:vc] ||
+                    [NSStringFromClass(vc.class)
+                        containsString:@"Translation"]) {
+                    presented = YES;
+                    break;
+                }
+            }
+        }
+        if (presented) {
+            // 第二次 ack 告知 SB 弹窗确已呈现，取消兜底。
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFSTR("com.netskao.screenshottools.systranslatepopup.ack"),
+                NULL, NULL, YES);
+            return;
+        }
         NSTimeInterval total = waited + 0.5;
+        UIViewController *top = [strong stHostTopViewController];
         if (!retried && total >= 1.5) {
             STDiagLog(@"system translate popup host retry trigger");
             STPresentSystemTranslationPopup(text, top.view);
             [strong stHostWatchSystemTranslationPopup:text
                                               retried:YES
                                                waited:total
-                                        seenPresented:NO];
+                                        seenPresented:NO
+                                          chainBefore:chainBefore];
             return;
         }
         if (total >= 3.5) {
             STDiagLog(@"system translate popup host not presented");
-            [strong stHostShowToast:@"Apple Translate（弹窗）打开失败"
-                           progress:NO];
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFSTR("com.netskao.screenshottools.systranslatepopup.fail"),
+                NULL, NULL, YES);
             return;
         }
         [strong stHostWatchSystemTranslationPopup:text
                                           retried:retried
                                            waited:total
-                                    seenPresented:NO];
+                                    seenPresented:NO
+                                      chainBefore:chainBefore];
     });
 }
 
@@ -5203,8 +5307,11 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 STDiagLog(@"system translate popup not presented");
             strong->_systemTranslatePopupUp = NO;
             strong->_systemTranslatePopupText = nil;
+            void (^fail)(void) = strong->_systemTranslatePopupFailBlock;
+            strong->_systemTranslatePopupFailBlock = nil;
             [strong refreshWindowVisibility];
-            if (failed)
+            if (failed && fail) fail();
+            else if (failed)
                 [strong showToast:@"Apple Translate（弹窗）打开失败"];
             return;
         }
@@ -7537,8 +7644,33 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             // 不改弹卡片兜底。
             [strong hideScanLine];
             strong->_ocrInFlight = NO;
+            // 弹窗在此界面打不开（宿主未注入/root 运行/桌面）：
+            // 明说并改用原生翻译译文卡（原生失败进兜底链、
+            // 原因随卡片提示），任何界面都有译文，不只报
+            // 一句「打开失败」把原文丢了。
+            void (^popupFail)(void) = ^{
+                STSnapManager *mgr = weakSelf;
+                if (!mgr) return;
+                [mgr showToast:@"Apple Translate（弹窗）在此界面打不开，已改用原生翻译"];
+                STTranslateTextInPlace(text,
+                    ^(NSString *result, NSString *error) {
+                    STSnapManager *mgr2 = weakSelf;
+                    if (!mgr2) return;
+                    NSString *notice = ocrNotice;
+                    NSString *extra = result.length
+                        ? @"弹窗在此界面打不开，已用原生/兜底翻译"
+                        : (error.length ? error : @"翻译失败");
+                    notice = notice.length
+                        ? [NSString stringWithFormat:@"%@；%@", notice, extra]
+                        : extra;
+                    [mgr2 showOCRResult:text
+                             translated:result.length ? result : nil
+                                 notice:notice];
+                });
+            };
             BOOL popupOK = [strong stPresentSystemTranslationPopup:text
-                                                        sourceView:[strong rootView]];
+                                                        sourceView:[strong rootView]
+                                                            onFail:popupFail];
             if (popupOK) {
                 // 清「识别中…」胶囊，免它压在系统弹窗上残留。
                 [strong->_toastLabel removeFromSuperview];
@@ -11563,9 +11695,32 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         // 上看/复制译文，关掉回卡片原文；按钮不切「复制
         // 译文」、看原文键不出现（没有回填译文），长按切的
         // 目标语言对弹窗不生效（弹窗记自己上次的语言）。
-        if (![self stPresentSystemTranslationPopup:text
-                                        sourceView:[self stOCRCardForView:sender] ?: sender])
-            [self showToast:@"Apple Translate（弹窗）打开失败"];
+        // 弹窗打不开（本地兜底卡/宿主未注入等）：明说并改用
+        // 原生翻译回填本卡（原生失败进兜底链、原因 toast），
+        // 不只报一句打开失败。
+        __weak typeof(self) weakSelf = self;
+        __weak UIButton *weakSender = sender;
+        void (^popupFail)(void) = ^{
+            STSnapManager *mgr = weakSelf;
+            if (!mgr) return;
+            [mgr showToast:@"Apple Translate（弹窗）在此界面打不开，已改用原生翻译"];
+            STTranslateTextInPlace(text,
+                ^(NSString *result, NSString *error) {
+                STSnapManager *mgr2 = weakSelf;
+                UIButton *btn = weakSender;
+                if (!mgr2 || !btn) return;
+                if (result.length) {
+                    if (error.length) [mgr2 showToast:error];
+                    [mgr2 stOCRApplyTranslated:result original:text
+                                        inCard:[mgr2 stOCRCardForView:btn]];
+                } else {
+                    [mgr2 showToast:error.length ? error : @"翻译失败"];
+                }
+            });
+        };
+        [self stPresentSystemTranslationPopup:text
+                                   sourceView:[self stOCRCardForView:sender] ?: sender
+                                       onFail:popupFail];
         return;
     }
     _translateInFlight = YES; // 连点守卫（按钮禁用之外再加一层）

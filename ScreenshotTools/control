@@ -9,4 +9,4 @@ Section: 工具
 Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0), firmware (<< 17.4)
 Replaces: com.netskao.screenshottools
 Conflicts: com.netskao.screenshottools
-Icon: https://raw.githubusercontent.com/ytj291148207-design/ScreenshotTools/st-1.0.2-snapper/ScreenshotTools/icon.png
+Icon: https://raw.githubusercontent.com/ytj291148207-design/ScreenshotTools/st-1.0/ScreenshotTools/icon.png
