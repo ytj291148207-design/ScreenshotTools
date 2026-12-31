@@ -2182,6 +2182,17 @@ static NSString *STToolSourceLocaleId(NSString *text,
     return source;
 }
 
+static id STToolTranslationValue(id object, NSString *key) {
+    if (!object || !key.length) return nil;
+    SEL sel = NSSelectorFromString(key);
+    if ([object respondsToSelector:sel]) {
+        @try { return ((id (*)(id, SEL))objc_msgSend)(object, sel); }
+        @catch (__unused NSException *e) {}
+    }
+    @try { return [object valueForKey:key]; }
+    @catch (__unused NSException *e) { return nil; }
+}
+
 static NSString *STToolExtractTranslation(id result) {
     if ([result isKindOfClass:NSString.class]) return result;
     if ([result isKindOfClass:NSAttributedString.class])
@@ -2194,6 +2205,18 @@ static NSString *STToolExtractTranslation(id result) {
         return nil;
     }
     if (result) {
+        // 与 Clippa 一样：_LTTranslationResult 有时外层不暴露
+        // 字符串，译文实际在 translations.firstObject.formattedString。
+        id translations = STToolTranslationValue(result, @"translations");
+        if ([translations isKindOfClass:NSArray.class]) {
+            NSMutableString *joined = [NSMutableString string];
+            for (id item in (NSArray *)translations) {
+                id formatted = STToolTranslationValue(item, @"formattedString");
+                NSString *part = STToolExtractTranslation(formatted ?: item);
+                if (part.length) [joined appendString:part];
+            }
+            if (joined.length) return joined;
+        }
         // LTTextTranslationRequest 结果可能带 sentences 数组，
         // 每句取 translatedText/formattedString 拼接。
         @try {
@@ -2272,6 +2295,9 @@ static NSArray<NSArray<NSString *> *> *STToolLocaleCombos(
     NSString *tgtUnder = [targetRaw stringByReplacingOccurrencesOfString:@"-"
                                                               withString:@"_"];
     NSArray<NSArray<NSString *> *> *ordered = @[
+        // UI probe 1.0.0 同机实测 en_US->zh_CN dedicated/plain
+        // 都返回译文；放到首组，避免先耗时踩过 4 个 code=11 pair。
+        @[srcUnder, tgtUnder],
         @[srcUnder, targetNorm],
         @[srcLang, targetNorm],
         @[srcHyphen, targetRaw],
@@ -2596,7 +2622,7 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
 // 一段，客户端读到无版本号即知是旧进程。注意版本号在多次
 // 编译间不变，区分新旧进程仍以 pid 变化为准（postinst 比对）。
 // 心跳构建标识用于确认当前重启进程包含输出校验与裁图日志。
-static const char *STToolVersion = "1.0.0-crop2";
+static const char *STToolVersion = "1.0.0-source5";
 
 static void STToolHeartbeat(void) {
     NSString *heartbeat = [STToolSharedDir()
