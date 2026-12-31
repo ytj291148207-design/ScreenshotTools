@@ -93,18 +93,25 @@ static void STToolLog(NSString *format, ...) {
     strftime(timeBuffer, sizeof(timeBuffer), "%H:%M:%S", &local);
     NSString *line = [NSString stringWithFormat:@"[%s][stocrtool pid=%d] %@\n",
                       timeBuffer, (int)getpid(), message ?: @""];
-    NSString *logPath = [STToolSharedDir()
-        stringByAppendingPathComponent:@"stocrtool.log"];
-    int fd = open(logPath.fileSystemRepresentation,
-                  O_CREAT | O_WRONLY | O_APPEND, 0666);
-    if (fd < 0) return;
+    // fd 常驻+不 fsync：旧版每行 open+fsync+close，一次 OCR
+    // 十几行日志串行刷盘，perform 前后白等。预热线程与主
+    // 循环并发打日志，mutex 护 fd 与整行写入。
+    static int logFd = -1;
+    static pthread_mutex_t logLock = PTHREAD_MUTEX_INITIALIZER;
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    if (data.length) {
-        ssize_t written = write(fd, data.bytes, data.length);
-        (void)written;
-        fsync(fd);
+    if (!data.length) return;
+    pthread_mutex_lock(&logLock);
+    if (logFd < 0) {
+        NSString *logPath = [STToolSharedDir()
+            stringByAppendingPathComponent:@"stocrtool.log"];
+        logFd = open(logPath.fileSystemRepresentation,
+                     O_CREAT | O_WRONLY | O_APPEND, 0666);
     }
-    close(fd);
+    if (logFd >= 0) {
+        ssize_t written = write(logFd, data.bytes, data.length);
+        (void)written;
+    }
+    pthread_mutex_unlock(&logLock);
 }
 
 // ------------------------------------------------ jetsam 内存上限
@@ -232,7 +239,11 @@ static BOOL STToolWriteResult(NSString *path, NSString *text) {
     NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp%d", path, (int)getpid()];
     int fd = open(tmpPath.fileSystemRepresentation,
                   O_CREAT | O_WRONLY | O_TRUNC, 0666);
-    if (fd < 0) return NO;
+    if (fd < 0) {
+        STToolLog(@"write result open fail path=%@ errno=%d",
+                  path, errno);
+        return NO;
+    }
     const uint8_t *bytes = (const uint8_t *)data.bytes;
     size_t left = data.length;
     BOOL ok = YES;
@@ -246,6 +257,8 @@ static BOOL STToolWriteResult(NSString *path, NSString *text) {
     close(fd);
     if (!ok || rename(tmpPath.fileSystemRepresentation,
                       path.fileSystemRepresentation) != 0) {
+        STToolLog(@"write result rename fail path=%@ errno=%d",
+                  path, errno);
         unlink(tmpPath.fileSystemRepresentation);
         return NO;
     }
@@ -254,8 +267,25 @@ static BOOL STToolWriteResult(NSString *path, NSString *text) {
 }
 
 static void STToolFail(NSString *resultPath, NSString *message) {
+    if (!message.length) message = @"守护处理失败（无具体原因）";
     STToolLog(@"fail %@", message);
-    STToolWriteResult([resultPath stringByAppendingString:@".err"], message);
+    NSString *errPath = [resultPath stringByAppendingString:@".err"];
+    if (STToolWriteResult(errPath, message)) return;
+    // 原子写失败（权限/rename）时直写 .err 兜底：失败原因绝不
+    // 能因为写不进去被客户端吞成「未返回译文」。
+    int fd = open(errPath.fileSystemRepresentation,
+                  O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (fd < 0) {
+        STToolLog(@"fail err direct open fail path=%@ errno=%d",
+                  errPath, errno);
+        return;
+    }
+    NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding];
+    ssize_t written = write(fd, data.bytes, data.length);
+    (void)written;
+    fsync(fd);
+    close(fd);
+    chmod(errPath.fileSystemRepresentation, 0666);
 }
 
 // PNG → 标准 sRGB 不透明位图（排除 P3/alpha 格式干扰 Vision）；
@@ -483,7 +513,8 @@ static BOOL STToolScalarIsDropped(uint32_t s) {
     if (s >= 0x20D0 && s <= 0x20FF) return YES;           // 组合包围记号 1️⃣
     if (s >= 0x2190 && s <= 0x21FF) return YES;           // 箭头 ←→↑↓⬅
     if (s >= 0x2300 && s <= 0x23FF) return YES;           // 杂项技术符号 ⌚⏰
-    if (s >= 0x2460 && s <= 0x24FF) return YES;           // 带圈字符 ①Ⓐ
+    if (s >= 0x2460 && s <= 0x2473) return NO;            // 带圈数字 ①-⑳ 是真序号，保留
+    if (s >= 0x2460 && s <= 0x24FF) return YES;           // 其余带圈字符 Ⓐ
     if (s >= 0x2500 && s <= 0x25FF) return YES;           // 制表/方块/几何图形
     if (s >= 0x2600 && s <= 0x27BF) return YES;           // 杂项符号/装饰符 ★♥✂❌✔
     if (s >= 0x27F0 && s <= 0x27FF) return YES;           // 补充箭头
@@ -1060,6 +1091,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
     // 偶含假名引用时只多跑一趟对应探针，采用门槛守住不误换。
     // 空结果时同理补泰/俄/阿拉伯（同为中文后排不进模型的一类）。
     NSMutableArray<NSDictionary *> *splicedItems = nil;
+    BOOL primaryEmpty = NO;
     {
         NSUInteger obs = 0, script = 0, total = 0;
         NSUInteger kana = 0, hangul = 0;
@@ -1067,6 +1099,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
         STToolOCRStats(request, &obs, &avgConf, &script, &total,
                        &kana, &hangul);
         BOOL empty = (obs == 0 || total == 0);
+        primaryEmpty = empty;
         BOOL partialKana = kana > 0 && kana * 10 < total * 3;
         BOOL partialHangul = hangul > 0 && hangul * 10 < total * 3;
         BOOL partialScript = partialKana || partialHangul;
@@ -1153,7 +1186,10 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                     CGFloat evLineH =
                         [cluster[@"lineH"] doubleValue];
                     if (evLineH <= 0) continue;
-                    CGFloat padY = evLineH * 0.6;
+                    // 裁剪带放宽到上下约三行：混排页主路常只认出
+                    // 日/韩段中间一行、邻行被吞或硬读成形近汉字，
+                    // 只裁实证行救不回整段（真机日文只剩一行实证）。
+                    CGFloat padY = evLineH * 4.6;
                     CGFloat cropY = MAX(0, evidence.origin.y - padY);
                     CGFloat cropTop = MIN(1,
                         CGRectGetMaxY(evidence) + padY);
@@ -1183,9 +1219,22 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                              STToolOCRItems(probe, crop)) {
                         CGRect b = [item[@"box"] CGRectValue];
                         CGFloat cy = CGRectGetMidY(b);
-                        // 只收实证横带内的探针行，裁剪垫边带进
-                        // 的邻行（中文段）不收、不替换。
-                        if (cy < evLo || cy > evHi) continue;
+                        // 实证横带内的探针行全收；横带外只收脚本
+                        // 实证强的行（假名/谚文>=4 且占比>=三成，
+                        // 是被主路吞掉的同段邻行），裁剪垫边带进
+                        // 的中文邻段被探针硬读时脚本占比低，不收。
+                        if (cy < evLo || cy > evHi) {
+                            NSUInteger ls = STToolScriptCount(
+                                item[@"t"], isKana);
+                            NSUInteger lt = 0;
+                            for (NSUInteger i = 0;
+                                 i < [item[@"t"] length]; i++) {
+                                unichar c = [item[@"t"]
+                                    characterAtIndex:i];
+                                if (c != ' ' && c != '\t') lt++;
+                            }
+                            if (ls < 4 || ls * 10 < lt * 3) continue;
+                        }
                         [kept addObject:item];
                         keptScript += STToolScriptCount(item[@"t"],
                                                         isKana);
@@ -1202,12 +1251,15 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                               (unsigned long)keptScript,
                               (unsigned long)keptTotal,
                               (unsigned long)evScript);
-                    // 采用门：探针行脚本占比 >=15% 且脚本字数多
-                    // 于主路实证（日文模型确实认出更多假名）。
-                    // 中文偶含假名引用时探针认不出更多，不替换。
+                    // 采用门：探针行脚本占比 >=15% 且脚本字数不
+                    // 低于主路实证八成。旧门要求严格多于实证：
+                    // 主路已把中间一行认对时探针同数即被拒，邻
+                    // 行整段救不回（真机实证）。同数时换探针版
+                    // 也不亏（同语种模型读的）；中文偶含假名引
+                    // 用时占比门仍守住不误换。
                     if (keptScript < 2 ||
                         keptScript * 20 < keptTotal * 3 ||
-                        keptScript <= evScript)
+                        keptScript * 5 < evScript * 4)
                         continue;
                     NSMutableArray<NSDictionary *> *next =
                         [NSMutableArray array];
@@ -1321,6 +1373,179 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                           (unsigned long)total);
                 request = best;
             }
+            }
+        }
+    }
+
+    // 缺段探针：混排页里韩文段被中文模型整段吞掉时主路零谚文
+    // 实证、置信还高，partialScript/lowConf 全不触发，整段就
+    // 丢了（真机韩文整段丢失实证）。被吞段在版面里留一个远
+    // 大于段距的纵向空带：找行带之间 >3.2 倍行高（边缘
+    // >4.5 倍）的空带，裁带跑韩/日探针，只收脚本实证强的行
+    // 拼回。空带是图片/卡片间距时探针认不出脚本行、整带丢
+    // 弃，只多花两趟小图识别；最多探最大的两个空带封顶耗时。
+    if (!primaryEmpty) {
+        NSMutableArray<NSDictionary *> *baseItems = splicedItems ?:
+            STToolOCRItems(request, CGRectMake(0, 0, 1, 1));
+        NSMutableArray<NSNumber *> *heights = [NSMutableArray array];
+        for (NSDictionary *item in baseItems) {
+            CGFloat h = [item[@"box"] CGRectValue].size.height;
+            if (h > 0) [heights addObject:@(h)];
+        }
+        [heights sortUsingComparator:^NSComparisonResult(
+            NSNumber *a, NSNumber *b) { return [a compare:b]; }];
+        CGFloat medianH = heights.count
+            ? heights[heights.count / 2].doubleValue : 0;
+        if (baseItems.count >= 4 && medianH > 0) {
+            // 行带合并：纵向重叠过半的条目并成一条带。
+            NSMutableArray<NSDictionary *> *sorted =
+                [baseItems mutableCopy];
+            [sorted sortUsingComparator:^NSComparisonResult(
+                NSDictionary *a, NSDictionary *b) {
+                CGFloat ay = CGRectGetMaxY([a[@"box"] CGRectValue]);
+                CGFloat by = CGRectGetMaxY([b[@"box"] CGRectValue]);
+                return ay > by ? NSOrderedAscending
+                               : NSOrderedDescending;
+            }];
+            NSMutableArray<NSMutableArray<NSNumber *> *> *bands =
+                [NSMutableArray array]; // 每带 [lo, hi]
+            for (NSDictionary *item in sorted) {
+                CGRect b = [item[@"box"] CGRectValue];
+                BOOL merged = NO;
+                for (NSMutableArray<NSNumber *> *band in bands) {
+                    CGFloat lo = band[0].doubleValue;
+                    CGFloat hi = band[1].doubleValue;
+                    CGFloat over = MIN(hi, CGRectGetMaxY(b)) -
+                                   MAX(lo, CGRectGetMinY(b));
+                    CGFloat minH = MIN(hi - lo, b.size.height);
+                    if (minH > 0 && over > minH * 0.5) {
+                        band[0] = @(MIN(lo, CGRectGetMinY(b)));
+                        band[1] = @(MAX(hi, CGRectGetMaxY(b)));
+                        merged = YES;
+                        break;
+                    }
+                }
+                if (!merged)
+                    [bands addObject:[@[ @(CGRectGetMinY(b)),
+                        @(CGRectGetMaxY(b)) ] mutableCopy]];
+            }
+            [bands sortUsingComparator:^NSComparisonResult(
+                NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+                return a[1].doubleValue > b[1].doubleValue
+                    ? NSOrderedAscending : NSOrderedDescending;
+            }];
+            NSMutableArray<NSArray<NSNumber *> *> *gaps =
+                [NSMutableArray array]; // [lo, hi]
+            for (NSUInteger i = 0; i + 1 < bands.count; i++) {
+                CGFloat gapLo = bands[i + 1][1].doubleValue;
+                CGFloat gapHi = bands[i][0].doubleValue;
+                if (gapHi - gapLo > medianH * 3.2)
+                    [gaps addObject:@[ @(gapLo), @(gapHi) ]];
+            }
+            if (bands.count) {
+                CGFloat topHi = bands.firstObject[1].doubleValue;
+                CGFloat botLo = bands.lastObject[0].doubleValue;
+                if (1.0 - topHi > medianH * 4.5)
+                    [gaps addObject:@[ @(topHi), @1.0 ]];
+                if (botLo > medianH * 4.5)
+                    [gaps addObject:@[ @0.0, @(botLo) ]];
+            }
+            [gaps sortUsingComparator:^NSComparisonResult(
+                NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+                CGFloat as = a[1].doubleValue - a[0].doubleValue;
+                CGFloat bs = b[1].doubleValue - b[0].doubleValue;
+                return as > bs ? NSOrderedAscending
+                               : NSOrderedDescending;
+            }];
+            if (gaps.count > 2)
+                [gaps removeObjectsInRange:
+                    NSMakeRange(2, gaps.count - 2)];
+            for (NSArray<NSNumber *> *gap in gaps) {
+                CGFloat gapLo = gap[0].doubleValue;
+                CGFloat gapHi = gap[1].doubleValue;
+                CGFloat cropY = MAX(0, gapLo - medianH * 0.3);
+                CGFloat cropTop = MIN(1, gapHi + medianH * 0.3);
+                CGRect crop = CGRectMake(0, cropY, 1,
+                                         cropTop - cropY);
+                size_t imgW = CGImageGetWidth(cgImage);
+                size_t imgH = CGImageGetHeight(cgImage);
+                CGRect pix = CGRectMake(0,
+                    (1.0 - cropTop) * (CGFloat)imgH,
+                    (CGFloat)imgW, crop.size.height * (CGFloat)imgH);
+                CGImageRef cropImg =
+                    CGImageCreateWithImageInRect(cgImage, pix);
+                if (!cropImg) continue;
+                NSArray<NSArray<NSString *> *> *gapSpecs = @[
+                    @[@"ko-KR", @"ko"], @[@"ja-JP", @"ja"]];
+                for (NSArray<NSString *> *spec in gapSpecs) {
+                    BOOL isKana = [spec[1] isEqualToString:@"ja"];
+                    VNRecognizeTextRequest *probe = STToolOCRProbe(
+                        cropImg, spec[0], spec[1], revision, rev3);
+                    if (!probe) continue;
+                    NSMutableArray<NSDictionary *> *kept =
+                        [NSMutableArray array];
+                    NSUInteger keptScript = 0;
+                    for (NSDictionary *item in
+                             STToolOCRItems(probe, crop)) {
+                        CGRect b = [item[@"box"] CGRectValue];
+                        CGFloat cy = CGRectGetMidY(b);
+                        if (cy < gapLo - medianH * 0.25 ||
+                            cy > gapHi + medianH * 0.25)
+                            continue;
+                        NSUInteger ls = STToolScriptCount(
+                            item[@"t"], isKana);
+                        NSUInteger lt = 0;
+                        for (NSUInteger i = 0;
+                             i < [item[@"t"] length]; i++) {
+                            unichar c = [item[@"t"]
+                                characterAtIndex:i];
+                            if (c != ' ' && c != '\t') lt++;
+                        }
+                        // 只收脚本实证强行：谚文/假名>=4 且占
+                        // 比>=四分之一，图片纹理误识进不来。
+                        if (ls < 4 || ls * 4 < lt) continue;
+                        [kept addObject:item];
+                        keptScript += ls;
+                    }
+                    STToolLog(@"ocr gap probe %@ kept=%lu script=%lu "
+                              @"gap=%.3f-%.3f medianH=%.3f",
+                              spec[1], (unsigned long)kept.count,
+                              (unsigned long)keptScript,
+                              gapLo, gapHi, medianH);
+                    if (!kept.count || keptScript < 6) continue;
+                    NSMutableArray<NSDictionary *> *next =
+                        [NSMutableArray array];
+                    for (NSDictionary *item in baseItems) {
+                        CGRect b = [item[@"box"] CGRectValue];
+                        BOOL replaced = NO;
+                        for (NSDictionary *k in kept) {
+                            CGRect kb = [k[@"box"] CGRectValue];
+                            CGFloat vOver =
+                                MIN(CGRectGetMaxY(b),
+                                    CGRectGetMaxY(kb)) -
+                                MAX(CGRectGetMinY(b),
+                                    CGRectGetMinY(kb));
+                            CGFloat hOver =
+                                MIN(CGRectGetMaxX(b),
+                                    CGRectGetMaxX(kb)) -
+                                MAX(CGRectGetMinX(b),
+                                    CGRectGetMinX(kb));
+                            CGFloat minH = MIN(b.size.height,
+                                               kb.size.height);
+                            if (minH > 0 && vOver > minH * 0.5 &&
+                                hOver > 0) {
+                                replaced = YES;
+                                break;
+                            }
+                        }
+                        if (!replaced) [next addObject:item];
+                    }
+                    [next addObjectsFromArray:kept];
+                    baseItems = next;
+                    splicedItems = baseItems;
+                    break; // 本空带已救回，不再跑另一语种
+                }
+                CGImageRelease(cropImg);
             }
         }
     }
@@ -2003,9 +2228,10 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
             @selector(setText:), text);
         void (^handler)(id, NSError *) = ^(id result, NSError *error) {
             if (error) {
-                failure = [NSString stringWithFormat:@"%@ code=%ld",
+                failure = [NSString stringWithFormat:@"%@ code=%ld %@",
                            error.domain ?: @"系统翻译失败",
-                           (long)error.code];
+                           (long)error.code,
+                           error.localizedDescription ?: @""];
                 failureCode = error.code;
                 NSString *info = error.userInfo.description ?: @"{}";
                 if (info.length > 800)
@@ -2066,14 +2292,23 @@ static NSString *STToolTranslateAttempt(Class translatorClass,
                 runMode:NSRunLoopCommonModes
                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
         }
-        if (!finished)
+        if (!finished) {
             STToolLog(@"translate try %@->%@ timeout %.1fs",
                       sourceId, targetId, waitSeconds);
+            // 超时也要有具体 failure 写进 .err，不能靠调用方
+            // 兜底成泛化文案（旧版 failure 空 -> 「系统翻译
+            // 超时」，看不出通道/locale/等了多久）。
+            failure = [NSString stringWithFormat:
+                @"系统翻译超时（%@ %@->%@ 等%.1fs回调未回）",
+                useDedicated ? @"dedicated" : @"plain",
+                sourceId, targetId, waitSeconds];
+        }
     } @catch (NSException *exception) {
         STToolLog(@"translate try %@->%@ exception %@ reason=%@",
                   sourceId, targetId, exception.name ?: @"?",
                   exception.reason ?: @"?");
-        failure = @"系统翻译异常";
+        failure = [NSString stringWithFormat:@"系统翻译异常 %@ %@",
+                   exception.name ?: @"?", exception.reason ?: @"?"];
     }
     // Clippa clearRequest：先摘 completion 再 cleanup translator。
     @try {
@@ -2195,8 +2430,9 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
         STToolLog(@"translate combo %lu/%lu %@->%@ fail %@",
                   (unsigned long)tried, (unsigned long)combos.count,
                   pair[0], pair[1], f ?: @"timeout");
-        if (!f.length || [f isEqualToString:@"系统翻译异常"] ||
-            [f isEqualToString:@"系统翻译入口不可用"])
+        if (!f.length || [f hasPrefix:@"系统翻译异常"] ||
+            [f hasPrefix:@"系统翻译入口不可用"] ||
+            [f hasPrefix:@"系统翻译超时"])
             break;
     }
     if (failure.length && !translated.length)
@@ -2225,7 +2461,10 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
 // 首个整数、STDaemonHeartbeatVersion 取第二段；旧守护只有 pid
 // 一段，客户端读到无版本号即知是旧进程。注意版本号在多次
 // 编译间不变，区分新旧进程仍以 pid 变化为准（postinst 比对）。
-static const char *STToolVersion = "1.0.2";
+// 心跳第二段带构建标记 err1：包版本仍 1.0.2，但客户端日志能
+// 一眼看出跑的是不是带 .err 强制校验的守护（旧守护心跳只有
+// 「pid 1.0.2」或只有 pid）。
+static const char *STToolVersion = "1.0.2-err1";
 
 static void STToolHeartbeat(void) {
     NSString *heartbeat = [STToolSharedDir()
@@ -2248,18 +2487,25 @@ static void STToolHeartbeat(void) {
 // _exit，launchd KeepAlive 拉起新守护进程。信号处理里只能用
 // async-signal-safe 调用，.err 路径预先存进静态缓冲。
 static char gSTWatchdogErrPath[1024];
+static char gSTWatchdogMessage[128] = "识别超时，请重试";
 static void STToolWatchdogHandler(int signo) {
     (void)signo;
     if (gSTWatchdogErrPath[0]) {
         int fd = open(gSTWatchdogErrPath, O_CREAT | O_WRONLY | O_TRUNC, 0666);
         if (fd >= 0) {
-            static const char message[] = "识别超时，请重试";
-            ssize_t written = write(fd, message, sizeof(message) - 1);
+            ssize_t written = write(fd, gSTWatchdogMessage,
+                                    strlen(gSTWatchdogMessage));
             (void)written;
             close(fd);
         }
     }
     _exit(2);
+}
+
+static long long STToolFileSize(NSString *path) {
+    struct stat st = {0};
+    if (stat(path.fileSystemRepresentation, &st) != 0) return -1;
+    return (long long)st.st_size;
 }
 
 static void STToolProcessRequest(NSString *reqPath) {
@@ -2283,21 +2529,51 @@ static void STToolProcessRequest(NSString *reqPath) {
     NSString *errPath = [resultPath stringByAppendingString:@".err"];
     snprintf(gSTWatchdogErrPath, sizeof(gSTWatchdogErrPath), "%s",
              errPath.fileSystemRepresentation);
+    snprintf(gSTWatchdogMessage, sizeof(gSTWatchdogMessage), "%s",
+             [type isEqualToString:@"translate"]
+                 ? "系统翻译守护超时被看门狗终止，请重试"
+                 : "识别超时，请重试");
     signal(SIGALRM, STToolWatchdogHandler);
     alarm(timeout);
     NSDate *started = [NSDate date];
     STToolLog(@"request start type=%@ timeout=%us", type, timeout);
-    // 主进程内串行处理，不 fork（对齐 Clippa clippad）。
-    if ([type isEqualToString:@"ocr"])
-        STToolOCR(payloadPath, arg, resultPath, NO);
-    else if ([type isEqualToString:@"ocrboxes"])
-        STToolOCR(payloadPath, arg, resultPath, YES);
-    else if ([type isEqualToString:@"scan"])
-        STToolScan(payloadPath, resultPath);
-    else if ([type isEqualToString:@"translate"])
-        STToolTranslate(payloadPath, arg, resultPath);
-    else
-        STToolFail(resultPath, @"未知请求类型");
+    // 主进程内串行处理，不 fork（对齐 Clippa clippad）。处理函数
+    // 抛异常不能崩守护留空结果：捕获后写 .err 真实异常。
+    @try {
+        if ([type isEqualToString:@"ocr"])
+            STToolOCR(payloadPath, arg, resultPath, NO);
+        else if ([type isEqualToString:@"ocrboxes"])
+            STToolOCR(payloadPath, arg, resultPath, YES);
+        else if ([type isEqualToString:@"scan"])
+            STToolScan(payloadPath, resultPath);
+        else if ([type isEqualToString:@"translate"])
+            STToolTranslate(payloadPath, arg, resultPath);
+        else
+            STToolFail(resultPath, @"未知请求类型");
+    } @catch (NSException *exception) {
+        STToolLog(@"request %@ exception %@ reason=%@", type,
+                  exception.name ?: @"?", exception.reason ?: @"?");
+        STToolFail(resultPath, [NSString stringWithFormat:
+            @"守护处理异常 %@ %@", exception.name ?: @"?",
+            exception.reason ?: @"?"]);
+    }
+    // 强制校验：处理完必须有非空 result 或非空 .err。translate
+    // 空 result 不是合法结果（OCR 未识别/扫码无码才合法空），
+    // 一律补写 .err 真实状态，客户端不再拿到空文件吞成
+    // 「未返回译文」。其余类型两者皆缺/皆空同样补 .err。
+    long long resultSize = STToolFileSize(resultPath);
+    long long errSize = STToolFileSize(errPath);
+    BOOL noOutput = errSize <= 0 &&
+        (resultSize < 0 ||
+         ([type isEqualToString:@"translate"] && resultSize == 0));
+    if (noOutput) {
+        STToolLog(@"request %@ no output resultSize=%lld errSize=%lld",
+                  type, resultSize, errSize);
+        STToolFail(resultPath, [NSString stringWithFormat:
+            @"守护未写出结果（type=%@ result%@ err%@）", type,
+            resultSize < 0 ? @"缺失" : @"为空",
+            errSize < 0 ? @"缺失" : @"为空"]);
+    }
     alarm(0);
     gSTWatchdogErrPath[0] = '\0';
     STToolLog(@"request done type=%@ elapsed=%.0fms", type,
@@ -2409,9 +2685,19 @@ int main(int argc, const char *argv[]) {
             pthread_detach(prewarmThread);
         else
             STToolLog(@"prewarm thread create fail errno=%d", errno);
+        // Darwin 通知信号量唤醒：旧版 30ms 睡眠轮询+空转扫
+        // 目录，请求平均白等约 15ms、空闲还一直扫盘。通知
+        // 到即醒接单；250ms 超时兜底扫一次防通知丢失。
+        dispatch_semaphore_t wake =
+            dispatch_semaphore_create(0);
         int notifyToken = 0;
-        notify_register_check("com.netskao.screenshottools.ocr.request",
-                              &notifyToken);
+        notify_register_dispatch(
+            "com.netskao.screenshottools.ocr.request", &notifyToken,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            ^(int token) {
+                (void)token;
+                dispatch_semaphore_signal(wake);
+            });
         while (YES) {
             @autoreleasepool {
                 BOOL didWork = NO;
@@ -2430,12 +2716,10 @@ int main(int argc, const char *argv[]) {
                     }
                     closedir(d);
                 }
-                if (!didWork) {
-                    int check = 0;
-                    notify_check(notifyToken, &check);
-                    // 有通知唤醒则短睡快响应，否则 250ms 轮询。
-                    usleep(check ? 3000 : 30000);
-                }
+                if (!didWork)
+                    dispatch_semaphore_wait(wake,
+                        dispatch_time(DISPATCH_TIME_NOW,
+                            (int64_t)(0.25 * NSEC_PER_SEC)));
             }
         }
     }

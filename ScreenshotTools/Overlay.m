@@ -461,8 +461,12 @@ static void STRunURLCropModeAction(NSInteger mode) {
         [STFreezeSelectController cancelCrop];
         return;
     }
-    // 稍等呼出链接的界面（快捷指令/手势菜单等）收起再抓屏，画面干净。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+    // 标准模式背景不显示、动作时重抓，无需等呼出界面收起，
+    // 立即出框选（对齐 Snapper 触发即出）；冻结/即时定格图
+    // 要干净，只等一帧多让菜单开始收起（原固定 0.08s 五帧，
+    // 是触发不顺的主感来源）。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)((mode == 1 ? 0.0 : 0.03) * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if ([STFreezeSelectController isCropActive]) return;
         UIImage *shot = STURLCreateScreenImage();
@@ -575,7 +579,7 @@ BOOL STPerformSystemScreenshotWithPreview(void) {
 // 返回 YES 表示已拦截（调用方不要再走原实现）。
 static BOOL STHandleScreenshotIntercept(void) {
     if (STConsumeScreenshotBypass()) return NO; // 底部条系统截图：放行原实现
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences(); // 节流同步，截屏手势热路径不跨进程堵主线程
     NSInteger triggerMode = (NSInteger)STFloatValue(ST_TRIGGER_MODE_KEY, 0);
     if (!STMasterEnabled() || triggerMode < 1) return NO;
     CFTimeInterval now = CACurrentMediaTime();
@@ -588,9 +592,11 @@ static BOOL STHandleScreenshotIntercept(void) {
             [STFreezeSelectController cancelCrop];
             return;
         }
-        // 稍等手势 UI（辅助触控菜单等）收起再抓屏，画面干净；
-        // 系统快门闪光不会发生（原实现未调用），无需等闪光。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+        // 标准模式立即出（背景不显示、动作时重抓）；冻结/即时
+        // 只等 0.03s 让手势 UI 开始收起。系统快门闪光不会
+        // 发生（原实现未调用），无需等闪光。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)((triggerMode == 1 ? 0.0 : 0.03) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIImage *shot = STURLCreateScreenImage();
             if (shot && shot.CGImage) {
@@ -634,7 +640,7 @@ static BOOL STCustomTriggerDeviceLocked(void) {
 
 static void STTriggerCustomScreenshot(NSString *source) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STSyncPreferences();
         if (!STMasterEnabled() || STCustomTriggerDeviceLocked()) return;
         CFTimeInterval now = CACurrentMediaTime();
         if (now - gSTCustomTriggerLast < 0.8) return; // 多路同按去重
@@ -646,7 +652,7 @@ static void STTriggerCustomScreenshot(NSString *source) {
         NSInteger mode = STLockLongMode(); // 锁屏长按独立模式，默认标准
         NSLog(@"[ScreenshotTools] custom trigger: %@", source);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.08 * NSEC_PER_SEC)),
+            (int64_t)((mode == 1 ? 0.0 : 0.03) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIImage *shot = STURLCreateScreenImage();
             if (shot && shot.CGImage)
@@ -702,7 +708,9 @@ static BOOL STPhysicalButtonHook(id self, SEL _cmd, id event) {
                     if (isDown) {
                         if (gSTLockDown) continue;
                         gSTLockDown = YES;
-                        CFPreferencesAppSynchronize(ST_DOMAIN);
+                        // 每次按锁屏键都跨进程同步会拖慢锁屏本身；
+                        // 节流同步足够（设置改完到按键通常已过节流窗）。
+                        STSyncPreferences();
                         // 音量键同按（系统截图组合）不启动锁屏长按计时。
                         if (STMasterEnabled() &&
                             STLockLongTriggerEnabled() &&
@@ -836,6 +844,57 @@ static void STInstallScreenshotInterceptHooks(void) {
         NSLog(@"[ScreenshotTools] screenshot intercept: no entry matched on this iOS, native screenshot unchanged");
 }
 
+// URL 触发统一入口：SpringBoard 内拦截直达（Tweak.xm）与 Darwin
+// 通知（其它进程）都走这里。偏好只走节流同步（0.25s 内一次），
+// 不再每次触发都 CFPreferencesAppSynchronize 跨进程同步堵主线程
+// ——别的插件呼出冻结 URL 迟迟不出现，链路上每一点同步阻塞都
+// 要去掉。同一 kind 0.8s 内去重：多条打开路由（UIApplication/
+// LS/FB）或系统路由回落重复命中同一链接时只处理一次，免第二次
+// 命中把刚进的框选 toggle 取消掉；0.8s 后再触发照常 toggle。
+void STHandleURLKind(NSInteger kind) {
+    if (kind < 1 || kind > 7) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STHandleURLKind(kind);
+        });
+        return;
+    }
+    static CFTimeInterval lastHandled[8] = {0};
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - lastHandled[kind] < 0.8) return;
+    lastHandled[kind] = now;
+    STSyncPreferences();
+    if (!STMasterEnabled()) return;
+    switch (kind) {
+        case 1:
+            if (STFlag(ST_URL_FRAME_KEY, NO)) STRunURLFrameAction();
+            break;
+        case 2:
+            if (STFlag(ST_URL_EDIT_KEY, NO)) STRunURLEditAction();
+            break;
+        case 3:
+            if (STFlag(ST_URL_HISTORY_KEY, NO))
+                [STFreezeSelectController showHistory];
+            break;
+        case 4:
+            if (STFlag(ST_URL_TRANSLATE_KEY, NO))
+                [STPinView showFullscreenTranslate];
+            break;
+        case 5:
+            if (STFlag(ST_URL_STANDARD_KEY, NO))
+                STRunURLCropModeAction(1);
+            break;
+        case 6:
+            if (STFlag(ST_URL_INSTANT_KEY, NO))
+                STRunURLCropModeAction(2);
+            break;
+        case 7:
+            if (STFlag(ST_URL_FREEZE_KEY, NO))
+                STRunURLCropModeAction(3);
+            break;
+    }
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -854,39 +913,13 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             [controller clearStatus];
             [controller update];
         }
-        else if (CFEqual(key, ST_URL_FRAME)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_FRAME_KEY, NO)) STRunURLFrameAction();
-        }
-        else if (CFEqual(key, ST_URL_EDIT)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_EDIT_KEY, NO)) STRunURLEditAction();
-        }
-        else if (CFEqual(key, ST_URL_HISTORY)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_HISTORY_KEY, NO))
-                [STFreezeSelectController showHistory];
-        }
-        else if (CFEqual(key, ST_URL_TRANSLATE)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_TRANSLATE_KEY, NO))
-                [STPinView showFullscreenTranslate];
-        }
-        else if (CFEqual(key, ST_URL_STANDARD)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_STANDARD_KEY, NO))
-                STRunURLCropModeAction(1);
-        }
-        else if (CFEqual(key, ST_URL_INSTANT)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_INSTANT_KEY, NO))
-                STRunURLCropModeAction(2);
-        }
-        else if (CFEqual(key, ST_URL_FREEZE)) {
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            if (STMasterEnabled() && STFlag(ST_URL_FREEZE_KEY, NO))
-                STRunURLCropModeAction(3);
-        }
+        else if (CFEqual(key, ST_URL_FRAME)) STHandleURLKind(1);
+        else if (CFEqual(key, ST_URL_EDIT)) STHandleURLKind(2);
+        else if (CFEqual(key, ST_URL_HISTORY)) STHandleURLKind(3);
+        else if (CFEqual(key, ST_URL_TRANSLATE)) STHandleURLKind(4);
+        else if (CFEqual(key, ST_URL_STANDARD)) STHandleURLKind(5);
+        else if (CFEqual(key, ST_URL_INSTANT)) STHandleURLKind(6);
+        else if (CFEqual(key, ST_URL_FREEZE)) STHandleURLKind(7);
     });
 }
 void STInstallScreenshotOverlayObservers(void) {

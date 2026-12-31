@@ -745,6 +745,8 @@ static const char STOCRFreeSelPaintKey; // 整段自由选区已涂深蓝底白�
 static const char STOCRPreviewExpandedKey; // 选中预览展开态（点按预览切换）
 static const char STOCRPreviewLayoutTimerKey; // 整段选区变化防抖：拖把手期间冻结预览高，稳定后自适应
 static const char STOCRTextStackKey; // 正文 TextKit 栈保活（storage+layoutManager 挂 tv 上，免释放后正文空白）
+static const char STOCRAppliedBaseKey; // 当前 textStorage 对应的基础标注（增量涂蓝/恢复判定）
+static const char STOCRToolbarLayoutSigKey; // 标题行布局签名（滑选每步免全量重排）
 
 // ------------------------------------------------ 工具函数
 
@@ -997,6 +999,40 @@ static UIImage *STNormalizedContentImage(UIImage *image,
     }];
 }
 
+// 抓屏图方向已正、宽高比与会话一致时原样用，不整屏重绘：
+// 旧版每次触发主线程把整屏图（约 1179x2556）重绘成独立
+// 位图才上屏，标准模式背景还根本不显示——这是触发比
+// Snapper 慢一截的最大单项。裁图时 STCropImage 本就把
+// 裁下部分重绘成独立位图（IOSurface 子图黑屏问题在裁图
+// 层已解决），整屏预重绘纯浪费。方向/比例不一致（横拿
+// 旋转图等）才走归一化重绘摆正。
+static BOOL STImageMatchesSession(UIImage *image, CGSize sessionSize) {
+    if (!image.CGImage || image.imageOrientation != UIImageOrientationUp)
+        return NO;
+    CGFloat pw = (CGFloat)CGImageGetWidth(image.CGImage);
+    CGFloat ph = (CGFloat)CGImageGetHeight(image.CGImage);
+    if (pw < 1 || ph < 1 || sessionSize.width < 1 ||
+        sessionSize.height < 1)
+        return NO;
+    CGFloat imageAspect = pw / ph;
+    CGFloat sessionAspect = sessionSize.width / sessionSize.height;
+    return fabs(imageAspect - sessionAspect) / sessionAspect < 0.01;
+}
+static UIImage *STSessionDisplayImage(UIImage *image, CGSize sessionSize,
+                                      CGFloat contentRotation) {
+    if (STImageMatchesSession(image, sessionSize)) return image;
+    return STNormalizedContentImage(image, sessionSize, contentRotation);
+}
+// 动作时重抓裁图：同理能直裁就不先整屏归一化重绘。
+static UIImage *STCropScreenImage(UIImage *shot, CGRect rect,
+                                  CGSize boundsSize, CGFloat rotation) {
+    if (!shot.CGImage) return nil;
+    UIImage *use = STImageMatchesSession(shot, boundsSize)
+        ? shot
+        : STNormalizedContentImage(shot, boundsSize, rotation);
+    return STCropImage(use, rect, boundsSize);
+}
+
 static void STStoreSelection(CGRect rect) {
     if (rect.size.width < STMinSelection || rect.size.height < STMinSelection) return;
     [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(rect)
@@ -1224,6 +1260,12 @@ static void STStoreSelection(CGRect rect) {
     CGFloat _buttonIconScale;  // 图标缩放缓存（applyAppearance 刷新，布局不读偏好）
     BOOL _selectionGlow;       // 选区发光缓存（同上，updateLayers 每帧用）
     CGFloat _chromeRotation;   // 底部条/动作卡片相对内容的旋转角
+    NSInteger _lastCardPxW, _lastCardPxH; // 尺寸标签缓存（拖动每帧免格式化）
+    CGRect _lastBottomFootprint;          // 底部条布局缓存签名
+    CGFloat _lastBottomScale;
+    BOOL _lastBottomYielded, _lastBottomPanelHidden;
+    CGFloat _lastBarContentW, _lastBarContentScale; // 动作卡片内容布局缓存
+    CGRect _lastMovedSel; // 上次已上屏的拖动选区（重复 move 去重）
 }
 
 - (CGRect)selectionRect { return _hasSel ? _sel : CGRectZero; }
@@ -1282,6 +1324,7 @@ static void STStoreSelection(CGRect rect) {
         _dim = [CAShapeLayer layer];
         _dim.fillRule = kCAFillRuleEvenOdd;
         _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
+        _lastBottomFootprint = CGRectNull;
         [self.layer addSublayer:_dim];
 
         _guides = [CAShapeLayer layer];
@@ -1857,6 +1900,18 @@ static const char STGlowOriginalImageKey;
 - (void)layoutBottomBar {
     if (!_bottomBar) return;
     CGRect footprint = [self bottomBarFrame];
+    // 布局签名未变直接返回：拖动每帧 updateLayers/yield 都
+    // 调到这里，旧版每帧遍历全部按键重设 frame/enabled。
+    if (CGRectEqualToRect(footprint, _lastBottomFootprint) &&
+        _buttonIconScale == _lastBottomScale &&
+        _bottomBarYielded == _lastBottomYielded &&
+        _bottomBarPanelHidden == _lastBottomPanelHidden &&
+        _bottomBar.hidden == _bottomBarPanelHidden)
+        return;
+    _lastBottomFootprint = footprint;
+    _lastBottomScale = _buttonIconScale;
+    _lastBottomYielded = _bottomBarYielded;
+    _lastBottomPanelHidden = _bottomBarPanelHidden;
     BOOL sideways = [self chromeSideways];
     CGSize barSize = sideways
         ? CGSizeMake(footprint.size.height, footprint.size.width)
@@ -1926,10 +1981,7 @@ static const char STGlowOriginalImageKey;
                       overlap.size.width > 2.0 && overlap.size.height > 2.0;
         }
     }
-    if (desired == _bottomBarYielded) {
-        [self layoutBottomBar]; // 同步按键 enabled/交互，不碰 alpha
-        return;
-    }
+    if (desired == _bottomBarYielded) return; // 状态未变不重排底部条
     _bottomBarYielded = desired;
     if (desired) [self bringSubviewToFront:_bar]; // 卡片压在让位条之上
     [self layoutBottomBar];
@@ -1964,7 +2016,9 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)presentAnimated {
-    [self applyAppearance]; // 设置「外观」改色后下次触发即生效
+    // 不再重复 applyAppearance：init 刚刷过（同一 runloop、
+    // 设置不可能中途变），旧版触发首帧把偏好读+按键遍历
+    // 做两遍。深浅切换走 traitCollectionDidChange 刷新。
     if (_buttonGlowOn) {
         // 炫光图标逐个渐变渲染不堵卡片首帧：先让卡片/底部条
         // 上屏，下一 runloop 再刷炫光并起流动（差一帧无感）。
@@ -2007,7 +2061,8 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)updateLayers {
-    [self layoutBottomBar]; // 选区有无变化时同步底部条置灰状态
+    // 底部条布局/让位由 layoutSubviews/yield/present 各自
+    // 维护，拖动每帧不在此重排（旧版每帧全量布局底部条）。
     CGRect b = self.bounds;
     // 三模式触发后整屏先暗下来（与拉框后框外压暗同等 0.35）；
     // 拉出选区后 even-odd 挖空选区内恢复明亮、框外保持暗。
@@ -2015,7 +2070,6 @@ static const char STGlowOriginalImageKey;
     UIBezierPath *dimPath = [UIBezierPath bezierPathWithRect:b];
     if (_hasSel) [dimPath appendPath:[UIBezierPath bezierPathWithRect:_sel]];
     _dim.path = dimPath.CGPath;
-    _dim.fillColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
     _dim.hidden = NO;
     BOOL cornerLines = (_selectionStyle == STSelectionFrameStyleCornerLines);
     // 四边实线/四角直线不画八圆点手柄（触摸热区判定不变，拖角/拖边照常）。
@@ -2062,13 +2116,16 @@ static const char STGlowOriginalImageKey;
     }
     _border.path = rectPath.CGPath;
     _borderDark.path = rectPath.CGPath;
-    _borderGlow.path = rectPath.CGPath;
-    // shadowPath 必须是描边路径：用闭合矩形会把阴影画成整块填充，
-    // 选区内部全发光（真机截图整框变绿即此因）。只辉光边框本身。
-    CGPathRef borderStroke = CGPathCreateCopyByStrokingPath(rectPath.CGPath,
-        NULL, _borderGlow.lineWidth, kCGLineCapButt, kCGLineJoinMiter, 10.0);
-    _borderGlow.shadowPath = borderStroke;
-    CGPathRelease(borderStroke);
+    if (glowOn) {
+        _borderGlow.path = rectPath.CGPath;
+        // shadowPath 必须是描边路径：用闭合矩形会把阴影画成整块填充，
+        // 选区内部全发光（真机截图整框变绿即此因）。只辉光边框本身。
+        // 发光关时整段跳过：旧版隐藏层也每帧描边算 shadowPath。
+        CGPathRef borderStroke = CGPathCreateCopyByStrokingPath(rectPath.CGPath,
+            NULL, _borderGlow.lineWidth, kCGLineCapButt, kCGLineJoinMiter, 10.0);
+        _borderGlow.shadowPath = borderStroke;
+        CGPathRelease(borderStroke);
+    }
 
     // 四角 + 四边中点手柄（实体框色小圆点；触摸热区由拖动判定保持不变）。
     // 四边实线/四角直线不画圆点，整段跳过省绘制。
@@ -2094,14 +2151,27 @@ static const char STGlowOriginalImageKey;
     }
     _handles.path = h.CGPath;
     _handlesCore.path = core.CGPath;
-    _handlesGlow.path = h.CGPath;
-    CGPathRef handlesStroke = CGPathCreateCopyByStrokingPath(h.CGPath,
-        NULL, 2.7, kCGLineCapRound, kCGLineJoinRound, 10.0);
-    _handlesGlow.shadowPath = handlesStroke;
-    CGPathRelease(handlesStroke);
+    if (glowOn) {
+        _handlesGlow.path = h.CGPath;
+        CGPathRef handlesStroke = CGPathCreateCopyByStrokingPath(h.CGPath,
+            NULL, 2.7, kCGLineCapRound, kCGLineJoinRound, 10.0);
+        _handlesGlow.shadowPath = handlesStroke;
+        CGPathRelease(handlesStroke);
+    }
     }
 
-    // 三分辅助线（拖动时显示）
+    // 三分辅助线（拖动时显示；非拖动不建路径）
+    if (!_dragging) {
+        CGFloat scale0 = UIScreen.mainScreen.scale;
+        NSInteger pxW = (NSInteger)lround(_sel.size.width * scale0);
+        NSInteger pxH = (NSInteger)lround(_sel.size.height * scale0);
+        if (pxW != _lastCardPxW || pxH != _lastCardPxH) {
+            _lastCardPxW = pxW; _lastCardPxH = pxH;
+            _cardSizeLabel.text = [NSString stringWithFormat:@"%ld × %ld px",
+                (long)pxW, (long)pxH];
+        }
+        return;
+    }
     UIBezierPath *g = [UIBezierPath bezierPath];
     for (int i = 1; i <= 2; i++) {
         CGFloat x = _sel.origin.x + _sel.size.width * i / 3.0;
@@ -2113,10 +2183,16 @@ static const char STGlowOriginalImageKey;
     }
     _guides.path = g.CGPath;
 
-    // 尺寸并入动作卡片顶行左侧，拖动实时更新（不再单独悬浮标签）。
+    // 尺寸并入动作卡片顶行左侧，拖动实时更新（不再单独悬浮标签）；
+    // 像素尺寸未变（整框移动）不重复格式化/赋文本触发重绘。
     CGFloat scale = UIScreen.mainScreen.scale;
-    _cardSizeLabel.text = [NSString stringWithFormat:@"%d × %d px",
-        (int)lround(_sel.size.width * scale), (int)lround(_sel.size.height * scale)];
+    NSInteger pxW = (NSInteger)lround(_sel.size.width * scale);
+    NSInteger pxH = (NSInteger)lround(_sel.size.height * scale);
+    if (pxW != _lastCardPxW || pxH != _lastCardPxH) {
+        _lastCardPxW = pxW; _lastCardPxH = pxH;
+        _cardSizeLabel.text = [NSString stringWithFormat:@"%ld × %ld px",
+            (long)pxW, (long)pxH];
+    }
 }
 
 // 动作卡片跟随选区：观看者下方优先，放不下放上方，再不行
@@ -2191,6 +2267,16 @@ static const char STGlowOriginalImageKey;
     _bar.center = center;
     _bar.transform = CGAffineTransformMakeRotation(_chromeRotation);
     _cardClip.frame = _bar.bounds;
+    // 卡片宽/图标缩放未变时内容 frame 不用重排（每次松手
+    // showBar 都全量遍历按键设 frame 是动作卡片迟滞一环）；
+    // 让位判定仍每次跑。
+    if (barW == _lastBarContentW &&
+        _buttonIconScale == _lastBarContentScale) {
+        [self updateBottomBarYieldAnimated:YES];
+        return;
+    }
+    _lastBarContentW = barW;
+    _lastBarContentScale = _buttonIconScale;
 
     // 顶行：左尺寸，右历史 + 关闭✕。
     CGFloat rightX = barW - 8;
@@ -2363,6 +2449,7 @@ static const char STGlowOriginalImageKey;
     _edge = [self edgeAtPoint:p];
     _dragging = NO;
     _snapMask = 0;
+    _lastMovedSel = CGRectNull;
 }
 
 - (void)applySnap {
@@ -2393,9 +2480,11 @@ static const char STGlowOriginalImageKey;
         snapped |= 8;
     }
     if (snapped & ~_snapMask) {
-        UIImpactFeedbackGenerator *gen =
-            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        static UIImpactFeedbackGenerator *gen = nil;
+        if (!gen) gen = [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleLight];
         [gen impactOccurred];
+        [gen prepare];
     }
     _snapMask = snapped;
     _sel = r;
@@ -2446,7 +2535,15 @@ static const char STGlowOriginalImageKey;
         }
         _sel = CGRectStandardize(CGRectMake(x0, y0, x1 - x0, y1 - y0));
     }
+    CGRect selBeforeSnap = _sel;
     [self applySnap];
+    if (CGRectEqualToRect(selBeforeSnap, _sel) && _dragging &&
+        _hasSel) {
+        // 高刷新率下同一位置的重复 move 事件：选区没变就不
+        // 重建全部图层路径。
+        if (CGRectEqualToRect(_lastMovedSel, _sel)) return;
+        _lastMovedSel = _sel;
+    }
     [self updateLayers];
     // 拖动中实时重算底部条让位：选区一贴近底部按键就淡出消失，
     // 拖远淡回（拖动中动作卡片隐藏，只看选区距离）。
@@ -3657,10 +3754,10 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     // 观看者方向恒等于内容方向：chrome/面板/弹窗跟内容，
     // 不跟物理握持；中途转手机不转 chrome。
     _viewerRotation = rotation;
-    image = STNormalizedContentImage(image, sessionSize, rotation);
+    image = STSessionDisplayImage(image, sessionSize, rotation);
     if (STImageIsMostlyBlack(image)) {
         // 触发图本身黑：框选层还没上屏，立即重抓一次（冻结/即时靠它裁图）。
-        UIImage *retry = STNormalizedContentImage(STCaptureScreenNow(),
+        UIImage *retry = STSessionDisplayImage(STCaptureScreenNow(),
                                                   sessionSize, rotation);
         if (retry.CGImage && !STImageIsMostlyBlack(retry)) image = retry;
     }
@@ -3879,9 +3976,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         [CATransaction flush];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            UIImage *shot = STNormalizedContentImage(STCaptureScreenNow(), boundsSize, rotation);
+            UIImage *shot = STCaptureScreenNow();
             if (shot.CGImage && !STImageIsMostlyBlack(shot)) {
-                completion(STCropImage(shot, rect, boundsSize));
+                completion(STCropScreenImage(shot, rect, boundsSize, rotation));
                 return;
             }
             // 抓到黑图/空图：等合成器稳定后重试一次，仍黑则回退触发时
@@ -3889,10 +3986,11 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             // 实时变化的取舍：宁可旧一帧也不能给黑图）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                UIImage *retry = STNormalizedContentImage(STCaptureScreenNow(), boundsSize, rotation);
-                UIImage *use = (retry.CGImage && !STImageIsMostlyBlack(retry))
-                    ? retry : sessionImage;
-                completion(STCropImage(use, rect, boundsSize));
+                UIImage *retry = STCaptureScreenNow();
+                if (retry.CGImage && !STImageIsMostlyBlack(retry))
+                    completion(STCropScreenImage(retry, rect, boundsSize, rotation));
+                else
+                    completion(STCropImage(sessionImage, rect, boundsSize));
             });
         });
     } else {
@@ -3900,8 +3998,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         // 由调用方 toast，绝不贴黑图/进黑编辑。
         UIImage *crop = STCropImage(sessionImage, rect, boundsSize);
         if (crop && !STImageIsMostlyBlack(crop)) { completion(crop); return; }
-        UIImage *shot = STNormalizedContentImage(STCaptureScreenNow(), boundsSize, rotation);
-        UIImage *retry = shot.CGImage ? STCropImage(shot, rect, boundsSize) : nil;
+        UIImage *shot = STCaptureScreenNow();
+        UIImage *retry = shot.CGImage
+            ? STCropScreenImage(shot, rect, boundsSize, rotation) : nil;
         completion((retry && !STImageIsMostlyBlack(retry)) ? retry : nil);
     }
 }
@@ -8403,6 +8502,18 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text
                                  chipsMode:(NSInteger)chipsMode {
     CGFloat fontSize = [self stOCRFontSize];
+    // 基础标注单条缓存（文本+模式+字号）：旧版滑选每步都
+    // 重跑分词/链接检测/数字正则/逐字扫描重建整段标注，
+    // 长文本选字明显跟不上手指（HammerIt 逐词是 cell 切换
+    // 态、无整段重排）。同文本只建一次，选中涂色走增量。
+    static NSString *baseCacheText;
+    static NSInteger baseCacheMode = -1;
+    static CGFloat baseCacheFont = 0;
+    static NSAttributedString *baseCacheAttr;
+    if (baseCacheAttr && baseCacheMode == chipsMode &&
+        baseCacheFont == fontSize &&
+        [baseCacheText isEqualToString:text ?: @""])
+        return baseCacheAttr;
     NSMutableDictionary *baseAttrs = [@{
         NSFontAttributeName: [UIFont systemFontOfSize:fontSize],
         NSForegroundColorAttributeName: UIColor.labelColor,
@@ -8587,7 +8698,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                             range:NSMakeRange(i, 1)];
         }
     }
-    return attr;
+    NSAttributedString *result = [attr copy];
+    baseCacheText = [text copy];
+    baseCacheMode = chipsMode;
+    baseCacheFont = fontSize;
+    baseCacheAttr = result;
+    return result;
 }
 
 // OCR 卡片选择模式切换（参考视频工具键切粒度）：整段=长按自由选字
@@ -8597,7 +8713,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 // 选字共用，不浮在文本上挡下一行）；再点已选单元减选，点空白处取消全部。
 // 模式存偏好下次记住。
 - (NSInteger)stOCRSelectMode {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences();
     NSNumber *stored = CFBridgingRelease(CFPreferencesCopyAppValue(
         CFSTR("STOCRSelectMode"), ST_DOMAIN));
     NSInteger mode = [stored isKindOfClass:[NSNumber class]]
@@ -8643,6 +8759,38 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                     !selCopy.hidden;
     UITextView *tv = (UITextView *)[card viewWithTag:9101];
     UITextView *preview = (UITextView *)[bar viewWithTag:9113];
+    // 布局签名缓存：滑选/拖把手每步都调到这里，旧版每步
+    // boundingRect 量预览+十几次 viewWithTag 全树扫描+全量
+    // 设 frame。拖动中预览高冻结、键显隐不变时签名不变，
+    // 直接返回；松手/展开/字号/卡高/键显隐变化签名必变。
+    {
+        BOOL frozen = [tv isKindOfClass:[UITextView class]] &&
+            (objc_getAssociatedObject(tv, &STOCRDragSelectKey) ||
+             objc_getAssociatedObject(tv, &STOCRPreviewLayoutTimerKey));
+        BOOL expandedSig = showCopy &&
+            [objc_getAssociatedObject(bar,
+                &STOCRPreviewExpandedKey) boolValue];
+        NSString *sig = [NSString stringWithFormat:
+            @"%.0fx%.0f|%d%d%d%d|%d|%.0f|%@",
+            cardW, cardH, (int)showCopy,
+            (int)[card viewWithTag:9102].hidden,
+            (int)[card viewWithTag:9107].hidden,
+            (int)[card viewWithTag:9108].hidden,
+            (int)expandedSig,
+            [tv isKindOfClass:[UITextView class]] && tv.font
+                ? tv.font.pointSize : 0,
+            frozen
+                ? [NSString stringWithFormat:@"frozen%.0f",
+                      bar.bounds.size.height]
+                : [NSString stringWithFormat:@"%lu-%lu",
+                      (unsigned long)preview.text.length,
+                      (unsigned long)preview.text.hash]];
+        if ([sig isEqualToString:objc_getAssociatedObject(card,
+                &STOCRToolbarLayoutSigKey)])
+            return;
+        objc_setAssociatedObject(card, &STOCRToolbarLayoutSigKey, sig,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     // 选中预览置顶展示（照 HammerIt：把手下方常驻预览框，
     // 无选中显示「选中文字在此处预览」占位，有选中实时显示
     // 将要复制的全部文字）。预览高度自适应选中文本：字号跟
@@ -8863,6 +9011,11 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
 // 按已选范围数组重建文本标注（全部蓝底白字），保留滚动位置。
 // 空数组 = 无选中，清掉蓝底恢复原标注并藏工具栏复制键。
+// 选中涂色增量版：基础标注来自缓存，只对新增/移除的范围
+// 在 textStorage 上改属性，不再整段重建标注+赋 attributedText
+// 触发全量 TextKit 重排（滑选每步全量是选字不跟手主因，
+// 对比 HammerIt 逐词 cell 只切换选中态）。基础标注变了
+// （切模式/字号/文本）或整段自由选区涂过色时才全量重建。
 - (void)stOCRApplyHighlights:(NSArray<NSValue *> *)ranges
                   toTextView:(UITextView *)tv
                    lastRange:(NSRange)lastRange {
@@ -8882,40 +9035,35 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             return NSOrderedDescending;
         return NSOrderedSame;
     }];
+    NSArray<NSValue *> *previous =
+        [self stOCRHighlightRangesForTextView:tv];
     objc_setAssociatedObject(tv, &STOCRHighlightRangeKey,
         valid.count ? [valid copy] : nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // 重标注即恢复标蓝，整段自由选区涂白记录一并清，免残留跳过重涂。
+    BOOL hadFreePaint = objc_getAssociatedObject(tv,
+        &STOCRFreeSelPaintKey) != nil;
     objc_setAssociatedObject(tv, &STOCRFreeSelPaintKey, nil,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSInteger highlightMode =
         [objc_getAssociatedObject(tv, &STOCRSelectModeKey) integerValue];
-    NSMutableAttributedString *attr =
-        [[self stOCRAttributedText:tv.text
-                        chipsMode:highlightMode] mutableCopy];
-    for (NSValue *v in valid) {
-        // 选中蓝底白字：链接/数字原本蓝字蓝下划线，linkTextAttributes
-        // 会盖过前景色，蓝底上看不清；选中范围摘掉链接属性并把
-        // 下划线改白，取消选中时由 stOCRAttributedText 恢复标蓝。
-        [attr removeAttribute:NSLinkAttributeName range:v.rangeValue];
-        // 逐行/逐词选中走同款圆角块（与未选中白块同矩形、
-        // 同间隔缝），不走系统背景免蓝底把间隔填满连片。
+    NSAttributedString *base =
+        [self stOCRAttributedText:tv.text chipsMode:highlightMode];
+    UIColor *selectedColor =
+        [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1];
+    // 给一个范围涂选中色（target 为 textStorage 或全量副本）。
+    void (^paintRange)(NSMutableAttributedString *, NSRange) =
+        ^(NSMutableAttributedString *target, NSRange range) {
+        [target removeAttribute:NSLinkAttributeName range:range];
         NSMutableDictionary *selectedAttrs = [@{
             NSForegroundColorAttributeName: UIColor.whiteColor,
             NSUnderlineColorAttributeName: UIColor.whiteColor,
         } mutableCopy];
-        UIColor *selectedColor =
-            [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1];
         if (highlightMode == 1 || highlightMode == 2) {
-            [attr addAttributes:selectedAttrs range:v.rangeValue];
-            // 选中按块涂蓝：与未选中块属性段求交，每行/词
-            // 一块、值带序号防相邻合并；逐词空格不在块段内
-            // 不涂（空格无法选中），逐行整行含行内空格。
-            // 选中范围若不含块段（纯空格等）则不涂蓝块。
+            [target addAttributes:selectedAttrs range:range];
             NSMutableArray<NSValue *> *chipPieces =
                 [NSMutableArray array];
-            [attr enumerateAttribute:STOCRWordChipAttributeName
-                             inRange:v.rangeValue options:0
+            [base enumerateAttribute:STOCRWordChipAttributeName
+                             inRange:range options:0
                           usingBlock:^(id value, NSRange chipRange,
                                        BOOL *stop) {
                 if (value && chipRange.length)
@@ -8925,19 +9073,48 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             NSUInteger selectedIndex = 0;
             for (NSValue *piece in chipPieces) {
                 selectedIndex++;
-                [attr addAttribute:STOCRWordSelectedAttributeName
+                [target addAttribute:STOCRWordSelectedAttributeName
                              value:@[selectedColor, @(selectedIndex)]
                              range:piece.rangeValue];
             }
         } else {
             selectedAttrs[NSBackgroundColorAttributeName] =
                 selectedColor;
-            [attr addAttributes:selectedAttrs range:v.rangeValue];
+            [target addAttributes:selectedAttrs range:range];
         }
+    };
+    id appliedBase = objc_getAssociatedObject(tv, &STOCRAppliedBaseKey);
+    BOOL incremental = appliedBase == base && !hadFreePaint &&
+        tv.textStorage.length == tv.text.length &&
+        base.length == tv.text.length;
+    if (incremental) {
+        NSTextStorage *storage = tv.textStorage;
+        [storage beginEditing];
+        for (NSValue *v in previous) {
+            if ([valid containsObject:v]) continue;
+            NSRange range = v.rangeValue;
+            if (NSMaxRange(range) > storage.length) continue;
+            // 恢复基础标注：逐段把 base 属性原样设回
+            // （链接标蓝/词块/字距一并回来）。
+            [base enumerateAttributesInRange:range options:0
+                usingBlock:^(NSDictionary *attrs, NSRange seg,
+                             BOOL *stop) {
+                [storage setAttributes:attrs range:seg];
+            }];
+        }
+        for (NSValue *v in valid)
+            if (![previous containsObject:v])
+                paintRange(storage, v.rangeValue);
+        [storage endEditing];
+    } else {
+        NSMutableAttributedString *attr = [base mutableCopy];
+        for (NSValue *v in valid) paintRange(attr, v.rangeValue);
+        CGPoint offset = tv.contentOffset;
+        tv.attributedText = attr;
+        tv.contentOffset = offset;
+        objc_setAssociatedObject(tv, &STOCRAppliedBaseKey, base,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    CGPoint offset = tv.contentOffset;
-    tv.attributedText = attr;
-    tv.contentOffset = offset;
     [self stOCRUpdateMultiCopyButtonForTextView:tv lastRange:lastRange];
 }
 
@@ -9602,25 +9779,39 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         &STOCRFreeSelPaintKey);
     NSRange want = show ? sel : NSMakeRange(NSNotFound, 0);
     if (!painted || !NSEqualRanges(painted.rangeValue, want)) {
-        NSMutableAttributedString *attr =
-            [[self stOCRAttributedText:textView.text] mutableCopy];
-        if (show) {
-            [attr removeAttribute:NSLinkAttributeName range:sel];
-            [attr addAttributes:@{
-                NSBackgroundColorAttributeName:
-                    [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1],
-                NSForegroundColorAttributeName: UIColor.whiteColor,
-                NSUnderlineColorAttributeName: UIColor.whiteColor,
-            } range:sel];
-        }
-        CGPoint offset = textView.contentOffset;
-        // 先记涂色范围再改文本，防改文本触发的选区回调重入死循环。
+        // 增量涂色：只恢复旧范围、涂新范围，不再拖把手每步
+        // 整段重建标注+setAttributedString 全量重排。
+        NSAttributedString *base =
+            [self stOCRAttributedText:textView.text];
+        NSTextStorage *storage = textView.textStorage;
+        // 先记涂色范围再改属性，防回调重入死循环。
         objc_setAssociatedObject(textView, &STOCRFreeSelPaintKey,
             [NSValue valueWithRange:want],
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [textView.textStorage setAttributedString:attr];
-        textView.selectedRange = sel;
-        textView.contentOffset = offset;
+        if (storage.length == base.length) {
+            [storage beginEditing];
+            NSRange old = painted ? painted.rangeValue
+                                  : NSMakeRange(NSNotFound, 0);
+            if (old.location != NSNotFound && old.length &&
+                NSMaxRange(old) <= storage.length)
+                [base enumerateAttributesInRange:old options:0
+                    usingBlock:^(NSDictionary *attrs, NSRange seg,
+                                 BOOL *stop) {
+                    [storage setAttributes:attrs range:seg];
+                }];
+            if (show) {
+                [storage removeAttribute:NSLinkAttributeName range:sel];
+                [storage addAttributes:@{
+                    NSBackgroundColorAttributeName:
+                        [UIColor colorWithRed:0 green:0.32 blue:0.85 alpha:1],
+                    NSForegroundColorAttributeName: UIColor.whiteColor,
+                    NSUnderlineColorAttributeName: UIColor.whiteColor,
+                } range:sel];
+            }
+            [storage endEditing];
+            objc_setAssociatedObject(textView, &STOCRAppliedBaseKey,
+                base, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     }
     [btn setTitle:nil forState:UIControlStateNormal];
     UILabel *caption = (UILabel *)[card viewWithTag:9140];
@@ -9769,7 +9960,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 // OCR 面板文字大小：滑杆 12–22pt，默认 16，存偏好下次记住。
 // 旧版存的 4–11 / 23–26 读取时钳回新范围，不用清偏好。
 - (CGFloat)stOCRFontSize {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STSyncPreferences(); // 滑选/重标注热路径不跨进程同步
     NSNumber *stored = CFBridgingRelease(CFPreferencesCopyAppValue(
         CFSTR("STOCRFontSize"), ST_DOMAIN));
     CGFloat size = [stored isKindOfClass:[NSNumber class]]

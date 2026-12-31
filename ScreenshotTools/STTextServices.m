@@ -317,29 +317,39 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
             NSDate *emptySince = nil;
             BOOL sawEmptyResult = NO;
             BOOL sawEmptyErr = NO;
+            NSDate *lastHeartbeatCheck = [NSDate date];
             while (deadline.timeIntervalSinceNow > 0) {
-                NSFileManager *pollFm = [NSFileManager defaultManager];
-                if ([pollFm fileExistsAtPath:errPath]) {
-                    NSString *errText = [NSString
-                        stringWithContentsOfFile:errPath
-                        encoding:NSUTF8StringEncoding error:nil];
-                    NSString *errTrimmed = [errText
-                        stringByTrimmingCharactersInSet:
-                            NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                    if (errTrimmed.length) {
-                        failure = errTrimmed;
-                        break;
+                // stat 看大小再读文件：旧版每 10ms fileExists+
+                // 整文件读一遍（空文件也读），轮询本身抢 CPU
+                // 与守护 perform 争核（HammerIt 进程内无此开销，
+                // IPC 轮询必须够轻）。
+                struct stat errStat = {0}, resultStat = {0};
+                if (stat(errPath.fileSystemRepresentation, &errStat) == 0) {
+                    if (errStat.st_size > 0) {
+                        NSString *errText = [NSString
+                            stringWithContentsOfFile:errPath
+                            encoding:NSUTF8StringEncoding error:nil];
+                        NSString *errTrimmed = [errText
+                            stringByTrimmingCharactersInSet:
+                                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                        if (errTrimmed.length) {
+                            failure = errTrimmed;
+                            break;
+                        }
                     }
                     sawEmptyErr = YES;
                     if (!emptySince) emptySince = [NSDate date];
                 }
-                if ([pollFm fileExistsAtPath:resultPath]) {
-                    NSString *resultText = [NSString
-                        stringWithContentsOfFile:resultPath
-                        encoding:NSUTF8StringEncoding error:nil] ?: @"";
-                    if (resultText.length) {
-                        result = resultText;
-                        break;
+                if (stat(resultPath.fileSystemRepresentation,
+                         &resultStat) == 0) {
+                    if (resultStat.st_size > 0) {
+                        NSString *resultText = [NSString
+                            stringWithContentsOfFile:resultPath
+                            encoding:NSUTF8StringEncoding error:nil] ?: @"";
+                        if (resultText.length) {
+                            result = resultText;
+                            break;
+                        }
                     }
                     sawEmptyResult = YES;
                     if (!emptySince) emptySince = [NSDate date];
@@ -350,12 +360,32 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
                         continue;
                     }
                     STDiagLog([NSString stringWithFormat:
-                        @"daemon %@ empty result=%d err=%d after grace, no err content",
-                        type, (int)sawEmptyResult, (int)sawEmptyErr]);
-                    if (sawEmptyResult) result = @"";
+                        @"daemon %@ empty result=%d err=%d after grace, no err content pid=%d version=%@",
+                        type, (int)sawEmptyResult, (int)sawEmptyErr,
+                        STDaemonHeartbeatPid(),
+                        STDaemonHeartbeatVersion() ?: @"(none, old daemon)"]);
+                    if (sawEmptyResult &&
+                        ![type isEqualToString:@"translate"])
+                        result = @"";
+                    else if ([type isEqualToString:@"translate"])
+                        // translate 空结果不合法：报守护 pid/version
+                        // 区分旧守护未替换（version 无 err1 标记）
+                        // 与新守护写空，不再裸「未返回译文」。
+                        failure = [NSString stringWithFormat:
+                            @"未返回译文（空结果文件，守护 pid=%d version=%@）",
+                            STDaemonHeartbeatPid(),
+                            STDaemonHeartbeatVersion()
+                                ?: @"无（旧守护未替换）"];
                     else failure = @"识别失败，请重试";
                     break;
                 }
+                // 心跳 pid 读文件+stat 节流到 0.2s 一次：崩溃
+                // 判定晚 0.2s 无感，轮询热循环只剩两次 stat。
+                if (-lastHeartbeatCheck.timeIntervalSinceNow < 0.2) {
+                    [NSThread sleepForTimeInterval:0.01];
+                    continue;
+                }
+                lastHeartbeatCheck = [NSDate date];
                 int currentPid = STDaemonHeartbeatPid();
                 NSString *heartbeat = [STDaemonSharedDir()
                     stringByAppendingPathComponent:@"ocr_daemon.alive"];
@@ -385,8 +415,15 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
                         NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (errTrimmed.length) {
                     failure = errTrimmed;
-                } else if (sawEmptyResult) {
+                } else if (sawEmptyResult &&
+                           ![type isEqualToString:@"translate"]) {
                     result = @"";
+                } else if (sawEmptyResult) {
+                    failure = [NSString stringWithFormat:
+                        @"未返回译文（空结果文件，守护 pid=%d version=%@）",
+                        STDaemonHeartbeatPid(),
+                        STDaemonHeartbeatVersion()
+                            ?: @"无（旧守护未替换）"];
                 } else {
                     STDiagLog([NSString stringWithFormat:
                         @"daemon %@ timeout %.0fs alive=%d pid=%d version=%@",
@@ -413,14 +450,14 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
 // 语言选择。全部语种一起跑是多文字选区慢的主因，已收窄。
 
 // 图片归一化：方向摆正、透明底垫白、不透明重绘（脱离 IOSurface
-// 背衬），长边压到 2048、小图放大到 1024（小字识别率）。守护侧
-// 再转标准 sRGB 位图。
+// 背衬），长边压到 2560（与守护上限同口径，全屏截图不再先
+// 缩到 2048 重绘一遍）、小图放大到 1024（小字识别率）。
 static UIImage *STDaemonNormalizedImage(UIImage *image) {
     if (!image.CGImage) return nil;
     CGFloat pixelLong = MAX(image.size.width * image.scale,
                             image.size.height * image.scale);
     if (pixelLong < 1) return nil;
-    CGFloat factor = pixelLong > 2048 ? 2048.0 / pixelLong
+    CGFloat factor = pixelLong > 2560 ? 2560.0 / pixelLong
                    : (pixelLong < 1024 ? MIN(2.0, 1024.0 / pixelLong) : 1.0);
     CGFloat w = floor(image.size.width * image.scale * factor);
     CGFloat h = floor(image.size.height * image.scale * factor);
@@ -439,7 +476,7 @@ static UIImage *STDaemonNormalizedImage(UIImage *image) {
 }
 
 static NSData *STDaemonImagePayload(UIImage *image) {
-    // 已摆正、不透明、长边在 1024-2048 内时直出 JPEG，省整图重绘
+    // 已摆正、不透明、长边在 1024-2560 内时直出 JPEG，省整图重绘
     // 一遍像素拷贝（多文字选区图大，重绘+编码是 perform 外主要耗时）。
     CGFloat pixelLong = MAX(image.size.width * image.scale,
                             image.size.height * image.scale);
@@ -449,7 +486,7 @@ static NSData *STDaemonImagePayload(UIImage *image) {
         alpha == kCGImageAlphaNoneSkipFirst ||
         alpha == kCGImageAlphaNoneSkipLast;
     if (image.imageOrientation == UIImageOrientationUp && opaque &&
-        pixelLong >= 1024 && pixelLong <= 2048) {
+        pixelLong >= 1024 && pixelLong <= 2560) {
         NSData *direct = UIImageJPEGRepresentation(image, 0.92);
         if (direct.length) return direct;
     }

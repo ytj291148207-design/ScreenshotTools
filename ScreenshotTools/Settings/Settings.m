@@ -8,6 +8,7 @@ UIImage *STIconNamedSized(NSString *name, CGFloat pointSize);
 #import <QuartzCore/QuartzCore.h>
 #import "WatermarkZip.h"
 #import "STBaiduTutorialImage.h"
+#import "STBaiduOCRTutorialImage.h"
 
 #import "../STShared.h"
 #import "../STWatermark.h"
@@ -282,7 +283,8 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STAppearanceSettingsController",
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
-            @"STButtonGlowTierController", @"STBaiduTutorialController"]];
+            @"STButtonGlowTierController", @"STBaiduTutorialController",
+            @"STBaiduOCRTutorialController"]];
     });
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
@@ -440,8 +442,15 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
 @end
-// 百度翻译注册教程长图查看页：全屏滚动 + 捏合/双击缩放。
+// 百度教程长图查看页：全屏滚动 + 捏合/双击缩放。翻译注册教程
+// 与 OCR 获取教程共用查看器，子类只换标题/长图/无障碍文案；
+// 分开类名也让导航路径恢复时能回到正确的那一张。
 @interface STBaiduTutorialController : UIViewController <UIScrollViewDelegate>
+- (NSString *)tutorialTitle;
+- (UIImage *)tutorialImage;
+- (NSString *)tutorialAccessibilityLabel;
+@end
+@interface STBaiduOCRTutorialController : STBaiduTutorialController
 @end
 @interface STURLLinksSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *urlSwitch;
@@ -3315,12 +3324,13 @@ static void STOpenGetAPIURL(UIViewController *owner, NSString *name,
     }];
 }
 
-// 注册教程行：百度翻译获取API行正下方，点按进长图查看页。
-static UITableViewCell *STBaiduTutorialCell(void) {
+// 教程行：百度翻译「注册教程」/百度 OCR「获取教程」，都在各自
+// 获取API行正下方，点按进同一套长图查看页。
+static UITableViewCell *STBaiduTutorialCell(NSString *title) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = @"注册教程";
+    content.text = title;
     content.textProperties.color = UIColor.systemBlueColor;
     content.image = STSettingIconNamedTinted(@"book", 26.0,
                                              UIColor.systemOrangeColor);
@@ -3330,11 +3340,10 @@ static UITableViewCell *STBaiduTutorialCell(void) {
     return cell;
 }
 
-static UIImage *STBaiduTutorialImage(void) {
-    // 不做静态缓存：长图解码后约 29MB，退出查看页即释放，
-    // 下次进入重新解码（610KB JPEG 解码很快）。
-    NSString *base64 = [NSString stringWithUTF8String:
-        STBaiduTutorialImageBase64];
+static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
+    // 不做静态缓存：长图解码后约 16–29MB，退出查看页即释放，
+    // 下次进入重新解码（数百 KB JPEG 解码很快）。
+    NSString *base64 = [NSString stringWithUTF8String:base64CString];
     NSData *data = [[NSData alloc]
         initWithBase64EncodedString:base64 options:0];
     return data.length ? [UIImage imageWithData:data] : nil;
@@ -3348,9 +3357,16 @@ static UIImage *STBaiduTutorialImage(void) {
     CGSize _imageSize;
     CGFloat _lastLayoutWidth;
 }
+- (NSString *)tutorialTitle { return @"注册教程"; }
+- (UIImage *)tutorialImage {
+    return STBaiduTutorialImageFromBase64(STBaiduTutorialImageBase64);
+}
+- (NSString *)tutorialAccessibilityLabel {
+    return @"百度翻译注册教程长图";
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"注册教程";
+    self.title = [self tutorialTitle];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     _scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
     _scrollView.delegate = self;
@@ -3378,7 +3394,7 @@ static UIImage *STBaiduTutorialImage(void) {
     doubleTap.numberOfTapsRequired = 2;
     [_scrollView addGestureRecognizer:doubleTap];
 
-    UIImage *image = STBaiduTutorialImage();
+    UIImage *image = [self tutorialImage];
     if (!image.CGImage) {
         UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
         label.text = @"教程图片加载失败";
@@ -3397,7 +3413,7 @@ static UIImage *STBaiduTutorialImage(void) {
     _contentView = [UIView new];
     _contentView.backgroundColor = UIColor.whiteColor;
     _contentView.isAccessibilityElement = YES;
-    _contentView.accessibilityLabel = @"百度翻译注册教程长图";
+    _contentView.accessibilityLabel = [self tutorialAccessibilityLabel];
     [_scrollView addSubview:_contentView];
     // 长图切成横条分片绘制：整图一个 UIImageView 高约 3500pt，
     // 图层后备过大易空白/吃内存；分片子图共享原图数据不复制像素。
@@ -3463,6 +3479,17 @@ static UIImage *STBaiduTutorialImage(void) {
                              point.y - size.height / 2,
                              size.width, size.height);
     [_scrollView zoomToRect:rect animated:YES];
+}
+@end
+
+@implementation STBaiduOCRTutorialController
+- (NSString *)tutorialTitle { return @"获取教程"; }
+- (UIImage *)tutorialImage {
+    return STBaiduTutorialImageFromBase64(
+        STBaiduOCRTutorialImageBase64);
+}
+- (NSString *)tutorialAccessibilityLabel {
+    return @"百度 OCR 获取教程长图";
 }
 @end
 
@@ -3559,7 +3586,8 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     switch (section) {
         case 0: return (NSInteger)STOCRServiceTitles().count + 1;
         case 1: return 1;
-        default: return 3; // 密钥两行 + 获取API
+        case 2: return 4; // 百度 OCR：密钥两行 + 获取API + 获取教程
+        default: return 3; // 腾讯 OCR：密钥两行 + 获取API
     }
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
@@ -3597,6 +3625,7 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
         }
         case 2:
             if (path.row == 2) return STGetAPICell();
+            if (path.row == 3) return STBaiduTutorialCell(@"获取教程");
             return path.row == 0
                 ? STServiceSecretCell(@"API Key", ST_OCR_BAIDU_API_KEY)
                 : STServiceSecretCell(@"Secret Key", ST_OCR_BAIDU_SECRET_KEY);
@@ -3657,6 +3686,13 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
                 else
                     STOpenGetAPIURL(self, @"腾讯云文字识别",
                         @"https://cloud.tencent.com/product/ocr");
+                return;
+            }
+            if (path.section == 2 && path.row == 3) {
+                STBaiduOCRTutorialController *tutorial =
+                    [STBaiduOCRTutorialController new];
+                [self.navigationController pushViewController:tutorial
+                                                     animated:YES];
                 return;
             }
             STFocusSecretField(table, path);
@@ -3775,7 +3811,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                 : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
         default: {
             if (path.row == 2) return STGetAPICell();
-            if (path.row == 3) return STBaiduTutorialCell();
+            if (path.row == 3) return STBaiduTutorialCell(@"注册教程");
             return path.row == 0
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
                 : STServiceSecretCell(@"密钥", ST_TRANSLATE_BAIDU_SECRET_KEY);

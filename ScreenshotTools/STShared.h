@@ -1125,16 +1125,24 @@ static inline UIImage *STCustomButtonIcon(NSString *key) {
     // 设置里换图标下次触发照常生效；每 call 只剩一次 stat。
     static NSMutableDictionary *cache = nil;
     static NSTimeInterval folderStamp = -1;
+    static NSTimeInterval lastStampCheck = 0;
     if (!cache) cache = [NSMutableDictionary dictionary];
-    struct stat st;
-    NSTimeInterval stamp =
-        stat(STCustomIconFolder().fileSystemRepresentation, &st) == 0
-            ? (NSTimeInterval)st.st_mtimespec.tv_sec +
-                  st.st_mtimespec.tv_nsec / 1e9
-            : 0;
-    if (stamp != folderStamp) {
-        folderStamp = stamp;
-        [cache removeAllObjects];
+    // 建卡一突发约 25 键逐个 stat 同一文件夹纯浪费：0.25s 内
+    // 只查一次 mtime（与偏好同步同节流口径），换图标后下次
+    // 触发照常生效。
+    NSTimeInterval nowCheck = [NSDate timeIntervalSinceReferenceDate];
+    if (nowCheck - lastStampCheck >= 0.25) {
+        lastStampCheck = nowCheck;
+        struct stat st;
+        NSTimeInterval stamp =
+            stat(STCustomIconFolder().fileSystemRepresentation, &st) == 0
+                ? (NSTimeInterval)st.st_mtimespec.tv_sec +
+                      st.st_mtimespec.tv_nsec / 1e9
+                : 0;
+        if (stamp != folderStamp) {
+            folderStamp = stamp;
+            [cache removeAllObjects];
+        }
     }
     id hit = cache[key];
     if (hit) return hit == NSNull.null ? nil : (UIImage *)hit;
@@ -1483,14 +1491,25 @@ static inline NSArray<NSString *> *STDiagLogCandidatePaths(void) {
 }
 static inline void STDiagLog(NSString *message) {
     @try {
-        NSDateFormatter *fmt = [NSDateFormatter new];
-        fmt.dateFormat = @"HH:mm:ss.SSS";
+        // formatter/候选路径缓存：每条日志现建 formatter+
+        // 拼路径+建目录+fsync，OCR 派发链上串行堵主线程。
+        // 诊断日志不 fsync（崩溃至多丢最后一行，可接受）。
+        static NSDateFormatter *fmt = nil;
+        static NSArray<NSString *> *paths = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            fmt = [NSDateFormatter new];
+            fmt.dateFormat = @"HH:mm:ss.SSS";
+            paths = STDiagLogCandidatePaths();
+            for (NSString *path in paths)
+                [[NSFileManager defaultManager]
+                    createDirectoryAtPath:path.stringByDeletingLastPathComponent
+                    withIntermediateDirectories:YES attributes:nil error:nil];
+        });
         NSString *line = [NSString stringWithFormat:@"[%@][%@] %@\n", [fmt stringFromDate:[NSDate date]],
                           NSProcessInfo.processInfo.processName, message ?: @""];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        for (NSString *path in STDiagLogCandidatePaths()) {
-            NSString *dir = path.stringByDeletingLastPathComponent;
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *path in paths) {
             int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0666);
             if (fd < 0) continue;
             BOOL wrote = NO;
@@ -1499,7 +1518,6 @@ static inline void STDiagLog(NSString *message) {
                 if (fstat(fd, &st) == 0 && st.st_size > 65536) { ftruncate(fd, 0); lseek(fd, 0, SEEK_SET); }
                 const uint8_t *bytes = (const uint8_t *)data.bytes; size_t left = data.length;
                 while (left) { ssize_t n = write(fd, bytes, left); if (n <= 0) break; bytes += n; left -= (size_t)n; }
-                fsync(fd);
                 flock(fd, LOCK_UN);
                 wrote = YES;
             }
@@ -1782,6 +1800,11 @@ static inline CGFloat STWatermarkBlurValue(void) {
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
+// URL 触发直达入口（kind 口径见 Tweak.xm STURLMatchKind：1 套壳
+// 2 编辑 3 历史 4 翻译 5 标准 6 即时 7 冻结）。SpringBoard 进程内
+// 拦截到链接时直接调它，不再绕 Darwin 通知往返；其它进程仍发
+// Darwin 通知由 STNotify 转调。实现见 Overlay.m。
+FOUNDATION_EXPORT void STHandleURLKind(NSInteger kind);
 // 底部条「截图」键：走系统原版截屏（闪光+左下预览+进相册），一次性
 // bypass 标记让源头拦截 hook 放行本次调用。仅 SpringBoard 有效，
 // 入口不可用返回 NO（调用方 toast 兜底）。实现见 Overlay.m。

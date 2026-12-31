@@ -2,6 +2,9 @@
 #import "STFreezeSelect.h"
 #import "STRecord.h"
 #import <objc/message.h>
+#import <objc/runtime.h>
+#include <dlfcn.h>
+#include <string.h>
 
 static BOOL gSTForceActiveState = NO;   // 编辑器文字输入期间让 SpringBoard 表现为 Active（键盘需要）
 
@@ -165,9 +168,22 @@ static NSInteger STURLMatchKind(NSURL *url) {
     if (frameLink.length && [text isEqualToString:frameLink]) return 1;
     return 0;
 }
-static BOOL STURLHandleIfNeeded(NSURL *url) {
-    NSInteger kind = STURLMatchKind(url);
-    if (kind == 0) return NO;
+static BOOL STIsSpringBoardProcess(void) {
+    static int cached = -1;
+    if (cached < 0)
+        cached = [NSProcessInfo.processInfo.processName
+                      isEqualToString:@"SpringBoard"] ? 1 : 0;
+    return cached == 1;
+}
+// 命中后分发：SpringBoard 进程内（别的插件多在 SB 里呼出 URL）
+// 直接调处理入口，不绕 Darwin 通知往返；其它进程发 Darwin
+// 通知给 SpringBoard。旧版 SB 内也发通知、回调再 dispatch 主
+// 队列 + 同步偏好 + 延时抓屏，链路一长就迟迟不出现。
+static void STURLDispatchKind(NSInteger kind) {
+    if (STIsSpringBoardProcess()) {
+        STHandleURLKind(kind);
+        return;
+    }
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         kind == 7 ? CFSTR("com.netskao.screenshottools.urlfreeze")
         : kind == 6 ? CFSTR("com.netskao.screenshottools.urlinstant")
@@ -176,6 +192,11 @@ static BOOL STURLHandleIfNeeded(NSURL *url) {
         : kind == 3 ? CFSTR("com.netskao.screenshottools.urlhistory")
         : kind == 2 ? CFSTR("com.netskao.screenshottools.urledit")
         : CFSTR("com.netskao.screenshottools.urlframe"), NULL, NULL, YES);
+}
+static BOOL STURLHandleIfNeeded(NSURL *url) {
+    NSInteger kind = STURLMatchKind(url);
+    if (kind == 0) return NO;
+    STURLDispatchKind(kind);
     return YES;
 }
 static BOOL STURLIsOurs(NSURL *url) {
@@ -199,22 +220,259 @@ static BOOL STURLIsOurs(NSURL *url) {
 %end
 %end
 
-%group URLWorkspaceHooks
-%hook LSApplicationWorkspace
-- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
+// ---------------------------------------------------------------- 打开路由补全
+// 别的插件呼出冻结 URL 一秒后才出现：旧版只钩 UIApplication 两条
+// + LSApplicationWorkspace 三参变体。别的插件在 SpringBoard 里
+// 常用 LS 一参/两参、openSensitiveURL 两参，或走 FBSystemService/
+// FBSOpenApplicationService 打开服务——这些路由没拦住，URL 先进
+// 系统打开流程（LaunchServices 查 scheme、FrontBoard 派发）绕一
+// 圈约一秒才回落到被钩的方法。照滚动长截图 ScrollshotURL 的
+// 路由表补齐，命中即吞掉原地触发，不进系统流程。
+// 手工装钩（不用 Logos）：逐个查方法存在 + 签名（返回 BOOL、
+// 参数全对象）才装，系统改名/签名不符静默跳过，绝不崩。
+typedef BOOL (*STLSOneIMP)(id, SEL, NSURL *);
+typedef BOOL (*STLSTwoIMP)(id, SEL, NSURL *, NSDictionary *);
+typedef BOOL (*STLSThreeIMP)(id, SEL, NSURL *, NSDictionary *, NSError **);
+typedef BOOL (*STLSConfigIMP)(id, SEL, NSURL *, NSDictionary *, id, NSError **);
+static STLSOneIMP gOrigLSOpenOne = NULL;
+static STLSTwoIMP gOrigLSOpenTwo = NULL;
+static STLSThreeIMP gOrigLSOpenThree = NULL;
+static STLSConfigIMP gOrigLSOpenConfig = NULL;
+static STLSTwoIMP gOrigLSSensitiveTwo = NULL;
+static STLSThreeIMP gOrigLSSensitiveThree = NULL;
+static STLSOneIMP gOrigLSCanOpenOne = NULL;
+static STLSTwoIMP gOrigLSCanOpenTwo = NULL;
+
+static BOOL STLSOpenOneHook(id self, SEL _cmd, NSURL *url) {
     if (STURLHandleIfNeeded(url)) return YES;
-    return %orig;
+    return gOrigLSOpenOne ? gOrigLSOpenOne(self, _cmd, url) : NO;
 }
-- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options configuration:(id)configuration error:(NSError **)error {
+static BOOL STLSOpenTwoHook(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
     if (STURLHandleIfNeeded(url)) return YES;
-    return %orig;
+    return gOrigLSOpenTwo ? gOrigLSOpenTwo(self, _cmd, url, options) : NO;
 }
-- (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
+static BOOL STLSOpenThreeHook(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSError **error) {
     if (STURLHandleIfNeeded(url)) return YES;
-    return %orig;
+    return gOrigLSOpenThree ? gOrigLSOpenThree(self, _cmd, url, options, error) : NO;
 }
-%end
-%end
+static BOOL STLSOpenConfigHook(id self, SEL _cmd, NSURL *url, NSDictionary *options, id configuration, NSError **error) {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return gOrigLSOpenConfig ? gOrigLSOpenConfig(self, _cmd, url, options, configuration, error) : NO;
+}
+static BOOL STLSSensitiveTwoHook(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return gOrigLSSensitiveTwo ? gOrigLSSensitiveTwo(self, _cmd, url, options) : NO;
+}
+static BOOL STLSSensitiveThreeHook(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSError **error) {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return gOrigLSSensitiveThree ? gOrigLSSensitiveThree(self, _cmd, url, options, error) : NO;
+}
+static BOOL STLSCanOpenOneHook(id self, SEL _cmd, NSURL *url) {
+    if (STURLIsOurs(url)) return YES;
+    return gOrigLSCanOpenOne ? gOrigLSCanOpenOne(self, _cmd, url) : NO;
+}
+static BOOL STLSCanOpenTwoHook(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
+    if (STURLIsOurs(url)) return YES;
+    return gOrigLSCanOpenTwo ? gOrigLSCanOpenTwo(self, _cmd, url, options) : NO;
+}
+
+// 方法签名校验：返回 BOOL/char、参数个数对、每个参数都是对象
+// （@/#，error 出参 ^@ 放行）。混有标量参数的方法绝不钩——
+// ARC 会把 BOOL 参数当对象 retain 崩进程（滚动长截图 .ips 教训）。
+static BOOL STMethodIsBoolObjectArgs(Method method, NSUInteger expectedArgs) {
+    if (!method) return NO;
+    const char *enc = method_getTypeEncoding(method);
+    if (!enc || (enc[0] != 'B' && enc[0] != 'c')) return NO;
+    if (method_getNumberOfArguments(method) != expectedArgs + 2) return NO;
+    for (NSUInteger i = 0; i < expectedArgs; i++) {
+        char argType[16] = {0};
+        method_getArgumentType(method, (unsigned)(i + 2),
+                               argType, sizeof(argType));
+        const char *p = argType;
+        while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' ||
+               *p == 'O' || *p == 'R' || *p == 'V') p++;
+        if (*p == '^') p++; // NSError ** 出参
+        if (*p != '@' && *p != '#') return NO;
+    }
+    return YES;
+}
+static void STHookMethodChecked(Class cls, SEL sel, IMP replacement,
+                                IMP *original, NSUInteger expectedArgs) {
+    if (!cls || !original || *original) return;
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!STMethodIsBoolObjectArgs(method, expectedArgs)) return;
+    *original = method_getImplementation(method);
+    method_setImplementation(method, replacement);
+}
+static BOOL STMethodDefinedInClass(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) { found = YES; break; }
+    }
+    free(methods);
+    return found;
+}
+
+// SpringBoard 代理入口：系统打开流程回落到 SB 时走这里，拦住
+// 原地触发。只钩 SpringBoard 自己实现的方法，继承来的不碰
+// （改父类实现会影响所有子类）。
+typedef BOOL (*STSBOpenURLIMP)(id, SEL, id, NSURL *, NSDictionary *);
+static STSBOpenURLIMP gOrigSBOpenURL = NULL;
+static BOOL STSBOpenURLHook(id self, SEL _cmd, id application,
+                            NSURL *url, NSDictionary *options) {
+    if (STURLHandleIfNeeded(url)) return YES;
+    return gOrigSBOpenURL ? gOrigSBOpenURL(self, _cmd, application, url, options) : NO;
+}
+
+// FB 打开服务（FBSystemService/FBSOpenApplicationService/
+// SBApplicationController）：参数/返回值一律 void* 原样透传，
+// ARC 不 retain 参数、也不把 BOOL 返回寄存器当对象 retain。
+// 只看首参（NSURL 或 URL 字符串），其余参数不碰、不递归翻
+// options。签名全对象才钩（校验同上，返回 void/对象/BOOL）。
+typedef void *(*STFBTwoIMP)(id, SEL, void *, void *);
+typedef void *(*STFBThreeIMP)(id, SEL, void *, void *, void *);
+typedef void *(*STFBFourIMP)(id, SEL, void *, void *, void *, void *);
+static NSMutableDictionary<NSString *, NSValue *> *gSTFBOrig = nil;
+static IMP STFBOrigFor(id self, SEL _cmd) {
+    for (Class c = [self class]; c; c = class_getSuperclass(c)) {
+        NSValue *v = gSTFBOrig[[NSString stringWithFormat:@"%@|%@",
+            NSStringFromClass(c), NSStringFromSelector(_cmd)]];
+        if (v) return (IMP)v.pointerValue;
+    }
+    return NULL;
+}
+static BOOL STLooksLikeObject(void *obj) {
+    uintptr_t v = (uintptr_t)obj;
+    return v > 0x100000000ULL && (v & 0x7) == 0;
+}
+static NSInteger STFBFirstArgKind(void *ptr) {
+    if (!STLooksLikeObject(ptr)) return 0;
+    __unsafe_unretained id obj = (__bridge id)ptr;
+    if ([obj isKindOfClass:NSURL.class]) return STURLMatchKind(obj);
+    if ([obj isKindOfClass:NSString.class] &&
+        [(NSString *)obj containsString:@"://"])
+        return STURLMatchKind([NSURL URLWithString:obj]);
+    return 0;
+}
+static void STFBCallCompletion(void *ptr) {
+    if (!STLooksLikeObject(ptr)) return;
+    __unsafe_unretained id c = (__bridge id)ptr;
+    if ([c isKindOfClass:NSClassFromString(@"NSBlock")])
+        ((void (^)(BOOL, id))c)(YES, nil);
+}
+static void *STFBOpenTwoHook(id self, SEL _cmd, void *a, void *b) {
+    NSInteger kind = STFBFirstArgKind(a);
+    if (kind) { STURLDispatchKind(kind); return NULL; }
+    IMP orig = STFBOrigFor(self, _cmd);
+    return orig ? ((STFBTwoIMP)orig)(self, _cmd, a, b) : NULL;
+}
+static void *STFBOpenThreeHook(id self, SEL _cmd, void *a, void *b, void *c) {
+    NSInteger kind = STFBFirstArgKind(a);
+    if (kind) {
+        STURLDispatchKind(kind);
+        if ([NSStringFromSelector(_cmd) containsString:@"completion"])
+            STFBCallCompletion(c);
+        return NULL;
+    }
+    IMP orig = STFBOrigFor(self, _cmd);
+    return orig ? ((STFBThreeIMP)orig)(self, _cmd, a, b, c) : NULL;
+}
+static void *STFBOpenFourHook(id self, SEL _cmd, void *a, void *b,
+                              void *c, void *d) {
+    NSInteger kind = STFBFirstArgKind(a);
+    if (kind) {
+        STURLDispatchKind(kind);
+        if ([NSStringFromSelector(_cmd) containsString:@"completion"])
+            STFBCallCompletion(d);
+        return NULL;
+    }
+    IMP orig = STFBOrigFor(self, _cmd);
+    return orig ? ((STFBFourIMP)orig)(self, _cmd, a, b, c, d) : NULL;
+}
+// FB 方法签名校验：返回 void/对象/BOOL，参数全对象。
+static BOOL STFBMethodSignatureOK(Method method, NSUInteger expectedArgs) {
+    if (!method) return NO;
+    const char *enc = method_getTypeEncoding(method);
+    if (!enc || (enc[0] != 'v' && enc[0] != '@' && enc[0] != 'B' &&
+                 enc[0] != 'c')) return NO;
+    if (method_getNumberOfArguments(method) != expectedArgs + 2) return NO;
+    for (NSUInteger i = 0; i < expectedArgs; i++) {
+        char argType[16] = {0};
+        method_getArgumentType(method, (unsigned)(i + 2),
+                               argType, sizeof(argType));
+        const char *p = argType;
+        while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' ||
+               *p == 'O' || *p == 'R' || *p == 'V') p++;
+        if (*p != '@' && *p != '#') return NO;
+    }
+    return YES;
+}
+static void STHookFBMethod(Class cls, NSString *selectorName, IMP replacement) {
+    SEL sel = sel_registerName(selectorName.UTF8String);
+    if (!cls || !STMethodDefinedInClass(cls, sel)) return;
+    NSUInteger args = [selectorName componentsSeparatedByString:@":"].count - 1;
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!STFBMethodSignatureOK(method, args)) return;
+    if (!gSTFBOrig) gSTFBOrig = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+        NSStringFromClass(cls), selectorName];
+    if (gSTFBOrig[key]) return;
+    gSTFBOrig[key] = [NSValue valueWithPointer:(void *)method_getImplementation(method)];
+    method_setImplementation(method, replacement);
+}
+
+static void STInstallExtraURLHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    Class lsClass = objc_getClass("LSApplicationWorkspace");
+    if (!lsClass) {
+        dlopen("/System/Library/PrivateFrameworks/MobileCoreServices.framework/MobileCoreServices",
+               RTLD_LAZY | RTLD_GLOBAL);
+        lsClass = objc_getClass("LSApplicationWorkspace");
+    }
+    if (lsClass) {
+        STHookMethodChecked(lsClass, sel_registerName("openURL:"),
+            (IMP)STLSOpenOneHook, (IMP *)&gOrigLSOpenOne, 1);
+        STHookMethodChecked(lsClass, sel_registerName("openURL:withOptions:"),
+            (IMP)STLSOpenTwoHook, (IMP *)&gOrigLSOpenTwo, 2);
+        STHookMethodChecked(lsClass, sel_registerName("openURL:withOptions:error:"),
+            (IMP)STLSOpenThreeHook, (IMP *)&gOrigLSOpenThree, 3);
+        STHookMethodChecked(lsClass, sel_registerName("openURL:withOptions:configuration:error:"),
+            (IMP)STLSOpenConfigHook, (IMP *)&gOrigLSOpenConfig, 4);
+        STHookMethodChecked(lsClass, sel_registerName("openSensitiveURL:withOptions:"),
+            (IMP)STLSSensitiveTwoHook, (IMP *)&gOrigLSSensitiveTwo, 2);
+        STHookMethodChecked(lsClass, sel_registerName("openSensitiveURL:withOptions:error:"),
+            (IMP)STLSSensitiveThreeHook, (IMP *)&gOrigLSSensitiveThree, 3);
+        STHookMethodChecked(lsClass, sel_registerName("canOpenURL:"),
+            (IMP)STLSCanOpenOneHook, (IMP *)&gOrigLSCanOpenOne, 1);
+        STHookMethodChecked(lsClass, sel_registerName("canOpenURL:withOptions:"),
+            (IMP)STLSCanOpenTwoHook, (IMP *)&gOrigLSCanOpenTwo, 2);
+    }
+    if (!STIsSpringBoardProcess()) return;
+    Class sbClass = objc_getClass("SpringBoard");
+    SEL sbSel = sel_registerName("application:openURL:options:");
+    if (sbClass && STMethodDefinedInClass(sbClass, sbSel))
+        STHookMethodChecked(sbClass, sbSel, (IMP)STSBOpenURLHook,
+                            (IMP *)&gOrigSBOpenURL, 3);
+    for (NSString *cn in @[@"FBSystemService", @"FBSOpenApplicationService",
+                           @"SBApplicationController"]) {
+        Class fc = objc_getClass(cn.UTF8String);
+        if (!fc) continue;
+        for (NSString *sn in @[@"openURL:options:", @"openURL:withOptions:"])
+            STHookFBMethod(fc, sn, (IMP)STFBOpenTwoHook);
+        for (NSString *sn in @[@"openApplication:options:completion:",
+                               @"openURL:options:completion:",
+                               @"openURL:withOptions:completion:"])
+            STHookFBMethod(fc, sn, (IMP)STFBOpenThreeHook);
+        for (NSString *sn in @[@"openURL:options:originator:completion:",
+                               @"openApplication:options:originator:completion:",
+                               @"openURL:withOptions:originator:completion:"])
+            STHookFBMethod(fc, sn, (IMP)STFBOpenFourHook);
+    }
+}
 
 %ctor {
     @autoreleasepool {
@@ -222,7 +480,7 @@ static BOOL STURLIsOurs(NSURL *url) {
             %init(URLSchemeHooks);
             %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
         }
-        if (NSClassFromString(@"LSApplicationWorkspace")) %init(URLWorkspaceHooks);
+        STInstallExtraURLHooks(); // LS 全变体 + SB 代理 + FB 打开服务（手工签名校验装钩）
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
             if (NSClassFromString(@"SpringBoard"))
                 %init(STInterfaceOrientationHooks);
