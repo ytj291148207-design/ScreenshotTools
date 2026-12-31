@@ -606,7 +606,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // （杀进程/隔半小时）仍按旧口径落位。
 @interface ScreenshotToolsSettingsController : PSListController
 @property(nonatomic, strong) UIView *brandHeader;
-@property(nonatomic, strong) NSArray *stSpecifiers;
+@property(nonatomic, strong) NSMutableArray *stSpecifiers;
 @end
 
 @implementation ScreenshotToolsSettingsController
@@ -637,7 +637,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (image) [specifier setProperty:image forKey:@"iconImage"];
     return specifier;
 }
-- (NSArray *)specifiers {
+// 不能重写 specifiers getter：PSListController 数据源读的是
+// 父类自己的 _specifiers ivar，不走子类 getter。旧版只重写
+// getter、从不 setSpecifiers，父类数组一直是空，首页只剩
+// 品牌头一片空白（GameCard 源码注释同款坑）。这里只做
+// 构建，viewDidLoad/viewWillAppear 里显式 setSpecifiers。
+- (NSMutableArray *)st_buildSpecifiers {
     if (self.stSpecifiers) return self.stSpecifiers;
     // 插件开关：PSSwitchCell 原生开关，get/set 走偏好域，
     // 与旧自绘开关同一口径（写 ST_MASTER_KEY + 广播）。
@@ -668,7 +673,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // 首页两组（夕熙定）：第一组 插件开关/触发模式/套壳功能/
     // 水印功能/编辑工具/动作按键/底部按键/翻译服务/OCR服务/
     // AI服务；第二组 URL链接/口味调节/图标更改/素材跳转。
-    self.stSpecifiers = @[
+    self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
         master,
         [self st_linkNamed:@"触发模式" icon:@"magic"
@@ -709,8 +714,26 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                       tint:UIColor.systemPurpleColor
                     detail:STCustomIconSettingsController.class],
         assets,
-    ];
+    ] mutableCopy];
     return self.stSpecifiers;
+}
+- (void)st_ensureSpecifiers {
+    if ([super specifiers].count == 0)
+        [self setSpecifiers:[self st_buildSpecifiers]];
+}
+- (void)st_didBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    if (!self.isViewLoaded || !self.view.window) return;
+    // 后台回前台不重走 viewWillAppear，PSListController 表格
+    // 有时只剩页头（GameCard 同款现象），补一次恢复+重绘。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.isViewLoaded || !self.view.window) return;
+        [self st_ensureSpecifiers];
+        [self.tableView reloadData];
+    });
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 - (id)readPreferenceValue:(PSSpecifier *)specifier {
     CFPreferencesAppSynchronize(ST_DOMAIN);
@@ -735,6 +758,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self st_ensureSpecifiers];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(st_didBecomeActive:)
+            name:UIApplicationDidBecomeActiveNotification
+          object:nil];
     self.title = @"截图工具";
     STMigrateLegacyAssetFoldersIfNeeded();
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
@@ -832,7 +860,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     // 开关状态可能被别处改过，回首页重读一遍 specifier 值。
-    [self reloadSpecifiers];
+    // 不能用 reloadSpecifiers：它会按 Root.plist 重载（本包
+    // 没有），把代码构建的数组清成空白。ensure+reloadData。
+    [self st_ensureSpecifiers];
+    [self.tableView reloadData];
     // 首页每次成为栈顶都尝试恢复兜底（父子链正常时系统
     // 自己停在子页，这里根本不会成为栈顶）；手动返回才清。
     STSettingsNavMaybeRestore(self);
