@@ -912,6 +912,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [master setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
     [master setProperty:@"STPluginEnabled" forKey:@"key"];
     [master setProperty:@"com.netskao.screenshottools" forKey:@"defaults"];
+    // 原生开关无 default 时偏好域无值会按关显示/回写；总开关
+    // 默认开，与 STMasterEnabled 无值默认 YES 同口径。
+    [master setProperty:@YES forKey:@"default"];
     // 素材跳转：按钮行，点按跳 Filza 素材根目录（旧口径）。
     PSSpecifier *assets = [PSSpecifier
         preferenceSpecifierNamed:@"素材跳转"

@@ -1044,6 +1044,15 @@ static inline BOOL STOCRFilterSpacesEnabled(void) {
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
 FOUNDATION_EXPORT void STSetForcedActiveState(BOOL forced);
 static inline BOOL STMasterEnabled(void) {
+    // 总开关以偏好域为准，不走 STPreferenceBool 的共享镜像优先：
+    // 镜像只在 ST_CHANGED/装监听时刷新，通知漏掉时旧镜像（关）
+    // 会压过设置里已打开的开关，触发全失效还查不出。调用方
+    // 触发前已 STSyncPreferences，设置页读前已同步；偏好域无值
+    // 才退镜像、再退默认开。
+    id value = CFBridgingRelease(
+        CFPreferencesCopyAppValue(ST_MASTER_KEY, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class])
+        return [value boolValue];
     return STRawEnabled(ST_MASTER_KEY);
 }
 static inline CGFloat STFloatValue(CFStringRef key, CGFloat defaultValue) {

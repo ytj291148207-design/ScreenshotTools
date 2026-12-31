@@ -2086,6 +2086,13 @@ static const char STGlowOriginalImageKey;
 // 视图树（底部条/卡片/图标）已建好，不再同步重建。
 - (void)adoptImage:(UIImage *)image mode:(STSnapMode)mode
            instant:(BOOL)instant {
+    // 待命预建层挂在窗口里时 hidden=YES（scheduleStandbyCrop），
+    // 领用上屏必须改回 NO：漏了这一步所有触发（截屏拦截/锁屏
+    // 长按/URL/鱿鱼 Snapper 通知）都进看不见的会话，再触发只
+    // 是 toggle 取消隐形会话，观感就是触发模式全失效。
+    self.hidden = NO;
+    self.alpha = 1;
+    self.userInteractionEnabled = YES;
     _image = image; _mode = mode; _instant = instant;
     _bg.image = image;
     _bg.hidden = (mode == STSnapStandard);
@@ -2101,6 +2108,7 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)presentAnimated {
+    self.hidden = NO; // 预建待命层 hidden=YES，上屏兜底改回
     // 不再重复 applyAppearance：init 刚刷过（同一 runloop、
     // 设置不可能中途变），旧版触发首帧把偏好读+按键遍历
     // 做两遍。深浅切换走 traitCollectionDidChange 刷新。
