@@ -474,6 +474,156 @@ static void STInstallExtraURLHooks(void) {
     }
 }
 
+// ---------------------------------------------------------------- 设置重开自动推回插件页
+// 真机实证：插件子页回桌面后重开设置，系统只恢复到系统设置
+// 首页，插件首页那层也被重置掉，要重新找插件点进去才恢复
+// 子页。设置 bundle 那时还没加载、恢复代码没机会跑；tweak
+// 经 UIKit 过滤本就注入设置进程，由这里在设置回前台时把
+// 插件首页推回去，子页链恢复仍走 Settings.m 的保存路径。
+// 只在保存路径非空且半小时内（时间戳由 Settings.m 保存时
+// 写、进后台刷新）才推：隔天开设置找 Wi-Fi 不被拽进插件；
+// 手动退出插件/返回插件首页时路径已被清，不会误推。栈里
+// 已有插件页（进程没死、只是切回来）或已进系统子页
+// （Wi-Fi 等，栈深 >1）一律不动。
+static BOOL gSTSettingsRestoreAttempted;
+static NSInteger gSTSettingsRestoreTries;
+static BOOL STSettingsSavedPathIsFresh(void) {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    id path = CFBridgingRelease(CFPreferencesCopyAppValue(
+        CFSTR("STSettingsNavPath"), ST_DOMAIN));
+    if (![path isKindOfClass:NSArray.class] || ![path count])
+        return NO;
+    id savedAt = CFBridgingRelease(CFPreferencesCopyAppValue(
+        CFSTR("STSettingsNavSavedAt"), ST_DOMAIN));
+    if (![savedAt isKindOfClass:NSNumber.class]) return NO;
+    NSTimeInterval age = [NSDate date].timeIntervalSince1970 -
+        [savedAt doubleValue];
+    return age >= 0 && age < 30 * 60;
+}
+// 设置 bundle 未加载时手动加载：jbroot 从本 dylib 自身路径
+// 推导（无根 /var/jb、隐根随机 jbroot、rootful 空前缀同一
+// 口径），推不出再试 /var/jb 与空前缀。
+static Class STSettingsHomeClass(void) {
+    Class cls = NSClassFromString(@"ScreenshotToolsSettingsController");
+    if (cls) return cls;
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    Dl_info info;
+    if (dladdr((const void *)STSettingsHomeClass, &info) &&
+        info.dli_fname) {
+        NSString *path = [NSString stringWithUTF8String:info.dli_fname];
+        for (NSString *marker in @[@"/Library/MobileSubstrate/",
+                                   @"/usr/lib/TweakInject/",
+                                   @"/Library/TweakInject/"]) {
+            NSRange r = [path rangeOfString:marker];
+            if (r.location != NSNotFound) {
+                [roots addObject:[path substringToIndex:r.location]];
+                break;
+            }
+        }
+    }
+    [roots addObjectsFromArray:@[@"/var/jb", @""]];
+    for (NSString *root in roots) {
+        NSString *bundlePath = [root stringByAppendingString:
+            @"/Library/PreferenceBundles/"
+            @"ScreenshotToolsSettings.bundle"];
+        NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
+        if (bundle && [bundle load]) break;
+    }
+    return NSClassFromString(@"ScreenshotToolsSettingsController");
+}
+// 在窗口层级里找设置根导航：栈深 1（停在系统设置首页）、
+// 栈里没有插件页的导航控制器；多个候选（iPad 分屏）优先
+// 栈顶类名像设置列表的。
+static UINavigationController *STSettingsRootNav(void) {
+    NSMutableArray<UIViewController *> *queue = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.rootViewController)
+                [queue addObject:window.rootViewController];
+    }
+    NSMutableArray<UINavigationController *> *candidates =
+        [NSMutableArray array];
+    while (queue.count) {
+        UIViewController *vc = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([vc isKindOfClass:UINavigationController.class]) {
+            UINavigationController *nav = (UINavigationController *)vc;
+            BOOL hasPluginPage = NO;
+            for (UIViewController *page in nav.viewControllers)
+                if ([NSStringFromClass(page.class) hasPrefix:@"ST"] ||
+                    [NSStringFromClass(page.class) hasPrefix:
+                        @"ScreenshotTools"])
+                    hasPluginPage = YES;
+            if (!hasPluginPage && nav.viewControllers.count == 1 &&
+                nav.view.window)
+                [candidates addObject:nav];
+        }
+        [queue addObjectsFromArray:vc.childViewControllers];
+        if (vc.presentedViewController)
+            [queue addObject:vc.presentedViewController];
+    }
+    for (UINavigationController *nav in candidates) {
+        NSString *top = NSStringFromClass(
+            nav.topViewController.class);
+        if ([top containsString:@"Prefs"] ||
+            [top containsString:@"Settings"] ||
+            [top containsString:@"List"] ||
+            [top containsString:@"Root"])
+            return nav;
+    }
+    return candidates.firstObject;
+}
+static void STSettingsRestoreAttempt(void) {
+    if (gSTSettingsRestoreAttempted) return;
+    if (!STSettingsSavedPathIsFresh()) {
+        gSTSettingsRestoreAttempted = YES;
+        return;
+    }
+    UINavigationController *nav = STSettingsRootNav();
+    // 窗口/导航还没建好或顶上有弹窗（密码等）：等重试再推，
+    // 免把恢复机会一次耗掉；但重试封顶，用户已点进系统子页
+    // （Wi-Fi 等）就放弃本次，不在之后回首页时又把人拽走。
+    if (!nav || nav.topViewController.presentedViewController) {
+        if (++gSTSettingsRestoreTries >= 3)
+            gSTSettingsRestoreAttempted = YES;
+        return;
+    }
+    Class cls = STSettingsHomeClass();
+    if (!cls) return;
+    gSTSettingsRestoreAttempted = YES;
+    UIViewController *home = [[cls alloc] init];
+    if (!home) return;
+    // 不带动画直接落位，首页 appear 时按保存链恢复子页，
+    // 观感就是重开设置直接回到离开时的子页。
+    [nav pushViewController:home animated:NO];
+}
+static void STInstallSettingsRestore(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier
+            isEqualToString:@"com.apple.Preferences"])
+        return;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+        object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(__unused NSNotification *note) {
+            gSTSettingsRestoreAttempted = NO;
+            gSTSettingsRestoreTries = 0;
+        }];
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(__unused NSNotification *note) {
+            // 冷启动回前台时窗口可能还没建好，稍后重试两次；
+            // 已推回/路径不新鲜时尝试函数直接返回，零副作用。
+            STSettingsRestoreAttempt();
+            for (NSNumber *delay in @[@0.3, @0.8])
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        STSettingsRestoreAttempt();
+                    });
+        }];
+}
+
 %ctor {
     @autoreleasepool {
         if (NSClassFromString(@"UIApplication")) {
@@ -481,6 +631,7 @@ static void STInstallExtraURLHooks(void) {
             %init(STForcedActiveStateHooks);   // 默认不改变状态；仅输入窗口期间由 gSTForceActiveState 临时报告 Active
         }
         STInstallExtraURLHooks(); // LS 全变体 + SB 代理 + FB 打开服务（手工签名校验装钩）
+        STInstallSettingsRestore(); // 设置进程内：重开设置自动推回插件页（非设置进程直接返回）
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
             if (NSClassFromString(@"SpringBoard"))
                 %init(STInterfaceOrientationHooks);

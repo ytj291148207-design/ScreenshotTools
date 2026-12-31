@@ -195,7 +195,15 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 // 只有确认手动返回首页/手动退出插件才清保存：手动 pop
 // 在 App 前台发生且此前没带子页进过后台；系统重置发生在
 // 后台或带子页进后台之后，不误清、不误判手动。
+// 还有一层（真机实证）：子页回桌面后重开设置，系统只恢复
+// 到系统设置首页、插件首页那层也没了，要重新找插件点进去
+// 才恢复子页。本 bundle 那时还没被加载、代码根本没机会跑，
+// 所以由注入设置进程的 tweak（Tweak.xm）在设置回前台时先
+// 把插件首页推回去，子页再走这里的恢复。保存时一并记时间
+// 戳，tweak 只在半小时内自动推回，隔天开设置找 Wi-Fi 不
+// 被拽进插件；手动退出/返回首页时时间戳随路径一起清。
 #define ST_SETTINGS_NAV_PATH_KEY CFSTR("STSettingsNavPath")
+#define ST_SETTINGS_NAV_SAVED_AT_KEY CFSTR("STSettingsNavSavedAt")
 static BOOL STSettingsNavManualPop;
 static BOOL STSettingsNavBackgroundedWithSubpage;
 static __weak UINavigationController *STSettingsNavWeakNav;
@@ -256,10 +264,18 @@ static void STSettingsNavSaveFrom(UIViewController *from) {
     CFPreferencesSetAppValue(ST_SETTINGS_NAV_PATH_KEY,
         path.count ? (__bridge CFPropertyListRef)path : NULL,
         ST_DOMAIN);
+    // 时间戳给 tweak 的自动推回判新鲜度（进后台兜底保存会
+    // 把它刷新到回桌面那一刻）；链为空时一并清掉。
+    CFPreferencesSetAppValue(ST_SETTINGS_NAV_SAVED_AT_KEY,
+        path.count ? (__bridge CFPropertyListRef)
+            @([NSDate date].timeIntervalSince1970) : NULL,
+        ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
 static void STSettingsNavClear(void) {
     CFPreferencesSetAppValue(ST_SETTINGS_NAV_PATH_KEY, NULL,
+                             ST_DOMAIN);
+    CFPreferencesSetAppValue(ST_SETTINGS_NAV_SAVED_AT_KEY, NULL,
                              ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }

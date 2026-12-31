@@ -809,23 +809,31 @@ static UIImage *STCropImage(UIImage *image, CGRect rect, CGSize boundsSize) {
     px = CGRectIntersection(CGRectMake(x0, y0, x1 - x0, y1 - y0),
                             CGRectMake(0, 0, pw, ph));
     if (px.size.width < 1 || px.size.height < 1) return nil;
-    CGImageRef cropped = CGImageCreateWithImageInRect(image.CGImage, px);
-    if (!cropped) return nil;
     CGFloat cropScale = pw / boundsSize.width;
-    UIImage *sub = [UIImage imageWithCGImage:cropped
-                                       scale:cropScale
-                                 orientation:UIImageOrientationUp];
-    CGImageRelease(cropped);
-    // 必须把裁图重绘成独立位图：抓屏图是 IOSurface 后备，子图直接给
-    // UIImageView 显示（贴图/编辑）会黑屏/只剩顶部一条，而复制/保存
-    // 编码时强制渲染所以正常（run #268 冻结贴图/编辑黑图）。
+    CGSize cropSize = CGSizeMake(px.size.width / cropScale,
+                                 px.size.height / cropScale);
+    // 裁图必须整图偏移绘制，绝不能先 CGImageCreateWithImageInRect
+    // 切子图再 drawInRect：#384 起触发/重抓图不再整屏重绘、原样
+    // 是 IOSurface 后备，子图绘制出来是黑图（百度 OCR 与系统
+    // Vision 双双「未识别到文字」，而设置里运行识别测试用的是
+    // 自绘位图所以成功——2026-12-31 bug2）。整图 drawInRect 是
+    // 表面 blit、偏移后只落选区像素，独立位图照样脱离 IOSurface
+    // （贴图/编辑黑屏同理解决，run #268），且不付整屏重绘代价。
+    // 方向按像素坐标口径固定 Up，与旧子图行为一致。
+    UIImage *full = [UIImage imageWithCGImage:image.CGImage
+                                        scale:cropScale
+                                  orientation:UIImageOrientationUp];
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = cropScale;
     fmt.opaque = YES;
     UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:sub.size format:fmt];
+        [[UIGraphicsImageRenderer alloc] initWithSize:cropSize format:fmt];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [sub drawInRect:CGRectMake(0, 0, sub.size.width, sub.size.height)];
+        CGContextTranslateCTM(ctx.CGContext,
+                              -px.origin.x / cropScale,
+                              -px.origin.y / cropScale);
+        [full drawInRect:CGRectMake(0, 0, pw / cropScale,
+                                    ph / cropScale)];
     }];
 }
 
@@ -3978,17 +3986,30 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                        dispatch_get_main_queue(), ^{
             UIImage *shot = STCaptureScreenNow();
             if (shot.CGImage && !STImageIsMostlyBlack(shot)) {
-                completion(STCropScreenImage(shot, rect, boundsSize, rotation));
-                return;
+                UIImage *crop = STCropScreenImage(shot, rect,
+                                                  boundsSize, rotation);
+                // 裁图也要黑检：整屏不黑不代表裁下的是真像素
+                // （IOSurface 子图黑图就是整屏正常、裁图全黑，
+                // 旧版标准模式不查裁图直接交付，OCR 双空）。
+                // 黑裁图落到下面重试/回退，不交付。
+                if (crop && !STImageIsMostlyBlack(crop)) {
+                    completion(crop);
+                    return;
+                }
+                STDiagLog(@"obtainCrop standard crop black, retry");
             }
-            // 抓到黑图/空图：等合成器稳定后重试一次，仍黑则回退触发时
-            // 已抓的整屏图裁切（画面是触发瞬间而非确认瞬间，标准模式
-            // 实时变化的取舍：宁可旧一帧也不能给黑图）。
+            // 抓到黑图/空图/黑裁图：等合成器稳定后重试一次，仍黑则
+            // 回退触发时已抓的整屏图裁切（画面是触发瞬间而非确认
+            // 瞬间，标准模式实时变化的取舍：宁可旧一帧也不能给黑图）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 UIImage *retry = STCaptureScreenNow();
-                if (retry.CGImage && !STImageIsMostlyBlack(retry))
-                    completion(STCropScreenImage(retry, rect, boundsSize, rotation));
+                UIImage *crop = (retry.CGImage &&
+                                 !STImageIsMostlyBlack(retry))
+                    ? STCropScreenImage(retry, rect, boundsSize, rotation)
+                    : nil;
+                if (crop && !STImageIsMostlyBlack(crop))
+                    completion(crop);
                 else
                     completion(STCropImage(sessionImage, rect, boundsSize));
             });
