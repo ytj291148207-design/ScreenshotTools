@@ -1584,6 +1584,17 @@ static const CGFloat STCardButtonW = 54.0;
         [_barScroll addSubview:btn];
     }
     _barButtonCount = slot;
+    // 按键间竖分隔线（照参考图）：上下内缩 10pt、0.5pt，
+    // 按键全建完后再加，压在按键之上不被相邻按键盖掉半边；
+    // layoutBarAnimated 随 startX（居中/滚动偏移）同步重排，
+    // 颜色由 applyAppearance 按明暗刷新。
+    for (NSUInteger i = 1; i < slot; i++) {
+        UIView *sep = [[UIView alloc] initWithFrame:
+            CGRectMake(i * STCardButtonW - 0.25, 10, 0.5, STCardToolsH - 20)];
+        sep.backgroundColor = UIColor.separatorColor;
+        sep.userInteractionEnabled = NO;
+        [_barScroll addSubview:sep];
+    }
     _barScroll.contentSize = CGSizeMake(slot * STCardButtonW, STCardToolsH);
     [self addSubview:_bar];
 }
@@ -1819,7 +1830,10 @@ static const char STGlowOriginalImageKey;
         }
     }
     for (UIView *v in _barScroll.subviews) {
-        if (![v isKindOfClass:UIButton.class]) continue;
+        if (![v isKindOfClass:UIButton.class]) { // 按键间竖分隔线
+            v.backgroundColor = [fg colorWithAlphaComponent:0.18];
+            continue;
+        }
         for (UIView *sub in v.subviews) {
             if ([sub isKindOfClass:UIImageView.class])
                 ((UIImageView *)sub).tintColor = fg;
@@ -1831,7 +1845,7 @@ static const char STGlowOriginalImageKey;
     _bottomBar.backgroundColor = cardBG;
     for (UIView *v in _bottomBar.subviews) {
         if (![v isKindOfClass:UIButton.class]) { // 分隔线
-            v.backgroundColor = [fg colorWithAlphaComponent:0.14];
+            v.backgroundColor = [fg colorWithAlphaComponent:0.18];
             continue;
         }
         for (UIView *sub in v.subviews) {
@@ -1926,13 +1940,17 @@ static const char STGlowOriginalImageKey;
         [btn addTarget:self action:@selector(bottomBarTapped:)
       forControlEvents:UIControlEventTouchUpInside];
         [_bottomBar addSubview:btn];
-        if (i > 0) { // 分隔线
-            UIView *sep = [[UIView alloc] initWithFrame:
-                CGRectMake(i * bw - 0.25, 10, 0.5, barH - 20)];
-            sep.backgroundColor = UIColor.separatorColor; // applyAppearance 按明暗刷新
-            sep.userInteractionEnabled = NO;
-            [_bottomBar addSubview:sep];
-        }
+    }
+    // 按键间竖分隔线：按键全建完后再加，压在按键之上不被
+    // 相邻按键盖掉半边（旧版夹在按键间加，0.5pt 只露 0.25pt
+    // 近乎看不见）；上下内缩 10pt，layoutBottomBar 同步重排，
+    // 颜色由 applyAppearance 按明暗刷新。
+    for (NSUInteger i = 1; i < _bottomBarButtonCount; i++) {
+        UIView *sep = [[UIView alloc] initWithFrame:
+            CGRectMake(i * bw - 0.25, 10, 0.5, barH - 20)];
+        sep.backgroundColor = UIColor.separatorColor;
+        sep.userInteractionEnabled = NO;
+        [_bottomBar addSubview:sep];
     }
     [self addSubview:_bottomBar];
 }
@@ -2444,9 +2462,14 @@ static const char STGlowOriginalImageKey;
     _barScroll.frame = CGRectMake(0, STCardHeaderH + 1, barW, STCardToolsH);
     CGFloat contentW = (CGFloat)_barButtonCount * STCardButtonW;
     CGFloat startX = contentW < barW ? (barW - contentW) / 2.0 : 8.0;
-    NSUInteger slot = 0;
+    NSUInteger slot = 0, sepSlot = 0;
     for (UIView *v in _barScroll.subviews) {
-        if (![v isKindOfClass:UIButton.class]) continue;
+        if (![v isKindOfClass:UIButton.class]) { // 竖分隔线随按键居中偏移
+            sepSlot++;
+            v.frame = CGRectMake(startX + sepSlot * STCardButtonW - 0.25,
+                                 10, 0.5, STCardToolsH - 20);
+            continue;
+        }
         v.frame = CGRectMake(startX + slot * STCardButtonW, 0,
                              STCardButtonW, STCardToolsH);
         [self layoutButtonContent:(UIButton *)v

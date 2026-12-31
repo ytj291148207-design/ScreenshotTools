@@ -11,6 +11,7 @@ UIImage *STIconNamedSized(NSString *name, CGFloat pointSize);
 #import "WatermarkZip.h"
 #import "STBaiduTutorialImage.h"
 #import "STBaiduOCRTutorialImage.h"
+#import "STAboutImages.h"
 
 #import "../STShared.h"
 #import "../STWatermark.h"
@@ -307,7 +308,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",
-            @"STBaiduOCRTutorialController"]];
+            @"STBaiduOCRTutorialController", @"STQQGroupQRController"]];
     });
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
@@ -780,6 +781,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 @interface STBaiduOCRTutorialController : STBaiduTutorialController
 @end
+// QQ交流群二维码大图：复用教程长图查看器（滚动/捏合/双击缩放）。
+@interface STQQGroupQRController : STBaiduTutorialController
+@end
 @interface STURLLinksSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *urlSwitch;
 @property(nonatomic, strong) UISwitch *urlEditSwitch;
@@ -929,9 +933,32 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                                                UIColor.systemOrangeColor);
     if (folder) [assets setProperty:folder forKey:@"iconImage"];
     [assets setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
+    // 关于组（夕熙 2027-01-01 定，照参考图）：开发者
+    // Ntonia（头像，点进越狱源）/支付宝投喂/QQ交流群。
+    // 行外观在 cellForRow 自定义（圆头像+粗体名+副标题+
+    // 右侧指南针），specifier 只占位计数；点按 didSelect
+    // 按 section/row 处理，不走 buttonAction。
+    PSSpecifier *aboutGroup =
+        [PSSpecifier groupSpecifierWithName:@"关于"];
+    [aboutGroup setProperty:@"ScreenshotTools © 2027 · by Ntonia"
+                     forKey:@"footerText"];
+    NSMutableArray *aboutRows = [NSMutableArray array];
+    for (NSString *name in @[@"Ntonia", @"支付宝投喂", @"QQ交流群"]) {
+        PSSpecifier *row = [PSSpecifier
+            preferenceSpecifierNamed:name
+                              target:self
+                                 set:NULL
+                                 get:NULL
+                              detail:Nil
+                                cell:PSButtonCell
+                                edit:Nil];
+        [row setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
+        [aboutRows addObject:row];
+    }
     // 首页两组（夕熙定）：第一组 插件开关/触发模式/套壳功能/
     // 水印功能/编辑工具/动作按键/底部按键/翻译服务/OCR服务/
-    // AI服务；第二组 URL链接/口味调节/图标更改/素材跳转。
+    // AI服务；第二组 URL链接/口味调节/图标更改/素材跳转；
+    // 底部第三组关于。
     self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
         master,
@@ -973,6 +1000,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                       tint:UIColor.systemPurpleColor
                     detail:STCustomIconSettingsController.class],
         assets,
+        aboutGroup,
+        aboutRows[0], aboutRows[1], aboutRows[2],
     ] mutableCopy];
     return self.stSpecifiers;
 }
@@ -990,10 +1019,83 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // 点触发模式/动作按键等行回桌面）。这里按行序取
 // detail 类手动实例化、挂 specifier+parent 再 push，
 // 父子链与原生挂法一致。
+- (void)st_openAboutURL:(NSString *)urlString title:(NSString *)title {
+    NSURL *url = [NSURL URLWithString:urlString];
+    __weak __typeof(self) weakSelf = self;
+    [UIApplication.sharedApplication openURL:url options:@{}
+        completionHandler:^(BOOL success) {
+        if (success) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:title
+                message:[NSString stringWithFormat:
+                    @"未能打开链接。\n%@", urlString]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"复制链接"
+                style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+                UIPasteboard.generalPasteboard.string = urlString;
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [weakSelf presentViewController:alert animated:YES
+                                 completion:nil];
+        });
+    }];
+}
+- (void)st_showQQGroupActionsFromCell:(UITableViewCell *)cell {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"QQ交流群"
+                         message:@"群号：237586131"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak __typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看二维码"
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) {
+        STQQGroupQRController *qr = [STQQGroupQRController new];
+        [weakSelf.navigationController pushViewController:qr
+                                                 animated:YES];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"复制群号"
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) {
+        UIPasteboard.generalPasteboard.string = @"237586131";
+        UIAlertController *done = [UIAlertController
+            alertControllerWithTitle:@"已复制群号"
+                             message:@"237586131"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction actionWithTitle:@"好"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [weakSelf presentViewController:done animated:YES
+                             completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    // iPad/横屏 actionSheet 需锚点，否则崩。
+    sheet.popoverPresentationController.sourceView = cell ?: self.view;
+    sheet.popoverPresentationController.sourceRect =
+        cell ? cell.bounds : self.view.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self st_ensureSpecifiers];
+    // 关于组（第三组）：开发者进越狱源、支付宝投喂开链接、
+    // QQ交流群弹看二维码/复制群号。
+    if (indexPath.section == 2) {
+        if (indexPath.row == 0)
+            [self st_openAboutURL:@"https://ntonia-ios.github.io/repo/"
+                            title:@"Ntonia"];
+        else if (indexPath.row == 1)
+            [self st_openAboutURL:
+                @"https://qr.alipay.com/fkx14677fe6nbkohqdscyc9"
+                            title:@"支付宝投喂"];
+        else if (indexPath.row == 2)
+            [self st_showQQGroupActionsFromCell:
+                [tableView cellForRowAtIndexPath:indexPath]];
+        return;
+    }
     NSMutableArray<PSSpecifier *> *rows = [NSMutableArray array];
     for (PSSpecifier *specifier in self.stSpecifiers)
         if (specifier.name.length) [rows addObject:specifier];
@@ -1003,7 +1105,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (flat >= rows.count) return;
     PSSpecifier *specifier = rows[flat];
     if (flat == 0) return; // 插件开关行：开关自己处理
-    if (flat == rows.count - 1) { // 素材跳转
+    if (indexPath.section == 1 && indexPath.row == 3) { // 素材跳转
         [self openAssetFolder];
         return;
     }
@@ -1060,7 +1162,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         selector:@selector(st_didBecomeActive:)
             name:UIApplicationDidBecomeActiveNotification
           object:nil];
-    self.title = @"截图工具";
+    self.title = @"ScreenshotTools";
     STMigrateLegacyAssetFoldersIfNeeded();
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
@@ -1110,7 +1212,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [col addArrangedSubview:icon];
 
     UILabel *title = [[UILabel alloc] init];
-    title.text = @"截图工具";
+    title.text = @"ScreenshotTools";
     title.font = [UIFont systemFontOfSize:22 weight:UIFontWeightHeavy];
     title.textColor = UIColor.labelColor;
     title.textAlignment = NSTextAlignmentCenter;
@@ -1213,6 +1315,179 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:text preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+// 关于组行外观照参考图：左侧 48pt 圆形图（开发者头像/
+// 支付宝蓝圆「支」/QQ 蓝圆字标），粗体名+灰色副标题，
+// 右侧指南针圆标。图片只解码/绘制一次静态缓存。
+- (NSArray<UIImage *> *)st_aboutRowImages {
+    static NSArray<UIImage *> *images;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGFloat size = 48.0;
+        UIGraphicsImageRendererFormat *fmt =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = UIScreen.mainScreen.scale;
+        fmt.opaque = NO;
+        // 头像：中心裁正方形后圆形裁剪。
+        UIImage *avatar = nil;
+        NSData *avatarData = [[NSData alloc]
+            initWithBase64EncodedString:
+                [NSString stringWithUTF8String:
+                    STDeveloperAvatarImageBase64] options:0];
+        UIImage *rawAvatar = avatarData.length
+            ? [UIImage imageWithData:avatarData] : nil;
+        if (rawAvatar) {
+            UIGraphicsImageRenderer *renderer =
+                [[UIGraphicsImageRenderer alloc]
+                    initWithSize:CGSizeMake(size, size) format:fmt];
+            avatar = [renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                CGRect rect = CGRectMake(0, 0, size, size);
+                [[UIBezierPath bezierPathWithOvalInRect:rect]
+                    addClip];
+                CGFloat side = MIN(rawAvatar.size.width,
+                                   rawAvatar.size.height);
+                CGFloat scale = size / MAX(side, 1.0);
+                CGSize drawn = CGSizeMake(
+                    rawAvatar.size.width * scale,
+                    rawAvatar.size.height * scale);
+                [rawAvatar drawInRect:CGRectMake(
+                    (size - drawn.width) / 2.0,
+                    (size - drawn.height) / 2.0,
+                    drawn.width, drawn.height)];
+            }];
+        }
+        // 支付宝/QQ：品牌蓝圆 + 白色字标（无现成 logo 素材，
+        // 不拿 SF Symbol 凑）。
+        UIImage *(^badge)(NSString *, UIColor *, CGFloat) =
+            ^UIImage *(NSString *text, UIColor *bg, CGFloat fontSize) {
+            UIGraphicsImageRenderer *renderer =
+                [[UIGraphicsImageRenderer alloc]
+                    initWithSize:CGSizeMake(size, size) format:fmt];
+            return [renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                CGRect rect = CGRectMake(0, 0, size, size);
+                [bg setFill];
+                [[UIBezierPath bezierPathWithOvalInRect:rect] fill];
+                NSDictionary *attrs = @{
+                    NSFontAttributeName: [UIFont
+                        systemFontOfSize:fontSize
+                                  weight:UIFontWeightBold],
+                    NSForegroundColorAttributeName: UIColor.whiteColor,
+                };
+                CGSize textSize = [text sizeWithAttributes:attrs];
+                [text drawAtPoint:CGPointMake(
+                    (size - textSize.width) / 2.0,
+                    (size - textSize.height) / 2.0)
+                   withAttributes:attrs];
+            }];
+        };
+        UIImage *alipay = badge(@"支",
+            [UIColor colorWithRed:0.0 green:0.47 blue:1.0 alpha:1.0],
+            24.0);
+        UIImage *qq = badge(@"QQ",
+            [UIColor colorWithRed:0.07 green:0.62 blue:0.95 alpha:1.0],
+            19.0);
+        images = @[avatar ?: alipay, alipay, qq];
+    });
+    return images;
+}
+- (UIImage *)st_aboutCompassImage {
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGFloat size = 26.0;
+        UIGraphicsImageRendererFormat *fmt =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = UIScreen.mainScreen.scale;
+        fmt.opaque = NO;
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(size, size) format:fmt];
+        image = [renderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *ctx) {
+            UIColor *color = UIColor.tertiaryLabelColor;
+            CGRect circle = CGRectInset(
+                CGRectMake(0, 0, size, size), 1.5, 1.5);
+            UIBezierPath *ring =
+                [UIBezierPath bezierPathWithOvalInRect:circle];
+            ring.lineWidth = 1.4;
+            [color setStroke];
+            [ring stroke];
+            // 指南针针：东北-西南菱形，东北半实心。
+            CGPoint center = CGPointMake(size / 2.0, size / 2.0);
+            CGFloat r = size * 0.30;
+            CGFloat d = r * 0.7071;
+            CGFloat w = size * 0.085;
+            UIBezierPath *needle = [UIBezierPath bezierPath];
+            [needle moveToPoint:CGPointMake(center.x + d,
+                                            center.y - d)];
+            [needle addLineToPoint:CGPointMake(center.x + w,
+                                               center.y + w)];
+            [needle addLineToPoint:CGPointMake(center.x - d,
+                                               center.y + d)];
+            [needle addLineToPoint:CGPointMake(center.x - w,
+                                               center.y - w)];
+            [needle closePath];
+            [color setFill];
+            [needle fill];
+        }];
+        image = [image imageWithRenderingMode:
+            UIImageRenderingModeAlwaysOriginal];
+    });
+    return image;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 2) return 68.0;
+    // PSListController 未必实现行高代理，落空调用会闪退；
+    // 没实现就用表格默认行高（与不重写时系统口径一致）。
+    if ([PSListController instancesRespondToSelector:
+            @selector(tableView:heightForRowAtIndexPath:)])
+        return [super tableView:tableView
+            heightForRowAtIndexPath:indexPath];
+    return tableView.rowHeight > 0 ? tableView.rowHeight : 44.0;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+    cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != 2)
+        return [super tableView:tableView
+            cellForRowAtIndexPath:indexPath];
+    static NSArray<NSArray<NSString *> *> *titles;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        titles = @[
+            @[@"Ntonia", @"ntonia-ios.github.io/repo"],
+            @[@"支付宝投喂", @"点击打开支付宝投喂"],
+            @[@"QQ交流群", @"237586131"],
+        ];
+    });
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content =
+        [UIListContentConfiguration subtitleCellConfiguration];
+    NSArray<NSString *> *row = titles[MIN(indexPath.row, 2)];
+    content.text = row[0];
+    content.textProperties.font = [UIFont
+        systemFontOfSize:17.0 weight:UIFontWeightBold];
+    content.textProperties.color = UIColor.labelColor;
+    content.secondaryText = row[1];
+    content.secondaryTextProperties.font =
+        [UIFont systemFontOfSize:13.0];
+    content.secondaryTextProperties.color =
+        UIColor.secondaryLabelColor;
+    content.image = [self st_aboutRowImages][MIN(indexPath.row, 2)];
+    content.imageProperties.maximumSize = CGSizeMake(48, 48);
+    content.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
+    content.imageProperties.cornerRadius = 24.0;
+    content.imageToTextPadding = 14.0;
+    cell.contentConfiguration = content;
+    UIImageView *compass = [[UIImageView alloc]
+        initWithImage:[self st_aboutCompassImage]];
+    compass.frame = CGRectMake(0, 0, 26, 26);
+    compass.contentMode = UIViewContentModeScaleAspectFit;
+    cell.accessoryView = compass;
+    return cell;
 }
 - (void)tableView:(UITableView *)tableView
     willDisplayCell:(UITableViewCell *)cell
@@ -4123,6 +4398,16 @@ static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
 }
 - (NSString *)tutorialAccessibilityLabel {
     return @"百度 OCR 获取教程长图";
+}
+@end
+
+@implementation STQQGroupQRController
+- (NSString *)tutorialTitle { return @"QQ交流群"; }
+- (UIImage *)tutorialImage {
+    return STBaiduTutorialImageFromBase64(STQQGroupQRImageBase64);
+}
+- (NSString *)tutorialAccessibilityLabel {
+    return @"QQ交流群二维码，群号 237586131";
 }
 @end
 
