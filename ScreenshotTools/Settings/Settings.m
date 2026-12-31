@@ -1045,16 +1045,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self st_ensureSpecifiers];
     // 关于组（第三组）：源头像行进越狱源、QQ交流群点按
-    // 直接进群（mqqapi 群卡片，无二维码页）、投喂开支付宝链接。
+    // 直接进群（qun.qq.com 分享链接，无二维码页）、投喂开支付宝链接。
     if (indexPath.section == 2) {
         if (indexPath.row == 0)
             [self st_openAboutURL:@"https://ntonia-ios.github.io/repo/"
                             title:@"Ntonia"];
         else if (indexPath.row == 1)
             [self st_openAboutURL:
-                @"mqqapi://card/show_pslcard?src_type=internal"
-                @"&version=1&uin=237586131&card_type=group"
-                @"&source=qrcode"
+                @"https://qun.qq.com/universal-share/share?ac=1&authKey=WEvl1OuTMb2FHy5ffMww8UuTpVjsZrexoH%2BmhCOB3ZOdbeAg3ExW25hdX9UlKCc1&busi_data=eyJncm91cENvZGUiOiIyMzc1ODYxMzEiLCJ0b2tlbiI6Im5aUHRNKzJqZHQrdHZWTlUrU3hRclBPK0RtSlVERHY3Tk5MU2pBYWNUdGY0akVLMWlEdFMrNldickRoK2tSNGEiLCJ1aW4iOiIyOTExNDgyMDcifQ%3D%3D&data=B5D1Cv_c3walHSTZMlW6pl0yQNBEDpvNf89CMLyAkqmDpvwKAEqDmI18a81jiivAf6B4DyR6nisIjOTkl3bFtg&svctype=4&tempid=h5_group_info"
                             title:@"QQ交流群"];
         else if (indexPath.row == 2)
             [self st_openAboutURL:
@@ -1283,7 +1281,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 // 关于组行外观照参考图：左侧 48pt 圆形图（越狱源头像/
-// QQ 蓝圆字标/投喂无图透明占位），粗体名+灰色副标题，
+// QQ 群头像/投喂无图透明占位），粗体名+灰色副标题，
 // 右侧指南针圆标。图片只解码/绘制一次静态缓存。
 - (NSArray<UIImage *> *)st_aboutRowImages {
     static NSArray<UIImage *> *images;
@@ -1294,38 +1292,40 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             [UIGraphicsImageRendererFormat defaultFormat];
         fmt.scale = UIScreen.mainScreen.scale;
         fmt.opaque = NO;
-        // 源头像：中心裁正方形后圆形裁剪。
-        UIImage *avatar = nil;
-        NSData *avatarData = [[NSData alloc]
-            initWithBase64EncodedString:
-                [NSString stringWithUTF8String:
-                    STDeveloperAvatarImageBase64] options:0];
-        UIImage *rawAvatar = avatarData.length
-            ? [UIImage imageWithData:avatarData] : nil;
-        if (rawAvatar) {
+        // 头像：base64 解码后中心裁正方形、圆形裁剪。
+        UIImage *(^circularAvatar)(const char *) =
+            ^UIImage *(const char *base64) {
+            NSData *data = [[NSData alloc]
+                initWithBase64EncodedString:
+                    [NSString stringWithUTF8String:base64]
+                                      options:0];
+            UIImage *raw = data.length
+                ? [UIImage imageWithData:data] : nil;
+            if (!raw) return nil;
             UIGraphicsImageRenderer *renderer =
                 [[UIGraphicsImageRenderer alloc]
                     initWithSize:CGSizeMake(size, size) format:fmt];
-            avatar = [renderer imageWithActions:
+            return [renderer imageWithActions:
                 ^(UIGraphicsImageRendererContext *ctx) {
                 CGRect rect = CGRectMake(0, 0, size, size);
                 [[UIBezierPath bezierPathWithOvalInRect:rect]
                     addClip];
-                CGFloat side = MIN(rawAvatar.size.width,
-                                   rawAvatar.size.height);
+                CGFloat side = MIN(raw.size.width, raw.size.height);
                 CGFloat scale = size / MAX(side, 1.0);
-                CGSize drawn = CGSizeMake(
-                    rawAvatar.size.width * scale,
-                    rawAvatar.size.height * scale);
-                [rawAvatar drawInRect:CGRectMake(
+                CGSize drawn = CGSizeMake(raw.size.width * scale,
+                                          raw.size.height * scale);
+                [raw drawInRect:CGRectMake(
                     (size - drawn.width) / 2.0,
                     (size - drawn.height) / 2.0,
                     drawn.width, drawn.height)];
             }];
-        }
-        // QQ：品牌蓝圆 + 白色字标（无现成 logo 素材，
-        // 不拿 SF Symbol 凑）。投喂不显示支付宝字标，
-        // 透明占位保文字与上两行对齐。
+        };
+        UIImage *avatar =
+            circularAvatar(STDeveloperAvatarImageBase64);
+        UIImage *qqAvatar =
+            circularAvatar(STQQGroupAvatarImageBase64);
+        // QQ 群头像解码失败才退品牌蓝圆字标兜底。
+        // 投喂不显示支付宝字标，透明占位保文字对齐。
         UIImage *(^badge)(NSString *, UIColor *, CGFloat) =
             ^UIImage *(NSString *text, UIColor *bg, CGFloat fontSize) {
             UIGraphicsImageRenderer *renderer =
@@ -1357,7 +1357,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                 initWithSize:CGSizeMake(size, size) format:fmt];
         UIImage *blank = [blankRenderer imageWithActions:
             ^(UIGraphicsImageRendererContext *ctx) { (void)ctx; }];
-        images = @[avatar ?: qq, qq, blank];
+        images = @[avatar ?: qq, qqAvatar ?: qq, blank];
     });
     return images;
 }
