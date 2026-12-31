@@ -531,7 +531,7 @@ static UIViewController *STSettingsPageForName(NSString *name) {
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",
-            @"STBaiduOCRTutorialController", @"STQQGroupQRController"]];
+            @"STBaiduOCRTutorialController"]];
     });
     Class cls = NSClassFromString(name);
     if (!cls) return nil;

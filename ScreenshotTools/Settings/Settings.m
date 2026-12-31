@@ -308,7 +308,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",
-            @"STBaiduOCRTutorialController", @"STQQGroupQRController"]];
+            @"STBaiduOCRTutorialController"]];
     });
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
@@ -781,9 +781,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 @interface STBaiduOCRTutorialController : STBaiduTutorialController
 @end
-// QQ交流群二维码大图：复用教程长图查看器（滚动/捏合/双击缩放）。
-@interface STQQGroupQRController : STBaiduTutorialController
-@end
 @interface STURLLinksSettingsController : STSettingsTableController
 @property(nonatomic, strong) UISwitch *urlSwitch;
 @property(nonatomic, strong) UISwitch *urlEditSwitch;
@@ -934,7 +931,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (folder) [assets setProperty:folder forKey:@"iconImage"];
     [assets setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
     // 关于组（夕熙 2027-01-01 定，照参考图）：开发者
-    // Ntonia（头像，点进越狱源）/支付宝投喂/QQ交流群。
+    // Ntonia（源头像，点进越狱源）/QQ交流群（点按直接进群）/投喂。
     // 行外观在 cellForRow 自定义（圆头像+粗体名+副标题+
     // 右侧指南针），specifier 只占位计数；点按 didSelect
     // 按 section/row 处理，不走 buttonAction。
@@ -943,7 +940,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [aboutGroup setProperty:@"ScreenshotTools © 2027 · by Ntonia"
                      forKey:@"footerText"];
     NSMutableArray *aboutRows = [NSMutableArray array];
-    for (NSString *name in @[@"Ntonia", @"支付宝投喂", @"QQ交流群"]) {
+    for (NSString *name in @[@"Ntonia", @"QQ交流群", @"投喂"]) {
         PSSpecifier *row = [PSSpecifier
             preferenceSpecifierNamed:name
                               target:self
@@ -1043,57 +1040,26 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         });
     }];
 }
-- (void)st_showQQGroupActionsFromCell:(UITableViewCell *)cell {
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"QQ交流群"
-                         message:@"群号：237586131"
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak __typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"查看二维码"
-        style:UIAlertActionStyleDefault
-        handler:^(__unused UIAlertAction *action) {
-        STQQGroupQRController *qr = [STQQGroupQRController new];
-        [weakSelf.navigationController pushViewController:qr
-                                                 animated:YES];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"复制群号"
-        style:UIAlertActionStyleDefault
-        handler:^(__unused UIAlertAction *action) {
-        UIPasteboard.generalPasteboard.string = @"237586131";
-        UIAlertController *done = [UIAlertController
-            alertControllerWithTitle:@"已复制群号"
-                             message:@"237586131"
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [done addAction:[UIAlertAction actionWithTitle:@"好"
-            style:UIAlertActionStyleDefault handler:nil]];
-        [weakSelf presentViewController:done animated:YES
-                             completion:nil];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    // iPad/横屏 actionSheet 需锚点，否则崩。
-    sheet.popoverPresentationController.sourceView = cell ?: self.view;
-    sheet.popoverPresentationController.sourceRect =
-        cell ? cell.bounds : self.view.bounds;
-    [self presentViewController:sheet animated:YES completion:nil];
-}
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self st_ensureSpecifiers];
-    // 关于组（第三组）：开发者进越狱源、支付宝投喂开链接、
-    // QQ交流群弹看二维码/复制群号。
+    // 关于组（第三组）：源头像行进越狱源、QQ交流群点按
+    // 直接进群（mqqapi 群卡片，无二维码页）、投喂开支付宝链接。
     if (indexPath.section == 2) {
         if (indexPath.row == 0)
             [self st_openAboutURL:@"https://ntonia-ios.github.io/repo/"
                             title:@"Ntonia"];
         else if (indexPath.row == 1)
             [self st_openAboutURL:
-                @"https://qr.alipay.com/fkx14677fe6nbkohqdscyc9"
-                            title:@"支付宝投喂"];
+                @"mqqapi://card/show_pslcard?src_type=internal"
+                @"&version=1&uin=237586131&card_type=group"
+                @"&source=qrcode"
+                            title:@"QQ交流群"];
         else if (indexPath.row == 2)
-            [self st_showQQGroupActionsFromCell:
-                [tableView cellForRowAtIndexPath:indexPath]];
+            [self st_openAboutURL:
+                @"https://qr.alipay.com/fkx14677fe6nbkohqdscyc9"
+                            title:@"投喂"];
         return;
     }
     NSMutableArray<PSSpecifier *> *rows = [NSMutableArray array];
@@ -1316,8 +1282,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-// 关于组行外观照参考图：左侧 48pt 圆形图（开发者头像/
-// 支付宝蓝圆「支」/QQ 蓝圆字标），粗体名+灰色副标题，
+// 关于组行外观照参考图：左侧 48pt 圆形图（越狱源头像/
+// QQ 蓝圆字标/投喂无图透明占位），粗体名+灰色副标题，
 // 右侧指南针圆标。图片只解码/绘制一次静态缓存。
 - (NSArray<UIImage *> *)st_aboutRowImages {
     static NSArray<UIImage *> *images;
@@ -1328,7 +1294,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             [UIGraphicsImageRendererFormat defaultFormat];
         fmt.scale = UIScreen.mainScreen.scale;
         fmt.opaque = NO;
-        // 头像：中心裁正方形后圆形裁剪。
+        // 源头像：中心裁正方形后圆形裁剪。
         UIImage *avatar = nil;
         NSData *avatarData = [[NSData alloc]
             initWithBase64EncodedString:
@@ -1357,8 +1323,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                     drawn.width, drawn.height)];
             }];
         }
-        // 支付宝/QQ：品牌蓝圆 + 白色字标（无现成 logo 素材，
-        // 不拿 SF Symbol 凑）。
+        // QQ：品牌蓝圆 + 白色字标（无现成 logo 素材，
+        // 不拿 SF Symbol 凑）。投喂不显示支付宝字标，
+        // 透明占位保文字与上两行对齐。
         UIImage *(^badge)(NSString *, UIColor *, CGFloat) =
             ^UIImage *(NSString *text, UIColor *bg, CGFloat fontSize) {
             UIGraphicsImageRenderer *renderer =
@@ -1382,13 +1349,15 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                    withAttributes:attrs];
             }];
         };
-        UIImage *alipay = badge(@"支",
-            [UIColor colorWithRed:0.0 green:0.47 blue:1.0 alpha:1.0],
-            24.0);
         UIImage *qq = badge(@"QQ",
             [UIColor colorWithRed:0.07 green:0.62 blue:0.95 alpha:1.0],
             19.0);
-        images = @[avatar ?: alipay, alipay, qq];
+        UIGraphicsImageRenderer *blankRenderer =
+            [[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(size, size) format:fmt];
+        UIImage *blank = [blankRenderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *ctx) { (void)ctx; }];
+        images = @[avatar ?: qq, qq, blank];
     });
     return images;
 }
@@ -1458,8 +1427,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     dispatch_once(&once, ^{
         titles = @[
             @[@"Ntonia", @"ntonia-ios.github.io/repo"],
-            @[@"支付宝投喂", @"点击打开支付宝投喂"],
             @[@"QQ交流群", @"237586131"],
+            @[@"投喂", @"点击投喂"],
         ];
     });
     UITableViewCell *cell = [[UITableViewCell alloc]
@@ -4401,15 +4370,6 @@ static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
 }
 @end
 
-@implementation STQQGroupQRController
-- (NSString *)tutorialTitle { return @"QQ交流群"; }
-- (UIImage *)tutorialImage {
-    return STBaiduTutorialImageFromBase64(STQQGroupQRImageBase64);
-}
-- (NSString *)tutorialAccessibilityLabel {
-    return @"QQ交流群二维码，群号 237586131";
-}
-@end
 
 // ------------------------------------------------ 识别/翻译测试
 // 设置页内走当前选的服务完整链路跑一遍，成功/失败用系统弹窗
