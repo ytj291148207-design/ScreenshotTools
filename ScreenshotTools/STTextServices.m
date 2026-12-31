@@ -2040,25 +2040,36 @@ static BOOL STTranslateResultIsUntranslatedOriginal(
     NSString *dst = [translated stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!src.length || ![src isEqualToString:dst]) return NO;
-    BOOL hasCJK = NO;
+    NSUInteger cjkCount = 0, latinCount = 0;
     for (NSUInteger i = 0; i < src.length; i++) {
         unichar c = [src characterAtIndex:i];
         if ((c >= 0x3400 && c <= 0x4DBF) ||
             (c >= 0x4E00 && c <= 0x9FFF) ||
-            (c >= 0xF900 && c <= 0xFAFF)) { hasCJK = YES; break; }
+            (c >= 0xF900 && c <= 0xFAFF)) cjkCount++;
+        else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= 0x00C0 && c <= 0x024F && c != 0x00D7 &&
+                  c != 0x00F7)) latinCount++;
     }
-    if (target == STTranslateTargetEnglish) return hasCJK;
+    if (target == STTranslateTargetEnglish) return cjkCount > 0;
     if (target != STTranslateTargetZhHans &&
         target != STTranslateTargetZhHant) return NO;
-    if (hasCJK) return NO;
+    // 中英混排整页带标记请求时，服务把源语言误认成中文、
+    // 目标又是中文，就会把整页原文原样回（Sileo 页英文占
+    // 多数、夹「获取/付费」中文按钮实证，旧口径只要含一个
+    // 汉字就放行，英文全没译还报「已是目标语言」）。只有
+    // 中文确实占优（汉字加权盖过拉丁字母）回原文才算已是
+    // 中文；英文占优的混排回原文按未翻译走兜底链。
+    if (cjkCount * 3 >= latinCount) return NO;
     // 包名/网址/邮箱（无空格带点或 @）本就原样保留，不拦。
     if ([src rangeOfCharacterFromSet:
             NSCharacterSet.whitespaceCharacterSet].location ==
             NSNotFound &&
         ([src containsString:@"."] || [src containsString:@"@"]))
         return NO;
-    // 英文普通词：小写字母起头、长度>=3 的词。
-    NSUInteger wordLen = 0;
+    // 英文普通词：小写字母起头、长度>=3 的词；或三个以上
+    // 长度>=3 的词组成的标题/句子（Hot Right Now 这类全
+    // 首字母大写的界面标题也该译，单个专名不拦）。
+    NSUInteger wordLen = 0, wordCount = 0;
     BOOL wordLowerStart = NO;
     for (NSUInteger i = 0; i <= src.length; i++) {
         unichar c = i < src.length ? [src characterAtIndex:i] : 0;
@@ -2068,12 +2079,15 @@ static BOOL STTranslateResultIsUntranslatedOriginal(
             if (!wordLen) wordLowerStart = (c >= 'a' && c <= 'z');
             wordLen++;
         } else {
-            if (wordLowerStart && wordLen >= 3) return YES;
+            if (wordLen >= 3) {
+                if (wordLowerStart) return YES;
+                wordCount++;
+            }
             wordLen = 0;
             wordLowerStart = NO;
         }
     }
-    return NO;
+    return wordCount >= 3;
 }
 
 // pin（全屏整页翻译传，非空）：整页钉住同一家服务。首块
@@ -2335,12 +2349,13 @@ static void STTranslateTextSingle(NSString *text,
 // 旧逻辑逐段/逐块孤立翻译：块在中英边界被切碎、译文行
 // 数对不上就逐行重译、兜底链逐块换服务，同一界面「获取」
 // 能译出 Get/Obtain/Fetch 三种。新口径：
-// 1. 整页判定：自动中英先看整页哪种语言占优。少数语言
-//    占比不超过 1/4（中文页夹英文品牌词、英文页夹少量
-//    中文）整页一个目标一次翻完，少数段随整页走（已是
-//    目标语言的段服务原样返回）；真混排（少数超过 1/4）
-//    按语言分两组，每组全部段按阅读序拼成一整块带上下
-//    文翻译，不再中英交替切碎。固定目标语言整页一目标。
+// 1. 整页判定（自动中英，夕熙是中国人、界面英文要变
+//    中文）：只要页里有非中文段，就只把非中文段按阅读序
+//    拼成一整块译简中，中文段原样保留不送译——中英混排
+//    整页一个请求时服务会把源语言误认成中文、目标又是
+//    中文，整页原样返回报「已是目标语言」（Sileo 页实
+//    证）；中文段也不再反译成英文。整页纯中文才译英文，
+//    纯非中文译简中。固定目标语言整页一目标。
 // 2. 段序号标记：每段前加 [n]，整页一次请求（超 1200
 //    字才按段边界切块，标记号连续），译文按标记拆回各
 //    段——服务把短行合并/拆行也不错位，不再因行数对不
@@ -2418,47 +2433,33 @@ static void STTranslatePageInPlace(NSArray<NSString *> *lines,
     } else {
         NSMutableArray<NSNumber *> *zhRows = [NSMutableArray array];
         NSMutableArray<NSNumber *> *otherRows = [NSMutableArray array];
-        NSUInteger zhWeight = 0, otherWeight = 0;
         for (NSUInteger i = 0; i < lines.count; i++) {
             if (!trimmed[i].length) continue;
-            if (STTextIsChineseDominant(trimmed[i])) {
+            if (STTextIsChineseDominant(trimmed[i]))
                 [zhRows addObject:@(i)];
-                zhWeight += trimmed[i].length;
-            } else {
+            else
                 [otherRows addObject:@(i)];
-                otherWeight += trimmed[i].length;
-            }
         }
-        NSUInteger total = zhWeight + otherWeight;
-        NSUInteger minority = MIN(zhWeight, otherWeight);
-        if (!total || minority * 4 <= total) {
-            // 一页基本一种语言：整页一个目标，少数段随整页
-            // 走上下文，已是目标语言的段原样返回，不切碎。
-            NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
-            for (NSUInteger i = 0; i < lines.count; i++)
-                if (trimmed[i].length) [rows addObject:@(i)];
+        // 中英混排（夕熙定版）：英文译中文、中文原样保留。
+        // 只送非中文段整块译简中，中文段不进请求——混在一
+        // 个请求里服务按中文源语言判定、目标同为中文就整页
+        // 原样返回；中文段反译英文也不是主人要的。非中文段
+        // 之间仍是整块上下文+序号标记，同一词同译法不变。
+        // 整页纯中文（无非中文段）才走中文译英文。
+        if (otherRows.count) {
             [groups addObject:@{
-                @"target": @(zhWeight >= otherWeight
-                    ? STTranslateTargetEnglish
-                    : STTranslateTargetZhHans),
-                @"rows": rows}];
-        } else {
-            // 真混排：同语言段全部拼成一整块（阅读序），
-            // 各组一个目标、整块上下文，不中英交替切碎。
-            NSDictionary *zhGroup = @{
-                @"target": @(STTranslateTargetEnglish),
-                @"rows": zhRows};
-            NSDictionary *otherGroup = @{
                 @"target": @(STTranslateTargetZhHans),
-                @"rows": otherRows};
-            if (zhWeight >= otherWeight) {
-                [groups addObject:zhGroup];
-                [groups addObject:otherGroup];
-            } else {
-                [groups addObject:otherGroup];
-                [groups addObject:zhGroup];
-            }
+                @"rows": otherRows}];
+        } else if (zhRows.count) {
+            [groups addObject:@{
+                @"target": @(STTranslateTargetEnglish),
+                @"rows": zhRows}];
         }
+        STDiagLog([NSString stringWithFormat:
+            @"translate page auto zhRows=%lu otherRows=%lu target=%@",
+            (unsigned long)zhRows.count,
+            (unsigned long)otherRows.count,
+            otherRows.count ? @"zh-Hans" : @"en"]);
     }
 
     // ---- 组内去重 + 按段边界切块成 job ----

@@ -906,6 +906,42 @@ static NSUInteger STToolScriptCount(NSString *text, BOOL kana) {
     return n;
 }
 
+// 文本里汉字/拉丁字母数（探针采用门对照被替换主路行用）。
+static NSUInteger STToolHanCount(NSString *text) {
+    NSUInteger n = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c >= 0x4E00 && c <= 0x9FFF) n++;
+    }
+    return n;
+}
+static NSUInteger STToolLatinCount(NSString *text) {
+    NSUInteger n = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) n++;
+    }
+    return n;
+}
+
+// 日文探针把中文/拉丁行硬读成假名时的典型乱码形态：长音符
+// 连排（ーー）或一串里三个以上长音符（真机「iPhone 储存
+// 空间」被读成「ハナーーームと」）。真日文行几乎不会这样，
+// 探针行命中即丢，不进采用判定；主路结果不走此过滤。
+static BOOL STToolKanaGarbage(NSString *text) {
+    NSUInteger choon = 0;
+    BOOL prevChoon = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        BOOL isChoon = [text characterAtIndex:i] == 0x30FC;
+        if (isChoon) {
+            if (prevChoon) return YES;
+            if (++choon >= 3) return YES;
+        }
+        prevChoon = isChoon;
+    }
+    return NO;
+}
+
 // 观测 -> 组装条目 {t, box}：清洗文本+几何框。transform 为
 // 条目所在图在整图中的归一化区域（裁剪探针回映射用），整图
 // 传 (0,0,1,1)。组装只认条目不认观测对象，探针裁剪路才能
@@ -1125,10 +1161,17 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                 NSMutableArray<NSDictionary *> *items =
                     STToolOCRItems(request, CGRectMake(0, 0, 1, 1));
                 BOOL didSplice = NO;
-                // 探针定序韩>日，与整图/缺段探针一致。
+                // 整页汉字数：中文占优页里零星假名多半是误识，
+                // 探针采用门要拿它跟被替换行对照（见下）。
+                NSUInteger pageHan = 0;
+                for (NSDictionary *item in items)
+                    pageHan += STToolHanCount(item[@"t"]);
+                // 探针定序韩>日，与整图/缺段探针一致；带英文
+                // 兜底同整图探针，免纯日/韩模型把 iPhone 等
+                // 拉丁词硬读成假名/谚文。
                 NSArray<NSArray *> *scriptSpecs = @[
-                    @[@"ko-KR", @"ko", @(partialHangul)],
-                    @[@"ja-JP", @"ja", @(partialKana)]];
+                    @[@"ko-KR,en-US", @"ko", @(partialHangul)],
+                    @[@"ja-JP,en-US", @"ja", @(partialKana)]];
                 for (NSArray *spec in scriptSpecs) {
                     if (![spec[2] boolValue]) continue;
                     BOOL isKana = [spec[1] isEqualToString:@"ja"];
@@ -1189,6 +1232,21 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                     CGFloat evLineH =
                         [cluster[@"lineH"] doubleValue];
                     if (evLineH <= 0) continue;
+                    // 中文占优页（汉字>=15）里假名实证不足 3 个
+                    // 多半是图标/笔画误识，不值得拿日文模型去
+                    // 硬读邻行——探针制造的纯假名行旧采用门只
+                    // 看自身占比、照样过门替换正确中文行（真机
+                    // 「iPhone 储存空间」变假名乱码）。真日文段
+                    // 主路至少认出数个假名，不受此门影响。标
+                    // cropAttempted 免转走整图探针把整页硬读。
+                    if (isKana && pageHan >= 15 && evScript < 3) {
+                        cropAttempted = YES;
+                        STToolLog(@"ocr crop probe ja skipped weak "
+                                  @"evidence=%lu pageHan=%lu",
+                                  (unsigned long)evScript,
+                                  (unsigned long)pageHan);
+                        continue;
+                    }
                     // 裁剪带放宽到上下约三行：混排页主路常只认出
                     // 日/韩段中间一行、邻行被吞或硬读成形近汉字，
                     // 只裁实证行救不回整段（真机日文只剩一行实证）。
@@ -1220,6 +1278,10 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                                    evLineH * 0.35;
                     for (NSDictionary *item in
                              STToolOCRItems(probe, crop)) {
+                        // 假名乱码行（长音连排）是探针硬读中
+                        // 文/拉丁行的产物，直接丢不参与采用。
+                        if (isKana && STToolKanaGarbage(item[@"t"]))
+                            continue;
                         CGRect b = [item[@"box"] CGRectValue];
                         CGFloat cy = CGRectGetMidY(b);
                         // 实证横带内的探针行全收；横带外只收脚本
@@ -1266,6 +1328,7 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                         continue;
                     NSMutableArray<NSDictionary *> *next =
                         [NSMutableArray array];
+                    NSUInteger replacedHan = 0, replacedLatin = 0;
                     for (NSDictionary *item in items) {
                         CGRect b = [item[@"box"] CGRectValue];
                         BOOL replaced = NO;
@@ -1290,6 +1353,42 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                             }
                         }
                         if (!replaced) [next addObject:item];
+                        else {
+                            replacedHan += STToolHanCount(item[@"t"]);
+                            replacedLatin +=
+                                STToolLatinCount(item[@"t"]);
+                        }
+                    }
+                    // 对照门：旧采用门只看探针行自身脚本占比，
+                    // 日文模型把正确中文行硬读成纯假名时占比
+                    // 反而拉满、照样替换（真机「iPhone 储存
+                    // 空间」变纯假名乱码、其余行全对）。被替换
+                    // 主路行有拉丁词而探针行拉丁全丢，或中文
+                    // 占优页里被替换行是扎实汉字行而探针行纯
+                    // 假名无汉字无拉丁，即判定制造乱码、整簇
+                    // 拒绝保留主路。真日文段探针行带汉字或
+                    // 拉丁、被替换行是主路硬读的形近汉字，不
+                    // 命中此门。韩文现代文本本就纯谚文，不设。
+                    if (isKana) {
+                        NSUInteger keptHan = 0, keptLatin = 0;
+                        for (NSDictionary *k in kept) {
+                            keptHan += STToolHanCount(k[@"t"]);
+                            keptLatin += STToolLatinCount(k[@"t"]);
+                        }
+                        if ((replacedLatin >= 3 && !keptLatin) ||
+                            (pageHan >= 15 && replacedHan >= 4 &&
+                             !keptHan && !keptLatin)) {
+                            STToolLog(@"ocr crop probe ja rejected "
+                                      @"manufactured replacedHan=%lu "
+                                      @"replacedLatin=%lu keptHan=%lu "
+                                      @"keptLatin=%lu pageHan=%lu",
+                                      (unsigned long)replacedHan,
+                                      (unsigned long)replacedLatin,
+                                      (unsigned long)keptHan,
+                                      (unsigned long)keptLatin,
+                                      (unsigned long)pageHan);
+                            continue;
+                        }
                     }
                     [next addObjectsFromArray:kept];
                     items = next;
@@ -1478,8 +1577,11 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                 CGImageRef cropImg =
                     CGImageCreateWithImageInRect(cgImage, pix);
                 if (!cropImg) continue;
+                // 带英文兜底同整图探针，免纯日/韩模型把空带
+                // 边缘的拉丁词硬读成假名/谚文拼回。
                 NSArray<NSArray<NSString *> *> *gapSpecs = @[
-                    @[@"ko-KR", @"ko"], @[@"ja-JP", @"ja"]];
+                    @[@"ko-KR,en-US", @"ko"],
+                    @[@"ja-JP,en-US", @"ja"]];
                 for (NSArray<NSString *> *spec in gapSpecs) {
                     BOOL isKana = [spec[1] isEqualToString:@"ja"];
                     VNRecognizeTextRequest *probe = STToolOCRProbe(
@@ -1490,6 +1592,10 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                     NSUInteger keptScript = 0;
                     for (NSDictionary *item in
                              STToolOCRItems(probe, crop)) {
+                        // 假名乱码行（长音连排）是探针硬读中
+                        // 文/拉丁行的产物，直接丢不拼回。
+                        if (isKana && STToolKanaGarbage(item[@"t"]))
+                            continue;
                         CGRect b = [item[@"box"] CGRectValue];
                         CGFloat cy = CGRectGetMidY(b);
                         if (cy < gapLo - medianH * 0.25 ||
@@ -1516,6 +1622,31 @@ static void STToolOCR(NSString *imagePath, NSString *language,
                               (unsigned long)keptScript,
                               gapLo, gapHi, medianH);
                     if (!kept.count || keptScript < 6) continue;
+                    // 中文占优页的分组空带（设置页卡片间距等）
+                    // 也会触发缺段探针，日文模型把空带边缘的
+                    // 中文行硬读成纯假名时脚本数照样过门拼回
+                    // 替换正确行。整页汉字>=15 且探针行纯假名
+                    // 无汉字无拉丁即判定制造乱码不拼回；真被
+                    // 吞的日文段探针行带汉字，不命中。韩文现
+                    // 代文本本就纯谚文，不设此门。
+                    if (isKana) {
+                        NSUInteger baseHan = 0;
+                        for (NSDictionary *item in baseItems)
+                            baseHan += STToolHanCount(item[@"t"]);
+                        NSUInteger keptHan = 0, keptLatin = 0;
+                        for (NSDictionary *k in kept) {
+                            keptHan += STToolHanCount(k[@"t"]);
+                            keptLatin += STToolLatinCount(k[@"t"]);
+                        }
+                        if (baseHan >= 15 && !keptHan && !keptLatin) {
+                            STToolLog(@"ocr gap probe ja rejected "
+                                      @"manufactured baseHan=%lu "
+                                      @"script=%lu",
+                                      (unsigned long)baseHan,
+                                      (unsigned long)keptScript);
+                            continue;
+                        }
+                    }
                     NSMutableArray<NSDictionary *> *next =
                         [NSMutableArray array];
                     for (NSDictionary *item in baseItems) {

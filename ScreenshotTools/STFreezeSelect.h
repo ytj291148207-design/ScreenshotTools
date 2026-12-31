@@ -46,6 +46,8 @@ void STRegisterHelloKbAIButtons(void);
 + (void)pinImage:(UIImage *)image fromRect:(CGRect)rectInWindow;
 // 重新贴出最近一张历史贴图（无历史时 toast 提示）。
 + (void)openLastSnap;
+// 关闭全部贴图（Snapper3 close.all 入口）。
++ (void)closeAllPins;
 // 打开历史贴图面板（网格缩略图，点按重新贴图，长按删除）。
 + (void)showHistory;
 // URL翻译：抓当前整屏直接全屏翻译原位覆盖（同底部翻译键；

@@ -16,6 +16,14 @@ def check(root):
     assert entry['detail'] == info['NSPrincipalClass'] == 'ScreenshotToolsSettingsController'
     assert not list((lib/'ControlCenter/Bundles').glob('ScreenshotToolsCC*.bundle')), 'CC modules must not ship'
     assert (lib/'Application Support/ScreenshotTools').is_dir()
+    # 鱿鱼手势 Snapper3 安装检测伪装占位必须随包：空 dylib +
+    # 不匹配任何进程的 filter plist + 设置 bundle 占位。
+    snap_dyn = lib/'MobileSubstrate/DynamicLibraries'
+    assert (snap_dyn/'Snapper3.dylib').is_file(), 'Snapper3 presence stub dylib missing'
+    snap_filt = plist(snap_dyn/'Snapper3.plist')['Filter']
+    assert snap_filt.get('Executables') == ['ScreenshotToolsSnapperPresenceStubNeverRuns'], snap_filt
+    snap_info = plist(lib/'PreferenceBundles/Snapper3Preferences.bundle/Info.plist')
+    assert snap_info['CFBundleIdentifier'] == 'com.jontelang.snapper3preferences', snap_info
     # Sileo 插件图标走 control Icon 的 https 远程图（仓库
     # ScreenshotTools/icon.png，B 版蓝底白相机白星；file://
     # 本地图 Sileo 不读、隐根随机 jbroot 写不死，真机已证）。

@@ -507,7 +507,8 @@ static NSArray<NSString *> *STSettingsFreshSavedPath(void) {
 }
 // 子页白名单与 Settings.m STSettingsNavControllerForName
 // 同口径（那边是首页 appear 时的兜底恢复）：表格页
-// insetGrouped、普通页 init，不可恢复页截断停上一层。
+// PSListController 原生 init、普通页 init，
+// 不可恢复页截断停上一层。
 // 两处名单必须同步改，漏一处这边落位就少一层。
 static UIViewController *STSettingsPageForName(NSString *name) {
     static NSSet<NSString *> *tableNames;
@@ -535,8 +536,7 @@ static UIViewController *STSettingsPageForName(NSString *name) {
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
     if ([tableNames containsObject:name])
-        return [(UITableViewController *)[cls alloc]
-            initWithStyle:UITableViewStyleInsetGrouped];
+        return [[cls alloc] init];
     if ([plainNames containsObject:name]) return [[cls alloc] init];
     return nil;
 }

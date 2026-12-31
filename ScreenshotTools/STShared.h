@@ -387,6 +387,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 #define ST_BUTTON_ICON_COLOR_KEY CFSTR("STButtonIconCustomColor")
 #define ST_BUTTON_ICON_SCALE_KEY CFSTR("STButtonIconScale")
 #define ST_CARD_CORNER_RADIUS_KEY CFSTR("STActionCardCornerRadius")
+#define ST_BUTTON_DISPLAY_MODE_KEY CFSTR("STButtonDisplayMode")
 // 颜色存 6 位 RRGGBB 或 8 位 RRGGBBAA；不透明度另存滑杆值 0.1-1.0，
 // 两者相乘为最终 alpha（取色器 alpha 与滑杆都生效）。
 static inline UIColor *STHexColorValue(CFStringRef key, UIColor *fallback) {
@@ -470,6 +471,20 @@ static inline CGFloat STButtonIconScale(void) {
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_ICON_SCALE_KEY, ST_DOMAIN));
     CGFloat scale = [stored isKindOfClass:NSNumber.class] ? [stored doubleValue] : 1.0;
     return MAX(0.6, MIN(1.4, scale));
+}
+// 动作/底部按键显示模式：0 纯图标，1 纯文字（居中，字号共用
+// 图标大小缩放），2 图标+文字（默认，保持旧版观感）。
+static inline NSInteger STButtonDisplayMode(void) {
+    STSyncPreferences();
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_DISPLAY_MODE_KEY, ST_DOMAIN));
+    if ([stored isKindOfClass:NSNumber.class])
+        return MAX(0, MIN(2, [stored integerValue]));
+    return 2;
+}
+static inline NSString *STButtonDisplayModeTitle(NSInteger mode) {
+    if (mode == 0) return @"纯图标";
+    if (mode == 1) return @"纯文字";
+    return @"图标+文字";
 }
 // 动作卡片/底部条背景圆弧半径（口味调节滑杆 0–36pt，默认 24 现值；
 // 0 = 方角，36 = 大圆弧，底部条高 56 超过半高自然成胶囊端）。

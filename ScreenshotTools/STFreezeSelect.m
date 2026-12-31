@@ -1288,6 +1288,7 @@ static void STStoreSelection(CGRect rect) {
     BOOL _urlLongPressFired; // URL 长按已触发，吞掉随后松手的点按
     NSInteger _selectionStyle; // 选区框样式（applyAppearance 刷新，见 STShared）
     CGFloat _buttonIconScale;  // 图标缩放缓存（applyAppearance 刷新，布局不读偏好）
+    NSInteger _buttonDisplayMode; // 0 纯图标 1 纯文字 2 图标+文字（同上）
     BOOL _selectionGlow;       // 选区发光缓存（同上，updateLayers 每帧用）
     CGFloat _chromeRotation;   // 底部条/动作卡片相对内容的旋转角
     NSInteger _lastCardPxW, _lastCardPxH; // 尺寸标签缓存（拖动每帧免格式化）
@@ -1295,6 +1296,7 @@ static void STStoreSelection(CGRect rect) {
     CGFloat _lastBottomScale;
     BOOL _lastBottomYielded, _lastBottomPanelHidden;
     CGFloat _lastBarContentW, _lastBarContentScale; // 动作卡片内容布局缓存
+    NSInteger _lastBarDisplayMode;
     CGRect _lastMovedSel; // 上次已上屏的拖动选区（重复 move 去重）
 }
 
@@ -1333,7 +1335,7 @@ static void STStoreSelection(CGRect rect) {
                          mode:(STSnapMode)mode instant:(BOOL)instant {
     if ((self = [super initWithFrame:frame])) {
         _image = image; _mode = mode; _instant = instant;
-        _buttonIconScale = STButtonIconScale(); _selectionGlow = YES;
+        _buttonIconScale = STButtonIconScale(); _buttonDisplayMode = STButtonDisplayMode(); _selectionGlow = YES;
         // alpha 0.01 的底色保证合成器把触摸路由给本窗口（run #268 经验）；
         // 触发后整屏先压暗（见 updateLayers），触摸层保留不回归。
         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
@@ -1436,6 +1438,34 @@ static const CGFloat STCardHeaderH = 44.0;
 static const CGFloat STCardToolsH = 62.0;
 static const CGFloat STCardButtonW = 54.0;
 
+// 按显示模式排按键内图标/文字：纯图标只显图标居中，纯文字只显
+// 文字居中（字号共用图标大小缩放，基准 16pt），图标+文字旧布局
+// （图标上、文字下，文字 11pt 同缩放）。header 历史/关闭走单独排版。
+- (void)layoutButtonContent:(UIButton *)btn width:(CGFloat)bw height:(CGFloat)bh {
+    for (UIView *sub in btn.subviews) {
+        if ([sub isKindOfClass:UIImageView.class]) {
+            sub.hidden = (_buttonDisplayMode == 1);
+            CGFloat iconSize = 26.0 * _buttonIconScale;
+            CGFloat iconAreaH = (_buttonDisplayMode == 0) ? bh : (bh - 22.0);
+            sub.frame = CGRectMake((bw - iconSize) / 2.0,
+                                   MAX(1.0, (iconAreaH - iconSize) / 2.0),
+                                   iconSize, iconSize);
+        } else if ([sub isKindOfClass:UILabel.class]) {
+            UILabel *lb = (UILabel *)sub;
+            lb.hidden = (_buttonDisplayMode == 0);
+            lb.textAlignment = NSTextAlignmentCenter;
+            if (_buttonDisplayMode == 1) {
+                lb.font = [UIFont systemFontOfSize:16.0 * _buttonIconScale
+                                            weight:UIFontWeightMedium];
+                lb.frame = CGRectMake(0, 0, bw, bh);
+            } else {
+                lb.font = [UIFont systemFontOfSize:11.0 * _buttonIconScale
+                                            weight:UIFontWeightMedium];
+                lb.frame = CGRectMake(0, bh - 22, bw, 16);
+            }
+        }
+    }
+}
 - (UIButton *)cardHeaderButtonWithIcon:(NSString *)icon title:(NSString *)title
                                 action:(NSInteger)action {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -1489,7 +1519,7 @@ static const CGFloat STCardButtonW = 54.0;
                                                   title:@"历史" action:STActionHistory];
     [_cardClip addSubview:_cardHistoryButton];
     _cardCloseButton = [self cardHeaderButtonWithIcon:@"close"
-                                                title:nil action:STActionCloseCrop];
+                                                title:@"关闭" action:STActionCloseCrop];
     _cardCloseButton.accessibilityLabel = @"关闭";
     [_cardClip addSubview:_cardCloseButton];
     _cardDivider = [[UIView alloc] initWithFrame:CGRectZero];
@@ -1524,21 +1554,18 @@ static const CGFloat STCardButtonW = 54.0;
         UIImageView *iv = [[UIImageView alloc]
             initWithImage:STResolvedButtonIcon(icons[i], &customIcon)];
         STMarkCustomIconView(iv, customIcon);
-        CGFloat iconSize = 26.0 * _buttonIconScale;
-        iv.frame = CGRectMake((STCardButtonW - iconSize) / 2.0,
-                              MAX(2.0, (40.0 - iconSize) / 2.0), iconSize, iconSize);
+        iv.frame = CGRectZero; // layoutButtonContent 按模式排版
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
         [btn addSubview:iv];
-        UILabel *lb = [[UILabel alloc]
-            initWithFrame:CGRectMake(0, STCardToolsH - 22, STCardButtonW, 16)];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectZero];
         lb.text = titles[i];
-        lb.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         lb.textAlignment = NSTextAlignmentCenter;
         lb.adjustsFontSizeToFitWidth = YES;
         lb.minimumScaleFactor = 0.65;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
+        [self layoutButtonContent:btn width:STCardButtonW height:STCardToolsH];
         [btn addTarget:self action:@selector(actionTapped:)
       forControlEvents:UIControlEventTouchUpInside];
         if (i == STActionURL) { // URL 键长按走长按链接，与点按分开
@@ -1628,6 +1655,10 @@ static const char STGlowOriginalImageKey;
             } else if ([sub isKindOfClass:UILabel.class]) {
                 sub.layer.shadowOpacity = 0;
                 sub.layer.shadowRadius = 0;
+                // 纯文字模式文字即主体：跟随图标颜色/炫光色。
+                if (self->_buttonDisplayMode == 1)
+                    ((UILabel *)sub).textColor =
+                        self->_buttonIconCustomColor ?: solid;
             }
         }
         targets[i].layer.shadowOpacity = 0;
@@ -1740,6 +1771,13 @@ static const char STGlowOriginalImageKey;
     _border.lineJoin = _borderDark.lineJoin = _borderGlow.lineJoin = kCALineJoinMiter;
     // 发光：辉光层描边+阴影同框色；关则整层隐藏（updateLayers 同步 path）。
     _buttonIconScale = STButtonIconScale();
+    NSInteger displayMode = STButtonDisplayMode();
+    if (displayMode != _buttonDisplayMode) {
+        _buttonDisplayMode = displayMode;
+        _lastBottomFootprint = CGRectNull; // 模式变了底部条/卡片重排
+        _lastBarContentW = 0;
+        [self layoutBottomBar];
+    }
     BOOL glow = STSelectionFrameGlowEnabled();
     _selectionGlow = glow;
     _borderGlow.hidden = _handlesGlow.hidden = !glow;
@@ -1866,20 +1904,18 @@ static const char STGlowOriginalImageKey;
         UIImageView *iv = [[UIImageView alloc]
             initWithImage:STResolvedButtonIcon(icons[bid], &customIcon)];
         STMarkCustomIconView(iv, customIcon);
-        CGFloat iconSize = 26.0 * _buttonIconScale;
-        iv.frame = CGRectMake((bw - iconSize) / 2.0,
-                              MAX(1.0, (36.0 - iconSize) / 2.0), iconSize, iconSize);
+        iv.frame = CGRectZero;
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.userInteractionEnabled = NO;
         [btn addSubview:iv];
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(0, barH - 20, bw, 15)];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectZero];
         lb.text = titles[bid];
-        lb.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         lb.textAlignment = NSTextAlignmentCenter;
         lb.adjustsFontSizeToFitWidth = YES;
         lb.minimumScaleFactor = 0.65;
         lb.userInteractionEnabled = NO;
         [btn addSubview:lb];
+        [self layoutButtonContent:btn width:bw height:barH];
         [btn addTarget:self action:@selector(bottomBarTapped:)
       forControlEvents:UIControlEventTouchUpInside];
         [_bottomBar addSubview:btn];
@@ -1962,16 +1998,7 @@ static const char STGlowOriginalImageKey;
         }
         v.frame = CGRectMake(btnIndex * bw, 0, bw, barH);
         btnIndex++;
-        for (UIView *sub in v.subviews) {
-            if ([sub isKindOfClass:UIImageView.class]) {
-                CGFloat iconSize = 26.0 * _buttonIconScale;
-                sub.frame = CGRectMake((bw - iconSize) / 2.0,
-                                       MAX(1.0, (36.0 - iconSize) / 2.0),
-                                       iconSize, iconSize);
-            }
-            else if ([sub isKindOfClass:UILabel.class])
-                sub.frame = CGRectMake(0, barH - 20, bw, 15);
-        }
+        [self layoutButtonContent:(UIButton *)v width:bw height:barH];
         // 底部按键全部全屏作用：无选区也可用，不置灰；让位时整条禁用。
         v.alpha = 1.0;
         ((UIButton *)v).enabled = !_bottomBarYielded;
@@ -2315,38 +2342,63 @@ static const char STGlowOriginalImageKey;
     // showBar 都全量遍历按键设 frame 是动作卡片迟滞一环）；
     // 让位判定仍每次跑。
     if (barW == _lastBarContentW &&
-        _buttonIconScale == _lastBarContentScale) {
+        _buttonIconScale == _lastBarContentScale &&
+        _buttonDisplayMode == _lastBarDisplayMode) {
         [self updateBottomBarYieldAnimated:YES];
         return;
     }
     _lastBarContentW = barW;
     _lastBarContentScale = _buttonIconScale;
+    _lastBarDisplayMode = _buttonDisplayMode;
 
     // 顶行：左尺寸，右历史 + 关闭✕。
     CGFloat rightX = barW - 8;
+    // 顶行历史/关闭同随显示模式：纯图标只图标、纯文字只文字居中
+    // （字号共用图标大小缩放）、图标+文字历史图标+文字、关闭只图标。
+    CGFloat headerH = STCardHeaderH - 4;
+    CGFloat closeW = (_buttonDisplayMode == 1) ? 56.0 : 40.0;
     if (_cardCloseButton) {
-        _cardCloseButton.frame = CGRectMake(rightX - 40, 2, 40, STCardHeaderH - 4);
-        CGFloat closeIcon = 22.0 * _buttonIconScale;
-        for (UIView *sub in _cardCloseButton.subviews)
-            if ([sub isKindOfClass:UIImageView.class])
-                sub.frame = CGRectMake((40.0 - closeIcon) / 2.0,
-                                       (STCardHeaderH - 4 - closeIcon) / 2.0,
-                                       closeIcon, closeIcon);
-        rightX -= 44;
+        _cardCloseButton.frame = CGRectMake(rightX - closeW, 2, closeW, headerH);
+        for (UIView *sub in _cardCloseButton.subviews) {
+            if ([sub isKindOfClass:UIImageView.class]) {
+                sub.hidden = (_buttonDisplayMode == 1);
+                CGFloat s = 22.0 * _buttonIconScale;
+                sub.frame = CGRectMake((closeW - s) / 2.0, (headerH - s) / 2.0, s, s);
+            } else if ([sub isKindOfClass:UILabel.class]) {
+                UILabel *lb = (UILabel *)sub;
+                lb.hidden = (_buttonDisplayMode != 1);
+                lb.textAlignment = NSTextAlignmentCenter;
+                lb.font = [UIFont systemFontOfSize:15.0 * _buttonIconScale
+                                            weight:UIFontWeightSemibold];
+                lb.frame = CGRectMake(0, 0, closeW, headerH);
+            }
+        }
+        rightX -= closeW + 4;
     }
+    CGFloat histW = (_buttonDisplayMode == 0) ? 40.0 :
+                    ((_buttonDisplayMode == 1) ? 56.0 : 78.0);
     if (_cardHistoryButton) {
-        _cardHistoryButton.frame = CGRectMake(rightX - 78, 2, 78, STCardHeaderH - 4);
+        _cardHistoryButton.frame = CGRectMake(rightX - histW, 2, histW, headerH);
         for (UIView *sub in _cardHistoryButton.subviews) {
             if ([sub isKindOfClass:UIImageView.class]) {
-                CGFloat histIcon = 22.0 * _buttonIconScale;
-                sub.frame = CGRectMake(MAX(0.0, 15.0 - histIcon / 2.0),
-                                       (STCardHeaderH - 4 - histIcon) / 2.0,
-                                       histIcon, histIcon);
+                sub.hidden = (_buttonDisplayMode == 1);
+                CGFloat s = 22.0 * _buttonIconScale;
+                CGFloat cx = (_buttonDisplayMode == 0) ? histW / 2.0 : 15.0;
+                sub.frame = CGRectMake(MAX(0.0, cx - s / 2.0),
+                                       (headerH - s) / 2.0, s, s);
+            } else if ([sub isKindOfClass:UILabel.class]) {
+                UILabel *lb = (UILabel *)sub;
+                lb.hidden = (_buttonDisplayMode == 0);
+                lb.textAlignment = (_buttonDisplayMode == 1)
+                    ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+                lb.font = [UIFont systemFontOfSize:15.0 * _buttonIconScale
+                                            weight:UIFontWeightSemibold];
+                lb.frame = (_buttonDisplayMode == 1)
+                    ? CGRectMake(0, 0, histW, headerH)
+                    : CGRectMake(30, 0, 48, headerH);
             }
-            else if ([sub isKindOfClass:UILabel.class])
-                sub.frame = CGRectMake(30, 0, 48, STCardHeaderH - 4);
         }
-        rightX -= 82;
+        rightX -= histW + 4;
     }
     _cardSizeLabel.frame = CGRectMake(18, 0, MAX(60, rightX - 18), STCardHeaderH);
     _cardDivider.frame = CGRectMake(16, STCardHeaderH, barW - 32, 0.5);
@@ -2360,6 +2412,8 @@ static const char STGlowOriginalImageKey;
         if (![v isKindOfClass:UIButton.class]) continue;
         v.frame = CGRectMake(startX + slot * STCardButtonW, 0,
                              STCardButtonW, STCardToolsH);
+        [self layoutButtonContent:(UIButton *)v
+                            width:STCardButtonW height:STCardToolsH];
         slot++;
     }
     _barScroll.contentSize = CGSizeMake(startX + contentW + 8, STCardToolsH);
@@ -8809,10 +8863,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         if (!strong || generation != strong->_ocrGeneration) return;
         NSMutableArray<NSDictionary *> *todo = [NSMutableArray array];
         NSMutableArray<NSString *> *texts = [NSMutableArray array];
-        // 整页全部段（含已是目标语言/数字段）都送翻译作上
-        // 下文（整页判定+整页一次请求，见
-        // STTranslatePageInPlace），贴回时只贴需译段，
-        // 已是目标语言的段不盖贴片、不动原文呈现。
+        // 整页全部段都传给整页翻译判定分组（见
+        // STTranslatePageInPlace）：自动中英混排只送非中文
+        // 段译简中、中文段原样保留，贴回时译文与原文相同
+        // 的段不盖贴片、不动原文呈现。
         NSMutableArray<NSString *> *allTexts = [NSMutableArray array];
         NSMutableArray<NSNumber *> *todoIndices = [NSMutableArray array];
         for (NSUInteger i = 0; i < segments.count; i++) {
@@ -11833,6 +11887,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
 + (void)openLastSnap {
     [[STSnapManager shared] openLastSnap];
+}
+
++ (void)closeAllPins {
+    [[STSnapManager shared] closeAllPins];
 }
 
 + (void)showHistory {

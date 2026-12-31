@@ -52,6 +52,27 @@ before-package::
 	chmod 0755 $(THEOS_STAGING_DIR)/var/jb/usr/bin/stocrtool 2>/dev/null || true
 	chmod 0644 $(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
 	chmod 0644 $(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.netskao.screenshottools.ocrd.plist 2>/dev/null || true
+	@# 鱿鱼手势 Snapper3 动作先查安装、没装 toast 不发通知
+	@# （真机实证）。文件检测伪装：占位 Snapper3.dylib（空文件）
+	@# + filter 不匹配任何进程的 Snapper3.plist，substrate 永不
+	@# 加载、不会双份注入；另放 Snapper3Preferences.bundle
+	@# 占位（无 PreferenceLoader 入口，设置里不冒 Snapper 3 行）。
+	@# 类检测伪装在 Overlay.m 运行时注册空壳类。真装 Snapper3
+	@# 时 dpkg 文件冲突会拦下——主人定版不装 Snapper3。
+	@for prefix in "" "/var/jb"; do \
+	  base="$(THEOS_STAGING_DIR)$$prefix"; \
+	  dyn="$$base/Library/MobileSubstrate/DynamicLibraries"; \
+	  if [ -d "$$dyn" ]; then \
+	    : > "$$dyn/Snapper3.dylib"; \
+	    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict><key>Filter</key><dict><key>Executables</key><array><string>ScreenshotToolsSnapperPresenceStubNeverRuns</string></array></dict></dict></plist>' > "$$dyn/Snapper3.plist"; \
+	    bundle="$$base/Library/PreferenceBundles/Snapper3Preferences.bundle"; \
+	    mkdir -p "$$bundle"; \
+	    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.jontelang.snapper3preferences</string><key>CFBundleName</key><string>Snapper3Preferences</string><key>CFBundleExecutable</key><string>Snapper3Preferences</string><key>NSPrincipalClass</key><string>RootController</string></dict></plist>' > "$$bundle/Info.plist"; \
+	    chmod 0755 "$$dyn/Snapper3.dylib"; \
+	    chmod 0644 "$$dyn/Snapper3.plist" "$$bundle/Info.plist"; \
+	    test -f "$$dyn/Snapper3.dylib" && test -s "$$dyn/Snapper3.plist" && test -s "$$bundle/Info.plist"; \
+	  fi; \
+	done
 	@# 插件图标 B：推送工具只支持文本，
 	@# 六种尺寸合一 icons.b64 入仓（[像素] 分节），打包时按节解码。
 	@# 必须精确像素（listicon 29/58/87、icon 60/120/180）：

@@ -180,6 +180,10 @@ static void STMigrateLegacyFrameFolders(void) {
     }
     [self.items sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES]]];
 }
+- (NSArray *)specifiers { return @[]; }
+- (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
+    return table.rowHeight;
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     // 第 0 组只有「长截图素材」功能入口一行（素材文件不与自有
@@ -286,8 +290,8 @@ static void STMigrateLegacyFrameFolders(void) {
     if (!path.section) {
         // 长截图素材页在 Settings.m 里，按类名建免跨文件头文件耦合。
         Class cls=NSClassFromString(@"STScrollshotFrameLibraryController");
-        if (cls) [self.navigationController pushViewController:
-            [(UITableViewController *)[cls alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+        if (cls) STPushSettingsChild(self, [[cls alloc] init],
+            @"长截图素材");
         return;
     }
     if (path.section==2) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }

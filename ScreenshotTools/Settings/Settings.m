@@ -1,4 +1,6 @@
 #import <Preferences/PSViewController.h>
+#import <Preferences/PSListController.h>
+#import <Preferences/PSSpecifier.h>
 #import "../STIcons.h"
 UIImage *STSettingIconNamedTinted(NSString *name, CGFloat pointSize, UIColor *tint);
 UIImage *STIconNamedSized(NSString *name, CGFloat pointSize);
@@ -310,10 +312,10 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
     if ([tableNames containsObject:name])
-        // 裸 Class 的 initWithStyle: 签名歧义（编译器会挑
-        // UISplitViewControllerStyle 那个），强转表格控制器定型。
-        return [(UITableViewController *)[cls alloc]
-            initWithStyle:UITableViewStyleInsetGrouped];
+        // 子页都是 PSListController 子类，走原生 init
+        // （父类自己建 grouped 表），与父页 detail push
+        // 系统实例化的方式一致。
+        return [[cls alloc] init];
     if ([plainNames containsObject:name]) return [[cls alloc] init];
     return nil;
 }
@@ -366,7 +368,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // 基类在 willDisplay 时给每行显式 secondarySystemGrouped 语义色，
 // trait 的 userInterfaceStyle 变化（或回页面时发现已变化）整表
 // reloadData 重建 cell，文字/图标/描边 CGColor 一并按新 trait 解析。
-@interface STSettingsTableController : UITableViewController
+@interface STSettingsTableController : PSListController
 @end
 @implementation STSettingsTableController {
     UIUserInterfaceStyle _lastInterfaceStyle;
@@ -446,6 +448,31 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             [self st_refreshForInterfaceStyleIfNeeded];
         });
     }
+}
+// 子页内容仍是自定义表格（滑杆/排序/取色等 specifier 表达
+// 不了），但父类换成与 GameCard 同款 PSListController：
+// 父页 specifier 的 detail 指向本页、push 时系统给本页挂
+// specifier，Preferences 认这条父子链，回桌面重开设置
+// 不再把栈重置回插件首页。specifiers 本身不用（返回空，
+// 免父类去读不存在的 Root.plist）；数据源/行高/组标题/
+// 编辑/点选在基类给安全默认，防 PSListController 按空
+// specifier 数组取行越界，各页自己的实现照常覆盖。
+- (NSArray *)specifiers { return @[]; }
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return tableView.rowHeight;
+}
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)tableView
+    titleForFooterInSection:(NSInteger)section { return nil; }
+- (BOOL)tableView:(UITableView *)tableView
+    canEditRowAtIndexPath:(NSIndexPath *)indexPath { return NO; }
+- (BOOL)tableView:(UITableView *)tableView
+    canMoveRowAtIndexPath:(NSIndexPath *)indexPath { return NO; }
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
 }
 - (void)tableView:(UITableView *)tableView
     willDisplayCell:(UITableViewCell *)cell
@@ -540,25 +567,131 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @interface STWatermarkLibraryController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @end
 
-@interface ScreenshotToolsSettingsController : PSViewController <UITableViewDataSource, UITableViewDelegate>
-@property(nonatomic, strong) UITableView *toolsTable;
-@property(nonatomic, strong) UISwitch *masterSwitch;
-@property(nonatomic, strong) UISwitch *recSwitch;
-@property(nonatomic, strong) UISwitch *bgmMuteSwitch;
-@property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
-@property(nonatomic, strong) UISwitch *recNoKeepVideoSwitch;
+// 首页父页（照 GameCard）：PSListController + 代码构建
+// specifiers（同 GameCard 的 pgBuildSpecifiers 兜底路，不
+// 依赖 Root.plist），每行 link specifier 的 detail 指向子
+// 页类，点按由 Preferences 原生 push 并给子页挂 specifier
+// ——父子链是系统认的，回桌面重开设置停在离开时那页，
+// 不再重置回插件首页（旧版根页是 PSViewController+自绘
+// 表、子页裸 push，系统不认层级，只能靠保存路径推回，
+// 还闪一下）。保存路径恢复保留作兜底：系统真把栈清了
+// （杀进程/隔半小时）仍按旧口径落位。
+@interface ScreenshotToolsSettingsController : PSListController
 @property(nonatomic, strong) UIView *brandHeader;
+@property(nonatomic, strong) NSArray *stSpecifiers;
 @end
 
 @implementation ScreenshotToolsSettingsController
+- (PSSpecifier *)st_linkNamed:(NSString *)name
+                         icon:(NSString *)icon
+                         tint:(UIColor *)tint
+                       detail:(Class)detail {
+    PSSpecifier *specifier = [PSSpecifier
+        preferenceSpecifierNamed:name
+                          target:self
+                             set:NULL
+                             get:NULL
+                          detail:detail
+                            cell:PSLinkCell
+                            edit:Nil];
+    UIImage *image = STSettingIconNamedTinted(icon, 26.0, tint);
+    if (image) [specifier setProperty:image forKey:@"iconImage"];
+    return specifier;
+}
+- (NSArray *)specifiers {
+    if (self.stSpecifiers) return self.stSpecifiers;
+    // 插件开关：PSSwitchCell 原生开关，get/set 走偏好域，
+    // 与旧自绘开关同一口径（写 ST_MASTER_KEY + 广播）。
+    PSSpecifier *master = [PSSpecifier
+        preferenceSpecifierNamed:@"插件开关"
+                          target:self
+                             set:@selector(setPreferenceValue:specifier:)
+                             get:@selector(readPreferenceValue:)
+                          detail:Nil
+                            cell:PSSwitchCell
+                            edit:Nil];
+    UIImage *power = STSettingIconNamedTinted(@"power", 26.0,
+                                              UIColor.systemBlueColor);
+    if (power) [master setProperty:power forKey:@"iconImage"];
+    // 素材跳转：按钮行，点按跳 Filza 素材根目录（旧口径）。
+    PSSpecifier *assets = [PSSpecifier
+        preferenceSpecifierNamed:@"素材跳转"
+                          target:self
+                             set:NULL
+                             get:NULL
+                          detail:Nil
+                            cell:PSButtonCell
+                            edit:Nil];
+    assets.buttonAction = @selector(openAssetFolder);
+    UIImage *folder = STSettingIconNamedTinted(@"folder", 26.0,
+                                               UIColor.systemOrangeColor);
+    if (folder) [assets setProperty:folder forKey:@"iconImage"];
+    // 首页两组（夕熙定）：第一组 插件开关/触发模式/套壳功能/
+    // 水印功能/编辑工具/动作按键/底部按键/翻译服务/OCR服务/
+    // AI服务；第二组 URL链接/口味调节/图标更改/素材跳转。
+    self.stSpecifiers = @[
+        [PSSpecifier groupSpecifierWithName:nil],
+        master,
+        [self st_linkNamed:@"触发模式" icon:@"magic"
+                      tint:UIColor.systemGreenColor
+                    detail:STTriggerModeController.class],
+        [self st_linkNamed:@"套壳功能" icon:@"frame"
+                      tint:UIColor.systemIndigoColor
+                    detail:STFrameSettingsController.class],
+        [self st_linkNamed:@"水印功能" icon:@"watermark"
+                      tint:UIColor.systemPinkColor
+                    detail:STWatermarkSettingsController.class],
+        [self st_linkNamed:@"编辑工具" icon:@"edit"
+                      tint:UIColor.systemPurpleColor
+                    detail:STEditorToolsSettingsController.class],
+        [self st_linkNamed:@"动作按键" icon:@"keys"
+                      tint:UIColor.systemIndigoColor
+                    detail:STActionBarSettingsController.class],
+        [self st_linkNamed:@"底部按键" icon:@"keys"
+                      tint:UIColor.systemTealColor
+                    detail:STBottomBarSettingsController.class],
+        [self st_linkNamed:@"翻译服务" icon:@"translate"
+                      tint:UIColor.systemGreenColor
+                    detail:STTranslateSettingsController.class],
+        [self st_linkNamed:@"OCR服务" icon:@"ocr"
+                      tint:UIColor.systemBlueColor
+                    detail:STOCRSettingsController.class],
+        [self st_linkNamed:@"AI服务" icon:@"magic"
+                      tint:UIColor.systemPurpleColor
+                    detail:STAISettingsController.class],
+        [PSSpecifier groupSpecifierWithName:nil],
+        [self st_linkNamed:@"URL链接" icon:@"url"
+                      tint:UIColor.systemOrangeColor
+                    detail:STURLLinksSettingsController.class],
+        [self st_linkNamed:@"口味调节" icon:@"tuning"
+                      tint:UIColor.systemPinkColor
+                    detail:STAppearanceSettingsController.class],
+        [self st_linkNamed:@"图标更改" icon:@"gallery"
+                      tint:UIColor.systemPurpleColor
+                    detail:STCustomIconSettingsController.class],
+        assets,
+    ];
+    return self.stSpecifiers;
+}
+- (id)readPreferenceValue:(PSSpecifier *)specifier {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    return @(STMasterEnabled());
+}
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    CFPreferencesSetAppValue(ST_MASTER_KEY,
+        [value boolValue] ? kCFBooleanTrue : kCFBooleanFalse,
+        ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     if (previousTraitCollection.userInterfaceStyle ==
         self.traitCollection.userInterfaceStyle) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_async(dispatch_get_main_queue(), {
         self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
-        self.toolsTable.backgroundColor = UIColor.systemGroupedBackgroundColor;
-        [self.toolsTable reloadData];
+        self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+        [self.tableView reloadData];
     });
 }
 - (void)viewDidLoad {
@@ -566,32 +699,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = @"截图工具";
     STMigrateLegacyAssetFoldersIfNeeded();
     if (!STSelectedFrame()) STSetSelectedFrame(ST_BUILTIN_ID, NULL);
-    self.masterSwitch = [self makeSwitch:@"插件开关"];
-    // 简约：系统分组背景 + 圆角卡片，全部用动态颜色，深浅色切换自动跟随。
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
-    UITableView *table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
-    table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    table.backgroundColor = UIColor.systemGroupedBackgroundColor;
-    table.dataSource = self;
-    table.delegate = self;
-    table.rowHeight = UITableViewAutomaticDimension;
-    table.estimatedRowHeight = 52;
-    table.scrollEnabled = YES;
-    table.alwaysBounceVertical = YES;
-    table.canCancelContentTouches = YES;
-    table.delaysContentTouches = NO;
-    table.contentInset = UIEdgeInsetsMake(0, 0, 36, 0);
-    table.scrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 36, 0);
-    if (@available(iOS 11.0, *)) table.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
-    self.toolsTable = table;
-    [self.view addSubview:table];
-    table.tableHeaderView = [self makeBrandHeader];
-    [self refreshSwitches];
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.tableHeaderView = [self makeBrandHeader];
     // 不在 viewDidLoad 恢复：此刻 push 转场未完，改栈可能
     // 被转场吞掉。恢复放 viewWillAppear 先试、viewDidAppear
     // 重试，见 STSettingsNavMaybeRestore。
 }
-
 - (UIImage *)brandIcon {
     NSBundle *bundle = [NSBundle bundleForClass:self.class];
     for (NSString *name in @[@"icon@3x", @"icon@2x", @"icon"]) {
@@ -669,71 +783,36 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    CGFloat targetWidth = self.toolsTable.bounds.size.width;
-    UIView *header = self.toolsTable.tableHeaderView;
+    CGFloat targetWidth = self.tableView.bounds.size.width;
+    UIView *header = self.tableView.tableHeaderView;
     if (header && fabs(header.frame.size.width - targetWidth) > 0.5) {
         CGRect frame = header.frame; frame.size.width = targetWidth; header.frame = frame;
-        self.toolsTable.tableHeaderView = header;
+        self.tableView.tableHeaderView = header;
     }
-}
-- (UISwitch *)makeSwitch:(NSString *)label {
-    UISwitch *toggle = [UISwitch new];
-    toggle.accessibilityLabel = label;
-    [toggle addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
-    return toggle;
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self refreshSwitches];
-    // 首页每次成为栈顶都尝试恢复（切 App 回来栈被重置、
-    // 进程新起都走这里）；手动返回才清，见 MaybeRestore。
+    // 开关状态可能被别处改过，回首页重读一遍 specifier 值。
+    [self reloadSpecifiers];
+    // 首页每次成为栈顶都尝试恢复兜底（父子链正常时系统
+    // 自己停在子页，这里根本不会成为栈顶）；手动返回才清。
     STSettingsNavMaybeRestore(self);
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    // willAppear 转场中改栈若被吞，出现完再试一次；已恢复
-    // 时栈顶是子页，这里直接跳过。
     STSettingsNavMaybeRestore(self);
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     if (self.isMovingFromParentViewController) {
-        // 前台手动退出插件回设置列表：清保存，下次进来从
-        // 首页。后台被系统重置/进程被杀不走这里或状态非
-        // 前台，保存留给恢复。滑返回取消时子页/首页再次
-        // 出现会按当时栈重存，不误留空保存。
         if (UIApplication.sharedApplication.applicationState ==
                 UIApplicationStateActive &&
             !STSettingsNavBackgroundedWithSubpage)
             STSettingsNavClear();
     } else if (self.navigationController.topViewController != self) {
-        // 被子页 push 盖住：存全链（子页出现时还会再存）。
         STSettingsNavSaveFrom(self);
     }
 }
-- (void)refreshSwitches {
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    self.masterSwitch.on = STMasterEnabled();
-    [self.toolsTable reloadData];
-}
-- (void)toggleChanged:(UISwitch *)sender {
-    CFPreferencesSetAppValue(ST_MASTER_KEY, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
-// 首页两组卡片（夕熙定）：第一组 插件开关/触发模式/套壳功能/水印功能/
-// 编辑工具/动作按键/底部按键/翻译服务/OCR服务/AI服务（10 行）；
-// 第二组 URL链接/口味调节/图标更改/素材跳转（4 行）。
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 4;
-    return 10;
-}
-// 素材跳转：首页图标更改下面一行，点按跳到素材根目录
-// /var/mobile/截图工具/，套壳/水印/历史/图标/BGM 五夹一眼看全。
-// 系统「文件」进不了 /var/mobile，走 Filza 的 filza://view/<路径>
-// （官方 open-in scheme）；没装 Filza 时弹窗给路径并可复制，
-// 不静默失败。
 - (void)openAssetFolder {
     STMigrateLegacyAssetFoldersIfNeeded();
     STEnsureAssetFolders();
@@ -763,104 +842,16 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         });
     }];
 }
-- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (void)showMessage:(NSString *)text {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"截图工具" message:text preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (void)tableView:(UITableView *)table
+- (void)tableView:(UITableView *)tableView
     willDisplayCell:(UITableViewCell *)cell
-    forRowAtIndexPath:(NSIndexPath *)path {
-    // 首页不走 STSettingsTableController，同样整行高亮（含插件开关行）。
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 首页整行高亮（含插件开关行），与子页同口径。
     STApplySettingsCellHighlight(cell);
-}
-- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [table deselectRowAtIndexPath:path animated:YES];
-    UIViewController *next = nil;
-    if (path.section == 0) {
-        if (path.row == 1) next = [[STTriggerModeController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 2) next = [[STFrameSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 3) next = [[STWatermarkSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 4) next = [[STEditorToolsSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 5) next = [[STActionBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 6) next = [[STBottomBarSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 7) next = [[STTranslateSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 8) next = [[STOCRSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 9) next = [[STAISettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    } else if (path.section == 1) {
-        if (path.row == 0) next = [[STURLLinksSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 1) next = [[STAppearanceSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 2) next = [[STCustomIconSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        else if (path.row == 3) [self openAssetFolder];
-    }
-    if (next) [self.navigationController pushViewController:next animated:YES];
-}
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.section == 0) {
-        if (path.row == 0) {
-            content.text = @"插件开关";
-            content.image = STSettingIconNamedTinted(@"power", 26.0, UIColor.systemBlueColor);
-            cell.accessoryView = self.masterSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (path.row == 1) {
-            content.text = @"触发模式";
-            content.image = STSettingIconNamedTinted(@"magic", 26.0, UIColor.systemGreenColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 2) {
-            content.text = @"套壳功能";
-            content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 3) {
-            content.text = @"水印功能";
-            content.image = STSettingIconNamedTinted(@"watermark", 26.0, UIColor.systemPinkColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 4) {
-            content.text = @"编辑工具";
-            content.image = STSettingIconNamedTinted(@"edit", 26.0, UIColor.systemPurpleColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 5) {
-            content.text = @"动作按键";
-            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemIndigoColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 6) {
-            content.text = @"底部按键";
-            content.image = STSettingIconNamedTinted(@"keys", 26.0, UIColor.systemTealColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 7) {
-            content.text = @"翻译服务";
-            content.image = STSettingIconNamedTinted(@"translate", 26.0, UIColor.systemGreenColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else if (path.row == 8) {
-            content.text = @"OCR服务";
-            content.image = STSettingIconNamedTinted(@"ocr", 26.0, UIColor.systemBlueColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        } else {
-            content.text = @"AI服务";
-            content.image = STSettingIconNamedTinted(@"magic", 26.0, UIColor.systemPurpleColor);
-            cell.accessoryView = STDisclosureAccessoryView();
-        }
-    } else if (path.section == 1) {
-        if (path.row == 0) {
-            content.text = @"URL链接";
-            content.image = STSettingIconNamedTinted(@"url", 26.0, UIColor.systemOrangeColor);
-        } else if (path.row == 1) {
-            content.text = @"口味调节";
-            content.image = STSettingIconNamedTinted(@"tuning", 26.0, UIColor.systemPinkColor);
-        } else if (path.row == 2) {
-            content.text = @"图标更改";
-            content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemPurpleColor);
-        } else {
-            content.text = @"素材跳转";
-            content.image = STSettingIconNamedTinted(@"folder", 26.0, UIColor.systemOrangeColor);
-        }
-        cell.accessoryView = STDisclosureAccessoryView();
-    }
-    cell.contentConfiguration = content;
-    return cell;
 }
 @end
 
@@ -1089,8 +1080,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [table deselectRowAtIndexPath:path animated:YES];
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
-        STFrameLibraryController *library = [[STFrameLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:library animated:YES];
+        STFrameLibraryController *library = [[STFrameLibraryController alloc] init];
+        STPushSettingsChild(self, library, @"套壳素材");
     } else if ([mode isEqualToString:@"result"]) {
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"套壳结果" message:@"套壳成品去向"
@@ -1442,8 +1433,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (path.row == 8) {
-        STWatermarkLibraryController *library = [[STWatermarkLibraryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:library animated:YES];
+        STWatermarkLibraryController *library = [[STWatermarkLibraryController alloc] init];
+        STPushSettingsChild(self, library, @"选择水印素材");
     } else if (path.row == 9) {
         [self showWatermarkPreview];
     }
@@ -2602,7 +2593,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // + 勾。只九个小卡片，无关闭行。
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"按键图标炫光";
+    self.title = @"图标炫光";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     _tierButtons = [NSMutableArray array];
     for (NSInteger tier = 1; tier < 10; tier++) {
@@ -2746,10 +2737,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 2) return 1;
-    // 动作卡片组：按键图标炫光 + 动作/底部图标颜色 + 图标大小 + 背景圆弧
+    // 动作卡片组：图标颜色 + 图标大小 + 背景圆弧 + 图标炫光 + 图标模式
     // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
-    // 选区框组：框颜色 + 选区框样式 + 选区框发光。
-    return section == 0 ? 4 : 3;
+    // 选区框组：选区框颜色 + 选区框发光 + 选区框样式。
+    return section == 0 ? 5 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片";
@@ -2858,7 +2849,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     }
     if (path.section == 1 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"框颜色";
+        content.text = @"选区框颜色";
         content.image = STAppearancePaletteIcon([self colorForSection:path.section]);
         cell.contentConfiguration = content;
         // 右侧色块预览 + 箭头，点按打开系统取色器。
@@ -2871,12 +2862,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryView = swatch;
         return cell;
     }
-    if ((path.section == 0 && path.row == 0) ||
-        (path.section == 1 && path.row == 1)) {
-        // 动作卡片组：按键图标炫光；选区框组：选区框样式（发光在下一行）。
+    if ((path.section == 0 && path.row == 3) ||
+        (path.section == 1 && path.row == 2)) {
+        // 动作卡片组：图标炫光；选区框组：选区框样式。
         if (path.section == 0) {
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
-            content.text = @"按键图标炫光";
+            content.text = @"图标炫光";
             content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPurpleColor);
             cell.contentConfiguration = content;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2895,7 +2886,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
-    if (path.section == 1 && path.row == 2) {
+    if (path.section == 1 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框发光";
         content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPinkColor);
@@ -2908,9 +2899,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 1) {
+    if (path.section == 0 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"动作/底部图标颜色";
+        content.text = @"图标颜色";
         UIColor *custom = STButtonIconCustomColor();
         content.image = STAppearancePaletteIcon(custom ?: UIColor.systemGrayColor);
         cell.contentConfiguration = content;
@@ -2927,9 +2918,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         }
         return cell;
     }
-    if (path.section == 0 && path.row == 2) {
+    if (path.section == 0 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"图标";
+        content.text = @"图标大小";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
         cell.contentConfiguration = content;
         CGFloat scale = STButtonIconScale();
@@ -2964,7 +2955,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 3) {
+    if (path.section == 0 && path.row == 2) {
         // 背景圆弧：0 方角–36 大圆弧，默认 24；样本卡片实时预览。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"背景圆弧";
@@ -3003,6 +2994,20 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
+    if (path.section == 0 && path.row == 4) {
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"图标模式";
+        content.secondaryText = STButtonDisplayModeTitle(STButtonDisplayMode());
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
+        content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemIndigoColor);
+        cell.contentConfiguration = content;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -3019,18 +3024,19 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_ICON_SCALE_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_CARD_CORNER_RADIUS_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_BUTTON_DISPLAY_MODE_KEY, NULL, ST_DOMAIN);
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];
         return;
     }
-    if (path.section == 0 && path.row == 0) {
+    if (path.section == 0 && path.row == 3) {
         STButtonGlowTierController *next =
             [[STButtonGlowTierController alloc] init];
         [self.navigationController pushViewController:next animated:YES];
         return;
     }
-    if (path.section == 0 && path.row == 1) {
+    if (path.section == 0 && path.row == 0) {
         if (!STButtonIconCustomColor()) {
             self.colorTarget = 2;
             UIColorPickerViewController *picker = [UIColorPickerViewController new];
@@ -3041,7 +3047,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             return;
         }
         UIAlertController *sheet = [UIAlertController
-            alertControllerWithTitle:@"动作/底部图标颜色"
+            alertControllerWithTitle:@"图标颜色"
             message:nil preferredStyle:UIAlertControllerStyleActionSheet];
         __weak typeof(self) weakSelf = self;
         [sheet addAction:[UIAlertAction actionWithTitle:@"自定义颜色"
@@ -3068,7 +3074,35 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (path.section == 1 && path.row == 1) {
+    if (path.section == 0 && path.row == 4) {
+        NSInteger current = STButtonDisplayMode();
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"图标模式"
+            message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        __weak typeof(self) weakSelf = self;
+        for (NSInteger mode = 0; mode <= 2; mode++) {
+            NSString *title = [NSString stringWithFormat:@"%@%@",
+                mode == current ? @"✓ " : @"",
+                STButtonDisplayModeTitle(mode)];
+            [sheet addAction:[UIAlertAction actionWithTitle:title
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+                CFPreferencesSetAppValue(ST_BUTTON_DISPLAY_MODE_KEY,
+                    (__bridge CFPropertyListRef)@(mode), ST_DOMAIN);
+                CFPreferencesAppSynchronize(ST_DOMAIN);
+                STPost(ST_CHANGED);
+                [weakSelf.tableView reloadData];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+        sheet.popoverPresentationController.sourceView = cell ?: table;
+        sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : table.bounds;
+        [self presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
+    if (path.section == 1 && path.row == 2) {
         NSInteger current = STSelectionFrameStyleValue();
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"选区框样式"
@@ -3428,12 +3462,15 @@ static UITableViewCell *STServiceSecretCell(NSString *title, CFStringRef key) {
     return cell;
 }
 
-// 明文行（AI服务地址/模型）：与密钥行同布局无小眼睛，
-// 输入框更宽；保存口径同密钥行（编辑结束写入、清空删除）。
+// 文本行（AI服务地址/模型）：保存口径同密钥行（编辑结束
+// 写入、清空删除）。hideable（中转站地址）同密钥行默认
+// 圆点隐藏+小眼睛切明文、显隐按 <key>.hidden 持久化记住；
+// 非 hideable（模型）明文、输入框更宽无小眼睛。
 static UITableViewCell *STServiceTextCell(NSString *title, CFStringRef key,
                                           NSString *icon, UIColor *color,
                                           NSString *placeholder,
-                                          UIKeyboardType keyboard) {
+                                          UIKeyboardType keyboard,
+                                          BOOL hideable) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
@@ -3469,12 +3506,39 @@ static UITableViewCell *STServiceTextCell(NSString *title, CFStringRef key,
     forControlEvents:UIControlEventEditingDidEndOnExit];
     field.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:field];
+    if (!hideable) {
+        [NSLayoutConstraint activateConstraints:@[
+            [field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor
+                                               constant:-12],
+            [field.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [field.widthAnchor constraintEqualToAnchor:cell.contentView.widthAnchor
+                                            multiplier:0.52],
+            [field.heightAnchor constraintEqualToConstant:36],
+        ]];
+        return cell;
+    }
+    BOOL hidden = STSecretIsHidden((__bridge NSString *)key);
+    field.secureTextEntry = hidden; // 默认圆点隐藏；存过显示才明文
+    UIButton *eye = [UIButton buttonWithType:UIButtonTypeSystem];
+    [eye setImage:[UIImage systemImageNamed:hidden ? @"eye.slash" : @"eye"]
+         forState:UIControlStateNormal];
+    eye.tintColor = UIColor.secondaryLabelColor;
+    [eye addTarget:[STSecretFieldHandler shared]
+            action:@selector(toggleSecretVisibility:)
+  forControlEvents:UIControlEventTouchUpInside];
+    eye.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:eye];
     [NSLayoutConstraint activateConstraints:@[
-        [field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor
+        [eye.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor
                                            constant:-12],
+        [eye.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [eye.widthAnchor constraintEqualToConstant:36],
+        [eye.heightAnchor constraintEqualToConstant:36],
+        [field.trailingAnchor constraintEqualToAnchor:eye.leadingAnchor
+                                             constant:-4],
         [field.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
         [field.widthAnchor constraintEqualToAnchor:cell.contentView.widthAnchor
-                                        multiplier:0.52],
+                                        multiplier:0.42],
         [field.heightAnchor constraintEqualToConstant:36],
     ]];
     return cell;
@@ -4176,12 +4240,12 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
             if (path.row == 0)
                 return STServiceTextCell(@"地址", ST_AI_BASE_URL_KEY,
                     @"url", UIColor.systemOrangeColor,
-                    @"https://中转站地址", UIKeyboardTypeURL);
+                    @"https://中转站地址", UIKeyboardTypeURL, YES);
             if (path.row == 1)
                 return STServiceSecretCell(@"密钥", ST_AI_API_KEY_KEY);
             return STServiceTextCell(@"模型", ST_AI_MODEL_KEY,
                 @"magic", UIColor.systemPurpleColor,
-                @"点此填写或下方获取", UIKeyboardTypeDefault);
+                @"点此填写或下方获取", UIKeyboardTypeDefault, NO);
         case 1: {
             if (path.row == 0)
                 return STServiceActionCell(@"获取模型", @"获取中…", self.modelsLoading);

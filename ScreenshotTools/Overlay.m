@@ -941,13 +941,72 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
         else if (CFEqual(key, ST_URL_FREEZE)) STHandleURLKind(7);
     });
 }
-// 鱿鱼手势内置 Snapper3 动作：它发 Snapper3 的分布式通知
-// （com.jontelang.snapper3.*，CC 模块同口径）。主人不装 Snapper3，
-// 本插件直接接这些入口呼出自己：open/force.open=标准、
-// instant/forceinstant.open=即时、freeze/forcefreeze.open=冻结、
-// history=历史。分布式与 Darwin 两路都听，0.8s 去重防双路重复触发
-// 把刚进的框选 toggle 掉。不看 URL 链接开关（鱿鱼动作即明确触发），
-// 只认插件总开关。
+// 鱿鱼手势内置 Snapper3 动作：真机实证它发通知前先查
+// Snapper3 是否安装，没装直接 toast「"Snapper3" not installed」
+// 根本不发通知——只听通知接不住。检测口径无源码，按常见三路
+// 全伪装：①文件（Makefile 打包时在 DynamicLibraries 放
+// Snapper3.dylib/.plist 占位、PreferenceBundles 放
+// Snapper3Preferences.bundle 占位（无 PreferenceLoader 入口，
+// 设置不冒行）；占位 dylib 为空文件且 filter 不匹配进程，
+// substrate 不会加载，不会双份注入）；②类（下方运行时注册
+// Snapper3PluginManager/SnapperWindow 空壳类，真 Snapper3
+// 已装时类已存在则跳过不抢）；③通知（本段监听
+// com.jontelang.snapper3.*，CC 模块同口径）。
+// 主人不装 Snapper3，本插件直接接这些入口呼出自己：
+// open/force.open=标准、instant/forceinstant.open=即时、
+// freeze/forcefreeze.open=冻结、history=历史、
+// open.last/openlast=打开上一个、close.all=关闭全部贴图、
+// closecrop=取消框选。分布式与 Darwin 两路都听，0.8s 去重
+// 防双路重复触发把刚进的框选 toggle 掉。不看 URL 链接开关
+// （鱿鱼动作即明确触发），只认插件总开关。
+static id STSnapperPluginManagerShared(id self, SEL _cmd) {
+    static id shared;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shared = [[self alloc] init]; });
+    return shared;
+}
+static void STSnapperRegisterPluginNoop(id self, SEL _cmd, id plugin) {}
+static id STSnapperPluginsEmpty(id self, SEL _cmd) { return @[]; }
+static void STInstallSnapperPresenceClasses(void) {
+    // 类检测伪装：只在真类不存在时注册空壳。PluginManager
+    // 带 sharedInstance/registerPlugin:/plugins 三个公开口径
+    // 方法，别的插件往里注册插件时静默吞掉不崩。
+    if (!objc_getClass("Snapper3PluginManager")) {
+        Class cls = objc_allocateClassPair(NSObject.class,
+                                           "Snapper3PluginManager", 0);
+        if (cls) {
+            class_addMethod(object_getClass(cls),
+                            sel_registerName("sharedInstance"),
+                            (IMP)STSnapperPluginManagerShared, "@@:");
+            class_addMethod(cls, sel_registerName("registerPlugin:"),
+                            (IMP)STSnapperRegisterPluginNoop, "v@:@");
+            class_addMethod(cls, sel_registerName("plugins"),
+                            (IMP)STSnapperPluginsEmpty, "@@:");
+            class_addMethod(cls, sel_registerName("clear"),
+                            (IMP)STSnapperRegisterPluginNoop, "v@:");
+            class_addMethod(cls, sel_registerName("sortPlugins"),
+                            (IMP)STSnapperRegisterPluginNoop, "v@:");
+            objc_registerClassPair(cls);
+        }
+    }
+    if (!objc_getClass("SnapperWindow")) {
+        Class cls = objc_allocateClassPair(UIWindow.class,
+                                           "SnapperWindow", 0);
+        if (cls) objc_registerClassPair(cls);
+    }
+    // 偏好域检测伪装：com.jontelang.snapper3preferences 域
+    // 不存在时写一个标记键让域文件落盘；真 Snapper3 设置
+    // 已在时只多一个无害键，不动它任何设置。
+    CFStringRef snapDomain = CFSTR("com.jontelang.snapper3preferences");
+    CFTypeRef stubMark = CFPreferencesCopyAppValue(
+        CFSTR("STPresenceStub"), snapDomain);
+    if (stubMark) CFRelease(stubMark);
+    else {
+        CFPreferencesSetAppValue(CFSTR("STPresenceStub"),
+                                 kCFBooleanTrue, snapDomain);
+        CFPreferencesAppSynchronize(snapDomain);
+    }
+}
 static void STSnapperNotify(CFNotificationCenterRef center, void *observer,
                             CFStringRef name, const void *object,
                             CFDictionaryRef info) {
@@ -967,6 +1026,13 @@ static void STSnapperNotify(CFNotificationCenterRef center, void *observer,
             STRunURLCropModeAction(3);
         else if ([event hasSuffix:@".history"])
             [STFreezeSelectController showHistory];
+        else if ([event hasSuffix:@".open.last"] ||
+                 [event hasSuffix:@".openlast"])
+            [STPinView openLastSnap];
+        else if ([event hasSuffix:@".close.all"])
+            [STPinView closeAllPins];
+        else if ([event hasSuffix:@".closecrop"])
+            [STFreezeSelectController cancelCrop];
         else
             STRunURLCropModeAction(1);
     };
@@ -981,6 +1047,7 @@ void STInstallScreenshotOverlayObservers(void) {
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
+    STInstallSnapperPresenceClasses(); // 鱿鱼类检测伪装（真类在则跳过）
     CFStringRef snapper[] = {
         CFSTR("com.jontelang.snapper3.open"),
         CFSTR("com.jontelang.snapper3.instant"),
@@ -989,6 +1056,10 @@ void STInstallScreenshotOverlayObservers(void) {
         CFSTR("com.jontelang.snapper3.forceinstant.open"),
         CFSTR("com.jontelang.snapper3.forcefreeze.open"),
         CFSTR("com.jontelang.snapper3.history"),
+        CFSTR("com.jontelang.snapper3.open.last"),
+        CFSTR("com.jontelang.snapper3.openlast"),
+        CFSTR("com.jontelang.snapper3.close.all"),
+        CFSTR("com.jontelang.snapper3.closecrop"),
     };
     for (size_t i = 0; i < sizeof(snapper)/sizeof(snapper[0]); i++) {
         CFNotificationCenterAddObserver(
