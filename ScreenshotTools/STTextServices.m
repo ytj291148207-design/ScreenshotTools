@@ -579,17 +579,10 @@ void STOCRRecognizeBoxes(UIImage *image, STOCRBoxesCompletion completion) {
                 (unsigned long)segments.count]);
         });
         dispatch_async(dispatch_get_main_queue(), ^{
-            // 全屏翻译需文字坐标，固定走系统 Vision：选了
-            // 百度/腾讯 OCR 也明说未走云端，不静默换路
-            // （夕熙定回退要给说明）。选系统 Vision 无提示。
-            NSString *notice = nil;
-            if (segments.count &&
-                STOCRServiceValue() != STOCRServiceVision)
-                notice = [NSString stringWithFormat:
-                    @"全屏翻译需文字坐标，已用系统 Vision 识别，未走%@",
-                    STOCRServiceTitles()[(NSUInteger)
-                        STOCRServiceValue()]];
-            completion(segments, segments.count ? notice
+            // 全屏翻译需文字坐标，固定走系统 Vision 取坐标
+            // （翻译仍走所选翻译服务）；夕熙定此事不再弹窗
+            // 提示，成功时 message 为 nil，只报识别失败。
+            completion(segments, segments.count ? nil
                 : (err ?: @"未识别到文字"));
         });
     });

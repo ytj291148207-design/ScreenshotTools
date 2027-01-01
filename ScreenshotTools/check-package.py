@@ -1,5 +1,37 @@
 from pathlib import Path
-import plistlib,struct,subprocess,sys
+import plistlib,struct,subprocess,sys,zlib
+
+def png_rgba_pixels(data):
+    assert data[:8] == b'\x89PNG\r\n\x1a\n'
+    pos, idat, header = 8, b'', None
+    while pos < len(data):
+        length = struct.unpack('>I', data[pos:pos+4])[0]
+        kind = data[pos+4:pos+8]
+        chunk = data[pos+8:pos+8+length]
+        if kind == b'IHDR': header = struct.unpack('>IIBBBBB', chunk)
+        elif kind == b'IDAT': idat += chunk
+        pos += length + 12
+    width, height, depth, color, _, _, interlace = header
+    assert (depth, color, interlace) == (8, 6, 0), header
+    raw, stride, rows, offset, previous = zlib.decompress(idat), width * 4, [], 0, bytearray(width * 4)
+    for _ in range(height):
+        filt, row = raw[offset], bytearray(raw[offset+1:offset+1+stride])
+        offset += stride + 1
+        for i in range(stride):
+            left = row[i-4] if i >= 4 else 0
+            up = previous[i]
+            upper_left = previous[i-4] if i >= 4 else 0
+            if filt == 1: row[i] = (row[i] + left) & 0xff
+            elif filt == 2: row[i] = (row[i] + up) & 0xff
+            elif filt == 3: row[i] = (row[i] + ((left + up) // 2)) & 0xff
+            elif filt == 4:
+                p = left + up - upper_left
+                pa, pb, pc = abs(p-left), abs(p-up), abs(p-upper_left)
+                predictor = left if pa <= pb and pa <= pc else up if pb <= pc else upper_left
+                row[i] = (row[i] + predictor) & 0xff
+            else: assert filt == 0, filt
+        rows.append(bytes(row)); previous = row
+    return width, height, rows
 
 def check(root):
     lib = Path(root)/'Library'
@@ -29,14 +61,26 @@ def check(root):
     # ScreenshotTools/icon.png，B 版蓝底白相机白星；file://
     # 本地图 Sileo 不读、隐根随机 jbroot 写不死，真机已证）。
     # 包内这套是设置列表图标，必须真带 PNG 且像素精确。
+    # PreferenceLoader 不替入口图标裁圆角，四角必须透明，
+    # 否则设置列表会像方块一样压过其他插件的圆角图标。
     # CydiaIcon.png 是软件源图标、放包里没用，不再打包。
     assert not (Path(root)/'CydiaIcon.png').exists(), 'CydiaIcon.png must not ship in deb'
+    loader = lib/'PreferenceLoader/Preferences'
     for icon, size in [(prefs/'listicon.png',29),(prefs/'listicon@2x.png',58),
                        (prefs/'listicon@3x.png',87),(prefs/'icon.png',60),
-                       (prefs/'icon@2x.png',120),(prefs/'icon@3x.png',180)]:
+                       (prefs/'icon@2x.png',120),(prefs/'icon@3x.png',180),
+                       (loader/'ScreenshotTools.png',60),
+                       (loader/'ScreenshotTools@2x.png',120),
+                       (loader/'ScreenshotTools@3x.png',180)]:
         data = icon.read_bytes()
         assert data[:8] == b'\x89PNG\r\n\x1a\n', ('icon not PNG', icon)
         assert struct.unpack('>II', data[16:24]) == (size,size), ('icon size', icon, size)
+        width, height, rows = png_rgba_pixels(data)
+        assert (width, height) == (size, size), ('icon decoded size', icon, size)
+        alpha = lambda x, y: rows[y][x*4+3]
+        assert [alpha(0,0), alpha(size-1,0), alpha(0,size-1),
+                alpha(size-1,size-1)] == [0,0,0,0], ('icon corners not rounded', icon)
+        assert alpha(size//2,size//2) == alpha(size//2,0) == 255, ('icon body transparent', icon)
     # OCR/扫码/系统翻译回 stocrtool 守护进程（Clippa clippad 模式；
     # SB 内直跑真机实证 ANE dealloc 崩溃、usesCPUOnly 未阻止）：
     # 包内必须有 stocrtool 二进制（rootless 在 var/jb/usr/bin、

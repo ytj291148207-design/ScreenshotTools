@@ -81,7 +81,9 @@ before-package::
 	@# 只认 control Icon 的 https 远程 PNG（file:// 本地图不读，
 	@# 隐根随机 jbroot 也写不死，真机已证不显示），指向仓库
 	@# ScreenshotTools/icon.png（B 版蓝底白相机白星 180px，
-	@# 与 icons.b64 [180] 同图）；包内这套是设置列表图标。
+	@# 与 icons.b64 [180] 同稿）；包内这套是设置列表图标。
+	@# PreferenceLoader 不替入口图标裁圆角，icons.b64 六种
+	@# 尺寸已烘焙透明圆角（半径为边长 22.5%），勿换回方角图。
 	@# 图标缺失必须挂打包，不能再静默出无图标包。
 	@icon_dir=$$(mktemp -d); \
 	for s in 29 58 87 60 120 180; do awk -v s="$$s" '$$0=="["s"]"{f=1;next} /^\[/{f=0} f' icons.b64 | base64 -d > $$icon_dir/$$s.png 2>/dev/null || awk -v s="$$s" '$$0=="["s"]"{f=1;next} /^\[/{f=0} f' icons.b64 | base64 -D > $$icon_dir/$$s.png; test -s $$icon_dir/$$s.png; done; \

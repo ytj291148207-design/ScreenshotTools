@@ -9176,28 +9176,16 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             [texts addObject:text];
             [todoIndices addObject:@(i)];
         }
-        // OCR 换路说明（选了百度/腾讯 OCR 时全屏固定走
-        // 系统 Vision 取坐标）不许吞：与翻译提示合并显示。
-        NSString *ocrNotice = (segments.count && message.length)
-            ? message : nil;
-        NSString *(^withOCRNotice)(NSString *) =
-            ^NSString *(NSString *other) {
-            if (!ocrNotice) return other;
-            return other.length
-                ? [NSString stringWithFormat:@"%@；%@",
-                    ocrNotice, other]
-                : ocrNotice;
-        };
         if (!todo.count) {
             strong->_ocrInFlight = NO;
             // 等待期已滑后台/切走：关译文且不把提示带到别的 App。
             BOOL ownerLeft = [strong stTranslateOwnerLeft];
             [strong hideTranslateOverlay]; // 撤等待期拦截层
             if (!ownerLeft)
-                [strong showToast:withOCRNotice(segments.count
+                [strong showToast:segments.count
                     ? @"屏幕文字已是目标语言，无需翻译"
                     : (message.length ? message
-                        : @"屏幕文字已是目标语言，无需翻译"))];
+                        : @"屏幕文字已是目标语言，无需翻译")];
             return;
         }
         NSString *joined = [allTexts componentsJoinedByString:@"\n"];
@@ -9253,13 +9241,13 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 }
                 if (!anyDifferent) {
                     [strong2 hideTranslateOverlay];
-                    [strong2 showToast:withOCRNotice(error.length
+                    [strong2 showToast:error.length
                         ? error
-                        : @"屏幕文字已是目标语言，无需翻译")];
+                        : @"屏幕文字已是目标语言，无需翻译"];
                     return;
                 }
-                if (error.length || ocrNotice)
-                    [strong2 showToast:withOCRNotice(error)];
+                if (error.length)
+                    [strong2 showToast:error];
                 [strong2 showTranslateOverlaySegments:todo
                     translations:lines image:image inRect:rect];
                 return;
@@ -9274,8 +9262,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 BOOL ownerLeft = [strong2 stTranslateOwnerLeft];
                 [strong2 hideTranslateOverlay]; // 撤等待期拦截层
                 if (!ownerLeft)
-                    [strong2 showToast:withOCRNotice(
-                        error.length ? error : @"翻译失败")];
+                    [strong2 showToast:
+                        error.length ? error : @"翻译失败"];
                 return;
             }
             // 逐段补译：串行递归，单段失败留原文不挡其余。
@@ -9299,12 +9287,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                         [s hideTranslateOverlay]; // 已切走不带译文过去
                     } else if (!segSucceeded) {
                         [s hideTranslateOverlay];
-                        [s showToast:withOCRNotice(
+                        [s showToast:
                             segError.length ? segError
-                                : @"翻译失败")];
+                                : @"翻译失败"];
                     } else {
-                        if (segError.length || ocrNotice)
-                            [s showToast:withOCRNotice(segError)];
+                        if (segError.length)
+                            [s showToast:segError];
                         [s showTranslateOverlaySegments:todo
                             translations:out image:image inRect:rect];
                     }
