@@ -1712,14 +1712,19 @@ static void STFVPrecacheBackground(void) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
-    CGFloat side = MIN(b.size.width, b.size.height);
-    if (side < 1) side = MIN(self.bounds.size.width,
-                             self.bounds.size.height);
-    if (side < 1) return;
-    // 裸图标与原生格同尺寸口径（原生 glyph 约占格子七成）。
-    CGFloat iconSide = side * 0.72;
-    self.toolIcon.frame = CGRectMake((b.size.width - iconSide) / 2,
-        (b.size.height - iconSide) / 2, iconSide, iconSide);
+    if (b.size.width < 1 || b.size.height < 1) b = self.bounds;
+    if (b.size.width < 1 || b.size.height < 1) return;
+    // 与原生 FVArcItem 完全同口径（1.6.0 反编译实证）：它的
+    // imageView 四边 top/bottom/leading/trailing 以
+    // constraintEqualToAnchor:（无 constant）贴满 contentView，
+    // contentMode=1（ScaleAspectFit），图是裸
+    // systemImageNamed:（二进制无 UIImageSymbolConfiguration
+    // 相关 selector，不设 pointSize/weight）。咱们同格子
+    // （同一 collectionView/layout itemSize）、同裸图、同
+    // aspectFit，图标框就必须满格，glyph 占格比例才与原生
+    // 一致；此前缩到格子 72% 线性小了 28%，真机看明显小一圈。
+    // aspectFit 保证不溢出格子，各符号自带内边距与原生同机制。
+    self.toolIcon.frame = b;
 }
 - (void)configureToolIndex:(NSInteger)index {
     if (index < 0 || index >= (NSInteger)STFVToolNames().count) {
