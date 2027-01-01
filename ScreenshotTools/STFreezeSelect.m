@@ -1727,7 +1727,8 @@ static const char STGlowOriginalImageKey;
     [self refreshButtonGlow];
 }
 - (void)startButtonGlowAnimation {
-    if (!_buttonGlowOn || _buttonGlowLink) return;
+    // 炫光关（0 档）只静态染自定义图标色，不起流动动画。
+    if (!_buttonGlowOn || _buttonGlowTier <= 0 || _buttonGlowLink) return;
     _buttonGlowLink = [CADisplayLink displayLinkWithTarget:self
                                                   selector:@selector(buttonGlowTick:)];
     if ([_buttonGlowLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {

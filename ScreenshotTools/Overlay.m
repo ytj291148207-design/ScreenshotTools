@@ -99,6 +99,7 @@ static NSHashTable *gSTStatusBars; // 弱引用，状态栏视图集合
 static NSInteger gSTHideStatusBarDepth; // 抓屏嵌套计数
 static BOOL gSTHideStatusBarLongSession; // 长截图会话期隐藏
 static NSUInteger gSTHideStatusBarLongGeneration;
+static CFTimeInterval gSTHideStatusBarLongBeganAt; // 会话开始时刻
 static const char STStatusBarSavedAlphaKey;
 static const char STStatusBarSavedHiddenKey;
 
@@ -227,6 +228,7 @@ static void STHideStatusBarLongSessionBegin(void) {
     }
     BOOL wasActive = gSTHideStatusBarLongSession;
     gSTHideStatusBarLongSession = YES;
+    gSTHideStatusBarLongBeganAt = CACurrentMediaTime();
     NSUInteger generation = ++gSTHideStatusBarLongGeneration;
     if (!wasActive && gSTHideStatusBarDepth == 0)
         STApplyStatusBarHidden();
@@ -254,6 +256,41 @@ void STHideStatusBarLongSessionEnd(void) {
     gSTHideStatusBarLongSession = NO;
     gSTHideStatusBarLongGeneration++;
     STRestoreStatusBarsIfIdle();
+}
+
+// 长截图预览按键（保存/复制/删除）在它插件里无信号回传：
+// 会话期观察点按，点按松手即刻恢复状态栏（夕熙定：选择按键
+// 后立马恢复），不等 5s 定时。滚动是滑动不是点按，不误恢复；
+// 会话开始 1s 内不认（首帧还没抓完的误点不提前放行），
+// 状态栏区域内的点按不认。
+static CGPoint gSTLongTapStart = {0, 0};
+static CFTimeInterval gSTLongTapBeganAt = 0;
+static BOOL gSTLongTapTracking = NO;
+static void STHideStatusBarLongObserveTouch(UITouch *touch, CGPoint point) {
+    if (!gSTHideStatusBarLongSession) { gSTLongTapTracking = NO; return; }
+    switch (touch.phase) {
+        case UITouchPhaseBegan:
+            gSTLongTapStart = point;
+            gSTLongTapBeganAt = CACurrentMediaTime();
+            gSTLongTapTracking = YES;
+            break;
+        case UITouchPhaseEnded: {
+            if (!gSTLongTapTracking) break;
+            gSTLongTapTracking = NO;
+            CFTimeInterval now = CACurrentMediaTime();
+            BOOL isTap = now - gSTLongTapBeganAt < 0.45 &&
+                hypot(point.x - gSTLongTapStart.x,
+                      point.y - gSTLongTapStart.y) < 14;
+            if (isTap && point.y > 60 &&
+                now - gSTHideStatusBarLongBeganAt > 1.0)
+                STHideStatusBarLongSessionEnd();
+            break;
+        }
+        case UITouchPhaseCancelled:
+            gSTLongTapTracking = NO;
+            break;
+        default: break;
+    }
 }
 
 static void STHideStatusBarNotify(CFNotificationCenterRef center, void *observer,
@@ -1135,74 +1172,355 @@ static void STInstallCustomTriggers(void) {
 
 
 
-// ---------------------------------------------------------------- floatingView arc 探针（1.0.4 测试）
-// 旧路（排序名单+arcList 塞元素）六轮呼出不显示已剥离。本探针换
-// FVExtraTool 路线做最小验证：固定数据源数量 +1、越界格返回自制
-// cell，完全不读已选名单、不碰 Swift arcList，绕开两个可疑环节。
-// 只加一格探针（红底白星+ST），先证明格子能进弧；显示通了再扩
-// 八个工具。工具弧/应用弧靠首格图标 isSymbolImage 判定并缓存，
-// 判定/数量/cell/布局属性全写日志（NSLog + frames/arc-probe.log），
-// 不显示时一行定断点。滑到探针格松手走 sendEvent 观察触发提示，
-// 并吞掉探针格上的 moved/ended 事件，免原生松手派发按越界下标
-// 读 arcList 崩 SpringBoard；原生格触摸一律不碰。
-@interface STFVProbeCell : UICollectionViewCell
-@property(nonatomic, strong) UIImageView *probeIcon;
-@property(nonatomic, strong) UILabel *probeLabel;
+// ---------------------------------------------------------------- floatingView arc 八工具（1.0.4）
+// 排序页：设置进程钩 SortToolsVC，八个 ScreenshotTools-* 工具
+// 塞进 arc工具栏排序（默认待选择，拖进已选择保存后才进弧）。
+// 呼出弧：探针路线扩八格——数据源数量 +已选数、越界格返回
+// 自制 cell（只图标，与排序页同符号），不碰 Swift arcList
+// （旧路六轮不显示）。滑选松手走 sendEvent 观察触发，并吞掉
+// 咱们格子上的 moved/ended，免原生派发按越界下标读 arcList
+// 崩；原生格触摸不碰。工具弧/应用弧靠首格图标 isSymbolImage
+// 判定缓存。诊断日志 frames/arc-tools.log。
+static NSArray<NSString *> *STFVToolNames(void) {
+    return @[@"ScreenshotTools-长截图", @"ScreenshotTools-套壳",
+             @"ScreenshotTools-编辑", @"ScreenshotTools-全屏翻译",
+             @"ScreenshotTools-标准模式", @"ScreenshotTools-即时模式",
+             @"ScreenshotTools-冻结模式", @"ScreenshotTools-全屏扫码"];
+}
+// 排序页 iconName（持久 ID，进已选名单；≤15 字节可走
+// Swift small string 编码，见 STFVSmallString）。
+static NSArray<NSString *> *STFVToolIDs(void) {
+    return @[@"st_longshot", @"st_frame", @"st_edit", @"st_translate",
+             @"st_standard", @"st_instant", @"st_freeze", @"st_scan"];
+}
+// 排序页副标题（它原生工具副标题口径：说明触发什么）。
+static NSArray<NSString *> *STFVToolSubtitles(void) {
+    return @[@"触发滚动长截图", @"当前画面套壳", @"全屏编辑当前画面",
+             @"全屏翻译当前画面", @"标准模式框选截图",
+             @"即时模式框选贴图", @"冻结模式框选截图",
+             @"全屏扫码识别"];
+}
+// 排序页图标（SF Symbol，它原生工具同口径；iOS 15 起都有）。
+static NSArray<NSString *> *STFVToolSymbolNames(void) {
+    return @[@"rectangle.stack", @"iphone",
+             @"pencil.tip.crop.circle", @"character.book.closed",
+             @"crop", @"pin", @"snowflake", @"qrcode.viewfinder"];
+}
+// 弧形里只图标：arcList 元素 iconName 即 SF Symbol 名，必须
+// 与它原生工具符号不重名，免它派发时误执行原生工具（扫码
+// 原生是 qrcode.viewfinder，咱们用 barcode.viewfinder）。
+static NSArray<NSString *> *STFVArcSymbolNames(void) {
+    return @[@"rectangle.stack", @"iphone",
+             @"pencil.tip.crop.circle", @"character.book.closed",
+             @"crop", @"pin", @"snowflake", @"barcode.viewfinder"];
+}
+
+static NSString *const STFV_PREFS_PATH =
+    @"/var/mobile/Library/Preferences/"
+    @"com.be-huge.floating-view-prefs.plist";
+static NSString *const STFV_PREFS_DOMAIN =
+    @"com.be-huge.floating-view-prefs";
+
+// 读它保存的已选 iconName 名单；键不存在返回 nil（与空名单区分）。
+// 真键名由设置进程注入时捕获存自家偏好；还没捕获到时按
+// sortArcTools（反编译 small string 立即数实证）再兜底
+// SortToolsVC。
+static NSArray<NSString *> *STFVSavedSortNames(void) {
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    CFTypeRef captured = CFPreferencesCopyAppValue(
+        CFSTR("STFVSsortPlistKey"), ST_DOMAIN);
+    if (captured) {
+        id key = CFBridgingRelease(captured);
+        if ([key isKindOfClass:NSString.class] &&
+            [key length])
+            [keys addObject:key];
+    }
+    [keys addObject:@"sortArcTools"];
+    [keys addObject:@"SortToolsVC"];
+    NSDictionary *dict =
+        [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
+    // 候选键逐个读、按「认得出的条目数」打分取最高：
+    // 捕获键若指向别的名单（待选择/三屏页），先读到数组就
+    // break 会把真已选名单挡在后面，添加了呼出也不显示。
+    // 认得出 = 咱们 st_* 标识/工具名/符号名，或它原生符号名。
+    NSMutableSet<NSString *> *known = [NSMutableSet set];
+    [known addObjectsFromArray:STFVToolIDs()];
+    [known addObjectsFromArray:STFVToolNames()];
+    [known addObjectsFromArray:STFVToolSymbolNames()];
+    [known addObjectsFromArray:@[
+        @"rectangle.on.rectangle", @"airplane", @"magnifyingglass",
+        @"network", @"sidebar.squares.right", @"flashlight.on.fill",
+        @"wifi", @"lock.iphone", @"qrcode.viewfinder", @"power"]];
+    // 保存格式兜底：条目可能是字符串，也可能是带 iconName 的
+    // 字典；键名也可能与捕获/猜测都不一致。递归抽字符串、
+    // 并把偏好文件里所有键都纳入候选，按认得出条目数打分，
+    // 免添加了保存了、呼出却读不到名单不显示。
+    for (NSString *key in dict.allKeys)
+        if (![keys containsObject:key]) [keys addObject:key];
+    NSArray<NSString *> *best = nil;
+    NSInteger bestScore = -1;
+    for (NSString *key in keys) {
+        // 先走 CFPreferences（cfprefsd 权威值）：它刚保存完文件
+        // 可能还没落盘，直读文件会读到旧名单，呼出就不显示。
+        id value = nil;
+        CFTypeRef cf = CFPreferencesCopyAppValue(
+            (__bridge CFStringRef)key,
+            (__bridge CFStringRef)STFV_PREFS_DOMAIN);
+        if (cf) value = CFBridgingRelease(cf);
+        if (!value) value = dict[key];
+        if (![value isKindOfClass:NSArray.class]) continue;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSInteger score = 0;
+        for (id item in (NSArray *)value) {
+            NSString *name = nil;
+            if ([item isKindOfClass:NSString.class]) name = item;
+            else if ([item isKindOfClass:NSDictionary.class]) {
+                for (NSString *field in @[@"iconName", @"name",
+                                          @"id", @"title"]) {
+                    id v = item[field];
+                    if ([v isKindOfClass:NSString.class]) {
+                        name = v; break;
+                    }
+                }
+            }
+            if (!name) continue;
+            [names addObject:name];
+            if ([known containsObject:name]) score++;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = names;
+        }
+    }
+    return best;
+}
+
+// 要进弧形的咱们工具下标（按保存顺序）；未保存/未选=不显示。
+// 数据源高频调用，只做 0.25s TTL 缓存。不能按偏好文件
+// mtime 缓存：它保存走 cfprefsd，文件落盘可滞后，文件戳没变时
+// 旧空名单会被一直命中——排序页已添加保存、立刻呼出不显示
+// （#424 真机照片）。TTL 到期重读 CFPreferences 权威值。
+static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
+    static NSArray<NSNumber *> *cached;
+    static CFTimeInterval cachedAt = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (cached && now - cachedAt < 0.25) return cached;
+    NSArray<NSString *> *saved = STFVSavedSortNames();
+    NSMutableArray<NSNumber *> *indexes = [NSMutableArray array];
+    // 默认待选择：只有主人拖进「已选择」并保存的工具才显示；
+    // 键不存在、名单为空或一个咱们的都没有时，弧形里不加。
+    if (saved) {
+        // 保存口径多认：st_* 标识、ScreenshotTools-* 工具名、
+        // 排序页符号名任一命中都算已选，免它保存字段与咱们
+        // 假设不一致时整批不显示（扫码符号与原生重名，靠
+        // 标识/工具名认，符号口径只认其余七个不重名的）。
+        NSArray<NSString *> *ids = STFVToolIDs();
+        NSArray<NSString *> *names = STFVToolNames();
+        NSArray<NSString *> *symbols = STFVToolSymbolNames();
+        for (NSString *name in saved) {
+            NSUInteger idx = [ids indexOfObject:name];
+            if (idx == NSNotFound)
+                idx = [names indexOfObject:name];
+            if (idx == NSNotFound &&
+                ![name isEqualToString:@"qrcode.viewfinder"])
+                idx = [symbols indexOfObject:name];
+            if (idx != NSNotFound &&
+                ![indexes containsObject:@(idx)])
+                [indexes addObject:@(idx)];
+        }
+    }
+    cached = [indexes copy];
+    cachedAt = now;
+    return cached;
+}
+
+static void STFVToolRun(NSInteger index) {
+    static CFTimeInterval lastRun = 0;
+    static NSInteger lastIndex = -1;
+    CFTimeInterval nowRun = CACurrentMediaTime();
+    if (index == lastIndex && nowRun - lastRun < 0.8) return;
+    lastIndex = index; lastRun = nowRun;
+    STSyncPreferences();
+    if (!STMasterEnabled()) return;
+    // 等弧形菜单收起再动作，免套壳/编辑/翻译/扫码抓到菜单画面。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!STMasterEnabled()) return;
+        switch (index) {
+            case 0: [STPinView startLongCapture]; break;
+            case 1: STRunURLFrameAction(); break;
+            case 2: {
+                // 编辑直达全屏编辑（不看触发模式，与 URL 编辑区分）。
+                UIImage *image = STURLCreateScreenImage();
+                if (!image || !image.CGImage) {
+                    [STFreezeSelectController showToast:@"无法获取当前画面"];
+                    return;
+                }
+                STShowEditorInWindowCaptured(image);
+                break;
+            }
+            case 3: [STPinView showFullscreenTranslate]; break;
+            case 4: STRunURLCropModeAction(1); break;
+            case 5: STRunURLCropModeAction(2); break;
+            case 6: STRunURLCropModeAction(3); break;
+            case 7: [STPinView showFullscreenScan]; break;
+            default: break;
+        }
+    });
+}
+
+// ---- Swift String / 数组 buffer 工具（排序注入共用）----
+// Swift String 解码走官方 bridge（small/immortal/bridged 全认），
+// 手工解码只作 bridge 符号缺失时兜底。bridge 返回不释放（小
+// 泄漏换不崩），拷贝一份回来。
+typedef struct { uint64_t w0, w1; } STSwiftStringWords;
+typedef void *(*STSwiftAllocObjectFn)(void *, size_t, size_t);
+typedef void (*STSwiftReleaseFn)(void *);
+typedef STSwiftStringWords (*STBridgeStringFn)(NSString *);
+typedef NSString *(*STBridgeToObjCFn)(uint64_t, uint64_t);
+
+static STSwiftStringWords STFVSmallString(NSString *s) {
+    STSwiftStringWords out = {0, 0};
+    const char *utf8 = s.UTF8String;
+    size_t len = strlen(utf8);
+    if (len > 15) len = 15;
+    uint8_t bytes[16] = {0};
+    memcpy(bytes, utf8, len);
+    memcpy(&out.w0, bytes, 8);
+    memcpy(&out.w1, bytes + 8, 7);
+    out.w1 |= (0xEULL << 60) | ((uint64_t)len << 56);
+    return out;
+}
+
+static NSString *STFVDecodeSwiftString(STSwiftStringWords s) {
+    static STBridgeToObjCFn bridgeToObjC;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        bridgeToObjC = (STBridgeToObjCFn)dlsym(
+            RTLD_DEFAULT,
+            "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    });
+    if (bridgeToObjC) {
+        @try {
+            NSString *str = bridgeToObjC(s.w0, s.w1);
+            if ([str isKindOfClass:NSString.class])
+                return [str copy];
+        } @catch (__unused NSException *e) {}
+        return nil;
+    }
+    if ((s.w1 >> 60) == 0xE) { // small string
+        NSUInteger len = (s.w1 >> 56) & 0xF;
+        if (len > 15) return nil;
+        uint8_t bytes[16] = {0};
+        memcpy(bytes, &s.w0, 8);
+        uint64_t tail = s.w1 & 0x00FFFFFFFFFFFFFFULL;
+        memcpy(bytes + 8, &tail, 7);
+        return [[NSString alloc] initWithBytes:bytes length:len
+                                      encoding:NSUTF8StringEncoding];
+    }
+    if ((s.w0 >> 48) == 0x1000 && (s.w1 >> 63)) { // immortal 字面量
+        NSUInteger len = s.w0 & 0xFFFFFFFFFFFFULL;
+        const char *ptr =
+            (const char *)((s.w1 & 0x7FFFFFFFFFFFFFFFULL) + 0x20);
+        if (!len || len > 128 || !ptr) return nil;
+        for (NSUInteger i = 0; i < len; i++)
+            if (ptr[i] < 0x20 || ptr[i] > 0x7E) return nil;
+        return [[NSString alloc] initWithBytes:ptr length:len
+                                      encoding:NSUTF8StringEncoding];
+    }
+    return nil;
+}
+
+static BOOL STFVArraySanity(void *buffer, uint64_t *countOut) {
+    if (!buffer || ((uintptr_t)buffer & 0x7)) return NO;
+    uint64_t *words = buffer;
+    uint64_t count = words[2];
+    uint64_t capWord = words[3];
+    if (count > 500 || (capWord & 1) || (capWord >> 1) < count ||
+        (capWord >> 1) > 1000)
+        return NO;
+    if (countOut) *countOut = count;
+    return YES;
+}
+
+static BOOL STFVHookMethod(Class cls, SEL sel, IMP hook, IMP *orig) {
+    if (!cls || !sel || !hook) return NO;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL own = NO;
+    for (unsigned int i = 0; i < count; i++)
+        if (method_getName(methods[i]) == sel) own = YES;
+    free(methods);
+    if (own) {
+        MSHookMessageEx(cls, sel, hook, orig);
+        return YES;
+    }
+    Method inherited = class_getInstanceMethod(cls, sel);
+    if (!inherited) return NO;
+    if (orig) *orig = method_getImplementation(inherited);
+    return class_addMethod(cls, sel, hook,
+                           method_getTypeEncoding(inherited));
+}
+
+@interface STFVToolCell : UICollectionViewCell
+@property(nonatomic, strong) UIImageView *toolIcon;
+@property(nonatomic) NSInteger toolIndex;
 @end
-@implementation STFVProbeCell
+@implementation STFVToolCell
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.contentView.backgroundColor = UIColor.systemRedColor;
-        self.contentView.layer.cornerRadius = 12;
-        self.contentView.clipsToBounds = YES;
-        _probeIcon = [[UIImageView alloc] init];
-        _probeIcon.image = [UIImage systemImageNamed:@"star.fill"];
-        _probeIcon.tintColor = UIColor.whiteColor;
-        _probeIcon.contentMode = UIViewContentModeScaleAspectFit;
-        _probeIcon.userInteractionEnabled = NO;
-        [self.contentView addSubview:_probeIcon];
-        _probeLabel = [[UILabel alloc] init];
-        _probeLabel.text = @"ST";
-        _probeLabel.font = [UIFont boldSystemFontOfSize:9];
-        _probeLabel.textColor = UIColor.whiteColor;
-        _probeLabel.textAlignment = NSTextAlignmentCenter;
-        _probeLabel.userInteractionEnabled = NO;
-        [self.contentView addSubview:_probeLabel];
+        _toolIndex = -1;
+        self.contentView.backgroundColor = UIColor.clearColor;
+        _toolIcon = [[UIImageView alloc] init];
+        _toolIcon.tintColor = UIColor.whiteColor;
+        _toolIcon.contentMode = UIViewContentModeScaleAspectFit;
+        _toolIcon.userInteractionEnabled = NO;
+        _toolIcon.layer.shadowColor = UIColor.blackColor.CGColor;
+        _toolIcon.layer.shadowOpacity = 0.35;
+        _toolIcon.layer.shadowRadius = 3;
+        _toolIcon.layer.shadowOffset = CGSizeMake(0, 1);
+        [self.contentView addSubview:_toolIcon];
     }
     return self;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
-    CGFloat side = MIN(b.size.width, b.size.height);
-    self.contentView.layer.cornerRadius = side * 0.28;
-    self.probeIcon.frame = CGRectMake(b.size.width * 0.22,
-        b.size.height * 0.10, b.size.width * 0.56, b.size.height * 0.56);
-    self.probeLabel.frame = CGRectMake(0, b.size.height * 0.68,
-        b.size.width, b.size.height * 0.28);
+    CGFloat side = MIN(b.size.width, b.size.height) * 0.62;
+    self.toolIcon.frame = CGRectMake((b.size.width - side) / 2,
+        (b.size.height - side) / 2, side, side);
+}
+- (void)configureToolIndex:(NSInteger)index {
+    self.toolIndex = index;
+    self.accessibilityLabel = STFVToolNames()[(NSUInteger)index];
+    UIImage *img = [UIImage systemImageNamed:
+        STFVToolSymbolNames()[(NSUInteger)index]];
+    if (!img) img = [UIImage systemImageNamed:@"qrcode.viewfinder"];
+    self.toolIcon.image = img;
 }
 @end
 
-static const char STFVProbeModeKey;       // 0 未判定 1 工具弧 2 应用弧
-static const char STFVProbeNativeKey;     // 原生数量
-static const char STFVProbeLoggedKey;     // 已记日志签名
-static const char STFVProbeRegisteredKey; // cell 类已注册
-static NSString *const STFVProbeCellID = @"STFVProbeCell";
-static NSHashTable *gSTFVProbeCVs;        // 弱引用，见过的弧集合视图
-static BOOL gSTFVProbeHooksInstalled = NO;
+static const char STFVModeKey;
+static const char STFVNativeKey;
+static const char STFVLoggedKey;
+static const char STFVRegisteredKey;
+static NSString *const STFVToolCellID = @"STFVToolCell";
+static NSHashTable *gSTFVCVs;
+static BOOL gSTFVHooksInstalled = NO;
 
-static void STFVProbeLog(NSString *format, ...) {
+static void STFVLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"[ScreenshotTools] floatingView arc probe %@", line);
+    NSLog(@"[ScreenshotTools] floatingView arc %@", line);
     @try {
         NSString *dir = @"/var/mobile/Library/Preferences/"
                         @"com.netskao.screenshottools.frames";
         [[NSFileManager defaultManager] createDirectoryAtPath:dir
             withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *path = [dir stringByAppendingPathComponent:@"arc-probe.log"];
+        NSString *path = [dir stringByAppendingPathComponent:@"arc-tools.log"];
         NSDictionary *attrs = [[NSFileManager defaultManager]
             attributesOfItemAtPath:path error:nil];
         if ([attrs[NSFileSize] unsignedLongLongValue] > 256 * 1024)
@@ -1212,88 +1530,73 @@ static void STFVProbeLog(NSString *format, ...) {
         NSData *data = [[NSString stringWithFormat:@"%@ %@\n", stamp, line]
             dataUsingEncoding:NSUTF8StringEncoding];
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!fh) {
-            [data writeToFile:path atomically:YES];
-        } else {
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        }
+        if (!fh) [data writeToFile:path atomically:YES];
+        else { [fh seekToEndOfFile]; [fh writeData:data]; [fh closeFile]; }
     } @catch (__unused NSException *e) {}
 }
-
-static NSInteger STFVProbeMode(UICollectionView *cv) {
-    NSNumber *mode = objc_getAssociatedObject(cv, &STFVProbeModeKey);
+static NSInteger STFVMode(UICollectionView *cv) {
+    NSNumber *mode = objc_getAssociatedObject(cv, &STFVModeKey);
     return mode ? mode.integerValue : 0;
 }
-static void STFVProbeSetMode(UICollectionView *cv, NSInteger mode) {
-    objc_setAssociatedObject(cv, &STFVProbeModeKey, @(mode),
+static void STFVSetMode(UICollectionView *cv, NSInteger mode) {
+    objc_setAssociatedObject(cv, &STFVModeKey, @(mode),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-static void STFVProbeRegisterCV(UICollectionView *cv) {
+static void STFVRegisterCV(UICollectionView *cv) {
     if (!cv) return;
-    if (!gSTFVProbeCVs) gSTFVProbeCVs = [NSHashTable weakObjectsHashTable];
-    [gSTFVProbeCVs addObject:cv];
-    // 注册自制 cell 只挂在弧集合视图上，不全局 hook
-    // UICollectionView layoutSubviews（骨架原案副作用太大）。
-    if (!objc_getAssociatedObject(cv, &STFVProbeRegisteredKey)) {
-        objc_setAssociatedObject(cv, &STFVProbeRegisteredKey, @YES,
+    if (!gSTFVCVs) gSTFVCVs = [NSHashTable weakObjectsHashTable];
+    [gSTFVCVs addObject:cv];
+    if (!objc_getAssociatedObject(cv, &STFVRegisteredKey)) {
+        objc_setAssociatedObject(cv, &STFVRegisteredKey, @YES,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [cv registerClass:STFVProbeCell.class
-            forCellWithReuseIdentifier:STFVProbeCellID];
+        [cv registerClass:STFVToolCell.class
+            forCellWithReuseIdentifier:STFVToolCellID];
     }
 }
-// 数量对齐：UIKit 缓存数量与期望（原生+1）对不上才 reload+失效
-// 布局，免呼出动画/滑选途中反复 reload 冲掉原生选中态。
-static void STFVProbeSyncCV(UICollectionView *cv, NSString *why) {
-    if (!cv || STFVProbeMode(cv) != 1 || !STMasterEnabled()) return;
-    NSNumber *nativeBox = objc_getAssociatedObject(cv, &STFVProbeNativeKey);
+static void STFVSyncCV(UICollectionView *cv, NSString *why) {
+    if (!cv || STFVMode(cv) != 1 || !STMasterEnabled()) return;
+    NSNumber *nativeBox = objc_getAssociatedObject(cv, &STFVNativeKey);
     if (!nativeBox) return;
-    NSInteger expected = nativeBox.integerValue + 1;
+    NSInteger expected = nativeBox.integerValue +
+        (NSInteger)STFVSelectedToolIndexes().count;
     NSInteger cached = [cv numberOfItemsInSection:0];
     if (cached == expected) return;
-    STFVProbeLog(@"sync why=%@ cached=%ld expected=%ld window=%d",
-                 why, (long)cached, (long)expected, cv.window != nil);
+    STFVLog(@"sync why=%@ cached=%ld expected=%ld window=%d",
+            why, (long)cached, (long)expected, cv.window != nil);
     [cv.collectionViewLayout invalidateLayout];
     [cv reloadData];
     [cv.collectionViewLayout invalidateLayout];
 }
-static void STFVProbeSyncAll(NSString *why) {
-    for (UICollectionView *cv in gSTFVProbeCVs.allObjects)
-        STFVProbeSyncCV(cv, why);
+static void STFVSyncAll(NSString *why) {
+    for (UICollectionView *cv in gSTFVCVs.allObjects) STFVSyncCV(cv, why);
 }
-
-typedef NSInteger (*STFVProbeCountIMP)(id, SEL, UICollectionView *, NSInteger);
-typedef UICollectionViewCell *(*STFVProbeCellIMP)(id, SEL, UICollectionView *,
-                                                  NSIndexPath *);
-static STFVProbeCountIMP gSTFVProbeOrigCount = NULL;
-static STFVProbeCellIMP gSTFVProbeOrigCell = NULL;
-
-static NSInteger STFVProbeCountHook(id self, SEL _cmd,
-                                    UICollectionView *cv, NSInteger section) {
-    NSInteger original = gSTFVProbeOrigCount
-        ? gSTFVProbeOrigCount(self, _cmd, cv, section) : 0;
+typedef NSInteger (*STFVCountIMP)(id, SEL, UICollectionView *, NSInteger);
+typedef UICollectionViewCell *(*STFVCellIMP)(id, SEL, UICollectionView *,
+                                              NSIndexPath *);
+static STFVCountIMP gSTFVOrigCount = NULL;
+static STFVCellIMP gSTFVOrigCell = NULL;
+static NSInteger STFVCountHook(id self, SEL _cmd,
+                               UICollectionView *cv, NSInteger section) {
+    NSInteger original = gSTFVOrigCount
+        ? gSTFVOrigCount(self, _cmd, cv, section) : 0;
     if (section != 0 || !cv) return original;
-    STFVProbeRegisterCV(cv);
-    objc_setAssociatedObject(cv, &STFVProbeNativeKey, @(original),
+    STFVRegisterCV(cv);
+    objc_setAssociatedObject(cv, &STFVNativeKey, @(original),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSInteger mode = STFVProbeMode(cv);
-    NSString *sig = [NSString stringWithFormat:@"count %ld mode %ld",
-                     (long)original, (long)mode];
-    if (![sig isEqualToString:objc_getAssociatedObject(cv, &STFVProbeLoggedKey)]) {
-        objc_setAssociatedObject(cv, &STFVProbeLoggedKey, sig,
+    NSInteger mode = STFVMode(cv);
+    NSInteger ours = mode == 1 && STMasterEnabled()
+        ? (NSInteger)STFVSelectedToolIndexes().count : 0;
+    NSString *sig = [NSString stringWithFormat:@"count %ld mode %ld ours %ld",
+                     (long)original, (long)mode, (long)ours];
+    if (![sig isEqualToString:objc_getAssociatedObject(cv, &STFVLoggedKey)]) {
+        objc_setAssociatedObject(cv, &STFVLoggedKey, sig,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        STFVProbeLog(@"count native=%ld mode=%ld cv=%p window=%d",
-                     (long)original, (long)mode, cv, cv.window != nil);
+        STFVLog(@"count native=%ld mode=%ld ours=%ld cv=%p window=%d",
+                (long)original, (long)mode, (long)ours, cv, cv.window != nil);
     }
-    if (mode == 1 && STMasterEnabled()) return original + 1;
-    return original;
+    return original + ours;
 }
-
-// 首格判定：遍历图标，任一 symbol 图=工具弧；有图全非 symbol=
-// 应用弧；没图保持未判定等下一格。itemClassify/levelNum 顺手记
-// 日志（KVC 读不到不强求），判定错了下一轮有据可改。
-static NSInteger STFVProbeClassifyCell(UICollectionViewCell *cell) {
+static NSInteger STFVClassifyCell(UICollectionViewCell *cell) {
     BOOL sawImage = NO;
     NSMutableArray<UIView *> *stack =
         [NSMutableArray arrayWithObject:cell.contentView];
@@ -1312,68 +1615,52 @@ static NSInteger STFVProbeClassifyCell(UICollectionViewCell *cell) {
     }
     return sawImage ? 2 : 0;
 }
-
-static UICollectionViewCell *STFVProbeCellHook(id self, SEL _cmd,
-                                               UICollectionView *cv,
-                                               NSIndexPath *indexPath) {
-    NSInteger mode = STFVProbeMode(cv);
-    NSNumber *nativeBox = objc_getAssociatedObject(cv, &STFVProbeNativeKey);
+static UICollectionViewCell *STFVCellHook(id self, SEL _cmd,
+                                          UICollectionView *cv,
+                                          NSIndexPath *indexPath) {
+    NSInteger mode = STFVMode(cv);
+    NSNumber *nativeBox = objc_getAssociatedObject(cv, &STFVNativeKey);
     NSInteger native = nativeBox ? nativeBox.integerValue : NSNotFound;
-    // 越界格 = 探针格（仅工具弧、总开关开）。
     if (mode == 1 && STMasterEnabled() && indexPath.section == 0 &&
         native != NSNotFound && indexPath.item >= native) {
-        STFVProbeRegisterCV(cv);
-        UICollectionViewCell *cell = [cv
-            dequeueReusableCellWithReuseIdentifier:STFVProbeCellID
-                                      forIndexPath:indexPath];
-        STFVProbeLog(@"cell asked item=%ld native=%ld frame=%@",
-                     (long)indexPath.item, (long)native,
-                     NSStringFromCGRect(cell.frame));
-        @try {
-            UICollectionViewLayoutAttributes *attrs =
-                [cv.collectionViewLayout
-                    layoutAttributesForItemAtIndexPath:indexPath];
-            STFVProbeLog(@"cell attributes frame=%@ alpha=%.2f hidden=%d",
-                         NSStringFromCGRect(attrs.frame),
-                         attrs.alpha, attrs.hidden);
-        } @catch (__unused NSException *e) {}
-        return cell;
+        NSArray<NSNumber *> *selected = STFVSelectedToolIndexes();
+        NSInteger slot = indexPath.item - native;
+        if (slot < (NSInteger)selected.count) {
+            STFVRegisterCV(cv);
+            STFVToolCell *cell = [cv
+                dequeueReusableCellWithReuseIdentifier:STFVToolCellID
+                                          forIndexPath:indexPath];
+            [cell configureToolIndex:selected[(NSUInteger)slot].integerValue];
+            STFVLog(@"cell asked item=%ld native=%ld tool=%ld frame=%@",
+                    (long)indexPath.item, (long)native,
+                    (long)cell.toolIndex, NSStringFromCGRect(cell.frame));
+            return cell;
+        }
     }
-    UICollectionViewCell *cell = gSTFVProbeOrigCell
-        ? gSTFVProbeOrigCell(self, _cmd, cv, indexPath) : nil;
+    UICollectionViewCell *cell = gSTFVOrigCell
+        ? gSTFVOrigCell(self, _cmd, cv, indexPath) : nil;
     if (mode == 0 && indexPath.section == 0 && cell) {
-        NSInteger judged = STFVProbeClassifyCell(cell);
-        id classify = nil, level = nil;
-        @try { classify = [cell valueForKey:@"itemClassify"]; }
-        @catch (__unused NSException *e) {}
-        @try { level = [self valueForKey:@"levelNum"]; }
-        @catch (__unused NSException *e) {}
-        STFVProbeLog(@"classify item=%ld judged=%ld cellClass=%@ "
-                     @"itemClassify=%@ levelNum=%@",
-                     (long)indexPath.item, (long)judged,
-                     NSStringFromClass(cell.class), classify, level);
+        NSInteger judged = STFVClassifyCell(cell);
+        STFVLog(@"classify item=%ld judged=%ld cellClass=%@",
+                (long)indexPath.item, (long)judged,
+                NSStringFromClass(cell.class));
         if (judged != 0) {
-            STFVProbeSetMode(cv, judged);
+            STFVSetMode(cv, judged);
             if (judged == 1) {
-                // 判定为工具弧：下一轮 runloop 对齐数量+布局，
-                // 本轮先把原生格原样返回不打断它布局。
                 __weak UICollectionView *weakCV = cv;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    STFVProbeSyncCV(weakCV, @"classified");
+                    STFVSyncCV(weakCV, @"classified");
                 });
             }
         }
     }
     return cell;
 }
-
-// 探针格当前是否真在屏幕上（窗口/隐藏/透明链全查），触摸吞没与
-// 触发判定共用，免格子残留帧误吞日常触摸。
-static STFVProbeCell *STFVProbeVisibleCell(void) {
-    for (UICollectionView *cv in gSTFVProbeCVs.allObjects) {
-        if (STFVProbeMode(cv) != 1 || !cv.window) continue;
+static STFVToolCell *STFVVisibleToolCellAtPoint(CGPoint point) {
+    for (UICollectionView *cv in gSTFVCVs.allObjects) {
+        if (STFVMode(cv) != 1 || !cv.window) continue;
         for (UICollectionViewCell *cell in cv.visibleCells) {
-            if (![cell isKindOfClass:STFVProbeCell.class]) continue;
+            if (![cell isKindOfClass:STFVToolCell.class]) continue;
             BOOL visible = YES;
             for (UIView *v = cell; v; v = v.superview) {
                 if (v.hidden || v.alpha < 0.05) { visible = NO; break; }
@@ -1381,66 +1668,70 @@ static STFVProbeCell *STFVProbeVisibleCell(void) {
             }
             if (!visible) continue;
             CGRect frame = [cell convertRect:cell.bounds toView:nil];
-            if (CGRectIntersectsRect(frame, cv.window.bounds) &&
-                frame.size.width > 8 && frame.size.height > 8)
-                return (STFVProbeCell *)cell;
+            if (frame.size.width > 8 && frame.size.height > 8 &&
+                CGRectContainsPoint(CGRectInset(frame, -10, -10), point))
+                return (STFVToolCell *)cell;
         }
     }
     return nil;
 }
-static CGPoint gSTFVProbeTouchStart = {0, 0};
-static BOOL gSTFVProbeTouchTracking = NO;
-// 返回 YES 表示事件已吞（探针格上的 moved/ended），调用方不要再
-// 放行原 sendEvent。began 永不吞；松手在探针格内=探针触发。
-static BOOL STFVProbeObserveTouch(UITouch *touch, CGPoint point) {
+static void STFVResetToolCellScales(STFVToolCell *keep) {
+    for (UICollectionView *cv in gSTFVCVs.allObjects)
+        for (UICollectionViewCell *cell in cv.visibleCells)
+            if ([cell isKindOfClass:STFVToolCell.class] && cell != keep &&
+                !CGAffineTransformIsIdentity(cell.transform))
+                cell.transform = CGAffineTransformIdentity;
+}
+static BOOL gSTFVTouchTracking = NO;
+static BOOL STFVObserveTouch(UITouch *touch, CGPoint point) {
     switch (touch.phase) {
-        case UITouchPhaseBegan: {
-            gSTFVProbeTouchStart = point;
-            gSTFVProbeTouchTracking = YES;
-            // 按下悬浮球、弧摊开前对齐一次数量（节流在 SyncCV
-            // 的缓存比对里，数量对了零动作）。
-            STFVProbeSyncAll(@"touch began");
+        case UITouchPhaseBegan:
+            gSTFVTouchTracking = YES;
+            STFVSyncAll(@"touch began");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(0.6 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
-                STFVProbeSyncAll(@"touch began +0.6");
+                STFVSyncAll(@"touch began +0.6");
             });
             return NO;
-        }
         case UITouchPhaseMoved: {
-            if (!gSTFVProbeTouchTracking) return NO;
-            STFVProbeCell *cell = STFVProbeVisibleCell();
+            if (!gSTFVTouchTracking) return NO;
+            STFVToolCell *cell = STFVVisibleToolCellAtPoint(point);
+            STFVResetToolCellScales(cell);
             if (!cell) return NO;
-            CGRect frame = [cell convertRect:cell.bounds toView:nil];
-            return CGRectContainsPoint(CGRectInset(frame, -6, -6), point);
+            cell.transform = CGAffineTransformMakeScale(1.25, 1.25);
+            return YES; // 吞掉，免原生按越界下标派发
         }
         case UITouchPhaseEnded:
         case UITouchPhaseCancelled: {
-            BOOL tracking = gSTFVProbeTouchTracking;
-            gSTFVProbeTouchTracking = NO;
+            BOOL tracking = gSTFVTouchTracking;
+            gSTFVTouchTracking = NO;
+            STFVResetToolCellScales(nil);
             if (!tracking || touch.phase == UITouchPhaseCancelled)
                 return NO;
-            STFVProbeCell *cell = STFVProbeVisibleCell();
+            STFVToolCell *cell = STFVVisibleToolCellAtPoint(point);
             if (!cell) return NO;
-            CGRect frame = [cell convertRect:cell.bounds toView:nil];
-            if (!CGRectContainsPoint(CGRectInset(frame, -10, -10), point))
-                return NO;
-            STFVProbeLog(@"trigger release point=%@ frame=%@",
-                         NSStringFromCGPoint(point),
-                         NSStringFromCGRect(frame));
+            STFVLog(@"trigger tool=%ld point=%@",
+                    (long)cell.toolIndex, NSStringFromCGPoint(point));
             UIImpactFeedbackGenerator *gen =
                 [[UIImpactFeedbackGenerator alloc]
                     initWithStyle:UIImpactFeedbackStyleMedium];
             [gen impactOccurred];
-            STShowOverlayToast(@"arc探针触发", YES);
+            STFVToolRun(cell.toolIndex);
             return YES;
         }
         default:
             return NO;
     }
 }
-
-static BOOL STFVProbeMethodDefined(Class cls, SEL sel) {
+static void STFVPrefsChanged(CFNotificationCenterRef center, void *observer,
+                             CFStringRef name, const void *object,
+                             CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STFVSyncAll(@"prefs changed");
+    });
+}
+static BOOL STFVMethodDefined(Class cls, SEL sel) {
     unsigned count = 0;
     Method *methods = class_copyMethodList(cls, &count);
     BOOL found = NO;
@@ -1449,36 +1740,392 @@ static BOOL STFVProbeMethodDefined(Class cls, SEL sel) {
     if (methods) free(methods);
     return found;
 }
-static void STInstallFVArcProbe(void) {
-    if (gSTFVProbeHooksInstalled) return;
+static void STInstallFVArcTools(void) {
+    if (gSTFVHooksInstalled) return;
     Class cls = objc_getClass("_TtC12floatingView16FVArcTerraceItem");
     SEL countSel = @selector(collectionView:numberOfItemsInSection:);
     SEL cellSel = @selector(collectionView:cellForItemAtIndexPath:);
-    if (!cls || !STFVProbeMethodDefined(cls, countSel) ||
-        !STFVProbeMethodDefined(cls, cellSel)) {
-        // floatingView 可能比咱们晚加载：延时重试几次，仍没有
-        // 就放弃（没装 floatingView 时探针静默不存在）。
+    if (!cls || !STFVMethodDefined(cls, countSel) ||
+        !STFVMethodDefined(cls, cellSel)) {
         static NSInteger attempts = 0;
         if (attempts < 5) {
             attempts++;
-            STFVProbeLog(@"install retry %ld class=%d",
-                         (long)attempts, cls != nil);
+            STFVLog(@"install retry %ld class=%d", (long)attempts, cls != nil);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(2 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
-                STInstallFVArcProbe();
+                STInstallFVArcTools();
             });
         } else {
-            STFVProbeLog(@"install gave up class=%d", cls != nil);
+            STFVLog(@"install gave up class=%d", cls != nil);
         }
         return;
     }
-    MSHookMessageEx(cls, countSel, (IMP)STFVProbeCountHook,
-                    (IMP *)&gSTFVProbeOrigCount);
-    MSHookMessageEx(cls, cellSel, (IMP)STFVProbeCellHook,
-                    (IMP *)&gSTFVProbeOrigCell);
-    gSTFVProbeHooksInstalled = YES;
-    STFVProbeLog(@"hooks installed");
+    MSHookMessageEx(cls, countSel, (IMP)STFVCountHook,
+                    (IMP *)&gSTFVOrigCount);
+    MSHookMessageEx(cls, cellSel, (IMP)STFVCellHook,
+                    (IMP *)&gSTFVOrigCell);
+    CFNotificationCenterAddObserver(
+        CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+        STFVPrefsChanged,
+        CFSTR("com.be-huge.floating-view-prefs-didChange"),
+        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    gSTFVHooksInstalled = YES;
+    STFVLog(@"hooks installed");
+}
+
+// SortToolsVC 的 pendingTools/selectedTools 是 Swift [FVToolsInfo]，
+// 元素步长 56：+0 icon(UIImage?) +8 iconName +24 iconTitle
+// +40 iconSubtitle（后三者 Swift String 16 字节）。数组 buffer：
+// +0 metadata +8 refcount +16 count +24 capacity<<1，元素自 +32。
+// 追加照它自己的扩容口径：swift_allocObject 新 buffer（metadata
+// 借现有非空数组的）、memmove 旧元素、旧 buffer count 置 0 后
+// swift_release（不逐个释放元素，所有权整包转移）。新元素 icon
+// +1、iconName 走 small string、title/subtitle 走 Foundation
+// bridge 转 Swift String（+1）。任一校验不过就整包放弃不改，
+// 设置页照它原样显示，绝不硬塞错位。
+static BOOL STFVAppendTools(void **arrayPtr, void *metadata,
+                            NSArray<NSNumber *> *toolIndexes,
+                            STSwiftAllocObjectFn allocObject,
+                            STSwiftReleaseFn swiftRelease,
+                            STBridgeStringFn bridgeString) {
+    if (!toolIndexes.count) return YES;
+    void *old = *arrayPtr;
+    uint64_t count = 0;
+    if (!STFVArraySanity(old, &count) || !metadata) return NO;
+    uint64_t newCap = count + toolIndexes.count + 4;
+    void *fresh = allocObject(metadata, 0x20 + newCap * 56, 7);
+    if (!fresh) return NO;
+    uint64_t *words = fresh;
+    words[2] = count + toolIndexes.count;
+    words[3] = newCap << 1;
+    memmove((uint8_t *)fresh + 0x20, (uint8_t *)old + 0x20,
+            count * 56);
+    NSArray<NSString *> *ids = STFVToolIDs();
+    NSArray<NSString *> *names = STFVToolNames();
+    NSArray<NSString *> *subtitles = STFVToolSubtitles();
+    NSArray<NSString *> *symbols = STFVToolSymbolNames();
+    for (NSUInteger k = 0; k < toolIndexes.count; k++) {
+        NSInteger i = toolIndexes[k].integerValue;
+        uint8_t *elem =
+            (uint8_t *)fresh + 0x20 + (count + k) * 56;
+        UIImage *icon = [UIImage systemImageNamed:symbols[i]];
+        if (!icon) icon = [UIImage systemImageNamed:@"qrcode.viewfinder"];
+        *(void **)(elem + 0) =
+            icon ? (__bridge_retained void *)icon : NULL;
+        *(STSwiftStringWords *)(elem + 8) = STFVSmallString(ids[i]);
+        *(STSwiftStringWords *)(elem + 24) = bridgeString(names[i]);
+        *(STSwiftStringWords *)(elem + 40) = bridgeString(subtitles[i]);
+    }
+    ((uint64_t *)old)[2] = 0; // 元素所有权整包转走，旧壳只释放自身
+    swiftRelease(old);
+    *arrayPtr = fresh;
+    return YES;
+}
+
+static void STFVInjectSortTools(id vc, BOOL reload) {
+    Class cls = [vc class];
+    unsigned int ivarCount = 0;
+    Ivar *ivars = class_copyIvarList(cls, &ivarCount);
+    if (!ivars) return;
+    ptrdiff_t offPending = -1, offSelected = -1, offPlistKey = -1;
+    ptrdiff_t offAll = -1;
+    for (unsigned int i = 0; i < ivarCount; i++) {
+        NSString *name = @(ivar_getName(ivars[i]));
+        if ([name isEqualToString:@"pendingTools"])
+            offPending = ivar_getOffset(ivars[i]);
+        else if ([name isEqualToString:@"selectedTools"])
+            offSelected = ivar_getOffset(ivars[i]);
+        else if ([name isEqualToString:@"plistKey"])
+            offPlistKey = ivar_getOffset(ivars[i]);
+        else if ([name isEqualToString:@"allTools"])
+            offAll = ivar_getOffset(ivars[i]);
+    }
+    free(ivars);
+    // Swift ivar 偏移含父类 UITableViewController 尺寸，可超
+    // 512（#419 上限 512 可能直接误杀）；放宽到 4096 仍防野值。
+    if (offPending <= 0 || offSelected <= 0 || offPlistKey <= 0 ||
+        offPending > 4096 || offSelected > 4096 ||
+        offPlistKey > 4096)
+        return;
+    uint8_t *base = (__bridge void *)vc;
+    STSwiftStringWords plistKey =
+        *(STSwiftStringWords *)(base + offPlistKey);
+    NSString *plistKeyStr = STFVDecodeSwiftString(plistKey);
+    NSString *title = [vc respondsToSelector:@selector(title)]
+        ? [vc title] : nil;
+    // 只进 arc 工具排序页（标题 arc工具栏排序）；三屏工具栏
+    // 排序同类不同页不塞。plistKey 真值捕获存自家偏好，
+    // SpringBoard 按真键读已选名单。
+    BOOL isArcPage =
+        [title.lowercaseString containsString:@"arc"] ||
+        [plistKeyStr.lowercaseString containsString:@"arc"] ||
+        [plistKeyStr isEqualToString:@"SortToolsVC"];
+    if (!isArcPage) {
+        static BOOL loggedSkip = NO;
+        if (!loggedSkip) {
+            loggedSkip = YES;
+            NSLog(@"[ScreenshotTools] floatingView sort skip "
+                  @"title=%@ plistKey=%@", title, plistKeyStr);
+        }
+        return;
+    }
+    if (plistKeyStr.length) {
+        static NSString *capturedKey;
+        if (![capturedKey isEqualToString:plistKeyStr]) {
+            capturedKey = [plistKeyStr copy];
+            CFPreferencesSetAppValue(
+                CFSTR("STFVSsortPlistKey"),
+                (__bridge CFStringRef)plistKeyStr, ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+        }
+    }
+    void **pendingPtr = (void **)(base + offPending);
+    void **selectedPtr = (void **)(base + offSelected);
+    uint64_t pendingCount = 0, selectedCount = 0;
+    if (!STFVArraySanity(*pendingPtr, &pendingCount) ||
+        !STFVArraySanity(*selectedPtr, &selectedCount))
+        return;
+    // metadata 借非空数组的；两边都空（它工具没加载）放弃。
+    void *metadata = pendingCount ? *(void **)*pendingPtr
+                     : selectedCount ? *(void **)*selectedPtr : NULL;
+    if (!metadata || ((uintptr_t)metadata & 0x7)) return;
+    // 校验首个现有元素长得像 FVToolsInfo 再动手。
+    if (pendingCount) {
+        uint8_t *elem = (uint8_t *)*pendingPtr + 0x20;
+        id icon = (__bridge id)*(void **)elem;
+        if (icon && ![icon isKindOfClass:UIImage.class]) return;
+        if (!STFVDecodeSwiftString(
+                *(STSwiftStringWords *)(elem + 8)))
+            return;
+    }
+    STSwiftAllocObjectFn allocObject = (STSwiftAllocObjectFn)dlsym(
+        RTLD_DEFAULT, "swift_allocObject");
+    STSwiftReleaseFn swiftRelease = (STSwiftReleaseFn)dlsym(
+        RTLD_DEFAULT, "swift_release");
+    STBridgeStringFn bridgeString = (STBridgeStringFn)dlsym(
+        RTLD_DEFAULT,
+        "$sSS10FoundationE36_unconditionallyBridgeFromObjectiveC"
+        "ySSSo8NSStringCSgFZ");
+    if (!allocObject || !swiftRelease || !bridgeString) return;
+    // 已塞过的不重复塞（loadView 重入/页面重建）。
+    NSArray<NSString *> *ids = STFVToolIDs();
+    NSMutableSet<NSString *> *present = [NSMutableSet set];
+    void *buffers[2] = {*pendingPtr, *selectedPtr};
+    uint64_t counts[2] = {pendingCount, selectedCount};
+    for (int b = 0; b < 2; b++) {
+        for (uint64_t e = 0; e < counts[b]; e++) {
+            uint8_t *elem = (uint8_t *)buffers[b] + 0x20 + e * 56;
+            NSString *iconName = STFVDecodeSwiftString(
+                *(STSwiftStringWords *)(elem + 8));
+            if (iconName && [ids containsObject:iconName])
+                [present addObject:iconName];
+        }
+    }
+    // 空占位修复：它按已保存名单重建 selected 时，st_* 不在
+    // allTools 写死名单里，造的是 icon=nil、title/subtitle 空
+    // 的占位元素（cell 直读字段，反编译实证无字典查表）——
+    // 照片里八行只有拖动手柄就是这么来的。只认 iconName 的
+    // 「已塞过」检测会跳过占位，名称图标永远不显示。原地
+    // 补齐空字段；allTools 也塞一份，之后重建查得到全信息。
+    {
+        NSArray<NSString *> *names = STFVToolNames();
+        NSArray<NSString *> *subtitles = STFVToolSubtitles();
+        NSArray<NSString *> *symbols = STFVToolSymbolNames();
+        STSwiftReleaseFn bridgeRelease = (STSwiftReleaseFn)dlsym(
+            RTLD_DEFAULT, "swift_bridgeObjectRelease");
+        BOOL repaired = NO;
+        for (int b = 0; b < 2; b++) {
+            for (uint64_t e = 0; e < counts[b]; e++) {
+                uint8_t *elem =
+                    (uint8_t *)buffers[b] + 0x20 + e * 56;
+                NSString *iconName = STFVDecodeSwiftString(
+                    *(STSwiftStringWords *)(elem + 8));
+                NSUInteger idx = iconName
+                    ? [ids indexOfObject:iconName] : NSNotFound;
+                if (idx == NSNotFound) continue;
+                if (!*(void **)elem) {
+                    UIImage *icon =
+                        [UIImage systemImageNamed:symbols[idx]];
+                    if (!icon)
+                        icon = [UIImage
+                            systemImageNamed:@"qrcode.viewfinder"];
+                    if (icon) {
+                        *(void **)elem =
+                            (__bridge_retained void *)icon;
+                        repaired = YES;
+                    }
+                }
+                NSString *title = STFVDecodeSwiftString(
+                    *(STSwiftStringWords *)(elem + 24));
+                if (!title.length) {
+                    STSwiftStringWords oldTitle =
+                        *(STSwiftStringWords *)(elem + 24);
+                    *(STSwiftStringWords *)(elem + 24) =
+                        bridgeString(names[idx]);
+                    if (bridgeRelease && oldTitle.w1)
+                        bridgeRelease((void *)oldTitle.w1);
+                    repaired = YES;
+                }
+                NSString *subtitle = STFVDecodeSwiftString(
+                    *(STSwiftStringWords *)(elem + 40));
+                if (!subtitle.length) {
+                    STSwiftStringWords oldSub =
+                        *(STSwiftStringWords *)(elem + 40);
+                    *(STSwiftStringWords *)(elem + 40) =
+                        bridgeString(subtitles[idx]);
+                    if (bridgeRelease && oldSub.w1)
+                        bridgeRelease((void *)oldSub.w1);
+                    repaired = YES;
+                }
+            }
+        }
+        if (offAll > 0 && offAll <= 4096) {
+            void **allPtr = (void **)(base + offAll);
+            uint64_t allCount = 0;
+            if (STFVArraySanity(*allPtr, &allCount)) {
+                NSMutableSet<NSString *> *inAll =
+                    [NSMutableSet set];
+                for (uint64_t e = 0; e < allCount; e++) {
+                    uint8_t *elem =
+                        (uint8_t *)*allPtr + 0x20 + e * 56;
+                    NSString *iconName = STFVDecodeSwiftString(
+                        *(STSwiftStringWords *)(elem + 8));
+                    if (iconName && [ids containsObject:iconName])
+                        [inAll addObject:iconName];
+                }
+                NSMutableArray<NSNumber *> *toAll =
+                    [NSMutableArray array];
+                for (NSUInteger i = 0; i < ids.count; i++)
+                    if (![inAll containsObject:ids[i]])
+                        [toAll addObject:@(i)];
+                if (toAll.count)
+                    STFVAppendTools(allPtr, metadata, toAll,
+                                    allocObject, swiftRelease,
+                                    bridgeString);
+            }
+        }
+        if (repaired && reload &&
+            [vc respondsToSelector:@selector(tableView)])
+            [[vc tableView] reloadData];
+    }
+    if (present.count == ids.count) {
+        static BOOL offeredWritten;
+        if (!offeredWritten) {
+            offeredWritten = YES;
+            CFPreferencesSetAppValue(CFSTR("STFVSsortOffered"),
+                                     kCFBooleanTrue, ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+        }
+        return;
+    }
+    // 已保存名单里的进「已选择」（按保存顺序），其余进「待选择」。
+    // 默认待选择：首次注入不替主人选，主人拖选并保存后才显示。
+    NSArray<NSString *> *saved = STFVSavedSortNames();
+    NSMutableArray<NSNumber *> *toSelected = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *toPending = [NSMutableArray array];
+    for (NSString *name in saved) {
+        NSUInteger idx = [ids indexOfObject:name];
+        if (idx != NSNotFound && ![present containsObject:name] &&
+            ![toSelected containsObject:@(idx)])
+            [toSelected addObject:@(idx)];
+    }
+    for (NSUInteger i = 0; i < ids.count; i++)
+        if (![present containsObject:ids[i]] &&
+            ![toSelected containsObject:@(i)])
+            [toPending addObject:@(i)];
+    BOOL okSelected = STFVAppendTools(selectedPtr, metadata, toSelected,
+                                      allocObject, swiftRelease,
+                                      bridgeString);
+    BOOL okPending = STFVAppendTools(pendingPtr, metadata, toPending,
+                                     allocObject, swiftRelease,
+                                     bridgeString);
+    if (!okSelected && !okPending) return;
+    CFPreferencesSetAppValue(CFSTR("STFVSsortOffered"),
+                             kCFBooleanTrue, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    if (reload && [vc respondsToSelector:@selector(tableView)]) {
+        UITableView *table = [vc tableView];
+        [table reloadData];
+    }
+    NSLog(@"[ScreenshotTools] floatingView sort tools injected "
+          @"selected=%lu pending=%lu",
+          (unsigned long)toSelected.count,
+          (unsigned long)toPending.count);
+}
+
+static void (*STFVOrigSortLoadView)(id, SEL);
+static void STFVHookSortLoadView(id self, SEL _cmd) {
+    STFVOrigSortLoadView(self, _cmd);
+    @try { STFVInjectSortTools(self, YES); }
+    @catch (__unused NSException *e) {}
+}
+static void (*STFVOrigSortViewWillAppear)(id, SEL, BOOL);
+static void STFVHookSortViewWillAppear(id self, SEL _cmd,
+                                       BOOL animated) {
+    STFVOrigSortViewWillAppear(self, _cmd, animated);
+    @try { STFVInjectSortTools(self, YES); }
+    @catch (__unused NSException *e) {}
+}
+// 它的 loadView 异步（后台拼名单、回主线程 reload）填充
+// pending/selected，loadView 后立刻塞会被异步结果整包覆盖
+// （#419 排序页没见八个的主因）。数据源每次被问行数前都
+// 检查补塞（已塞过直接返回），异步覆盖后下一次 reload 的
+// 行数查询即补回；此处不 reload 防递归。
+static NSInteger (*STFVOrigSortNumberOfRows)(id, SEL, id, NSInteger);
+static NSInteger STFVHookSortNumberOfRows(id self, SEL _cmd,
+                                          id tableView,
+                                          NSInteger section) {
+    @try { STFVInjectSortTools(self, NO); }
+    @catch (__unused NSException *e) {}
+    return STFVOrigSortNumberOfRows(self, _cmd, tableView, section);
+}
+
+void STInstallFloatingViewSortTools(void) {
+    static BOOL installed = NO;
+    static BOOL observing = NO;
+    if (installed) return;
+    if (![NSBundle.mainBundle.bundleIdentifier
+            isEqualToString:@"com.apple.Preferences"])
+        return;
+    Class cls = NSClassFromString(
+        @"_TtC17floatingViewPrefs11SortToolsVC");
+    if (!cls)
+        cls = NSClassFromString(@"floatingViewPrefs.SortToolsVC");
+    if (!cls) {
+        // 它的 prefs bundle 要等主人点进 floatingView 设置才加载；
+        // 监听 bundle 加载 + 延时重试，类一出现就装钩。
+        if (!observing) {
+            observing = YES;
+            [NSNotificationCenter.defaultCenter
+                addObserverForName:NSBundleDidLoadNotification
+                object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+                    STInstallFloatingViewSortTools();
+                }];
+            for (NSNumber *delay in @[@1, @2, @5, @10, @20, @40]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        STInstallFloatingViewSortTools();
+                    });
+            }
+        }
+        return;
+    }
+    if (![cls isSubclassOfClass:UITableViewController.class]) return;
+    installed = YES;
+    STFVHookMethod(cls, @selector(loadView),
+                   (IMP)STFVHookSortLoadView,
+                   (IMP *)&STFVOrigSortLoadView);
+    STFVHookMethod(cls, @selector(viewWillAppear:),
+                   (IMP)STFVHookSortViewWillAppear,
+                   (IMP *)&STFVOrigSortViewWillAppear);
+    STFVHookMethod(cls,
+                   @selector(tableView:numberOfRowsInSection:),
+                   (IMP)STFVHookSortNumberOfRows,
+                   (IMP *)&STFVOrigSortNumberOfRows);
+    NSLog(@"[ScreenshotTools] floatingView sort tools hooked");
 }
 
 // ---- 状态栏左右区域：点击/长按/左滑/右滑 ----
@@ -1644,7 +2291,8 @@ static void STSendEventHook(id self, SEL _cmd, UIEvent *event) {
                 if (width < 1) width = UIScreen.mainScreen.bounds.size.width;
                 // arc 探针先观察：探针格上的 moved/ended 吞掉
                 // 不放行（免原生越界派发崩），其余照常。
-                if (STFVProbeObserveTouch(touch, point)) return;
+                STHideStatusBarLongObserveTouch(touch, point);
+                if (STFVObserveTouch(touch, point)) return;
                 switch (touch.phase) {
                     case UITouchPhaseBegan:
                         STStatusBarTouchBegan(touch, point, width);
@@ -2042,7 +2690,7 @@ void STInstallScreenshotOverlayObservers(void) {
     STInstallHideStatusBarHooks(); // 截图隐藏状态栏跟踪+长截图会话
     STInstallCustomTriggers(); // 锁屏长按（默认关）
     STInstallStatusBarTrigger(); // 状态栏左右区域手势
-    STInstallFVArcProbe(); // floatingView arc 一格探针（1.0.4 测试）
+    STInstallFVArcTools(); // floatingView arc 八工具
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);

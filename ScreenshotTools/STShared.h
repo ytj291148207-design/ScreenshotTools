@@ -600,11 +600,18 @@ static inline UIColor *STSelectionFrameColor(void) {
 // 按键图标，文字保持普通颜色。旧开关偏好迁移：开→8 彩色。
 static inline NSInteger STButtonGlowTier(void) {
     STSyncPreferences();
+    id legacy = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_GLOW_KEY, ST_DOMAIN));
+    // 炫光启用开关（图标炫光页）：明确关=0 档，档位值保留，
+    // 再打开恢复原档。未写过开关时按旧口径（有档位用档位）。
+    if ([legacy isKindOfClass:NSNumber.class] && ![legacy boolValue])
+        return 0;
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_GLOW_TIER_KEY, ST_DOMAIN));
     if ([stored isKindOfClass:NSNumber.class])
         return MAX(0, MIN(9, [stored integerValue]));
-    id legacy = CFBridgingRelease(CFPreferencesCopyAppValue(ST_BUTTON_GLOW_KEY, ST_DOMAIN));
     return ([legacy isKindOfClass:NSNumber.class] && [legacy boolValue]) ? 8 : 0;
+}
+static inline BOOL STButtonGlowEnabled(void) {
+    return STButtonGlowTier() > 0;
 }
 // 动作/底部图标自定义颜色：未设置返回 nil = 跟随炫光档位；
 // 设置后图标主体染该色（双调次层半透明保留），流光带照常扫过。
@@ -2268,6 +2275,7 @@ static inline CGFloat STWatermarkBlurValue(void) {
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
+FOUNDATION_EXPORT void STInstallFloatingViewSortTools(void); // 设置进程：八工具进 floatingView arc 排序
 // URL 触发直达入口（kind 口径见 Tweak.xm STURLMatchKind：1 套壳
 // 2 编辑 3 历史 4 翻译 5 标准 6 即时 7 冻结）。SpringBoard 进程内
 // 拦截到链接时直接调它，不再绕 Darwin 通知往返；其它进程仍发

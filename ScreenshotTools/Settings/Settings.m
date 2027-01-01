@@ -3467,6 +3467,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSMutableArray<UIButton *> *_tierButtons;
     CADisplayLink *_glowLink;
     CGFloat _glowPhase;
+    UISwitch *_enableSwitch;
+    UILabel *_enableLabel;
 }
 // 九档选择器（系统风格）：系统底色 + 中性卡片 3x3 网格，只有图标
 // 样本本身炫彩流动，卡片/背景不发光、不带饱和色底；选中系统蓝描边
@@ -3476,6 +3478,17 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = @"图标炫光";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     _tierButtons = [NSMutableArray array];
+    // 启用/关闭开关（夕熙定）：关=图标静态色不流动，档位保留；
+    // 开=恢复原档流动。选档自动打开。
+    _enableLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _enableLabel.text = @"启用炫光";
+    _enableLabel.font = [UIFont systemFontOfSize:16];
+    _enableLabel.textColor = UIColor.labelColor;
+    [self.view addSubview:_enableLabel];
+    _enableSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [_enableSwitch addTarget:self action:@selector(enableSwitchChanged:)
+            forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_enableSwitch];
     for (NSInteger tier = 1; tier < 10; tier++) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = tier;
@@ -3548,6 +3561,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     CGRect b = self.view.bounds;
     CGFloat top = self.view.safeAreaInsets.top + 12;
     CGFloat margin = 16, gap = 12;
+    _enableLabel.frame = CGRectMake(margin, top, 160, 32);
+    _enableSwitch.frame = CGRectMake(b.size.width - margin - 52, top, 52, 32);
+    top += 48;
     CGFloat cellW = (b.size.width - margin * 2 - gap * 2) / 3.0;
     CGFloat cellH = cellW * 0.92;
     // 九档 3x3 小卡片
@@ -3567,8 +3583,30 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         check.frame = CGRectMake(w - 30, 6, 22, 22);
     }
 }
+- (void)enableSwitchChanged:(UISwitch *)sender {
+    if (sender.on) {
+        // 恢复原档；从没选过档（0）默认彩色 8 档。
+        id stored = CFBridgingRelease(CFPreferencesCopyAppValue(
+            ST_BUTTON_GLOW_TIER_KEY, ST_DOMAIN));
+        NSInteger tier = [stored isKindOfClass:NSNumber.class]
+            ? [stored integerValue] : 0;
+        if (tier <= 0)
+            CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY,
+                (__bridge CFPropertyListRef)@8, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY,
+            (__bridge CFPropertyListRef)@YES, ST_DOMAIN);
+    } else {
+        // 只关开关，档位值留着再开恢复。
+        CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY,
+            (__bridge CFPropertyListRef)@NO, ST_DOMAIN);
+    }
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+    [self refreshTiers];
+}
 - (void)refreshTiers {
     NSInteger selected = STButtonGlowTier();
+    _enableSwitch.on = selected > 0;
     for (UIButton *btn in _tierButtons) {
         NSInteger tier = btn.tag;
         BOOL isSel = tier == selected;
@@ -3594,6 +3632,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         UILabel *check = [btn viewWithTag:8004];
         check.hidden = !isSel;
         check.textColor = UIColor.systemBlueColor;
+        btn.alpha = selected > 0 ? 1.0 : 0.45; // 关时整格变淡
     }
 }
 - (void)tierTapped:(UIButton *)sender {
@@ -3618,11 +3657,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [super viewWillAppear:animated];
     [self.tableView reloadData]; // 状态栏隐藏入口摘要随子页开关刷新
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1; // 截图隐藏状态栏置顶（夕熙定）
-    if (section == 4) return (NSInteger)STNoticeCategoryKeys().count;
-    if (section == 3) return 1;
+    if (section == 3) return (NSInteger)STNoticeCategoryKeys().count;
     // 动作卡片组：图标颜色 + 图标大小 + 背景圆弧 + 图标炫光 + 图标模式
     // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
     // 选区框组：选区框颜色 + 选区框发光 + 选区框样式。
@@ -3632,7 +3670,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (section == 0) return @"截图";
     if (section == 1) return @"动作卡片";
     if (section == 2) return @"选区框";
-    if (section == 4) return @"提示";
+    if (section == 3) return @"提示";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -3735,7 +3773,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (path.section == 4) {
+    if (path.section == 3) {
         // 提示开关（最下面新卡片，夕熙定）：每类提示一个开关，
         // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
         // （套壳去向/扫码打开等）不在此列，照常弹。
@@ -3793,14 +3831,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
-    if (path.section == 3) {
-        UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"恢复默认";
-        content.image = STSettingIconNamedTinted(@"reset", 26.0, UIColor.systemRedColor);
-        content.textProperties.color = UIColor.systemRedColor;
-        cell.contentConfiguration = content;
-        return cell;
-    }
     if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框颜色";
@@ -3854,22 +3884,23 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         return cell;
     }
     if (path.section == 1 && path.row == 0) {
+        // 与选区框颜色同口径：右侧色块恒显当前生效色
+        // （自定义色 > 炫光档色 > 默认白），点按直达取色器。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标颜色";
         UIColor *custom = STButtonIconCustomColor();
-        content.image = STAppearancePaletteIcon(custom ?: UIColor.systemGrayColor);
+        NSInteger tier = STButtonGlowTier();
+        UIColor *effective = custom ?: (tier > 0
+            ? STButtonGlowTierColor(tier, 0) : UIColor.whiteColor);
+        content.image = STAppearancePaletteIcon(effective);
         cell.contentConfiguration = content;
-        if (custom) {
-            UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
-            swatch.backgroundColor = custom;
-            swatch.layer.cornerRadius = 17;
-            swatch.layer.borderWidth = 0.5;
-            swatch.layer.borderColor = UIColor.separatorColor.CGColor;
-            swatch.userInteractionEnabled = NO;
-            cell.accessoryView = swatch;
-        } else {
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        }
+        UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
+        swatch.backgroundColor = effective;
+        swatch.layer.cornerRadius = 17;
+        swatch.layer.borderWidth = 0.5;
+        swatch.layer.borderColor = UIColor.separatorColor.CGColor;
+        swatch.userInteractionEnabled = NO;
+        cell.accessoryView = swatch;
         return cell;
     }
     if (path.section == 1 && path.row == 1) {
@@ -3972,31 +4003,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         STPushSettingsChild(self, next, @"状态栏隐藏");
         return;
     }
-    if (path.section == 3) {
-        CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_FRAME_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_LONG_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_CARD_BG_COLOR_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_SELECTION_COLOR_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_CARD_BG_ALPHA_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_SELECTION_ALPHA_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_SELECTION_STYLE_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_BUTTON_GLOW_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_BUTTON_GLOW_TIER_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_BUTTON_ICON_SCALE_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_CARD_CORNER_RADIUS_KEY, NULL, ST_DOMAIN);
-        CFPreferencesSetAppValue(ST_BUTTON_DISPLAY_MODE_KEY, NULL, ST_DOMAIN);
-        for (NSString *category in STNoticeCategoryKeys()) {
-            NSString *key = [@"STNotice_" stringByAppendingString:category];
-            CFPreferencesSetAppValue((__bridge CFStringRef)key, NULL, ST_DOMAIN);
-        }
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-        STPost(ST_CHANGED);
-        [self.tableView reloadData];
-        return;
-    }
     if (path.section == 1 && path.row == 3) {
         STButtonGlowTierController *next =
             [[STButtonGlowTierController alloc] init];
@@ -4004,41 +4010,16 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         return;
     }
     if (path.section == 1 && path.row == 0) {
-        if (!STButtonIconCustomColor()) {
-            self.colorTarget = 2;
-            UIColorPickerViewController *picker = [UIColorPickerViewController new];
-            picker.selectedColor = [self colorForSection:2];
-            picker.supportsAlpha = YES;
-            picker.delegate = self;
-            [self presentViewController:picker animated:YES completion:nil];
-            return;
-        }
-        UIAlertController *sheet = [UIAlertController
-            alertControllerWithTitle:@"图标颜色"
-            message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-        __weak typeof(self) weakSelf = self;
-        [sheet addAction:[UIAlertAction actionWithTitle:@"自定义颜色"
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            weakSelf.colorTarget = 2;
-            UIColorPickerViewController *picker = [UIColorPickerViewController new];
-            picker.selectedColor = [weakSelf colorForSection:2];
-            picker.supportsAlpha = YES;
-            picker.delegate = weakSelf;
-            [weakSelf presentViewController:picker animated:YES completion:nil];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"跟随炫光"
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            CFPreferencesSetAppValue(ST_BUTTON_ICON_COLOR_KEY, NULL, ST_DOMAIN);
-            CFPreferencesAppSynchronize(ST_DOMAIN);
-            STPost(ST_CHANGED);
-            [weakSelf.tableView reloadData];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-            style:UIAlertActionStyleCancel handler:nil]];
-        UITableViewCell *cell = [table cellForRowAtIndexPath:path];
-        sheet.popoverPresentationController.sourceView = cell ?: table;
-        sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : table.bounds;
-        [self presentViewController:sheet animated:YES completion:nil];
+        // 直达取色器（夕熙定：不要自定义/跟随炫光二选一弹窗；
+        // 炫光开关在图标炫光页里）。起始色=当前生效色。
+        self.colorTarget = 2;
+        UIColorPickerViewController *picker = [UIColorPickerViewController new];
+        NSInteger tier = STButtonGlowTier();
+        picker.selectedColor = STButtonIconCustomColor() ?: (tier > 0
+            ? STButtonGlowTierColor(tier, 0) : UIColor.whiteColor);
+        picker.supportsAlpha = YES;
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
         return;
     }
     if (path.section == 1 && path.row == 4) {

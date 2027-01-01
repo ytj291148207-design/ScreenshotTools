@@ -1082,11 +1082,13 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 }
 
 // 标注在画布上的脏区（含线宽/箭头编号/文字阴影/手柄余量）。
-// 高亮面纱覆盖全图，恒全脏。
+// 高亮面纱虽覆盖全图，但拖动时只有洞的新旧并集在变，洞外
+// 面纱不变：脏区只给洞+余量（旧版恒全脏，每帧整画布重绘
+// 就是高亮卡的原因，放大镜脏区小所以不卡）。面纱首次出现/
+// 消失/浓度变化的全脏由 beginActive/cancel 单独处理。
 - (CGRect)dirtyRectForAnnotation:(STEditorAnnotation *)annotation {
     CGSize size = self.bounds.size;
     if (!annotation || size.width <= 0 || size.height <= 0) return self.bounds;
-    if (annotation.kind == STAnnotationKindHighlight) return self.bounds;
     CGFloat minSide = MIN(size.width, size.height);
     CGFloat pad = MAX(28.0, STCanvasLineWidth(annotation.lineWidth, size) * 3.0);
     CGRect r = CGRectZero;
@@ -1585,7 +1587,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _doodleShapeLocked = NO;
     _doodleHoldAnchorCanvas = p;
     if (annotation.kind == STAnnotationKindBrush) [self scheduleDoodleHoldTimer];
-    [self invalidateAnnotation:annotation];
+    if (annotation.kind == STAnnotationKindHighlight &&
+        annotation.strength > STHighlightAlphaForAnnotations(self.annotations))
+        [self setNeedsDisplay]; // 面纱首次出现/变浓：全图压暗一次
+    else
+        [self invalidateAnnotation:annotation];
 }
 
 - (void)updateActiveToCanvasPoint:(CGPoint)p {
@@ -1985,7 +1991,6 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
     [self cancelDoodleHoldTimer];
     _doodleShapeLocked = NO;
-    _active = nil;
     _hasActive = NO;
     _draggingExisting = NO;
     _editChanged = NO;
@@ -1994,7 +1999,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _editMagnifierPart = 0;
     _editOriginalRadius = 0;
     _textTapPending = NO;
-    [self invalidateRect:CGRectIsEmpty(cancelRect) ? self.bounds : cancelRect];
+    // 取消的是唯一/最浓高亮时面纱整片消失，须全脏；其余只脏洞区。
+    BOOL veilGone = _active && _active.kind == STAnnotationKindHighlight &&
+        _active.strength > STHighlightAlphaForAnnotations(self.annotations);
+    _active = nil;
+    [self invalidateRect:(veilGone || CGRectIsEmpty(cancelRect))
+        ? self.bounds : cancelRect];
 }
 
 #pragma mark drawing
@@ -4304,19 +4314,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
     STToolButton *toolButton = [sender isKindOfClass:STToolButton.class] ? (STToolButton *)sender : nil;
     if ((NSInteger)self.currentTool == tag) {
         [toolButton playPressFeedback];
-        // 重点当前工具也回 1.0x（夕熙定）：放大 8x 打码后重点打码，
-        // 画面回全图；已落标注是归一化坐标，打码效果仍是 8x 时的
-        // 效果，不随画面缩放变粗变细。移动工具除外（它就是拖放大图）。
-        if (tag != STToolMove && fabs(self.zoomScale - 1.0) > 0.001)
-            [self resetZoomAnimated:YES];
+        // 重点当前工具保持当前缩放（夕熙定）：放大后重点/切工具
+        // 都不回 1.0x，画面停在放大处继续编辑。
         [self.canvas setNeedsDisplay];
         return;
     }
     self.currentTool = (STTool)tag;
-    // 切换工具自动回 1.0x（夕熙定），移动工具除外：切去移动是为
-    // 了拖动放大后的画面，回 1x 就没得拖了。
-    if (tag != STToolMove && fabs(self.zoomScale - 1.0) > 0.001)
-        [self resetZoomAnimated:YES];
+    // 切换工具保持当前缩放不回 1.0x（夕熙定）。
     self.canvas.selectedIndex = -1;
     [self haptic:UIImpactFeedbackStyleLight];
     // 不叠加按压缩小反馈：refreshToolButtons 的站起/让位弹簧就是选中反馈，
