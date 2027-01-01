@@ -1210,7 +1210,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [meta addArrangedSubview:subtitle];
 
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
-    badge.text = @"v1.0.3";
+    badge.text = @"v1.0.4";
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;

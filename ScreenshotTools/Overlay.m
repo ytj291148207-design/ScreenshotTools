@@ -1109,6 +1109,353 @@ static void STInstallCustomTriggers(void) {
 }
 
 
+
+// ---------------------------------------------------------------- floatingView arc 探针（1.0.4 测试）
+// 旧路（排序名单+arcList 塞元素）六轮呼出不显示已剥离。本探针换
+// FVExtraTool 路线做最小验证：固定数据源数量 +1、越界格返回自制
+// cell，完全不读已选名单、不碰 Swift arcList，绕开两个可疑环节。
+// 只加一格探针（红底白星+ST），先证明格子能进弧；显示通了再扩
+// 八个工具。工具弧/应用弧靠首格图标 isSymbolImage 判定并缓存，
+// 判定/数量/cell/布局属性全写日志（NSLog + frames/arc-probe.log），
+// 不显示时一行定断点。滑到探针格松手走 sendEvent 观察触发提示，
+// 并吞掉探针格上的 moved/ended 事件，免原生松手派发按越界下标
+// 读 arcList 崩 SpringBoard；原生格触摸一律不碰。
+@interface STFVProbeCell : UICollectionViewCell
+@property(nonatomic, strong) UIImageView *probeIcon;
+@property(nonatomic, strong) UILabel *probeLabel;
+@end
+@implementation STFVProbeCell
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.contentView.backgroundColor = UIColor.systemRedColor;
+        self.contentView.layer.cornerRadius = 12;
+        self.contentView.clipsToBounds = YES;
+        _probeIcon = [[UIImageView alloc] init];
+        _probeIcon.image = [UIImage systemImageNamed:@"star.fill"];
+        _probeIcon.tintColor = UIColor.whiteColor;
+        _probeIcon.contentMode = UIViewContentModeScaleAspectFit;
+        _probeIcon.userInteractionEnabled = NO;
+        [self.contentView addSubview:_probeIcon];
+        _probeLabel = [[UILabel alloc] init];
+        _probeLabel.text = @"ST";
+        _probeLabel.font = [UIFont boldSystemFontOfSize:9];
+        _probeLabel.textColor = UIColor.whiteColor;
+        _probeLabel.textAlignment = NSTextAlignmentCenter;
+        _probeLabel.userInteractionEnabled = NO;
+        [self.contentView addSubview:_probeLabel];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.contentView.bounds;
+    CGFloat side = MIN(b.size.width, b.size.height);
+    self.contentView.layer.cornerRadius = side * 0.28;
+    self.probeIcon.frame = CGRectMake(b.size.width * 0.22,
+        b.size.height * 0.10, b.size.width * 0.56, b.size.height * 0.56);
+    self.probeLabel.frame = CGRectMake(0, b.size.height * 0.68,
+        b.size.width, b.size.height * 0.28);
+}
+@end
+
+static const char STFVProbeModeKey;       // 0 未判定 1 工具弧 2 应用弧
+static const char STFVProbeNativeKey;     // 原生数量
+static const char STFVProbeLoggedKey;     // 已记日志签名
+static const char STFVProbeRegisteredKey; // cell 类已注册
+static NSString *const STFVProbeCellID = @"STFVProbeCell";
+static NSHashTable *gSTFVProbeCVs;        // 弱引用，见过的弧集合视图
+static BOOL gSTFVProbeHooksInstalled = NO;
+
+static void STFVProbeLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[ScreenshotTools] floatingView arc probe %@", line);
+    @try {
+        NSString *dir = @"/var/mobile/Library/Preferences/"
+                        @"com.netskao.screenshottools.frames";
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [dir stringByAppendingPathComponent:@"arc-probe.log"];
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:path error:nil];
+        if ([attrs[NSFileSize] unsignedLongLongValue] > 256 * 1024)
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate date]
+            dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle];
+        NSData *data = [[NSString stringWithFormat:@"%@ %@\n", stamp, line]
+            dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [data writeToFile:path atomically:YES];
+        } else {
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static NSInteger STFVProbeMode(UICollectionView *cv) {
+    NSNumber *mode = objc_getAssociatedObject(cv, &STFVProbeModeKey);
+    return mode ? mode.integerValue : 0;
+}
+static void STFVProbeSetMode(UICollectionView *cv, NSInteger mode) {
+    objc_setAssociatedObject(cv, &STFVProbeModeKey, @(mode),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void STFVProbeRegisterCV(UICollectionView *cv) {
+    if (!cv) return;
+    if (!gSTFVProbeCVs) gSTFVProbeCVs = [NSHashTable weakObjectsHashTable];
+    [gSTFVProbeCVs addObject:cv];
+    // 注册自制 cell 只挂在弧集合视图上，不全局 hook
+    // UICollectionView layoutSubviews（骨架原案副作用太大）。
+    if (!objc_getAssociatedObject(cv, &STFVProbeRegisteredKey)) {
+        objc_setAssociatedObject(cv, &STFVProbeRegisteredKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [cv registerClass:STFVProbeCell.class
+            forCellWithReuseIdentifier:STFVProbeCellID];
+    }
+}
+// 数量对齐：UIKit 缓存数量与期望（原生+1）对不上才 reload+失效
+// 布局，免呼出动画/滑选途中反复 reload 冲掉原生选中态。
+static void STFVProbeSyncCV(UICollectionView *cv, NSString *why) {
+    if (!cv || STFVProbeMode(cv) != 1 || !STMasterEnabled()) return;
+    NSNumber *nativeBox = objc_getAssociatedObject(cv, &STFVProbeNativeKey);
+    if (!nativeBox) return;
+    NSInteger expected = nativeBox.integerValue + 1;
+    NSInteger cached = [cv numberOfItemsInSection:0];
+    if (cached == expected) return;
+    STFVProbeLog(@"sync why=%@ cached=%ld expected=%ld window=%d",
+                 why, (long)cached, (long)expected, cv.window != nil);
+    [cv.collectionViewLayout invalidateLayout];
+    [cv reloadData];
+    [cv.collectionViewLayout invalidateLayout];
+}
+static void STFVProbeSyncAll(NSString *why) {
+    for (UICollectionView *cv in gSTFVProbeCVs.allObjects)
+        STFVProbeSyncCV(cv, why);
+}
+
+typedef NSInteger (*STFVProbeCountIMP)(id, SEL, UICollectionView *, NSInteger);
+typedef UICollectionViewCell *(*STFVProbeCellIMP)(id, SEL, UICollectionView *,
+                                                  NSIndexPath *);
+static STFVProbeCountIMP gSTFVProbeOrigCount = NULL;
+static STFVProbeCellIMP gSTFVProbeOrigCell = NULL;
+
+static NSInteger STFVProbeCountHook(id self, SEL _cmd,
+                                    UICollectionView *cv, NSInteger section) {
+    NSInteger original = gSTFVProbeOrigCount
+        ? gSTFVProbeOrigCount(self, _cmd, cv, section) : 0;
+    if (section != 0 || !cv) return original;
+    STFVProbeRegisterCV(cv);
+    objc_setAssociatedObject(cv, &STFVProbeNativeKey, @(original),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSInteger mode = STFVProbeMode(cv);
+    NSString *sig = [NSString stringWithFormat:@"count %ld mode %ld",
+                     (long)original, (long)mode];
+    if (![sig isEqualToString:objc_getAssociatedObject(cv, &STFVProbeLoggedKey)]) {
+        objc_setAssociatedObject(cv, &STFVProbeLoggedKey, sig,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        STFVProbeLog(@"count native=%ld mode=%ld cv=%p window=%d",
+                     (long)original, (long)mode, cv, cv.window != nil);
+    }
+    if (mode == 1 && STMasterEnabled()) return original + 1;
+    return original;
+}
+
+// 首格判定：遍历图标，任一 symbol 图=工具弧；有图全非 symbol=
+// 应用弧；没图保持未判定等下一格。itemClassify/levelNum 顺手记
+// 日志（KVC 读不到不强求），判定错了下一轮有据可改。
+static NSInteger STFVProbeClassifyCell(UICollectionViewCell *cell) {
+    BOOL sawImage = NO;
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:cell.contentView];
+    NSInteger guard = 0;
+    while (stack.count && guard++ < 64) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([view isKindOfClass:UIImageView.class]) {
+            UIImage *image = ((UIImageView *)view).image;
+            if (image) {
+                sawImage = YES;
+                if (image.isSymbolImage) return 1;
+            }
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    return sawImage ? 2 : 0;
+}
+
+static UICollectionViewCell *STFVProbeCellHook(id self, SEL _cmd,
+                                               UICollectionView *cv,
+                                               NSIndexPath *indexPath) {
+    NSInteger mode = STFVProbeMode(cv);
+    NSNumber *nativeBox = objc_getAssociatedObject(cv, &STFVProbeNativeKey);
+    NSInteger native = nativeBox ? nativeBox.integerValue : NSNotFound;
+    // 越界格 = 探针格（仅工具弧、总开关开）。
+    if (mode == 1 && STMasterEnabled() && indexPath.section == 0 &&
+        native != NSNotFound && indexPath.item >= native) {
+        STFVProbeRegisterCV(cv);
+        UICollectionViewCell *cell = [cv
+            dequeueReusableCellWithReuseIdentifier:STFVProbeCellID
+                                      forIndexPath:indexPath];
+        STFVProbeLog(@"cell asked item=%ld native=%ld frame=%@",
+                     (long)indexPath.item, (long)native,
+                     NSStringFromCGRect(cell.frame));
+        @try {
+            UICollectionViewLayoutAttributes *attrs =
+                [cv.collectionViewLayout
+                    layoutAttributesForItemAtIndexPath:indexPath];
+            STFVProbeLog(@"cell attributes frame=%@ alpha=%.2f hidden=%d",
+                         NSStringFromCGRect(attrs.frame),
+                         attrs.alpha, attrs.hidden);
+        } @catch (__unused NSException *e) {}
+        return cell;
+    }
+    UICollectionViewCell *cell = gSTFVProbeOrigCell
+        ? gSTFVProbeOrigCell(self, _cmd, cv, indexPath) : nil;
+    if (mode == 0 && indexPath.section == 0 && cell) {
+        NSInteger judged = STFVProbeClassifyCell(cell);
+        id classify = nil, level = nil;
+        @try { classify = [cell valueForKey:@"itemClassify"]; }
+        @catch (__unused NSException *e) {}
+        @try { level = [self valueForKey:@"levelNum"]; }
+        @catch (__unused NSException *e) {}
+        STFVProbeLog(@"classify item=%ld judged=%ld cellClass=%@ "
+                     @"itemClassify=%@ levelNum=%@",
+                     (long)indexPath.item, (long)judged,
+                     NSStringFromClass(cell.class), classify, level);
+        if (judged != 0) {
+            STFVProbeSetMode(cv, judged);
+            if (judged == 1) {
+                // 判定为工具弧：下一轮 runloop 对齐数量+布局，
+                // 本轮先把原生格原样返回不打断它布局。
+                __weak UICollectionView *weakCV = cv;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    STFVProbeSyncCV(weakCV, @"classified");
+                });
+            }
+        }
+    }
+    return cell;
+}
+
+// 探针格当前是否真在屏幕上（窗口/隐藏/透明链全查），触摸吞没与
+// 触发判定共用，免格子残留帧误吞日常触摸。
+static STFVProbeCell *STFVProbeVisibleCell(void) {
+    for (UICollectionView *cv in gSTFVProbeCVs.allObjects) {
+        if (STFVProbeMode(cv) != 1 || !cv.window) continue;
+        for (UICollectionViewCell *cell in cv.visibleCells) {
+            if (![cell isKindOfClass:STFVProbeCell.class]) continue;
+            BOOL visible = YES;
+            for (UIView *v = cell; v; v = v.superview) {
+                if (v.hidden || v.alpha < 0.05) { visible = NO; break; }
+                if (v == cv.window) break;
+            }
+            if (!visible) continue;
+            CGRect frame = [cell convertRect:cell.bounds toView:nil];
+            if (CGRectIntersectsRect(frame, cv.window.bounds) &&
+                frame.size.width > 8 && frame.size.height > 8)
+                return (STFVProbeCell *)cell;
+        }
+    }
+    return nil;
+}
+static CGPoint gSTFVProbeTouchStart = {0, 0};
+static BOOL gSTFVProbeTouchTracking = NO;
+// 返回 YES 表示事件已吞（探针格上的 moved/ended），调用方不要再
+// 放行原 sendEvent。began 永不吞；松手在探针格内=探针触发。
+static BOOL STFVProbeObserveTouch(UITouch *touch, CGPoint point) {
+    switch (touch.phase) {
+        case UITouchPhaseBegan: {
+            gSTFVProbeTouchStart = point;
+            gSTFVProbeTouchTracking = YES;
+            // 按下悬浮球、弧摊开前对齐一次数量（节流在 SyncCV
+            // 的缓存比对里，数量对了零动作）。
+            STFVProbeSyncAll(@"touch began");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.6 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                STFVProbeSyncAll(@"touch began +0.6");
+            });
+            return NO;
+        }
+        case UITouchPhaseMoved: {
+            if (!gSTFVProbeTouchTracking) return NO;
+            STFVProbeCell *cell = STFVProbeVisibleCell();
+            if (!cell) return NO;
+            CGRect frame = [cell convertRect:cell.bounds toView:nil];
+            return CGRectContainsPoint(CGRectInset(frame, -6, -6), point);
+        }
+        case UITouchPhaseEnded:
+        case UITouchPhaseCancelled: {
+            BOOL tracking = gSTFVProbeTouchTracking;
+            gSTFVProbeTouchTracking = NO;
+            if (!tracking || touch.phase == UITouchPhaseCancelled)
+                return NO;
+            STFVProbeCell *cell = STFVProbeVisibleCell();
+            if (!cell) return NO;
+            CGRect frame = [cell convertRect:cell.bounds toView:nil];
+            if (!CGRectContainsPoint(CGRectInset(frame, -10, -10), point))
+                return NO;
+            STFVProbeLog(@"trigger release point=%@ frame=%@",
+                         NSStringFromCGPoint(point),
+                         NSStringFromCGRect(frame));
+            UIImpactFeedbackGenerator *gen =
+                [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleMedium];
+            [gen impactOccurred];
+            STShowOverlayToast(@"arc探针触发", YES);
+            return YES;
+        }
+        default:
+            return NO;
+    }
+}
+
+static BOOL STFVProbeMethodDefined(Class cls, SEL sel) {
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned i = 0; i < count; i++)
+        if (method_getName(methods[i]) == sel) { found = YES; break; }
+    if (methods) free(methods);
+    return found;
+}
+static void STInstallFVArcProbe(void) {
+    if (gSTFVProbeHooksInstalled) return;
+    Class cls = objc_getClass("_TtC12floatingView16FVArcTerraceItem");
+    SEL countSel = @selector(collectionView:numberOfItemsInSection:);
+    SEL cellSel = @selector(collectionView:cellForItemAtIndexPath:);
+    if (!cls || !STFVProbeMethodDefined(cls, countSel) ||
+        !STFVProbeMethodDefined(cls, cellSel)) {
+        // floatingView 可能比咱们晚加载：延时重试几次，仍没有
+        // 就放弃（没装 floatingView 时探针静默不存在）。
+        static NSInteger attempts = 0;
+        if (attempts < 5) {
+            attempts++;
+            STFVProbeLog(@"install retry %ld class=%d",
+                         (long)attempts, cls != nil);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(2 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                STInstallFVArcProbe();
+            });
+        } else {
+            STFVProbeLog(@"install gave up class=%d", cls != nil);
+        }
+        return;
+    }
+    MSHookMessageEx(cls, countSel, (IMP)STFVProbeCountHook,
+                    (IMP *)&gSTFVProbeOrigCount);
+    MSHookMessageEx(cls, cellSel, (IMP)STFVProbeCellHook,
+                    (IMP *)&gSTFVProbeOrigCell);
+    gSTFVProbeHooksInstalled = YES;
+    STFVProbeLog(@"hooks installed");
+}
+
 // ---- 状态栏左右区域：点击/长按/左滑/右滑 ----
 // 触发模式页「状态栏」组自定义：左右区域开关+宽度、调试红框、
 // 左右各自独立选四手势动作。实现只观察 SpringBoard 的触摸事件
@@ -1269,6 +1616,9 @@ static void STSendEventHook(id self, SEL _cmd, UIEvent *event) {
                 CGPoint point = [touch locationInView:touchWindow];
                 CGFloat width = touchWindow.bounds.size.width;
                 if (width < 1) width = UIScreen.mainScreen.bounds.size.width;
+                // arc 探针先观察：探针格上的 moved/ended 吞掉
+                // 不放行（免原生越界派发崩），其余照常。
+                if (STFVProbeObserveTouch(touch, point)) return;
                 switch (touch.phase) {
                     case UITouchPhaseBegan:
                         STStatusBarTouchBegan(touch, point, width);
@@ -1665,6 +2015,7 @@ void STInstallScreenshotOverlayObservers(void) {
     STInstallHideStatusBarHooks(); // 截图隐藏状态栏跟踪+长截图会话
     STInstallCustomTriggers(); // 锁屏长按（默认关）
     STInstallStatusBarTrigger(); // 状态栏左右区域手势
+    STInstallFVArcProbe(); // floatingView arc 一格探针（1.0.4 测试）
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);

@@ -17,7 +17,7 @@
     {
      "class": "DepictionTableTextView",
      "title": "版本",
-     "text": "1.0.3"
+     "text": "1.0.4"
     },
     {
      "class": "DepictionTableTextView",
@@ -35,6 +35,35 @@
    "class": "DepictionStackView",
    "tabname": "更新日志",
    "views": [
+    {
+     "class": "DepictionLayerView",
+     "views": [
+      {
+       "class": "DepictionLabelView",
+       "text": "1.0.4",
+       "fontSize": 17,
+       "fontWeight": "bold",
+       "alignment": 0,
+       "useMargins": true
+      },
+      {
+       "class": "DepictionLabelView",
+       "text": "2027.01.02",
+       "fontSize": 17,
+       "fontWeight": "regular",
+       "textColor": "#adadad",
+       "alignment": 2,
+       "useMargins": true
+      }
+     ]
+    },
+    {
+     "class": "DepictionMarkdownView",
+     "markdown": "- 联动fv分屏arc工具测试"
+    },
+    {
+     "class": "DepictionSeparatorView"
+    },
     {
      "class": "DepictionLayerView",
      "views": [
