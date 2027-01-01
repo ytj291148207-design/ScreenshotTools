@@ -873,6 +873,13 @@ static NSUInteger gSTStatusGeneration = 0;
 static __weak UITouch *gSTStatusTouch = nil;
 static NSString *gSTStatusSide = @"left";
 static NSInteger gSTStatusSideIndex = 0; // 0 左 / 1 右
+// 调试红框就绪门：安装点在 %ctor（dyld 初始化期），此时碰
+// UIScreen.mainScreen 会断言 abort SpringBoard 进安全模式
+// （2027-01-01 23:08 .ips：STInstallScreenshotOverlayObservers
+// → STInstallStatusBarTrigger → STUpdateStatusBarDebugFrame
+// → +[UIScreen mainScreen]；红框开着装新包注销即崩）。
+// 启动完成通知/5 秒兜底置 YES 后才允许更新红框。
+static BOOL gSTStatusDebugReady = NO;
 
 static void STCancelStatusBarGesture(void) {
     gSTStatusTracking = NO;
@@ -1048,7 +1055,27 @@ static void STInstallStatusBarTrigger(void) {
                     (IMP)STSendEventHook, (IMP *)&gSTOrigSendEvent);
     gSTStatusHookInstalled = YES;
     NSLog(@"[ScreenshotTools] status bar trigger hook installed");
-    STUpdateStatusBarDebugFrame();
+    // 红框更新延后到启动完成（同 STRegisterHelloKbAIButtons
+    // 口径）：%ctor 同步更新会碰 UIScreen.mainScreen 断言崩
+    // SpringBoard。5 秒兜底覆盖通知错过/启动后注入；更新
+    // 本身幂等，设置变化路径在就绪后直达不受影响。
+    __block id observer = nil;
+    observer = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        gSTStatusDebugReady = YES;
+        STUpdateStatusBarDebugFrame();
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        gSTStatusDebugReady = YES;
+        STUpdateStatusBarDebugFrame();
+    });
 }
 
 // ---- 调试红框：左右区域范围，红边+淡红底+左右字，不吃触摸 ----
@@ -1091,6 +1118,9 @@ static void STLayoutStatusBarDebugFrame(void) {
 }
 
 static void STUpdateStatusBarDebugFrame(void) {
+    // 启动初期就绪门未开：不碰 UIScreen.mainScreen，延后调度
+    // 到点会按最新偏好补一次（见 STInstallStatusBarTrigger）。
+    if (!gSTStatusDebugReady) return;
     STSyncPreferences();
     if (!STStatusBarDebugFrame()) {
         gSTStatusDebugWindow.hidden = YES;
