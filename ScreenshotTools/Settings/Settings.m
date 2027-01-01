@@ -1654,6 +1654,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @interface STScrollshotFrameLibraryController : STSettingsTableController
 @property(nonatomic, strong) NSArray<NSDictionary *> *items;
 @property(nonatomic, copy) NSString *selection;
+@property(nonatomic, strong) UILongPressGestureRecognizer *previewLongPress;
+@property(nonatomic) BOOL previewSuppressSelection; // 长按预览松手不误触发短按选用
+@property(nonatomic) NSInteger previewGeneration;
 @end
 @implementation STScrollshotFrameLibraryController
 // 长截图素材按名称长短排（短→长、同长按名称），与套壳
@@ -1680,6 +1683,24 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(refreshScrollshotLibraryFromDisk)
         name:UIApplicationWillEnterForegroundNotification object:nil];
+    [self st_installPreviewLongPress];
+}
+// 长按素材行放大预览（0.45 秒，与套壳素材页/编辑器素材
+// 列表同一口径，共用 FrameLibrary.m 预览层）；
+// cancelsTouchesInView 吞掉松手点选，短按选用不变。
+- (void)st_installPreviewLongPress {
+    if (!self.previewLongPress) {
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(framePreviewLongPress:)];
+        longPress.minimumPressDuration = 0.45;
+        longPress.cancelsTouchesInView = YES;
+        self.previewLongPress = longPress;
+    }
+    UITableView *table = self.tableView;
+    if (table && self.previewLongPress.view != table)
+        [table addGestureRecognizer:self.previewLongPress];
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self
@@ -1693,8 +1714,26 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // 系统长按竞争者摘死且每次出现重摘（同套壳素材页/
+    // 改名页口径）：系统长按落 PSListController 按
+    // indexPath 查空 specifiers 越界闪退，只留本页长按
+    // 放大预览手势。
+    [self st_installPreviewLongPress];
+    STStripSettingsTableLongPressCompetitors(self.tableView,
+                                             self.previewLongPress);
     // 每次回来重扫：素材包刚解压进统一目录不用杀设置。
     [self refreshScrollshotLibraryFromDisk];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self st_installPreviewLongPress];
+    STStripSettingsTableLongPressCompetitors(self.tableView,
+                                             self.previewLongPress);
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // 预览层挂 window，本页消失前摘掉，不留孤儿层挡列表。
+    STHideSettingsFrameMaterialPreview(NO);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table
@@ -1718,7 +1757,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSDictionary *item = self.items[path.row];
     BOOL on = [self.selection isEqual:item[@"id"]];
     c.text = item[@"name"];
-    c.secondaryText = on ? @"当前正在使用" : @"点击选用";
+    c.secondaryText = on ? @"当前正在使用 · 长按放大预览"
+                         : @"点击选用 · 长按放大预览";
     UIImage *thumb = STScrollshotFrameThumbnail(item);
     if (thumb) {
         c.image = thumb;
@@ -1738,9 +1778,66 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     cell.contentConfiguration = c;
     return cell;
 }
+// 长按素材放大预览：只看壳样子，不选用、不改当前套壳；
+// 松手关闭回列表原位置（不重载、不滚动）。原图按
+// pngPath 后台读，不拿 thumbs 小图硬拉；共享素材只读，
+// 预览不写统一目录。
+- (void)framePreviewLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        if (!self.items.count) return;
+        NSIndexPath *path = [self.tableView
+            indexPathForRowAtPoint:
+                [gesture locationInView:self.tableView]];
+        if (!path || path.row < 0 ||
+            path.row >= (NSInteger)self.items.count) return;
+        NSDictionary *item = self.items[(NSUInteger)path.row];
+        ++self.previewGeneration;
+        self.previewSuppressSelection = YES;
+        UITableViewCell *cell =
+            [self.tableView cellForRowAtIndexPath:path];
+        [cell setHighlighted:NO animated:NO];
+        [self.tableView deselectRowAtIndexPath:path animated:NO];
+        UIView *host = self.view.window
+            ?: self.navigationController.view ?: self.view;
+        NSString *pngPath = item[@"pngPath"];
+        STShowSettingsFrameMaterialPreview(
+            host, STSettingsFramePreviewSourceRect(cell, host),
+            STScrollshotFrameThumbnail(item), item[@"name"],
+            ^UIImage *{
+                if (!pngPath.length) return nil;
+                NSData *png = STReadFile(
+                    [NSURL fileURLWithPath:pngPath],
+                    24 * 1024 * 1024);
+                return png.length
+                    ? (STReadPNG(png, 0)
+                           ?: [UIImage imageWithData:png])
+                    : nil;
+            });
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        STHideSettingsFrameMaterialPreview(YES);
+        // 松手点选若迟到一拍仍吞掉；0.35 秒后清标记不误吞
+        // 下一次真短按，期间又长按新素材则代次已变不清。
+        NSInteger generation = self.previewGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (weakSelf &&
+                weakSelf.previewGeneration == generation)
+                weakSelf.previewSuppressSelection = NO;
+        });
+    }
+}
 - (void)tableView:(UITableView *)table
     didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    // 长按预览的松手点选吞掉：只关预览，不选用素材。
+    if (self.previewSuppressSelection) {
+        self.previewSuppressSelection = NO;
+        return;
+    }
     if (!self.items.count) return;
     NSString *uid = self.items[path.row][@"id"];
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]

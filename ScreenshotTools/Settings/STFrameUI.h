@@ -31,6 +31,30 @@ static inline void STPushSettingsChild(UIViewController *parent,
     [parent.navigationController pushViewController:child animated:YES];
 }
 
+// 设置素材页长按放大预览（套壳素材/长截图素材共用，实现在
+// FrameLibrary.m）：苹果原生上下文菜单式过渡——背景毛玻璃
+// 变暗、素材从行内缩略图位置弹簧放大到屏幕中央单开展示、
+// 底部素材名；松手（或点预览任意处）逆动画缩回关闭。
+// 只看不选：不切换当前套壳、不改列表位置，短按选择不变。
+// loader 在后台队列执行并返回原图（不拿缩略图硬拉），
+// 松手已关时迟到结果按代次作废。host 传 view.window。
+FOUNDATION_EXPORT void STShowSettingsFrameMaterialPreview(
+    UIView *host, CGRect sourceRect, UIImage *thumbnail,
+    NSString *name, UIImage * (^loader)(void));
+FOUNDATION_EXPORT void STHideSettingsFrameMaterialPreview(BOOL animated);
+// 行内缩略图在 host 坐标系的位置（预览放大起点/缩回终点）。
+FOUNDATION_EXPORT CGRect STSettingsFramePreviewSourceRect(
+    UITableViewCell *cell, UIView *host);
+// 摘掉表格层系统长按竞争者（上下文菜单/拖放交互 + 表格
+// 自带长按手势，保留 keepGesture 本页预览手势）：设置子页
+// specifiers 为空，系统长按落到 PSListController 按
+// indexPath 查空数组越界闪退（同动作/底部/编辑工具改名页
+// 口径）；素材页长按此前闪退就是这条路没摘。每次出现
+// （viewWillAppear/viewDidAppear）都要重摘，父类可能在
+// 自己的出现流程里把交互重新挂回来。
+FOUNDATION_EXPORT void STStripSettingsTableLongPressCompetitors(
+    UITableView *table, UIGestureRecognizer *keepGesture);
+
 @interface STFrameLibraryController : PSListController
 @end
 

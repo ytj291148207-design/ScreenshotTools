@@ -83,6 +83,243 @@ static void STMigrateLegacyFrameFolders(void) {
     }
 }
 
+// ------------------------------------------------ 长按素材放大预览
+// 套壳素材页与长截图素材页（Settings.m）共用一份：单例
+// 预览层挂 window，同一时刻只展示一套素材。过渡照苹果
+// 原生上下文菜单 peek：背景毛玻璃变暗、素材从行内缩略图
+// 位置弹簧放大居中、松手逆动画缩回原行；不弹菜单、不带
+// 按钮，单看素材本身（透明底原轮廓，不圆角裁切、不垫
+// 灰砖，窄长素材整张可见）。短按选择路径完全不碰。
+static UIButton *STPreviewOverlay;
+static UIImageView *STPreviewImageView;
+static UILabel *STPreviewNameLabel;
+static CGRect STPreviewSourceRect;
+static NSInteger STPreviewGeneration;
+static BOOL STPreviewHiding;
+
+static CGRect STPreviewFittedRect(CGSize imageSize, UIView *host) {
+    CGRect bounds = host.bounds;
+    UIEdgeInsets safe = host.safeAreaInsets;
+    CGFloat availH = bounds.size.height - safe.top - safe.bottom;
+    CGFloat maxW = MAX(bounds.size.width - 48.0, 48.0);
+    // 上下各留边距，底部再留素材名一行。
+    CGFloat maxH = MAX(availH - 132.0, 48.0);
+    CGSize size = CGSizeMake(48, 48);
+    if (imageSize.width > 0 && imageSize.height > 0) {
+        CGFloat scale = MIN(maxW / imageSize.width,
+                            maxH / imageSize.height);
+        size = CGSizeMake(imageSize.width * scale,
+                          imageSize.height * scale);
+    }
+    return CGRectMake((bounds.size.width - size.width) / 2.0,
+                      safe.top + (availH - size.height) / 2.0 - 18.0,
+                      size.width, size.height);
+}
+static CGRect STPreviewNameRect(CGRect imageRect, UIView *host) {
+    CGFloat width = MAX(host.bounds.size.width - 48.0, 48.0);
+    return CGRectMake((host.bounds.size.width - width) / 2.0,
+                      CGRectGetMaxY(imageRect) + 14.0, width, 22.0);
+}
+static void STPreviewClearStatics(void) {
+    STPreviewOverlay = nil;
+    STPreviewImageView = nil;
+    STPreviewNameLabel = nil;
+    STPreviewHiding = NO;
+}
+void STHideSettingsFrameMaterialPreview(BOOL animated) {
+    UIButton *overlay = STPreviewOverlay;
+    if (!overlay) return;
+    NSInteger generation = ++STPreviewGeneration;
+    if (!animated || STPreviewHiding) {
+        [overlay removeFromSuperview];
+        if (STPreviewOverlay == overlay) STPreviewClearStatics();
+        return;
+    }
+    STPreviewHiding = YES;
+    UIImageView *imageView = STPreviewImageView;
+    UILabel *nameLabel = STPreviewNameLabel;
+    CGRect source = STPreviewSourceRect;
+    [UIView animateWithDuration:0.32 delay:0
+        usingSpringWithDamping:0.9 initialSpringVelocity:0
+        options:UIViewAnimationOptionBeginFromCurrentState |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            overlay.alpha = 0;
+            if (!CGRectIsEmpty(source)) imageView.frame = source;
+            nameLabel.alpha = 0;
+        } completion:^(__unused BOOL finished) {
+            [overlay removeFromSuperview];
+            // 期间又长按新素材时 statics 已是新预览，不清。
+            if (STPreviewGeneration == generation &&
+                STPreviewOverlay == overlay)
+                STPreviewClearStatics();
+        }];
+}
+void STShowSettingsFrameMaterialPreview(
+    UIView *host, CGRect sourceRect, UIImage *thumbnail,
+    NSString *name, UIImage * (^loader)(void)) {
+    if (!host) return;
+    // 单开展示：旧预览还在（快速连长按）先无动画摘掉。
+    if (STPreviewOverlay) STHideSettingsFrameMaterialPreview(NO);
+    NSInteger generation = ++STPreviewGeneration;
+    STPreviewHiding = NO;
+    STPreviewSourceRect = sourceRect;
+    UIButton *overlay = [UIButton buttonWithType:UIButtonTypeCustom];
+    overlay.frame = host.bounds;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleHeight;
+    overlay.alpha = 0;
+    overlay.accessibilityLabel = name.length
+        ? [NSString stringWithFormat:@"%@ 预览，松手关闭", name]
+        : @"素材预览，松手关闭";
+    // 点预览任意处也关闭（松手关闭之外的兜底，免预览层
+    // 因手势取消等原因留在 window 上挡住列表）。
+    [overlay addAction:[UIAction actionWithHandler:
+        ^(__unused UIAction *action) {
+            STHideSettingsFrameMaterialPreview(YES);
+        }] forControlEvents:UIControlEventTouchUpInside];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemMaterialDark]];
+    blur.frame = overlay.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleHeight;
+    blur.userInteractionEnabled = NO;
+    [overlay addSubview:blur];
+    UIView *dim = [[UIView alloc] initWithFrame:overlay.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.32];
+    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                           UIViewAutoresizingFlexibleHeight;
+    dim.userInteractionEnabled = NO;
+    [overlay addSubview:dim];
+    UIImageView *imageView = [[UIImageView alloc]
+        initWithImage:thumbnail];
+    imageView.contentMode = UIViewContentModeScaleAspectFit;
+    imageView.backgroundColor = UIColor.clearColor;
+    imageView.clipsToBounds = NO; // 机壳原轮廓，不圆角裁切
+    imageView.userInteractionEnabled = NO;
+    imageView.layer.shadowColor = UIColor.blackColor.CGColor;
+    imageView.layer.shadowOpacity = 0.35;
+    imageView.layer.shadowRadius = 24.0;
+    imageView.layer.shadowOffset = CGSizeMake(0, 12);
+    CGRect target = STPreviewFittedRect(
+        thumbnail ? thumbnail.size : sourceRect.size, host);
+    imageView.frame = CGRectIsEmpty(sourceRect) ? target : sourceRect;
+    [overlay addSubview:imageView];
+    UILabel *nameLabel = [UILabel new];
+    nameLabel.text = name;
+    nameLabel.font = [UIFont systemFontOfSize:15
+                                       weight:UIFontWeightSemibold];
+    nameLabel.textColor = UIColor.whiteColor;
+    nameLabel.textAlignment = NSTextAlignmentCenter;
+    nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    nameLabel.shadowColor = [UIColor colorWithWhite:0 alpha:0.6];
+    nameLabel.shadowOffset = CGSizeMake(0, 1);
+    nameLabel.alpha = 0;
+    nameLabel.userInteractionEnabled = NO;
+    nameLabel.frame = STPreviewNameRect(target, host);
+    [overlay addSubview:nameLabel];
+    [host addSubview:overlay];
+    STPreviewOverlay = overlay;
+    STPreviewImageView = imageView;
+    STPreviewNameLabel = nameLabel;
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+    [UIView animateWithDuration:0.42 delay:0
+        usingSpringWithDamping:0.82 initialSpringVelocity:0
+        options:UIViewAnimationOptionBeginFromCurrentState |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            overlay.alpha = 1;
+            imageView.frame = target;
+            nameLabel.alpha = 1;
+        } completion:nil];
+    if (!loader) return;
+    // 原图后台读（预缓存解码/现解由 loader 决定），先用
+    // 行内缩略图起动画不卡长按；松手已关/已换素材时迟到
+    // 结果按 generation 作废，不回填、不切换。
+    UIImage * (^load)(void) = [loader copy];
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            UIImage *full = load();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (STPreviewGeneration != generation ||
+                    !STPreviewOverlay || STPreviewHiding) return;
+                if (full.CGImage) {
+                    STPreviewImageView.image = full;
+                    // 原图与缩略图同宽高比时 target 不变；不同
+                    // （缩略图缺失/被裁）时按原图比例补正。
+                    CGRect fitted = STPreviewFittedRect(
+                        full.size, STPreviewOverlay.superview
+                            ?: STPreviewOverlay);
+                    if (!CGRectEqualToRect(fitted,
+                                           STPreviewImageView.frame)) {
+                        [UIView animateWithDuration:0.18 animations:^{
+                            STPreviewImageView.frame = fitted;
+                            STPreviewNameLabel.frame =
+                                STPreviewNameRect(fitted,
+                                    STPreviewOverlay);
+                        }];
+                    }
+                } else if (!thumbnail) {
+                    // 原图读不到且无缩略图垫底：关预览，不留
+                    // 一张只有名字的空毛玻璃。
+                    STHideSettingsFrameMaterialPreview(YES);
+                }
+            });
+        }
+    });
+}
+void STStripSettingsTableLongPressCompetitors(
+    UITableView *table, UIGestureRecognizer *keepGesture) {
+    if (!table) return;
+    table.dragInteractionEnabled = NO;
+    for (id<UIInteraction> interaction in [table.interactions copy]) {
+        if ([interaction isKindOfClass:UIContextMenuInteraction.class] ||
+            [interaction isKindOfClass:UIDragInteraction.class] ||
+            [interaction isKindOfClass:UIDropInteraction.class])
+            [table removeInteraction:interaction];
+    }
+    for (UIGestureRecognizer *recognizer in
+             [table.gestureRecognizers copy]) {
+        if (recognizer == keepGesture) continue;
+        if ([recognizer isKindOfClass:
+                UILongPressGestureRecognizer.class])
+            [table removeGestureRecognizer:recognizer];
+    }
+}
+// 行内缩略图在 host 坐标系的位置：预览从这里放大、松手
+// 缩回这里。contentConfiguration 的图在 contentView 子树
+// 里，找行首小图；找不到退到整行左侧缩略图区。
+CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
+                                        UIView *host) {
+    if (!cell || !host) return CGRectZero;
+    __block UIImageView *found = nil;
+    __block void (^walk)(UIView *) = ^(UIView *view) {
+        for (UIView *sub in view.subviews) {
+            if (found) return;
+            if ([sub isKindOfClass:UIImageView.class] &&
+                ((UIImageView *)sub).image &&
+                sub.bounds.size.width <= 64 &&
+                sub.bounds.size.height <= 64 &&
+                [sub convertRect:sub.bounds toView:cell].origin.x < 80) {
+                found = (UIImageView *)sub;
+                return;
+            }
+            walk(sub);
+        }
+    };
+    walk(cell.contentView);
+    if (found) return [found convertRect:found.bounds toView:host];
+    CGRect row = [cell convertRect:cell.bounds toView:host];
+    return CGRectMake(row.origin.x + 16,
+                      row.origin.y + (row.size.height - 48) / 2.0,
+                      48, 48);
+}
+
 @interface STZipSetPicker : UITableViewController
 @property(nonatomic,strong) NSData *catalogData;
 @property(nonatomic,copy) void (^selectionHandler)(STZipPair pair);
@@ -126,6 +363,9 @@ static void STMigrateLegacyFrameFolders(void) {
 @property(nonatomic,strong) NSURL *archiveURL;
 @property(nonatomic) BOOL archiveScopeActive;
 @property(nonatomic,strong) NSMutableArray<NSURL *> *scopedInputURLs;
+@property(nonatomic,strong) UILongPressGestureRecognizer *previewLongPress;
+@property(nonatomic) BOOL previewSuppressSelection; // 长按预览松手不误触发短按选用
+@property(nonatomic) NSInteger previewGeneration;
 @end
 
 @implementation STFrameLibraryController
@@ -162,6 +402,24 @@ static void STMigrateLegacyFrameFolders(void) {
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(refreshFrameLibraryFromDisk)
         name:UIApplicationWillEnterForegroundNotification object:nil];
+    [self st_installPreviewLongPress];
+}
+// 长按素材行放大预览（0.45 秒，与编辑器素材列表同一
+// 口径）；cancelsTouchesInView 吞掉松手点选，短按选用
+// 不变。手势只装一次，表格被父类换掉时重挂。
+- (void)st_installPreviewLongPress {
+    if (!self.previewLongPress) {
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(framePreviewLongPress:)];
+        longPress.minimumPressDuration = 0.45;
+        longPress.cancelsTouchesInView = YES;
+        self.previewLongPress = longPress;
+    }
+    UITableView *table = self.tableView;
+    if (table && self.previewLongPress.view != table)
+        [table addGestureRecognizer:self.previewLongPress];
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self
@@ -179,11 +437,26 @@ static void STMigrateLegacyFrameFolders(void) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // 系统拖放长按关死且每次出现重关（同子页基类口径）：
-    // 父类可能在自己的 viewWillAppear 里重新打开，拖放
-    // 代理落父类会按 indexPath 查空 specifiers 越界。
-    self.tableView.dragInteractionEnabled = NO;
+    // 系统长按竞争者摘死且每次出现重摘（同改名页口径）：
+    // 父类可能在自己的 viewWillAppear 里把上下文菜单/拖放
+    // 交互重新挂回，系统长按落父类按 indexPath 查空
+    // specifiers 越界闪退——本页长按素材此前闪退即此。
+    // 只留本页长按放大预览手势。
+    [self st_installPreviewLongPress];
+    STStripSettingsTableLongPressCompetitors(self.tableView,
+                                             self.previewLongPress);
     [self refreshFrameLibraryFromDisk];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self st_installPreviewLongPress];
+    STStripSettingsTableLongPressCompetitors(self.tableView,
+                                             self.previewLongPress);
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // 预览层挂 window，本页消失前摘掉，不留孤儿层挡列表。
+    STHideSettingsFrameMaterialPreview(NO);
 }
 // 扫描素材文件夹：文件夹名 = 素材名；只要文件夹里有 png + cfg 就是一套素材（可直接在 Filza 里丢文件夹进来）。
 - (void)reloadItems {
@@ -338,7 +611,7 @@ static void STMigrateLegacyFrameFolders(void) {
         NSDictionary *item=path.row?self.items[path.row-1]:nil;
         BOOL on=item?[self.selection isEqual:item[@"id"]]:[self.selection isEqual:ST_BUILTIN_ID];
         c.text=item?item[@"name"]:@"内置极窄边框";
-        c.secondaryText=on?@"当前正在使用":(item?@"点击选用，右侧 ⓘ 可查看 / 重新定位":@"系统内置，无需导入");
+        c.secondaryText=on?@"当前正在使用 · 长按放大预览":(item?@"点击选用 · 长按放大预览，右侧 ⓘ 可查看 / 重新定位":@"系统内置 · 长按放大预览");
         UIImage *thumb=[self thumbnailForFrameItem:item];
         if (thumb) {
             c.image=thumb;
@@ -409,8 +682,58 @@ static void STMigrateLegacyFrameFolders(void) {
         });
     }];
 }
+// 长按素材放大预览：只看壳样子，不选用、不改当前套壳；
+// 松手关闭回列表原位置（不重载、不滚动）。仅第 2 组
+// 素材行（含内置）认，入口/导入行长按无动作不闪退。
+- (void)framePreviewLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        NSIndexPath *path = [self.tableView
+            indexPathForRowAtPoint:
+                [gesture locationInView:self.tableView]];
+        if (!path || path.section != 2) return;
+        NSDictionary *item = path.row
+            ? (path.row - 1 < (NSInteger)self.items.count
+                   ? self.items[path.row - 1] : nil)
+            : nil;
+        if (path.row && !item) return;
+        ++self.previewGeneration;
+        self.previewSuppressSelection = YES;
+        UITableViewCell *cell =
+            [self.tableView cellForRowAtIndexPath:path];
+        [cell setHighlighted:NO animated:NO];
+        [self.tableView deselectRowAtIndexPath:path animated:NO];
+        UIView *host = self.view.window
+            ?: self.navigationController.view ?: self.view;
+        __weak typeof(self) weakSelf = self;
+        STShowSettingsFrameMaterialPreview(
+            host, STSettingsFramePreviewSourceRect(cell, host),
+            [self thumbnailForFrameItem:item],
+            item ? item[@"name"] : @"内置极窄边框",
+            ^UIImage *{ return [weakSelf fullFrameImageForItem:item]; });
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        STHideSettingsFrameMaterialPreview(YES);
+        // 松手点选若迟到一拍仍吞掉；0.35 秒后清标记不误吞
+        // 下一次真短按，期间又长按新素材则代次已变不清。
+        NSInteger generation = self.previewGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (weakSelf &&
+                weakSelf.previewGeneration == generation)
+                weakSelf.previewSuppressSelection = NO;
+        });
+    }
+}
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    // 长按预览的松手点选吞掉：只关预览，不选用素材。
+    if (self.previewSuppressSelection) {
+        self.previewSuppressSelection = NO;
+        return;
+    }
     if (!path.section) {
         // 长截图素材页在 Settings.m 里，按类名建免跨文件头文件耦合。
         Class cls=NSClassFromString(@"STScrollshotFrameLibraryController");
