@@ -1366,24 +1366,44 @@ static NSArray<NSString *> *STFVSavedSortNames(void) {
     [keys addObject:@"SortToolsVC"];
     NSDictionary *dict =
         [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
-    id value = nil;
+    // 候选键逐个读、按「认得出的条目数」打分取最高：
+    // 捕获键若指向别的名单（待选择/三屏页），先读到数组就
+    // break 会把真已选名单挡在后面，添加了呼出也不显示。
+    // 认得出 = 咱们 st_* 标识/工具名/符号名，或它原生符号名。
+    NSMutableSet<NSString *> *known = [NSMutableSet set];
+    [known addObjectsFromArray:STFVToolIDs()];
+    [known addObjectsFromArray:STFVToolNames()];
+    [known addObjectsFromArray:STFVToolSymbolNames()];
+    [known addObjectsFromArray:@[
+        @"rectangle.on.rectangle", @"airplane", @"magnifyingglass",
+        @"network", @"sidebar.squares.right", @"flashlight.on.fill",
+        @"wifi", @"lock.iphone", @"qrcode.viewfinder", @"power"]];
+    NSArray<NSString *> *best = nil;
+    NSInteger bestScore = -1;
     for (NSString *key in keys) {
         // 先走 CFPreferences（cfprefsd 权威值）：它刚保存完文件
         // 可能还没落盘，直读文件会读到旧名单，呼出就不显示。
+        id value = nil;
         CFTypeRef cf = CFPreferencesCopyAppValue(
             (__bridge CFStringRef)key,
             (__bridge CFStringRef)STFV_PREFS_DOMAIN);
         if (cf) value = CFBridgingRelease(cf);
         if (![value isKindOfClass:NSArray.class])
             value = dict[key];
-        if ([value isKindOfClass:NSArray.class]) break;
-        value = nil;
+        if (![value isKindOfClass:NSArray.class]) continue;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSInteger score = 0;
+        for (id item in (NSArray *)value) {
+            if (![item isKindOfClass:NSString.class]) continue;
+            [names addObject:item];
+            if ([known containsObject:item]) score++;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = names;
+        }
     }
-    if (![value isKindOfClass:NSArray.class]) return nil;
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (id item in (NSArray *)value)
-        if ([item isKindOfClass:NSString.class]) [names addObject:item];
-    return names;
+    return best;
 }
 
 // 要进弧形的咱们工具下标（按保存顺序）；未保存/未选=不显示。
@@ -1401,9 +1421,20 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
     // 默认待选择：只有主人拖进「已选择」并保存的工具才显示；
     // 键不存在、名单为空或一个咱们的都没有时，弧形里不加。
     if (saved) {
+        // 保存口径多认：st_* 标识、ScreenshotTools-* 工具名、
+        // 排序页符号名任一命中都算已选，免它保存字段与咱们
+        // 假设不一致时整批不显示（扫码符号与原生重名，靠
+        // 标识/工具名认，符号口径只认其余七个不重名的）。
         NSArray<NSString *> *ids = STFVToolIDs();
+        NSArray<NSString *> *names = STFVToolNames();
+        NSArray<NSString *> *symbols = STFVToolSymbolNames();
         for (NSString *name in saved) {
             NSUInteger idx = [ids indexOfObject:name];
+            if (idx == NSNotFound)
+                idx = [names indexOfObject:name];
+            if (idx == NSNotFound &&
+                ![name isEqualToString:@"qrcode.viewfinder"])
+                idx = [symbols indexOfObject:name];
             if (idx != NSNotFound &&
                 ![indexes containsObject:@(idx)])
                 [indexes addObject:@(idx)];
@@ -1623,11 +1654,10 @@ static void STFVTouchEvent(UITouch *touch, CGPoint point,
 }
 
 // ---- 往工具弧 arcList 追加咱们元素 ----
-// 只认第一个工具弧 terrace（多层工具弧不重复塞）；应用弧
+// 每个工具弧 terrace 都塞（隐藏层塞了不露面）；应用弧
 // （元素 isImg 全 0）不碰。arcList 被它重建（呼出刷新）时
 // 咱们元素不在里面，下一次数据源查询即补回；已选名单变了
 // 就重建 arcList（原生元素原样保留、咱们的按新名单追加）。
-static __weak id gSTFVDesignatedTerrace = nil;
 
 static ptrdiff_t STFVIvarOffset(Class cls, NSString *name) {
     unsigned int count = 0;
@@ -1696,14 +1726,23 @@ static BOOL STFVSyncArcList(id terrace) {
         }
     }
     if (!hasNativeTool) return NO;
-    // 只塞第一个工具弧；其余工具弧若残留咱们元素则清掉。
-    BOOL designated = (gSTFVDesignatedTerrace == terrace);
-    if (!gSTFVDesignatedTerrace) {
-        gSTFVDesignatedTerrace = terrace;
-        designated = YES;
+    // 每个工具弧都塞，不再只认第一个被问到的 terrace：
+    // 它预建多层工具弧（level 1~3），隐藏层先被问数量时
+    // 旧逻辑把名额锁给隐藏层，主人看见的那层永远不显示
+    // （#426 添加了呼出不显示）。隐藏层塞了也不露面。
+    NSArray<NSNumber *> *desired = STFVSelectedToolIndexes();
+    long long levelNow = offLevel > 0 && offLevel <= 4096
+        ? *(long long *)(base + offLevel) : -1;
+    static CFTimeInterval lastDiag = 0;
+    CFTimeInterval nowDiag = CACurrentMediaTime();
+    if (nowDiag - lastDiag > 2) {
+        lastDiag = nowDiag;
+        NSLog(@"[ScreenshotTools] floatingView arc sync "
+              @"level=%lld native=%lu ours=%lu desired=%lu",
+              levelNow, (unsigned long)nativeIdx.count,
+              (unsigned long)ourIdx.count,
+              (unsigned long)desired.count);
     }
-    NSArray<NSNumber *> *desired = designated
-        ? STFVSelectedToolIndexes() : @[];
     if ([ourIdx isEqualToArray:desired]) return YES;
     STSwiftAllocObjectFn allocObject = (STSwiftAllocObjectFn)dlsym(
         RTLD_DEFAULT, "swift_allocObject");
@@ -1760,9 +1799,9 @@ static BOOL STFVSyncArcList(id terrace) {
     long long level = offLevel > 0 && offLevel <= 4096
         ? *(long long *)(base + offLevel) : -1;
     NSLog(@"[ScreenshotTools] floatingView arc in-arc "
-          @"native=%lu ours=%lu level=%lld designated=%d",
+          @"native=%lu ours=%lu level=%lld",
           (unsigned long)nativeIdx.count,
-          (unsigned long)desired.count, level, designated);
+          (unsigned long)desired.count, level);
     return YES;
 }
 
@@ -1842,6 +1881,41 @@ static id STFVHookTerraceCell(id self, SEL _cmd,
     } @catch (__unused NSException *e) {}
     return cell;
 }
+// 呼出时它可能先 reload（数量按原生算好）再重建 arcList，
+// 之后不再问数量，咱们追加了也排不进布局。layoutSubviews
+// 是呼出必经：同步 arcList 后若与 collectionView 缓存数量
+// 对不上，异步 reload 一次对齐（reload 后数量一致不循环）。
+static void (*STFVOrigTerraceLayout)(id, SEL);
+static void STFVHookTerraceLayout(id self, SEL _cmd) {
+    if (STFVOrigTerraceLayout)
+        STFVOrigTerraceLayout(self, _cmd);
+    @try {
+        if (!STFVSyncArcList(self)) return;
+        ptrdiff_t offCV = STFVIvarOffset([self class],
+                                         @"collectionView");
+        ptrdiff_t offList = STFVIvarOffset([self class],
+                                           @"arcList");
+        if (offCV <= 0 || offCV > 4096 ||
+            offList <= 0 || offList > 4096)
+            return;
+        id cv = *(id __unsafe_unretained *)
+            ((__bridge void *)self + offCV);
+        void *list = *(void **)((__bridge void *)self + offList);
+        uint64_t count = 0;
+        if (![cv isKindOfClass:UICollectionView.class] ||
+            !STFVArraySanity(list, &count))
+            return;
+        UICollectionView *collection = cv;
+        if ([collection numberOfSections] > 0 &&
+            [collection numberOfItemsInSection:0] !=
+                (NSInteger)count) {
+            __weak UICollectionView *weakCV = collection;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakCV reloadData];
+            });
+        }
+    } @catch (__unused NSException *e) {}
+}
 
 static void STInstallFloatingViewTools(void) {
     static BOOL installed = NO;
@@ -1861,6 +1935,9 @@ static void STInstallFloatingViewTools(void) {
         @selector(collectionView:cellForItemAtIndexPath:),
         (IMP)STFVHookTerraceCell,
         (IMP *)&STFVOrigTerraceCell);
+    STFVHookMethod(terraceCls, @selector(layoutSubviews),
+        (IMP)STFVHookTerraceLayout,
+        (IMP *)&STFVOrigTerraceLayout);
     NSLog(@"[ScreenshotTools] floatingView arc tools hooked");
 }
 
