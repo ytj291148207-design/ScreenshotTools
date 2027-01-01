@@ -188,6 +188,21 @@ static void STApplySettingsCellHighlight(UITableViewCell *cell) {
 }
 
 
+// 素材按名称长短排序（夕熙 2027-01-02 定）：名称短的在
+// 前、同长按名称本身排（localizedStandardCompare，数字
+// 按数值）。素材根子文件夹在设置里没有列表展示（素材
+// 跳转是跳 Filza 看根目录，排序归 Filza），设置侧能落
+// 的是各素材列表：套壳素材文件夹（FrameLibrary 同口径）、
+// 长截图素材条目。水印素材不套：其显示名「素材N」按原序
+// 编号，重排会让编号乱序。
+static NSComparisonResult STCompareMaterialNameByLength(
+    NSString *a, NSString *b) {
+    NSUInteger la = a.length, lb = b.length;
+    if (la != lb) return la < lb ? NSOrderedAscending
+                                 : NSOrderedDescending;
+    return [a ?: @"" localizedStandardCompare:b ?: @""];
+}
+
 // 设置导航路径自存（夕熙定）：切到别的 App 再回来，系统
 // 可能杀进程只恢复到插件首页，也可能同进程把子页栈重置回
 // 首页，子页全丢。每次子页出现/被 push 盖住/进后台时把
@@ -438,6 +453,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // 系统拖放长按必须关死且每次出现重关：PSListController
+    // 可能在自己的 viewWillAppear/reload 里按 specifier 可
+    // 拖动口径把 dragInteractionEnabled 重新打开，只在
+    // viewDidLoad 关一次挡不住（动作/底部页长按改名闪退
+    // 嫌疑环：拖放长按与改名长按同阈值触发，父类
+    // itemsForBeginningDragSession 按 indexPath 查空
+    // specifiers 越界）。子页排序全走自绘 ≡，不用系统拖放。
+    self.tableView.dragInteractionEnabled = NO;
     [self st_refreshForInterfaceStyleIfNeeded];
     // 导航路径自存：本页成为栈顶（含手动返回到本层）存
     // 当前链，返回越浅存得越短。本页还在栈顶说明不是
@@ -690,6 +713,62 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     willPerformPreviewActionForMenuWithConfiguration:
     (UIContextMenuConfiguration *)configuration
     animator:(id<UIContextMenuInteractionCommitAnimating>)animator {}
+// 拖放代理同理必须在基类全覆盖：长按行身时系统拖放交互
+// 先问 itemsForBeginningDragSession，落到 PSListController
+// 实现会按 indexPath 查空 specifiers 数组越界闪退——这与
+// 上面上下文菜单是同一类坑，且长按改名页最先踩（改名
+// 手势与拖放长按同阈值，延一帧弹改名框也躲不开，崩的
+// 不是弹窗那条路）。返回空数组 = 拖动永不开始；drop 一律
+// 不接。dragInteractionEnabled 已在 viewWillAppear 关死，
+// 这里是第二道：就算被别处打开，代理也不落父类。
+- (NSArray<UIDragItem *> *)tableView:(UITableView *)tableView
+    itemsForBeginningDragSession:(id<UIDragSession>)session
+                     atIndexPath:(NSIndexPath *)indexPath {
+    return @[];
+}
+- (NSArray<UIDragItem *> *)tableView:(UITableView *)tableView
+    itemsForAddingToDragSession:(id<UIDragSession>)session
+                    atIndexPath:(NSIndexPath *)indexPath
+                          point:(CGPoint)point {
+    return @[];
+}
+- (UIDragPreviewParameters *)tableView:(UITableView *)tableView
+    dragPreviewParametersForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return nil;
+}
+- (void)tableView:(UITableView *)tableView
+    dragSessionWillBegin:(id<UIDragSession>)session {}
+- (void)tableView:(UITableView *)tableView
+    dragSessionDidEnd:(id<UIDragSession>)session {}
+- (BOOL)tableView:(UITableView *)tableView
+    dragSessionAllowsMoveOperation:(id<UIDragSession>)session {
+    return NO;
+}
+- (BOOL)tableView:(UITableView *)tableView
+    dragSessionIsRestrictedToDraggingApplication:
+    (id<UIDragSession>)session { return YES; }
+- (void)tableView:(UITableView *)tableView
+    performDropWithCoordinator:
+    (id<UITableViewDropCoordinator>)coordinator {}
+- (BOOL)tableView:(UITableView *)tableView
+    canHandleDropSession:(id<UIDropSession>)session { return NO; }
+- (void)tableView:(UITableView *)tableView
+    dropSessionDidEnter:(id<UIDropSession>)session {}
+- (UITableViewDropProposal *)tableView:(UITableView *)tableView
+    dropSessionDidUpdate:(id<UIDropSession>)session
+    withDestinationIndexPath:(NSIndexPath *)destinationIndexPath {
+    return [[UITableViewDropProposal alloc]
+        initWithDropOperation:UIDropOperationCancel
+                       intent:UITableViewDropIntentUnspecified];
+}
+- (void)tableView:(UITableView *)tableView
+    dropSessionDidExit:(id<UIDropSession>)session {}
+- (void)tableView:(UITableView *)tableView
+    dropSessionDidEnd:(id<UIDropSession>)session {}
+- (UIDragPreviewParameters *)tableView:(UITableView *)tableView
+    dropPreviewParametersForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return nil;
+}
 - (BOOL)tableView:(UITableView *)tableView
     canFocusRowAtIndexPath:(NSIndexPath *)indexPath { return YES; }
 - (void)tableView:(UITableView *)tableView
@@ -976,10 +1055,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [row setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
         [aboutRows addObject:row];
     }
-    // 首页两组（夕熙定）：第一组 插件开关/触发模式/套壳功能/
-    // 水印功能/编辑工具/动作按键/底部按键/提示服务/翻译服务/
-    // OCR服务/AI服务；第二组 URL链接/口味调节/图标更改/素材跳转；
-    // 底部第三组关于。
+    // 首页两组（夕熙 2027-01-02 定）：第一组 插件开关/触发
+    // 模式/套壳功能/水印功能/编辑工具/动作按键/底部按键/
+    // URL服务/提示服务/翻译服务/OCR服务/AI服务（URL服务在
+    // 提示服务上面，五项服务同一张卡片）；第二组 口味调节/
+    // 图标更改/素材跳转；底部第三组关于。
     self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
         master,
@@ -1001,8 +1081,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"底部按键" icon:@"keys"
                       tint:UIColor.systemTealColor
                     detail:STBottomBarSettingsController.class],
+        // URL服务（原「URL链接」改名并从第二组挪入第一组，
+        // 排在提示服务上面）：图标/底砖色沿用原样不改。
+        [self st_linkNamed:@"URL服务" icon:@"url"
+                      tint:UIColor.systemOrangeColor
+                    detail:STURLLinksSettingsController.class],
         // 提示服务：图标集无 bell，用同套 Solar 粗体双调
-        // info（橙底砖，第一组未用橙，不与上下行撞色）。
+        // info（橙底砖，与上方 URL服务同色系，沿用不改）。
         [self st_linkNamed:@"提示服务" icon:@"info"
                       tint:UIColor.systemOrangeColor
                     detail:STNoticeSettingsController.class],
@@ -1016,9 +1101,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                       tint:UIColor.systemPurpleColor
                     detail:STAISettingsController.class],
         [PSSpecifier groupSpecifierWithName:nil],
-        [self st_linkNamed:@"URL链接" icon:@"url"
-                      tint:UIColor.systemOrangeColor
-                    detail:STURLLinksSettingsController.class],
         [self st_linkNamed:@"口味调节" icon:@"tuning"
                       tint:UIColor.systemPinkColor
                     detail:STAppearanceSettingsController.class],
@@ -1092,16 +1174,19 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSMutableArray<PSSpecifier *> *rows = [NSMutableArray array];
     for (PSSpecifier *specifier in self.stSpecifiers)
         if (specifier.name.length) [rows addObject:specifier];
-    // 第二组 flat 偏移 = 第一组行数 11（插件开关…AI服务，
-    // 含提示服务）；第一组增删行必须同步改这里，否则第二组
-    // 四行全错位一格。
+    // 第二组 flat 偏移 = 第一组实际行数（现 12：插件开关…
+    // URL服务/提示服务…AI服务），直接问表格要，不写死数字：
+    // 第一组再增删/挪行这里自动跟上，不会整组错位一格。
     NSUInteger flat = indexPath.section == 0
         ? (NSUInteger)indexPath.row
-        : 11 + (NSUInteger)indexPath.row;
+        : (NSUInteger)[tableView numberOfRowsInSection:0] +
+              (NSUInteger)indexPath.row;
     if (flat >= rows.count) return;
     PSSpecifier *specifier = rows[flat];
     if (flat == 0) return; // 插件开关行：开关自己处理
-    if (indexPath.section == 1 && indexPath.row == 3) { // 素材跳转
+    // 素材跳转按行名认（现第二组最后一行 row 2），不按
+    // 写死行号，挪行不误伤。
+    if ([specifier.name isEqualToString:@"素材跳转"]) {
         [self openAssetFolder];
         return;
     }
@@ -1504,8 +1589,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             cellForRowAtIndexPath:indexPath];
         // 素材跳转是 PSButtonCell，系统不给右侧箭头；补上与
         // 上方链接行一致的 disclosure 箭头（点按仍走
-        // didSelect 的 openAssetFolder，不进子页）。
-        if (indexPath.section == 1 && indexPath.row == 3) {
+        // didSelect 的 openAssetFolder，不进子页）。素材跳转
+        // 是第二组最后一行，按组内行数认不写死行号。
+        if (indexPath.section == 1 &&
+            indexPath.row ==
+                [tableView numberOfRowsInSection:1] - 1) {
             cell.accessoryView = nil;
             cell.accessoryType =
                 UITableViewCellAccessoryDisclosureIndicator;
@@ -1565,6 +1653,16 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @property(nonatomic, copy) NSString *selection;
 @end
 @implementation STScrollshotFrameLibraryController
+// 长截图素材按名称长短排（短→长、同长按名称），与套壳
+// 素材文件夹列表同口径；STScrollshotFrameItems 原序不动
+// （编辑器等别处共用），只在本页展示时排序。
+- (NSArray<NSDictionary *> *)st_sortedScrollshotItems {
+    return [STScrollshotFrameItems() sortedArrayUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return STCompareMaterialNameByLength(a[@"name"],
+                                                 b[@"name"]);
+        }];
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"长截图素材";
@@ -1572,7 +1670,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     STMigrateLegacyAssetFoldersIfNeeded();
     STEnsureAssetFolders();
     self.selection = STSelectedFrame();
-    self.items = STScrollshotFrameItems();
+    self.items = [self st_sortedScrollshotItems];
     // 切去 Filza 删/解压素材再切回设置：本页还停在导航栈顶，
     // 系统不会再走 viewWillAppear，items 还是切走前的旧列表。
     // 回前台必须重扫统一目录。
@@ -1587,7 +1685,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (void)refreshScrollshotLibraryFromDisk {
     if (!self.isViewLoaded) return;
     self.selection = STSelectedFrame();
-    self.items = STScrollshotFrameItems();
+    self.items = [self st_sortedScrollshotItems];
     [self.tableView reloadData];
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -1720,7 +1818,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
     if (section == 0) return @[@"frame", @"result", @"screenshotResult", @"bgm", @"askBGM", @"frameNoKeep"];
-    // URL套壳/URL编辑已移入「URL链接」页，本页只剩录屏套壳三行。
+    // URL套壳/URL编辑已移入「URL服务」页，本页只剩录屏套壳三行。
     return @[@"rec", @"recNoKeep", @"mute"];
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
@@ -2902,10 +3000,47 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.tableView.dragInteractionEnabled = NO;
     self.order = [[self savedOrder] mutableCopy];
 }
+// 本页长按只有一个用途：行身长按改名（≡ 区长按拖动排序
+// 是挂在 grabber 上的）。表格层挂的系统长按一律清掉：
+// UIContextMenuInteraction（代理已回 nil，本就不该弹菜单，
+// 但它的长按识别器仍与改名手势同阈值竞争、触摸取消同帧
+// 打架）、UIDragInteraction（父类拖放代理按空 specifiers
+// 查行越界，基类已给安全默认+关 dragInteractionEnabled，
+// 这里连交互本体一起摘）、以及 PSListController/PSTableView
+// 私自挂在表格上的长按识别器（按 specifier 查行，空数组
+// 必越界）。改名/拖动识别器挂在 cell/grabber 上，不在
+// 表格层，扫表格层不会误伤。每次出现都扫：父类可能在
+// 自己的 viewWillAppear 里重新挂上。
+- (void)st_stripTableLongPressCompetitors {
+    UITableView *table = self.tableView;
+    if (!table) return;
+    table.dragInteractionEnabled = NO;
+    for (id<UIInteraction> interaction in
+             [table.interactions copy]) {
+        if ([interaction isKindOfClass:
+                UIContextMenuInteraction.class] ||
+            [interaction isKindOfClass:UIDragInteraction.class] ||
+            [interaction isKindOfClass:UIDropInteraction.class])
+            [table removeInteraction:interaction];
+    }
+    for (UIGestureRecognizer *recognizer in
+             [table.gestureRecognizers copy]) {
+        if ([recognizer isKindOfClass:
+                UILongPressGestureRecognizer.class])
+            [table removeGestureRecognizer:recognizer];
+    }
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self st_stripTableLongPressCompetitors];
     if (!self.dragSnapshot) self.order = [[self savedOrder] mutableCopy];
     [self.tableView reloadData];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // 父类/系统若在转场完成时才补挂上下文菜单/拖放交互，
+    // 出现完再扫一次，确保用户长按前表格层只剩滚动。
+    [self st_stripTableLongPressCompetitors];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
@@ -3146,7 +3281,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         ![gesture.view isKindOfClass:UITableViewCell.class])
         return YES;
     // 只认行身长按：图标区换图标、右侧开关/排序区各自处理，
-    // 长按改名不抢它们的触摸（免拖动排序被取消）。
+    // 长按改名不抢它们的触摸（免拖动排序被取消）。触点落
+    // 在控件上（开关/换图标按钮）直接不认，不靠坐标猜。
+    if ([touch.view isKindOfClass:UIControl.class]) return NO;
     UIView *cell = gesture.view;
     CGPoint point = [touch locationInView:cell];
     return point.x >= 56 &&
@@ -5704,11 +5841,11 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 }
 @end
 
-// ------------------------------------------------ URL链接（套壳/编辑/历史/翻译/标准模式/即时模式/冻结模式）
+// ------------------------------------------------ URL服务（套壳/编辑/历史/翻译/标准模式/即时模式/冻结模式）
 @implementation STURLLinksSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"URL链接";
+    self.title = @"URL服务";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     self.urlSwitch = [self makeSwitch:@"URL套壳"];

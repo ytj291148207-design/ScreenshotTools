@@ -1285,6 +1285,13 @@ static NSArray<NSString *> *STFVNamesFromSavedValue(id value) {
 // 旧版按「认得出条目数」全键打分，别的名单（待选择/三屏/
 // 控制台，含一堆原生符号名）分数更高时会抢走真已选名单。
 static NSArray<NSString *> *STFVSavedSortNames(void) {
+    // 0.5s TTL：arc count 高频调用也要按最新保存名单判工具弧，
+    // 不能每次都读 plist 文件+CFPreferences。
+    static NSArray<NSString *> *ttlCache;
+    static CFTimeInterval ttlAt = 0;
+    static BOOL ttlValid = NO;
+    CFTimeInterval ttlNow = CACurrentMediaTime();
+    if (ttlValid && ttlNow - ttlAt < 0.5) return ttlCache;
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
     CFTypeRef captured = CFPreferencesCopyAppValue(
         CFSTR("STFVSsortPlistKey"), ST_DOMAIN);
@@ -1350,6 +1357,9 @@ static NSArray<NSString *> *STFVSavedSortNames(void) {
                 source ?: @"none",
                 result ? [result componentsJoinedByString:@","] : @"(nil)");
     }
+    ttlCache = [result copy];
+    ttlAt = ttlNow;
+    ttlValid = YES;
     return result;
 }
 
@@ -1397,7 +1407,10 @@ static void STFVToolRun(NSInteger index) {
     if (index == lastIndex && nowRun - lastRun < 0.8) return;
     lastIndex = index; lastRun = nowRun;
     STSyncPreferences();
-    if (!STMasterEnabled()) return;
+    if (!STMasterEnabled()) {
+        STFVLog(@"trigger blocked master off tool=%ld", (long)index);
+        return;
+    }
     // 等弧形菜单收起再动作，免套壳/编辑/翻译/扫码抓到菜单画面。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                    (int64_t)(0.35 * NSEC_PER_SEC)),
@@ -1494,7 +1507,13 @@ static BOOL STFVArraySanity(void *buffer, uint64_t *countOut) {
     uint64_t *words = buffer;
     uint64_t count = words[2];
     uint64_t capWord = words[3];
-    if (count > 500 || (capWord & 1) || (capWord >> 1) < count ||
+    // capWord 低位是 elementTypeIsBridgedVerbatim 标记、不是
+    // 损坏位：空数组单例 _swiftEmptyArrayStorage 的 capWord
+    // 恒为 1（count=0/capacity=0/标记=1），旧版见奇数就拒，
+    // pending/selected/arcList 任一为空时整包静默放弃——
+    // 排序页一格不塞、呼出弧解析不出，都是「没效果」。
+    // 容量只看 capWord>>1，标记位不参与判定。
+    if (count > 500 || (capWord >> 1) < count ||
         (capWord >> 1) > 1000)
         return NO;
     if (countOut) *countOut = count;
@@ -1518,6 +1537,27 @@ static BOOL STFVHookMethod(Class cls, SEL sel, IMP hook, IMP *orig) {
     if (orig) *orig = method_getImplementation(inherited);
     return class_addMethod(cls, sel, hook,
                            method_getTypeEncoding(inherited));
+}
+
+// ivar 可能定义在父类（arcList/pendingTools 等若在基类上，
+// 只查本类 class_copyIvarList 永远找不到、整条链静默死）。
+// 沿父类链找，偏移是绝对偏移、子类实例照样能用。
+static ptrdiff_t STFVFindIvarOffset(Class cls, const char *name) {
+    for (Class c = cls; c && c != NSObject.class;
+         c = class_getSuperclass(c)) {
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(c, &ivarCount);
+        ptrdiff_t found = -1;
+        for (unsigned int i = 0; i < ivarCount; i++) {
+            if (strcmp(ivar_getName(ivars[i]), name) == 0) {
+                found = ivar_getOffset(ivars[i]);
+                break;
+            }
+        }
+        if (ivars) free(ivars);
+        if (found > 0) return found;
+    }
+    return -1;
 }
 
 @interface STFVToolCell : UICollectionViewCell
@@ -1633,6 +1673,19 @@ static void STFVLog(NSString *format, ...) {
         else { [fh seekToEndOfFile]; [fh writeData:data]; [fh closeFile]; }
     } @catch (__unused NSException *e) {}
 }
+// 同一签名只记一次：numberOfRows 高频回调里报放弃原因不刷屏。
+static void STFVLogOnce(NSString *sig, NSString *format, ...) {
+    static NSMutableSet<NSString *> *seen;
+    if (!seen) seen = [NSMutableSet set];
+    if ([seen containsObject:sig]) return;
+    [seen addObject:sig];
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format
+                                            arguments:args];
+    va_end(args);
+    STFVLog(@"%@", line);
+}
 static NSInteger STFVMode(UICollectionView *cv) {
     NSNumber *mode = objc_getAssociatedObject(cv, &STFVModeKey);
     return mode ? mode.integerValue : 0;
@@ -1663,19 +1716,26 @@ static void STFVRegisterCV(UICollectionView *cv) {
 // CV 先开应用弧就永远判成应用弧，工具弧再开也不显示。
 static NSDictionary *STFVParseArcList(id dataSource,
                                       NSInteger nativeCount) {
-    static ptrdiff_t arcListOffset = -2;
-    if (arcListOffset == -2) {
-        arcListOffset = -1;
-        unsigned int ivarCount = 0;
-        Ivar *ivars = class_copyIvarList([dataSource class],
-                                         &ivarCount);
-        for (unsigned int i = 0; i < ivarCount; i++) {
-            if (strcmp(ivar_getName(ivars[i]), "arcList") == 0) {
-                arcListOffset = ivar_getOffset(ivars[i]);
-                break;
-            }
+    static Class arcListClasses[4];
+    static ptrdiff_t arcListOffsets[4];
+    static NSInteger arcListCacheCount = 0;
+    ptrdiff_t arcListOffset = -1;
+    BOOL arcListCached = NO;
+    Class dsClass = [dataSource class];
+    for (NSInteger i = 0; i < arcListCacheCount; i++)
+        if (arcListClasses[i] == dsClass) {
+            arcListOffset = arcListOffsets[i];
+            arcListCached = YES;
         }
-        if (ivars) free(ivars);
+    if (!arcListCached && arcListCacheCount < 4) {
+        arcListOffset = STFVFindIvarOffset(dsClass, "arcList");
+        arcListClasses[arcListCacheCount] = dsClass;
+        arcListOffsets[arcListCacheCount] = arcListOffset;
+        arcListCacheCount++;
+        STFVLog(@"arcList ivar class=%@ super=%@ offset=%ld",
+                NSStringFromClass(dsClass),
+                NSStringFromClass(class_getSuperclass(dsClass)),
+                (long)arcListOffset);
     }
     if (arcListOffset <= 0 || arcListOffset > 4096) return nil;
     void *buffer = *(void **)((uint8_t *)(__bridge void *)dataSource +
@@ -1689,7 +1749,10 @@ static NSDictionary *STFVParseArcList(id dataSource,
     static void *cachedBuffer;
     static uint64_t cachedHash;
     static NSDictionary *cachedInfo;
-    uint64_t hash = count + 0x9e3779b97f4a7c15ULL;
+    NSArray<NSString *> *savedNames = STFVSavedSortNames();
+    uint64_t hash = count + 0x9e3779b97f4a7c15ULL +
+        (uint64_t)[[savedNames componentsJoinedByString:@","]
+                       hash];
     for (uint64_t i = 0; i < count; i++) {
         uint8_t *elem = (uint8_t *)buffer + 0x20 + i * 56;
         hash ^= *(uint64_t *)(elem + 8) + 0x9e3779b97f4a7c15ULL +
@@ -1704,6 +1767,8 @@ static NSDictionary *STFVParseArcList(id dataSource,
         [NSMutableDictionary dictionary];
     NSMutableArray<NSString *> *seen = [NSMutableArray array];
     BOOL toolArc = NO;
+    BOOL savedHit = NO;
+    NSMutableString *classifyBytes = [NSMutableString string];
     NSInteger decoded = 0;
     for (uint64_t i = 0; i < count; i++) {
         uint8_t *elem = (uint8_t *)buffer + 0x20 + i * 56;
@@ -1711,7 +1776,10 @@ static NSDictionary *STFVParseArcList(id dataSource,
             *(STSwiftStringWords *)(elem + 8));
         uint8_t classify = elem[48];
         if (classify == 1) toolArc = YES;
+        if (classifyBytes.length < 48)
+            [classifyBytes appendFormat:@"%u,", classify];
         if (!iconName) continue;
+        if ([savedNames containsObject:iconName]) savedHit = YES;
         decoded++;
         if (seen.count < 24) [seen addObject:iconName];
         NSUInteger idx = [ids indexOfObject:iconName];
@@ -1721,8 +1789,14 @@ static NSDictionary *STFVParseArcList(id dataSource,
     // 大半元素解不出名 = 步长/偏移假设不对，整包放弃走旧判定，
     // 绝不拿错位数据换格子。
     if (count > 0 && decoded * 2 < (NSInteger)count) return nil;
+    // 工具弧判定不只认 +48 分类字节：咱们格子已在弧里、或
+    // 弧里有主人保存名单里的名字（原生把 st_* 过滤掉时弧里
+    // 只剩原生已选工具），都必然是工具弧。旧版只认分类字节，
+    // 字节口径一旦对不上就把工具弧判成应用弧、补格恒为 0。
+    if (ours.count > 0 || savedHit) toolArc = YES;
     NSDictionary *info = @{@"toolArc": @(toolArc),
                            @"ours": [ours copy],
+                           @"classify": [classifyBytes copy],
                            @"names": [seen componentsJoinedByString:@","]};
     cachedBuffer = buffer;
     cachedHash = hash;
@@ -1773,9 +1847,21 @@ static NSInteger STFVCountHook(id self, SEL _cmd,
     if (info) {
         BOOL toolArc = [info[@"toolArc"] boolValue];
         NSDictionary *ours = info[@"ours"];
-        // 空 arcList 判不出工具/应用，保留上次判定免误杀补格。
+        // 空 arcList 判不出工具/应用，保留上次判定免误杀补格；
+        // 但保存名单里只有咱们工具（原生已选全被主人摘掉、
+        // st_* 又被原生过滤）时空弧必然是工具弧，不补格就
+        // 永远没图标。保存名单含原生名时空弧不抢判。
         if (original > 0) mode = toolArc ? 1 : 2;
-        else toolArc = mode == 1;
+        else if (mode == 1) toolArc = YES;
+        else if (STFVSelectedToolIndexes().count > 0) {
+            NSArray<NSString *> *saved = STFVSavedSortNames();
+            BOOL onlyOurs = saved.count > 0;
+            for (NSString *name in saved)
+                if (![STFVToolIDs() containsObject:name] &&
+                    ![STFVToolNames() containsObject:name])
+                    onlyOurs = NO;
+            if (onlyOurs) { toolArc = YES; mode = 1; }
+        }
         STFVSetMode(cv, mode);
         objc_setAssociatedObject(cv, &STFVArcInfoKey, info,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1795,11 +1881,12 @@ static NSInteger STFVCountHook(id self, SEL _cmd,
         objc_setAssociatedObject(cv, &STFVLoggedKey, sig,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         STFVLog(@"count native=%ld mode=%ld extras=%ld oursNative=%@ "
-                @"names=%@ cv=%p window=%d",
+                @"classify=%@ names=%@ cv=%p window=%d master=%d",
                 (long)original, (long)mode, (long)extras,
                 info ? info[@"ours"] : @"(unparsed)",
+                info ? info[@"classify"] : @"(unparsed)",
                 info ? info[@"names"] : @"(unparsed)",
-                cv, cv.window != nil);
+                cv, cv.window != nil, STMasterEnabled());
     }
     return original + extras;
 }
@@ -2008,28 +2095,72 @@ static BOOL STFVMethodDefined(Class cls, SEL sel) {
 static void STInstallFVArcTools(void) {
     if (gSTFVHooksInstalled) return;
     Class cls = objc_getClass("_TtC12floatingView16FVArcTerraceItem");
+    if (!cls) cls = NSClassFromString(@"floatingView.FVArcTerraceItem");
     SEL countSel = @selector(collectionView:numberOfItemsInSection:);
     SEL cellSel = @selector(collectionView:cellForItemAtIndexPath:);
-    if (!cls || !STFVMethodDefined(cls, countSel) ||
-        !STFVMethodDefined(cls, cellSel)) {
+    // 不再要求两个数据源方法必须定义在本类：定义在父类
+    // （如 FVTerraceItem 基类）时旧版重试 5 次后永久放弃，
+    // 呼出弧永远没钩、没图标且日志只有一句 gave up。
+    // STFVHookMethod 对继承方法在子类上加覆盖，不动父类，
+    // 应用弧等其它 terrace 不受影响。
+    BOOL hasCount = cls &&
+        class_getInstanceMethod(cls, countSel) != NULL;
+    BOOL hasCell = cls &&
+        class_getInstanceMethod(cls, cellSel) != NULL;
+    if (!cls || !hasCount || !hasCell) {
         static NSInteger attempts = 0;
-        if (attempts < 5) {
-            attempts++;
-            STFVLog(@"install retry %ld class=%d", (long)attempts, cls != nil);
+        static BOOL observing = NO;
+        attempts++;
+        STFVLogOnce([NSString stringWithFormat:@"arc wait %@ %d %d",
+                     cls ? NSStringFromClass(cls) : @"(nil)",
+                     hasCount, hasCell],
+                    @"arc install wait attempt=%ld class=%@ "
+                    @"super=%@ count=%d cell=%d",
+                    (long)attempts,
+                    cls ? NSStringFromClass(cls) : @"(nil)",
+                    cls ? NSStringFromClass(
+                              class_getSuperclass(cls))
+                        : @"(nil)",
+                    hasCount, hasCell);
+        // floatingView 可能晚于咱们加载（注入顺序/延迟加载）：
+        // bundle 加载监听常驻 + 延时重试拉长，不再 10 秒放弃。
+        if (!observing) {
+            observing = YES;
+            [NSNotificationCenter.defaultCenter
+                addObserverForName:NSBundleDidLoadNotification
+                object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+                    STInstallFVArcTools();
+                }];
+        }
+        if (attempts <= 8) {
+            NSTimeInterval delay = attempts < 3 ? 2 : 10;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(2 * NSEC_PER_SEC)),
+                (int64_t)(delay * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
                 STInstallFVArcTools();
             });
-        } else {
-            STFVLog(@"install gave up class=%d", cls != nil);
         }
         return;
     }
-    MSHookMessageEx(cls, countSel, (IMP)STFVCountHook,
-                    (IMP *)&gSTFVOrigCount);
-    MSHookMessageEx(cls, cellSel, (IMP)STFVCellHook,
-                    (IMP *)&gSTFVOrigCell);
+    static BOOL countHooked = NO, cellHooked = NO;
+    if (!countHooked)
+        countHooked = STFVHookMethod(cls, countSel,
+                                     (IMP)STFVCountHook,
+                                     (IMP *)&gSTFVOrigCount);
+    if (!cellHooked)
+        cellHooked = STFVHookMethod(cls, cellSel,
+                                    (IMP)STFVCellHook,
+                                    (IMP *)&gSTFVOrigCell);
+    STFVLog(@"arc hooks class=%@ super=%@ countOwn=%d cellOwn=%d "
+            @"hooked=%d/%d orig=%p/%p",
+            NSStringFromClass(cls),
+            NSStringFromClass(class_getSuperclass(cls)),
+            STFVMethodDefined(cls, countSel),
+            STFVMethodDefined(cls, cellSel),
+            countHooked, cellHooked,
+            (void *)gSTFVOrigCount, (void *)gSTFVOrigCell);
+    if (!countHooked || !cellHooked) return; // 下次 bundle 加载再试
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
         STFVPrefsChanged,
@@ -2211,20 +2342,22 @@ static const char STFVSavingKey;
 static BOOL STFVSortOffsets(id vc, ptrdiff_t *offPending,
                             ptrdiff_t *offSelected,
                             ptrdiff_t *offPlistKey) {
-    *offPending = *offSelected = *offPlistKey = -1;
-    unsigned int ivarCount = 0;
-    Ivar *ivars = class_copyIvarList([vc class], &ivarCount);
-    if (!ivars) return NO;
-    for (unsigned int i = 0; i < ivarCount; i++) {
-        NSString *name = @(ivar_getName(ivars[i]));
-        if ([name isEqualToString:@"pendingTools"])
-            *offPending = ivar_getOffset(ivars[i]);
-        else if ([name isEqualToString:@"selectedTools"])
-            *offSelected = ivar_getOffset(ivars[i]);
-        else if ([name isEqualToString:@"plistKey"])
-            *offPlistKey = ivar_getOffset(ivars[i]);
+    static Class cachedClass = nil;
+    static ptrdiff_t cached[3] = {-1, -1, -1};
+    if (cachedClass != [vc class]) {
+        cachedClass = [vc class];
+        cached[0] = STFVFindIvarOffset(cachedClass, "pendingTools");
+        cached[1] = STFVFindIvarOffset(cachedClass, "selectedTools");
+        cached[2] = STFVFindIvarOffset(cachedClass, "plistKey");
+        STFVLog(@"sort ivars class=%@ super=%@ pending=%ld "
+                @"selected=%ld plistKey=%ld",
+                NSStringFromClass(cachedClass),
+                NSStringFromClass(class_getSuperclass(cachedClass)),
+                (long)cached[0], (long)cached[1], (long)cached[2]);
     }
-    free(ivars);
+    *offPending = cached[0];
+    *offSelected = cached[1];
+    *offPlistKey = cached[2];
     return *offPending > 0 && *offSelected > 0 &&
            *offPlistKey > 0 && *offPending <= 4096 &&
            *offSelected <= 4096 && *offPlistKey <= 4096;
@@ -2237,8 +2370,12 @@ static void STFVInjectSortToolsInner(id vc, BOOL reload) {
         CACurrentMediaTime() - savingAt.doubleValue < 3)
         return;
     ptrdiff_t offPending, offSelected, offPlistKey;
-    if (!STFVSortOffsets(vc, &offPending, &offSelected, &offPlistKey))
+    if (!STFVSortOffsets(vc, &offPending, &offSelected, &offPlistKey)) {
+        STFVLogOnce(@"sort offsets",
+                    @"sort inject abort offsets class=%@",
+                    NSStringFromClass([vc class]));
         return;
+    }
     uint8_t *base = (__bridge void *)vc;
     STSwiftStringWords plistKey =
         *(STSwiftStringWords *)(base + offPlistKey);
@@ -2253,12 +2390,10 @@ static void STFVInjectSortToolsInner(id vc, BOOL reload) {
         [plistKeyStr.lowercaseString containsString:@"arc"] ||
         [plistKeyStr isEqualToString:@"SortToolsVC"];
     if (!isArcPage) {
-        static BOOL loggedSkip = NO;
-        if (!loggedSkip) {
-            loggedSkip = YES;
-            NSLog(@"[ScreenshotTools] floatingView sort skip "
-                  @"title=%@ plistKey=%@", title, plistKeyStr);
-        }
+        STFVLogOnce([NSString stringWithFormat:@"sort skip %@|%@",
+                     title, plistKeyStr],
+                    @"sort skip not arc page title=%@ plistKey=%@",
+                    title, plistKeyStr);
         return;
     }
     if (plistKeyStr.length) {
@@ -2275,18 +2410,34 @@ static void STFVInjectSortToolsInner(id vc, BOOL reload) {
     void **selectedPtr = (void **)(base + offSelected);
     uint64_t pendingCount = 0, selectedCount = 0;
     if (!STFVArraySanity(*pendingPtr, &pendingCount) ||
-        !STFVArraySanity(*selectedPtr, &selectedCount))
+        !STFVArraySanity(*selectedPtr, &selectedCount)) {
+        STFVLogOnce(@"sort sanity",
+                    @"sort inject abort sanity pending=%p "
+                    @"selected=%p title=%@ plistKey=%@",
+                    *pendingPtr, *selectedPtr, title, plistKeyStr);
         return;
+    }
     // metadata 借非空数组的；两边都空（它工具没加载）放弃。
     void *metadata = pendingCount ? *(void **)*pendingPtr
                      : selectedCount ? *(void **)*selectedPtr : NULL;
-    if (!metadata || ((uintptr_t)metadata & 0x7)) return;
+    if (!metadata || ((uintptr_t)metadata & 0x7)) {
+        STFVLogOnce([NSString stringWithFormat:@"sort meta %llu/%llu",
+                     (unsigned long long)pendingCount,
+                     (unsigned long long)selectedCount],
+                    @"sort inject abort metadata=%p pending=%llu "
+                    @"selected=%llu",
+                    metadata, (unsigned long long)pendingCount,
+                    (unsigned long long)selectedCount);
+        return;
+    }
     // 校验全部现有元素长得像 FVToolsInfo 再动手：icon 为 nil
     // 或 UIImage、iconName 能解出。任一不符整包放弃，绝不
     // 拿错位步长改它的数组（改坏了保存/释放才崩，最难查）。
     {
         void *buffers[2] = {*pendingPtr, *selectedPtr};
         uint64_t counts[2] = {pendingCount, selectedCount};
+        uint64_t total = pendingCount + selectedCount;
+        uint64_t decoded = 0;
         for (int b = 0; b < 2; b++) {
             for (uint64_t e = 0; e < counts[b]; e++) {
                 uint8_t *elem = (uint8_t *)buffers[b] + 0x20 + e * 56;
@@ -2296,13 +2447,18 @@ static void STFVInjectSortToolsInner(id vc, BOOL reload) {
                             b, (unsigned long long)e);
                     return;
                 }
-                if (!STFVDecodeSwiftString(
-                        *(STSwiftStringWords *)(elem + 8))) {
-                    STFVLog(@"sort inject abort bad iconName b=%d e=%llu",
-                            b, (unsigned long long)e);
-                    return;
-                }
+                if (STFVDecodeSwiftString(
+                        *(STSwiftStringWords *)(elem + 8)))
+                    decoded++;
             }
+        }
+        // 单个原生名解不出不整包放弃（旧版一坏全弃、八个
+        // 永远不塞）；大半解不出才判步长/偏移不对。
+        if (total > 0 && decoded * 2 < total) {
+            STFVLog(@"sort inject abort decoded=%llu/%llu",
+                    (unsigned long long)decoded,
+                    (unsigned long long)total);
+            return;
         }
     }
     STSwiftAllocObjectFn allocObject = (STSwiftAllocObjectFn)dlsym(
@@ -2313,7 +2469,14 @@ static void STFVInjectSortToolsInner(id vc, BOOL reload) {
         RTLD_DEFAULT,
         "$sSS10FoundationE36_unconditionallyBridgeFromObjectiveC"
         "ySSSo8NSStringCSgFZ");
-    if (!allocObject || !swiftRelease || !bridgeString) return;
+    if (!allocObject || !swiftRelease || !bridgeString) {
+        STFVLogOnce(@"sort symbols",
+                    @"sort inject abort symbols alloc=%p "
+                    @"release=%p bridge=%p",
+                    (void *)allocObject, (void *)swiftRelease,
+                    (void *)bridgeString);
+        return;
+    }
     // 已塞过的不重复塞（loadView 重入/页面重建）。
     NSArray<NSString *> *ids = STFVToolIDs();
     NSMutableSet<NSString *> *present = [NSMutableSet set];
@@ -2460,8 +2623,15 @@ static void STFVPrepareSortSave(id vc) {
         ? [vc title] : nil;
     BOOL isArcPage =
         [title.lowercaseString containsString:@"arc"] ||
-        [plistKeyStr.lowercaseString containsString:@"arc"];
-    if (!isArcPage) return;
+        [plistKeyStr.lowercaseString containsString:@"arc"] ||
+        [plistKeyStr isEqualToString:@"SortToolsVC"];
+    if (!isArcPage) {
+        STFVLogOnce([NSString stringWithFormat:@"save skip %@|%@",
+                     title, plistKeyStr],
+                    @"save prepare skip title=%@ plistKey=%@",
+                    title, plistKeyStr);
+        return;
+    }
     objc_setAssociatedObject(vc, &STFVSavingKey,
                              @(CACurrentMediaTime()),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2550,10 +2720,25 @@ static void STFVHookSortUpdate(id self, SEL _cmd) {
 void STInstallFloatingViewSortTools(void) {
     static BOOL installed = NO;
     static BOOL observing = NO;
+    static BOOL entryLogged = NO;
     if (installed) return;
-    if (![NSBundle.mainBundle.bundleIdentifier
-            isEqualToString:@"com.apple.Preferences"])
-        return;
+    // 注入范围实证：ScreenshotTools.plist filter 含
+    // com.apple.UIKit，dylib 进所有 UIKit 进程（含设置
+    // Preferences）；Settings bundle 不链接 Overlay.m，
+    // 排序钩只靠这条注入。%ctor 早期 mainBundle 可能还没
+    // 就绪，bundle id 与进程名任一命中即认设置进程，
+    // 旧版只认 bundle id、且静默返回，日志里查不到断在哪。
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+    NSString *process = NSProcessInfo.processInfo.processName;
+    BOOL isPreferences =
+        [bundleID isEqualToString:@"com.apple.Preferences"] ||
+        [process isEqualToString:@"Preferences"];
+    if (!isPreferences) return;
+    if (!entryLogged) {
+        entryLogged = YES;
+        STFVLog(@"sort installer entry process=%@ bundle=%@",
+                process, bundleID);
+    }
     Class cls = NSClassFromString(
         @"_TtC17floatingViewPrefs11SortToolsVC");
     if (!cls)
@@ -2577,25 +2762,59 @@ void STInstallFloatingViewSortTools(void) {
                     });
             }
         }
+        STFVLogOnce(@"sort class wait",
+                    @"sort installer waiting SortToolsVC class");
         return;
     }
-    if (![cls isSubclassOfClass:UITableViewController.class]) return;
-    installed = YES;
-    STFVHookMethod(cls, @selector(loadView),
-                   (IMP)STFVHookSortLoadView,
-                   (IMP *)&STFVOrigSortLoadView);
-    STFVHookMethod(cls, @selector(viewWillAppear:),
-                   (IMP)STFVHookSortViewWillAppear,
-                   (IMP *)&STFVOrigSortViewWillAppear);
-    STFVHookMethod(cls,
-                   @selector(tableView:numberOfRowsInSection:),
-                   (IMP)STFVHookSortNumberOfRows,
-                   (IMP *)&STFVOrigSortNumberOfRows);
-    STFVHookMethod(cls, @selector(updateSortList),
-                   (IMP)STFVHookSortUpdate,
-                   (IMP *)&STFVOrigSortUpdate);
-    STFVLog(@"sort tools hooked update=%p",
+    // 不再要求必须是 UITableViewController 子类：它若是
+    // UIViewController+自带 tableView（注入代码本就用
+    // respondsToSelector 探 tableView），旧版在此静默
+    // 返回、永不装钩，排序页永远没八个。只要求是
+    // UIViewController 且行数方法存在；父类链写进日志定案。
+    BOOL isVC = [cls isSubclassOfClass:UIViewController.class];
+    BOOL hasRows = class_getInstanceMethod(
+        cls, @selector(tableView:numberOfRowsInSection:)) != NULL;
+    STFVLogOnce([NSString stringWithFormat:@"sort class %@",
+                 NSStringFromClass(cls)],
+                @"sort class=%@ super=%@ isVC=%d isTableVC=%d "
+                @"hasRows=%d hasUpdate=%d",
+                NSStringFromClass(cls),
+                NSStringFromClass(class_getSuperclass(cls)),
+                isVC,
+                [cls isSubclassOfClass:UITableViewController.class],
+                hasRows,
+                class_getInstanceMethod(
+                    cls, @selector(updateSortList)) != NULL);
+    if (!isVC || !hasRows) return;
+    static BOOL loadHooked = NO, appearHooked = NO;
+    static BOOL rowsHooked = NO, updateHooked = NO;
+    if (!loadHooked)
+        loadHooked = STFVHookMethod(cls, @selector(loadView),
+                                    (IMP)STFVHookSortLoadView,
+                                    (IMP *)&STFVOrigSortLoadView);
+    if (!appearHooked)
+        appearHooked = STFVHookMethod(
+            cls, @selector(viewWillAppear:),
+            (IMP)STFVHookSortViewWillAppear,
+            (IMP *)&STFVOrigSortViewWillAppear);
+    if (!rowsHooked)
+        rowsHooked = STFVHookMethod(
+            cls, @selector(tableView:numberOfRowsInSection:),
+            (IMP)STFVHookSortNumberOfRows,
+            (IMP *)&STFVOrigSortNumberOfRows);
+    if (!updateHooked)
+        updateHooked = STFVHookMethod(
+            cls, @selector(updateSortList),
+            (IMP)STFVHookSortUpdate,
+            (IMP *)&STFVOrigSortUpdate);
+    STFVLog(@"sort tools hooked load=%d appear=%d rows=%d "
+            @"update=%d origUpdate=%p",
+            loadHooked, appearHooked, rowsHooked, updateHooked,
             (void *)STFVOrigSortUpdate);
+    // 行数钩是注入主路（异步填充后靠它补塞）：装上才算
+    // installed；没装上保留重试机会，旧版先置 installed
+    // 再装钩、结果不查，失败也永不重试。
+    if (rowsHooked) installed = YES;
 }
 
 // ---- 状态栏左右区域：点击/长按/左滑/右滑 ----

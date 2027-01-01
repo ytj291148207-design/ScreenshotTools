@@ -178,6 +178,10 @@ static void STMigrateLegacyFrameFolders(void) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // 系统拖放长按关死且每次出现重关（同子页基类口径）：
+    // 父类可能在自己的 viewWillAppear 里重新打开，拖放
+    // 代理落父类会按 indexPath 查空 specifiers 越界。
+    self.tableView.dragInteractionEnabled = NO;
     [self refreshFrameLibraryFromDisk];
 }
 // 扫描素材文件夹：文件夹名 = 素材名；只要文件夹里有 png + cfg 就是一套素材（可直接在 Filza 里丢文件夹进来）。
@@ -194,7 +198,17 @@ static void STMigrateLegacyFrameFolders(void) {
         NSString *name = url.lastPathComponent;
         [self.items addObject:@{@"id": STFrameIdentifierForFolderName(name), @"name": name}];
     }
-    [self.items sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES]]];
+    // 素材文件夹按名称长短排（夕熙 2027-01-02 定）：短的
+    // 在前、同长按名称本身（localizedStandardCompare）。
+    // 与 Settings.m 长截图素材列表同口径。
+    [self.items sortUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSString *na = a[@"name"] ?: @"", *nb = b[@"name"] ?: @"";
+            if (na.length != nb.length)
+                return na.length < nb.length ? NSOrderedAscending
+                                             : NSOrderedDescending;
+            return [na localizedStandardCompare:nb];
+        }];
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
     return table.rowHeight;
@@ -264,6 +278,23 @@ static void STMigrateLegacyFrameFolders(void) {
 - (void)tableView:(UITableView *)table willDisplayContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionAnimating>)animator {}
 - (void)tableView:(UITableView *)table willEndContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionAnimating>)animator {}
 - (void)tableView:(UITableView *)table willPerformPreviewActionForMenuWithConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionCommitAnimating>)animator {}
+// 拖放代理同理全覆盖（同 Settings.m 子页基类）：长按行身
+// 时拖放代理落 PSListController 会按 indexPath 查空
+// specifiers 越界闪退。空数组=拖动永不开始，drop 不接。
+- (NSArray<UIDragItem *> *)tableView:(UITableView *)table itemsForBeginningDragSession:(id<UIDragSession>)session atIndexPath:(NSIndexPath *)path { return @[]; }
+- (NSArray<UIDragItem *> *)tableView:(UITableView *)table itemsForAddingToDragSession:(id<UIDragSession>)session atIndexPath:(NSIndexPath *)path point:(CGPoint)point { return @[]; }
+- (UIDragPreviewParameters *)tableView:(UITableView *)table dragPreviewParametersForRowAtIndexPath:(NSIndexPath *)path { return nil; }
+- (void)tableView:(UITableView *)table dragSessionWillBegin:(id<UIDragSession>)session {}
+- (void)tableView:(UITableView *)table dragSessionDidEnd:(id<UIDragSession>)session {}
+- (BOOL)tableView:(UITableView *)table dragSessionAllowsMoveOperation:(id<UIDragSession>)session { return NO; }
+- (BOOL)tableView:(UITableView *)table dragSessionIsRestrictedToDraggingApplication:(id<UIDragSession>)session { return YES; }
+- (void)tableView:(UITableView *)table performDropWithCoordinator:(id<UITableViewDropCoordinator>)coordinator {}
+- (BOOL)tableView:(UITableView *)table canHandleDropSession:(id<UIDropSession>)session { return NO; }
+- (void)tableView:(UITableView *)table dropSessionDidEnter:(id<UIDropSession>)session {}
+- (UITableViewDropProposal *)tableView:(UITableView *)table dropSessionDidUpdate:(id<UIDropSession>)session withDestinationIndexPath:(NSIndexPath *)destination { return [[UITableViewDropProposal alloc] initWithDropOperation:UIDropOperationCancel intent:UITableViewDropIntentUnspecified]; }
+- (void)tableView:(UITableView *)table dropSessionDidExit:(id<UIDropSession>)session {}
+- (void)tableView:(UITableView *)table dropSessionDidEnd:(id<UIDropSession>)session {}
+- (UIDragPreviewParameters *)tableView:(UITableView *)table dropPreviewParametersForRowAtIndexPath:(NSIndexPath *)path { return nil; }
 - (BOOL)tableView:(UITableView *)table canFocusRowAtIndexPath:(NSIndexPath *)path { return YES; }
 - (void)tableView:(UITableView *)table didUpdateFocusInContext:(UITableViewFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {}
 - (NSIndexPath *)indexPathForPreferredFocusedViewInTableView:(UITableView *)table { return nil; }

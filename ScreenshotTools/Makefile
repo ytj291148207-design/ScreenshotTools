@@ -115,7 +115,12 @@ before-package::
 	@# 资源图缺失必须挂打包，不能出无教程图包。仓库里旧
 	@# STBaiduTutorialImage.h/STBaiduOCRTutorialImage.h 已无引用，
 	@# 推送工具删不掉远端文件，留着不参与编译。
-	@for prefix in "" "/var/jb"; do \
+	@# 两个前缀都没命中 PreferenceBundles 时必须挂打包：
+	@# 旧逻辑静默跳过会出无教程图包、真机素材夹空了才发现。
+	@# 解码后按精确字节数校验（与 check-package.py 同口径），
+	@# b64 截断/解码半截同样挂打包。
+	@wrote=0; \
+	for prefix in "" "/var/jb"; do \
 	  base="$(THEOS_STAGING_DIR)$$prefix"; \
 	  if [ -d "$$base/Library/PreferenceBundles" ]; then \
 	    bundle="$$base/Library/PreferenceBundles/ScreenshotToolsSettings.bundle"; \
@@ -123,6 +128,9 @@ before-package::
 	    base64 -d Settings/baidu-translate-tutorial.b64 > "$$bundle/百度翻译注册教程.jpg" 2>/dev/null || base64 -D Settings/baidu-translate-tutorial.b64 > "$$bundle/百度翻译注册教程.jpg"; \
 	    base64 -d Settings/baidu-ocr-tutorial.b64 > "$$bundle/百度OCR获取教程.jpg" 2>/dev/null || base64 -D Settings/baidu-ocr-tutorial.b64 > "$$bundle/百度OCR获取教程.jpg"; \
 	    chmod 0644 "$$bundle/百度翻译注册教程.jpg" "$$bundle/百度OCR获取教程.jpg"; \
-	    test -s "$$bundle/百度翻译注册教程.jpg" && test -s "$$bundle/百度OCR获取教程.jpg"; \
+	    test $$(wc -c < "$$bundle/百度翻译注册教程.jpg") -eq 610936; \
+	    test $$(wc -c < "$$bundle/百度OCR获取教程.jpg") -eq 286598; \
+	    wrote=1; \
 	  fi; \
-	done
+	done; \
+	test "$$wrote" -eq 1

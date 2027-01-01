@@ -71,8 +71,27 @@ def check(root):
     for name, size in [('百度翻译注册教程.jpg', 610936),
                        ('百度OCR获取教程.jpg', 286598)]:
         data = (prefs/name).read_bytes()
-        assert len(data) == size and data[:3] == b'\xff\xd8\xff', \
+        assert len(data) == size and data[:3] == b'\xff\xd8\xff' \
+            and data[-2:] == b'\xff\xd9', \
             ('tutorial image', name, len(data))
+    # postinst 源码守卫（脚本不在 payload 里、dpkg-deb -x 查不到）：
+    # 教程三件套文件名必须在脚本里，建夹清单必须按名称长度
+    # 短到长。真机空夹曾因源路径单押 JB 探测+静默跳过，候选
+    # 搜索与装后校验的标记一并守住、防回退成旧逻辑。
+    postinst = Path(__file__).resolve().parent/'layout/DEBIAN/postinst'
+    if postinst.is_file():
+        script = postinst.read_text(encoding='utf-8')
+        for token in ['百度翻译注册教程.jpg', '百度OCR获取教程.jpg',
+                      '00-说明.txt', 'try_tutorial_root',
+                      'tutorial present', 'ERROR tutorial missing']:
+            assert token in script, ('postinst tutorial guard', token)
+        order = ['缓存', 'BGM', '图标素材', '水印素材', '历史贴图',
+                 '套壳素材', '服务注册教程', '滚动长截图素材']
+        line = next((x for x in script.splitlines()
+                     if x.startswith('for D in "缓存"')), '')
+        assert [line.index(f'"{name}"') for name in order] == \
+            sorted(line.index(f'"{name}"') for name in order), \
+            ('asset folder creation order', line)
     loader = lib/'PreferenceLoader/Preferences'
     for icon, size in [(prefs/'listicon.png',29),(prefs/'listicon@2x.png',58),
                        (prefs/'listicon@3x.png',87),(prefs/'icon.png',60),

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
+#include <dlfcn.h>
 
 #define ST_DOMAIN CFSTR("com.netskao.screenshottools")
 // 偏好同步节流：触发建卡/拖动布局一帧内几十个 getter 各自
@@ -19,8 +20,9 @@ static inline void STSyncPreferences(void) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
 // 用户素材根目录（夕熙定）：/var/mobile/ScreenshotTools/，下分
-// 套壳素材 / 滚动长截图素材 / 水印素材 / 历史贴图 / 图标素材 /
-// BGM / 服务注册教程等文件夹。旧根 /var/mobile/截图工具 由
+// 缓存 / BGM / 图标素材 / 水印素材 / 历史贴图 / 套壳素材 /
+// 服务注册教程 / 滚动长截图素材（名称长度短到长）等文件夹。
+// 旧根 /var/mobile/截图工具 由
 // STMigrateAssetRootRenameIfNeeded 一次性改名/合并过来（见下）。
 // 内部跨进程共享文件（OCR 守护 IPC、开关镜像、当前水印副本等）
 // 不在此目录，仍走各自的共享支持目录/Preferences，不随素材迁移。
@@ -174,9 +176,139 @@ static inline void STEnsureCustomIconGuide(void) {
         [expected writeToFile:path atomically:YES])
         chmod(path.fileSystemRepresentation, 0644);
 }
-// 建齐素材根+各素材夹+缓存/套壳解码（755 跨进程可读）并补齐图标命名说明；
-// 已存在不动作，失败静默（沙盒进程可能建不了，
-// postinst/设置/SpringBoard 会建）。
+// 「服务注册教程」夹运行时兜底（与 postinst 同口径）：postinst
+// 源路径探错/没跑到时，任何调 STEnsureAssetFolders 的进程
+// （设置素材跳转、触发建夹）都把说明+两张默认图补齐，不再只
+// 建空夹等用户打开教程页才补。只补缺失/零字节，用户同名换过
+// 的非空图绝不覆盖。说明正文与 postinst、Settings.m
+// STEnsureServiceTutorialGuide 逐字一致，改一处同步三处。
+static inline NSString *STServiceTutorialGuideText(void) {
+    return
+        @"ScreenshotTools · 服务注册教程说明\n"
+        @"\n"
+        @"本文件夹放服务注册/获取教程长图，设置里点「注册教程」「获取教程」时读取这里的图片：\n"
+        @"百度翻译注册教程.jpg\n"
+        @"百度OCR获取教程.jpg\n"
+        @"\n"
+        @"想换图：用自己的图片同名覆盖对应文件即可（JPG/PNG 内容都可以，文件名不要改），重新打开教程生效。\n"
+        @"想恢复默认：删掉对应图片，再打开一次教程，插件会自动补回默认图。\n"
+        @"图片打不开时先检查文件权限是否为 644、所有者是否为 mobile。\n";
+}
+// 设置包候选路径（新到旧/可信到兜底）：已加载的设置类所在包、
+// 本二进制路径反推的 jbroot（无根 /var/jb、隐根随机根、设置包
+// 内运行三种身份同一口径，绝不写死 RootHide 路径）、/var/jb、
+// 空前缀、.jbroot-* 目录搜索（按修改时间新到旧，旧根残留的
+// 旧设置包不抢先）。只在教程图缺失时才算，补齐后不再搜索。
+static inline NSArray<NSString *> *STSettingsBundleCandidatePaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    void (^add)(NSString *) = ^(NSString *path) {
+        if (path.length && ![paths containsObject:path])
+            [paths addObject:path];
+    };
+    Class settingsClass =
+        NSClassFromString(@"ScreenshotToolsSettingsController");
+    if (settingsClass)
+        add([NSBundle bundleForClass:settingsClass].bundlePath);
+    Dl_info info;
+    if (dladdr((const void *)STSettingsBundleCandidatePaths, &info) &&
+        info.dli_fname) {
+        NSString *own = [NSString stringWithUTF8String:info.dli_fname];
+        for (NSString *marker in @[@"/Library/PreferenceBundles/",
+                                   @"/Library/MobileSubstrate/",
+                                   @"/usr/lib/TweakInject/",
+                                   @"/Library/TweakInject/"]) {
+            NSRange r = [own rangeOfString:marker];
+            if (r.location != NSNotFound) {
+                add([[own substringToIndex:r.location]
+                    stringByAppendingString:
+                        @"/Library/PreferenceBundles/"
+                        @"ScreenshotToolsSettings.bundle"]);
+                break;
+            }
+        }
+    }
+    add(@"/var/jb/Library/PreferenceBundles/"
+        @"ScreenshotToolsSettings.bundle");
+    add(@"/Library/PreferenceBundles/ScreenshotToolsSettings.bundle");
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *searched = [NSMutableArray array];
+    for (NSString *base in @[@"/var/containers/Bundle/Application",
+                             @"/private/var/containers/Bundle/Application",
+                             @"/var", @"/"]) {
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:base error:nil]) {
+            if (![name hasPrefix:@".jbroot-"]) continue;
+            NSString *bundle = [[base stringByAppendingPathComponent:name]
+                stringByAppendingString:
+                    @"/Library/PreferenceBundles/"
+                    @"ScreenshotToolsSettings.bundle"];
+            if (![searched containsObject:bundle])
+                [searched addObject:bundle];
+        }
+    }
+    [searched sortUsingComparator:
+        ^NSComparisonResult(NSString *a, NSString *b) {
+            NSDate *da = [fm attributesOfItemAtPath:a error:nil]
+                [NSFileModificationDate];
+            NSDate *db = [fm attributesOfItemAtPath:b error:nil]
+                [NSFileModificationDate];
+            if (!da && !db) return NSOrderedSame;
+            if (!da) return NSOrderedDescending;
+            if (!db) return NSOrderedAscending;
+            return [db compare:da];
+        }];
+    for (NSString *bundle in searched) add(bundle);
+    return paths;
+}
+static inline void STEnsureServiceTutorialFiles(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *folder = STServiceTutorialFolder();
+    [fm createDirectoryAtPath:folder withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @0755}
+                        error:nil];
+    chmod(folder.fileSystemRepresentation, 0755);
+    NSString *guide = [folder
+        stringByAppendingPathComponent:@"00-说明.txt"];
+    NSData *expected = [STServiceTutorialGuideText()
+        dataUsingEncoding:NSUTF8StringEncoding];
+    if (![[NSData dataWithContentsOfFile:guide] isEqualToData:expected] &&
+        [expected writeToFile:guide atomically:YES])
+        chmod(guide.fileSystemRepresentation, 0644);
+    NSArray<NSString *> *names = @[@"百度翻译注册教程.jpg",
+                                   @"百度OCR获取教程.jpg"];
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    for (NSString *name in names) {
+        NSString *dst = [folder stringByAppendingPathComponent:name];
+        NSNumber *size = [fm attributesOfItemAtPath:dst error:nil]
+            [NSFileSize];
+        if (!size || size.unsignedLongLongValue == 0)
+            [missing addObject:name];
+    }
+    if (!missing.count) return;
+    NSArray<NSString *> *candidates = STSettingsBundleCandidatePaths();
+    for (NSString *name in missing) {
+        NSString *dst = [folder stringByAppendingPathComponent:name];
+        for (NSString *bundle in candidates) {
+            NSString *src = [bundle
+                stringByAppendingPathComponent:name];
+            NSNumber *size = [fm attributesOfItemAtPath:src error:nil]
+                [NSFileSize];
+            if (!size || size.unsignedLongLongValue == 0) continue;
+            // 零字节残骸先删，copyItem 不覆盖已存在目标。
+            [fm removeItemAtPath:dst error:nil];
+            if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+                chmod(dst.fileSystemRepresentation, 0644);
+                break;
+            }
+        }
+    }
+}
+// 建齐素材根+各素材夹+缓存/套壳解码（755 跨进程可读）并补齐
+// 图标命名说明与服务注册教程说明/默认图；已存在不动作，
+// 失败静默（沙盒进程可能建不了，postinst/设置/SpringBoard 会建）。
+// 建夹顺序按名称长度短到长（夕熙定）：缓存/BGM/图标素材/
+// 水印素材/历史贴图/套壳素材/服务注册教程/滚动长截图素材，
+// 缓存/套壳解码子夹最后；与 postinst 清单顺序一致。
 static inline void STMigrateAssetRootRenameIfNeeded(void);
 static inline void STEnsureAssetFolders(void) {
     // 先做旧根改名迁移，再建新根：顺序反了新根先被建成空夹，
@@ -184,11 +316,11 @@ static inline void STEnsureAssetFolders(void) {
     STMigrateAssetRootRenameIfNeeded();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *dirs = @[STAssetRootFolder(),
-        STFrameLibraryFolder(), STScrollshotMockupFolder(),
-        STWatermarkLibraryFolder(), STHistoryFolder(),
-        STCustomIconFolder(), STBGMFolderPath(),
-        STServiceTutorialFolder(),
-        STCacheRootFolder(), STFrameDecodedCacheFolder()];
+        STCacheRootFolder(), STBGMFolderPath(),
+        STCustomIconFolder(), STWatermarkLibraryFolder(),
+        STHistoryFolder(), STFrameLibraryFolder(),
+        STServiceTutorialFolder(), STScrollshotMockupFolder(),
+        STFrameDecodedCacheFolder()];
     for (NSString *dir in dirs) {
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
                        attributes:@{NSFilePosixPermissions: @0755}
@@ -196,6 +328,7 @@ static inline void STEnsureAssetFolders(void) {
         chmod(dir.fileSystemRepresentation, 0755);
     }
     STEnsureCustomIconGuide();
+    STEnsureServiceTutorialFiles();
 }
 // 旧素材迁移用：把 srcDir 下缺失的文件/子目录递归复制到 dstDir，
 // 已有文件不覆盖、源不删除（幂等，可回滚）。跳过隐藏文件。

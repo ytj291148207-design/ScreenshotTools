@@ -162,6 +162,103 @@ static UIImage *STEditorApplyFrame(STActiveFrame *selection, UIImage *image, BOO
     return [selection applyOnce:image region:region]; // 缓存路径失败回退原路径
 }
 
+// CFG 解码在 FrameDocument 里（与 STFrame/设置页同一实现），头文件
+// 未随 STFrame.h 导出，这里按现有调用点声明：NSData + 壳像素宽高
+// -> quad，metadata/reason 可传 NULL。
+FOUNDATION_EXPORT BOOL STDecodeConfig(NSData *cfg, double width, double height,
+                                     STQuad *outQuad,
+                                     NSDictionary **outMetadata,
+                                     NSString **outReason);
+
+// 按 identifier 在本进程内直接读素材解析壳图+quad，不写共享目录。
+// 背景：STSetSelectedFrame 把 PNG+CFG 打包发布到
+// <jbroot>/Library/Application Support/ScreenshotTools/active.stf
+// 供截图服务等其他进程读；编辑器跑在 SpringBoard（或前台 App），
+// 该目录不在其沙盒可写范围，mkstemp 直接 EPERM(1)，旧逻辑于是
+// 选素材必报「无法写入套壳共享目录（1）」并放弃切换。但编辑器
+// 合成本来只需要壳图+quad（STComposite），素材文件在素材根
+// /var/mobile/ScreenshotTools 下本进程可读——发布只是为了同步
+// 全局选择，不该是本次套壳的前置条件。故：先本地解析直接套，
+// 发布降为尽力而为的全局同步，失败只记日志+提示，不挡切换。
+static BOOL STEditorResolveFrameShell(NSString *identifier,
+                                      UIImage **outShell, STQuad *outQuad,
+                                      NSString **outError) {
+    if (outShell) *outShell = nil;
+    if (!identifier.length) {
+        if (outError) *outError = @"请选择一套有效素材。";
+        return NO;
+    }
+    if ([identifier isEqualToString:ST_BUILTIN_ID]) {
+        UIImage *shell = nil;
+        STQuad quad;
+        if (STBuiltinFrameShell(&shell, &quad) && shell.CGImage) {
+            if (outShell) *outShell = shell;
+            if (outQuad) *outQuad = quad;
+            return YES;
+        }
+        if (outError) *outError = @"内置套壳素材无法读取，请重新选择。";
+        return NO;
+    }
+    // 自有素材：素材根文件夹里的 PNG+CFG，与 STSetSelectedFrame 同源。
+    NSURL *folder = STFrameFolder(identifier);
+    NSData *png = nil, *cfg = nil;
+    if (folder && STReadFrameFolder(folder, &png, &cfg)) {
+        UIImage *shell = STReadPNG(png, 0);
+        STQuad quad;
+        if (shell && STDecodeConfig(cfg, shell.size.width,
+                                    shell.size.height, &quad, NULL, NULL)) {
+            if (outShell) *outShell = shell;
+            if (outQuad) *outQuad = quad;
+            return YES;
+        }
+        if (outError) *outError = @"这套 PNG 或 CFG 不完整或不匹配，未切换。请重新导入。";
+        return NO;
+    }
+    // 长截图素材：manifest 平铺 PNG + screen 矩形即 quad 四角
+    // （与 STFrame 内 STReadScrollshotFrame 同口径：manifest size
+    // 与 PNG 实际像素不一致时 screen 按比例换算）。
+    for (NSDictionary *item in STScrollshotFrameItems()) {
+        if (![item[@"id"] isEqualToString:identifier]) continue;
+        NSString *pngPath = item[@"pngPath"];
+        NSData *data = pngPath.length
+            ? STReadFile([NSURL fileURLWithPath:pngPath], ST_PNG_LIMIT) : nil;
+        UIImage *shell = data.length ? STReadPNG(data, 0) : nil;
+        NSArray *sizeArr = [item[@"size"] isKindOfClass:NSArray.class]
+            ? item[@"size"] : nil;
+        NSArray *screen = [item[@"screen"] isKindOfClass:NSArray.class]
+            ? item[@"screen"] : nil;
+        if (shell && sizeArr.count >= 2 && screen.count >= 4) {
+            double mw = [sizeArr[0] doubleValue];
+            double mh = [sizeArr[1] doubleValue];
+            if (mw > 0 && mh > 0) {
+                double sx = shell.size.width / mw;
+                double sy = shell.size.height / mh;
+                double x0 = [screen[0] doubleValue] * sx;
+                double y0 = [screen[1] doubleValue] * sy;
+                double x1 = [screen[2] doubleValue] * sx;
+                double y1 = [screen[3] doubleValue] * sy;
+                STQuad quad = {{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
+                if (STValidQuad(quad, shell.size.width, shell.size.height)) {
+                    if (outShell) *outShell = shell;
+                    if (outQuad) *outQuad = quad;
+                    return YES;
+                }
+            }
+        }
+        if (outError) *outError = @"这套长截图素材不完整，未切换。请重新导入。";
+        return NO;
+    }
+    if (outError) *outError = @"这套素材文件夹里缺少 PNG 或 CFG，未切换。";
+    return NO;
+}
+
+static UIImage *STEditorApplyShell(UIImage *shell, STQuad quad,
+                                   UIImage *image, BOOL region) {
+    if (!shell.CGImage || !image.CGImage) return nil;
+    return region ? STCompositeRegion(image, shell, quad)
+                  : STComposite(image, shell, quad);
+}
+
 // ---------------------------------------------------------------- 套壳小图预览
 // 全分辨率合成（壳图可达数千像素 + CI 透视 + 水印像素循环）是套壳
 // 约 3 秒的主因，预览先出也救不了——预览本身就是全图。改：套壳先
@@ -234,7 +331,10 @@ static UIImage *STEditorApplyFramePreview(STActiveFrame *selection,
         ? STCompositeRegion(smallShot, smallShell, smallQuad)
         : STComposite(smallShot, smallShell, smallQuad);
     if (output) return output;
-    output = STEditorApplyFrame(selection, image, region);
+    // selection 可为 nil（本地解析素材、未发布共享目录）：直接用
+    // 原壳图+quad 全尺寸合成再缩小，不依赖 active.stf。
+    output = selection ? STEditorApplyFrame(selection, image, region)
+                       : STEditorApplyShell(shell, quad, image, region);
     return STEditorDownscaleImage(output, maxWidth, 0);
 }
 
@@ -430,14 +530,13 @@ static inline CGFloat STEditorClampedZoom(CGFloat zoom) {
     return MAX(1.0 / 6.0, MIN(8.0, zoom));
 }
 
-// 标注尺寸屏幕恒定（夕熙定）：滑杆值是落笔时的屏幕 pt/倍数，写进
-// 图像坐标时除以当前显示缩放——8x 画的箭头屏幕粗细与 1x 相同，
-// 缩回全图自然变细；缩小到 1/6 画则反之。旧标注的 lineWidth
-// 不动，渲染粗细不变。
-static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessScale, CGSize canvas, CGFloat zoom) {
+// 标注尺寸是图像坐标固定值（夕熙定，撤销 #435 的屏幕恒定）：滑杆值
+// 就是原图上的真实大小，不除以当前显示缩放——8x 画的箭头在屏幕上
+// 就显得粗（所见即所得），缩回全图与滑杆一致，保存渲染同口径。
+// 只有把手/热区/裁切框等屏幕 UI 才按缩放反比保持固定屏幕尺寸。
+static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessScale, CGSize canvas) {
     CGFloat minSide = MAX(1.0, MIN(canvas.width, canvas.height));
-    return STEditorBaseLineWidth(tool) * thicknessScale /
-           (minSide * STEditorClampedZoom(zoom));
+    return STEditorBaseLineWidth(tool) * thicknessScale / minSide;
 }
 
 
@@ -538,8 +637,8 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
 @property(nonatomic) CGFloat strength; // highlight darkness alpha / magnifier zoom (B 相对 A 的放大倍数)
 @property(nonatomic) CGFloat radius; // magnifier: A 区宽度 pt（创建时）；rect=A 区，end=B 区中心（均归一化）
 @property(nonatomic) CGFloat cornerRadius; // highlight corner radius, normalized
-@property(nonatomic) CGFloat creationZoom; // 落笔时显示缩放；0=旧标注，绘制绝对下限按旧口径
-@property(nonatomic) CGFloat creationMinSide; // 落笔时画布短边 pt，与 creationZoom 一起折算下限
+@property(nonatomic) CGFloat creationZoom; // 旧字段（#435 屏幕恒定口径）：新标注恒 1，尺寸不再随落笔缩放折算
+@property(nonatomic) CGFloat creationMinSide; // 落笔时画布短边 pt，绘制绝对下限按渲染/画布比折算
 // 脏区/测量缓存（不参与复制保存语义，copy 时一并带上免重算）
 @property(nonatomic) CGRect cachedPointBounds; // 归一化点集包围盒
 @property(nonatomic) NSUInteger cachedPointCount;
@@ -594,15 +693,14 @@ static NSArray<STEditorAnnotation *> *STCopyAnnotations(NSArray<STEditorAnnotati
 }
 
 // 绘制里写死的绝对下限（线宽 1、箭头头 4、字号 10、马赛克格 2、
-// 放大镜边框等，单位是落笔时屏幕 pt）按创建缩放折算到当前渲染
-// 尺寸：显示画布上 =1/creationZoom（屏幕恒定），全分辨率渲染上
-// 按像素/画布比等比放大（呈现与保存一致）。旧标注 creationZoom=0
-// 时恒为 1，旧渲染逐像素不变。
+// 放大镜边框等，单位是图像 pt，与滑杆同口径）只按渲染/画布比
+// 折算：显示画布上恒为 1（放大看就跟着变粗，所见即所得），
+// 全分辨率渲染上按像素/画布比等比放大（呈现与保存一致）。
+// 不再除以落笔缩放（#435 口径已撤销）；creationMinSide 缺失的
+// 旧标注恒为 1。
 static inline CGFloat STAnnotationFloorScale(STEditorAnnotation *annotation, CGSize size) {
-    if (!annotation || annotation.creationZoom <= 0 ||
-        annotation.creationMinSide <= 0) return 1.0;
-    return MIN(size.width, size.height) /
-           (annotation.creationMinSide * annotation.creationZoom);
+    if (!annotation || annotation.creationMinSide <= 0) return 1.0;
+    return MIN(size.width, size.height) / annotation.creationMinSide;
 }
 static inline CGFloat STCanvasLineWidthForAnnotation(STEditorAnnotation *annotation, CGSize size) {
     return MAX(1.0 * STAnnotationFloorScale(annotation, size),
@@ -703,9 +801,8 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
     CGFloat minSide = MIN(size.width, size.height);
     CGPoint s = STPointToCanvas(annotation.start, size);
     CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
-    // 编号徽标下限随创建缩放反比：放大落笔的徽标屏幕大小不变。
-    CGFloat badgeZoom = annotation.creationZoom > 0 ? annotation.creationZoom : 1.0;
-    CGFloat radius = MAX(w * 2.6, minSide * 0.023 / badgeZoom);
+    // 编号徽标是标注的一部分：图像坐标大小，放大看跟着变大。
+    CGFloat radius = MAX(w * 2.6, minSide * 0.023);
     CGPoint center = CGPointMake(MIN(MAX(s.x, radius + 1.0), size.width - radius - 1.0),
                                  MIN(MAX(s.y, radius + 1.0), size.height - radius - 1.0));
     CGRect circle = CGRectMake(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0);
@@ -737,8 +834,8 @@ static CGSize STMagnifierBSize(CGRect aCanvas, CGFloat zoom, CGSize size, CGFloa
     CGSize b = CGSizeMake(aCanvas.size.width * z, aCanvas.size.height * z);
     CGFloat cap = MIN(1.0, MIN(size.width * 0.92 / MAX(1.0, b.width),
                                size.height * 0.92 / MAX(1.0, b.height)));
-    // B 区最小尺寸是落笔屏幕 pt：放大落笔时按 floorScale 反比，
-    // 不被 24×18 画布 pt 下限撑成半屏。
+    // B 区最小尺寸是图像 pt（floorScale 只折渲染/画布比）：与 A 区
+    // 同口径，放大看 B 区跟着变大，不做屏幕恒定。
     return CGSizeMake(MAX(24.0 * floorScale, b.width * cap),
                       MAX(18.0 * floorScale, b.height * cap));
 }
@@ -750,7 +847,7 @@ static CGPoint STMagnifierClampedBCenter(CGPoint center, CGSize bSize, CGSize si
 }
 static CGPoint STMagnifierDefaultBCenter(CGRect aCanvas, CGSize bSize, CGSize size, CGFloat floorScale) {
     CGFloat cx = CGRectGetMidX(aCanvas);
-    CGFloat gap = 18.0 * floorScale; // A/B 间距屏幕恒定
+    CGFloat gap = 18.0 * floorScale; // A/B 间距图像 pt
     CGFloat aboveY = CGRectGetMinY(aCanvas) - gap - bSize.height / 2.0;
     CGFloat cy = aboveY >= bSize.height / 2.0 + 4.0 * floorScale
         ? aboveY
@@ -967,8 +1064,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             ? annotation.color : STEditorAccentColor();
 
         CGFloat fs = STAnnotationFloorScale(annotation, size);
-        // 引线：A 四角连到 B 对应四角。边框/引线宽是落笔屏幕 pt，
-        // 放大落笔时反比缩小，不随缩放变粗。
+        // 引线：A 四角连到 B 对应四角。边框/引线宽是图像 pt，
+        // 与标注同口径，放大看跟着变粗。
         CGContextSaveGState(ctx);
         CGContextSetStrokeColorWithColor(ctx, [accent colorWithAlphaComponent:0.85].CGColor);
         CGContextSetLineWidth(ctx, 1.2 * fs);
@@ -1143,8 +1240,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             r = CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
             if (annotation.sequenceNumber > 0)
                 pad = MAX(pad, MAX(STCanvasLineWidthForAnnotation(annotation, size) * 2.6,
-                                   minSide * 0.023 /
-                                   (annotation.creationZoom > 0 ? annotation.creationZoom : 1.0)) * 2.0 + 4.0 * fs);
+                                   minSide * 0.023) * 2.0 + 4.0 * fs);
             break;
         }
         case STAnnotationKindShape: {
@@ -1595,11 +1691,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)beginActiveAtCanvasPoint:(CGPoint)p {
     STEditorAnnotation *annotation = [[STEditorAnnotation alloc] init];
     annotation.color = self.strokeColor ?: STEditorAccentColor();
-    // 尺寸屏幕恒定：滑杆值按落笔缩放反比写进图像坐标（见
-    // STNormalizedWidthForTool），creationZoom/MinSide 供绘制下限折算。
-    CGFloat zoom = STEditorClampedZoom(self.displayZoomScale);
+    // 尺寸图像坐标固定：滑杆值原样写进图像坐标，不除以显示缩放
+    // （见 STNormalizedWidthForTool）；creationMinSide 供绘制下限
+    // 按渲染/画布比折算，creationZoom 旧字段恒 1。
     CGFloat minSide = MAX(1.0, MIN(self.bounds.size.width, self.bounds.size.height));
-    annotation.creationZoom = zoom;
+    annotation.creationZoom = 1.0;
     annotation.creationMinSide = minSide;
     if (self.tool == STToolMagnifier) {
         // 倍数隔离：只存标注自身 strength（+radius/rect/end），不读不写
@@ -1608,20 +1704,20 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         annotation.lineWidth = 0.0;
     } else {
         annotation.thicknessScale = self.thicknessScale;
-        annotation.lineWidth = STNormalizedWidthForTool(self.tool, self.thicknessScale, self.bounds.size, zoom);
+        annotation.lineWidth = STNormalizedWidthForTool(self.tool, self.thicknessScale, self.bounds.size);
     }
     if (self.tool == STToolMosaic) {
-        // 颗粒滑杆是屏幕 pt；thicknessScale 记落笔颗粒值，选中后
+        // 颗粒滑杆是图像 pt；thicknessScale 记落笔颗粒值，选中后
         // 滑杆同步/等比编辑以它为准（旧标注为 1，走 lineWidth 反推）。
         annotation.thicknessScale = MAX(4.0, self.mosaicCellSize);
-        annotation.lineWidth = MAX(4.0, self.mosaicCellSize) / (minSide * zoom);
+        annotation.lineWidth = MAX(4.0, self.mosaicCellSize) / minSide;
     } else if (self.tool == STToolHighlight) {
         annotation.strength = MAX(0.15, MIN(0.85, self.highlightAlpha));
-        annotation.cornerRadius = MAX(0.0, self.highlightCornerRadius) / (minSide * zoom);
+        annotation.cornerRadius = MAX(0.0, self.highlightCornerRadius) / minSide;
     } else if (self.tool == STToolRectangle) {
-        annotation.cornerRadius = MAX(0.0, self.rectCornerRadius) / (minSide * zoom);
+        annotation.cornerRadius = MAX(0.0, self.rectCornerRadius) / minSide;
     } else if (self.tool == STToolMagnifier) {
-        annotation.radius = MAX(40.0, self.magnifierRadius) / zoom; // A 区宽度画布 pt（滑杆为屏幕 pt）
+        annotation.radius = MAX(40.0, self.magnifierRadius); // A 区宽度图像 pt（滑杆即原图大小）
         annotation.strength = MAX(1.2, MIN(4.0, self.magnifierZoom));
         if (CGColorGetAlpha(annotation.color.CGColor) < 0.02)
             annotation.color = STEditorAccentColor();
@@ -1808,14 +1904,13 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGFloat wRatio = (p.x - center.x) / MAX(8.0 * u, orig.size.width / 2.0);
             CGFloat hRatio = (p.y - center.y) / MAX(8.0 * u, orig.size.height / 2.0);
             CGFloat factor = MAX(0.12, MAX(wRatio, hRatio));
-            // 字号上下限是落笔屏幕口径：放大落笔的文字画布字号小，
-            // 不能被 10pt 下限顶回大字；thicknessScale 记落笔屏幕倍数。
-            CGFloat creationZoom = annotation.creationZoom > 0 ? annotation.creationZoom : 1.0;
-            CGFloat origFont = MAX(10.0 / creationZoom, _editOriginalLineWidth * minSide);
-            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0 / creationZoom; // 与滑杆上限 10.0 一致
-            CGFloat newFont = MAX(10.0 / creationZoom, MIN(maxFont, origFont * factor));
+            // 字号是图像 pt：上下限与滑杆同口径（10pt–基准×10），
+            // 不随当前/落笔缩放折算；thicknessScale 记字号倍数。
+            CGFloat origFont = MAX(10.0, _editOriginalLineWidth * minSide);
+            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0; // 与滑杆上限 10.0 一致
+            CGFloat newFont = MAX(10.0, MIN(maxFont, origFont * factor));
             annotation.lineWidth = newFont / minSide;
-            annotation.thicknessScale = newFont * creationZoom / MAX(1.0, STEditorBaseFontSize(STToolText));
+            annotation.thicknessScale = newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
             return;
         }
         // 拖文字主体：中心自由跟手，只钳中心在画布内（可达全图含边缘；
@@ -1918,8 +2013,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         BOOL defaultedA = NO;
         if (aCanvas.size.width < 24.0 * u || aCanvas.size.height < 18.0 * u) {
             defaultedA = YES;
-            // 点按/拖太小：生成默认 A 区（宽=滑杆屏幕大小）居中于落点
-            CGFloat aw = MAX(40.0 * u, MIN(size.width * 0.8, self.magnifierRadius * u));
+            // 点按/拖太小：生成默认 A 区（宽=滑杆图像大小）居中于落点。
+            // 判拖太小的阈值仍是屏幕 pt（手势 UI），默认尺寸不除缩放。
+            CGFloat aw = MAX(40.0, MIN(size.width * 0.8, self.magnifierRadius));
             CGFloat ah = aw * 0.72;
             CGPoint c = STPointToCanvas(annotation.start, size);
             CGRect r = CGRectMake(MIN(MAX(0.0, c.x - aw / 2.0), MAX(0.0, size.width - aw)),
@@ -2773,6 +2869,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @interface STEditorFramePickerController : UITableViewController
 @property(nonatomic) NSInteger mode; // 0 两排入口 / 1 套壳素材 / 2 长截图套壳素材
 @property(nonatomic,copy) void (^onPick)(NSString *identifier);
+@property(nonatomic,copy) NSString *selectionOverride; // 编辑器本地已选（全局发布失败时 active.stf 仍是旧素材）
 @property(nonatomic,strong) NSArray<NSDictionary *> *items;
 @property(nonatomic,copy) NSString *selection;
 @property(nonatomic) NSInteger ownCount;
@@ -2814,7 +2911,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.rowHeight = 64;
-    self.selection = STSelectedFrame();
+    self.selection = self.selectionOverride.length
+        ? self.selectionOverride : STSelectedFrame();
     if (self.mode == 0) {
         self.title = @"切换套壳素材";
         self.ownCount = (NSInteger)[[self class] ownFrameItems].count;
@@ -2931,6 +3029,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
                 initWithStyle:UITableViewStyleInsetGrouped];
         child.mode = path.row == 0 ? 1 : 2;
         child.onPick = self.onPick;
+        child.selectionOverride = self.selectionOverride;
         [self.navigationController pushViewController:child animated:YES];
         return;
     }
@@ -3011,6 +3110,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL cropping;
 @property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
 @property(nonatomic) BOOL sourceIsRegion;    // 选区图进入编辑：套壳走区域套壳，与拉框直点一致
+@property(nonatomic,copy) NSString *localFrameIdentifier; // 长按选定但全局发布失败的素材：本次编辑内以它为准，点按套壳/选择页勾选都认它
 @property(nonatomic) BOOL framingInFlight;   // 套壳后台合成中，防重入
 @property(nonatomic) BOOL savingInFlight;    // 保存/删原图询问全程，防取消/复制/套壳并发
 @property(nonatomic) BOOL deliveringInFlight; // 复制交付中，防连点双交付
@@ -3670,8 +3770,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
                 CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
                                                self.canvas.bounds.size.height));
                 self.pinchTextAnnotation = selected;
-                CGFloat creationZoom = selected.creationZoom > 0 ? selected.creationZoom : 1.0;
-                self.pinchStartFont = MAX(10.0 / creationZoom, selected.lineWidth * minSide);
+                self.pinchStartFont = MAX(10.0, selected.lineWidth * minSide);
                 [self pushUndoState];
                 return;
             }
@@ -3681,14 +3780,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (self.pinchTextAnnotation) {
             CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
                                            self.canvas.bounds.size.height));
-            CGFloat creationZoom = self.pinchTextAnnotation.creationZoom > 0
-                ? self.pinchTextAnnotation.creationZoom : 1.0;
-            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0 / creationZoom;
-            CGFloat newFont = MAX(10.0 / creationZoom,
+            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0;
+            CGFloat newFont = MAX(10.0,
                                   MIN(maxFont, self.pinchStartFont * gesture.scale));
             self.pinchTextAnnotation.lineWidth = newFont / minSide;
             self.pinchTextAnnotation.thicknessScale =
-                newFont * creationZoom / MAX(1.0, STEditorBaseFontSize(STToolText));
+                newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
             [self canvas:self.canvas didLiveEditAnnotation:self.pinchTextAnnotation];
             [self.canvas setNeedsDisplay];
             return;
@@ -4264,8 +4361,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
                 selected.lineWidth *= slider.value / selected.thicknessScale;
             } else {
                 STTool baseTool = selected.kind == STAnnotationKindArrow ? STToolArrow : STToolRectangle;
-                selected.lineWidth = STEditorBaseLineWidth(baseTool) * slider.value /
-                    (minSide * STEditorClampedZoom(self.zoomScale));
+                selected.lineWidth = STEditorBaseLineWidth(baseTool) * slider.value / minSide;
             }
             selected.thicknessScale = slider.value;
             redraw = YES;
@@ -4276,8 +4372,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
             if (selected.thicknessScale > 0) {
                 selected.lineWidth *= slider.value / selected.thicknessScale;
             } else {
-                selected.lineWidth = STEditorBaseFontSize(STToolText) * slider.value /
-                    (minSide * STEditorClampedZoom(self.zoomScale));
+                selected.lineWidth = STEditorBaseFontSize(STToolText) * slider.value / minSide;
             }
             selected.thicknessScale = slider.value;
             redraw = YES;
@@ -4292,11 +4387,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
         CGFloat oldRadius = self.highlightCornerRadius;
         self.highlightCornerRadius = slider.value;
         if (selected && selected.kind == STAnnotationKindHighlight) {
-            // 圆角滑杆是落笔屏幕 pt：等比缩放不跳变；旧值 0 时按
-            // 当前缩放绝对设定。
+            // 圆角滑杆是图像 pt：等比缩放不跳变；旧值 0 时绝对设定。
             if (oldRadius > 0) selected.cornerRadius *= slider.value / oldRadius;
-            else selected.cornerRadius = slider.value /
-                (minSide * STEditorClampedZoom(self.zoomScale));
+            else selected.cornerRadius = slider.value / minSide;
             redraw = YES;
         }
     } else if ([key isEqualToString:@"rectRadius"]) {
@@ -4305,8 +4398,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.canvas.rectCornerRadius = slider.value;
         if (selected && selected.kind == STAnnotationKindRectangle) {
             if (oldRadius > 0) selected.cornerRadius *= slider.value / oldRadius;
-            else selected.cornerRadius = slider.value /
-                (minSide * STEditorClampedZoom(self.zoomScale));
+            else selected.cornerRadius = slider.value / minSide;
             redraw = YES;
         }
     } else if ([key isEqualToString:@"mosaic"]) {
@@ -4315,21 +4407,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
             CGFloat oldCell = selected.thicknessScale > 1.0
                 ? selected.thicknessScale : selected.lineWidth * minSide;
             if (oldCell > 0) selected.lineWidth *= slider.value / oldCell;
-            else selected.lineWidth = slider.value /
-                (minSide * STEditorClampedZoom(self.zoomScale));
+            else selected.lineWidth = slider.value / minSide;
             selected.thicknessScale = slider.value;
             redraw = YES;
         }
     } else if ([key isEqualToString:@"magSize"] && self.currentTool == STToolMagnifier) {
         self.magnifierSize = MAX(40.0, MIN(220.0, slider.value));
         if (selected && selected.kind == STAnnotationKindMagnifier) {
-            // A 区围绕中心等比缩放至目标宽度（滑杆为屏幕 pt，
-            // 画布目标宽除以当前缩放），B 随倍数同步
+            // A 区围绕中心等比缩放至目标宽度（滑杆为图像 pt，
+            // 即画布目标宽，不除当前缩放），B 随倍数同步
             CGSize canvasSize = self.canvas.bounds.size;
             CGRect a = STRectToCanvas(selected.rect, canvasSize);
             if (a.size.width > 0.01) {
-                CGFloat targetWidth = self.magnifierSize /
-                    STEditorClampedZoom(self.zoomScale);
+                CGFloat targetWidth = self.magnifierSize;
                 CGFloat ratio = targetWidth / a.size.width;
                 CGSize ns = CGSizeMake(targetWidth, a.size.height * ratio);
                 CGPoint c = CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a));
@@ -4558,10 +4648,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.styleUndoPushed = NO;
     self.styleUndoGeneration++;
     CGFloat minSide = MAX(1.0, MIN(canvas.bounds.size.width, canvas.bounds.size.height));
-    // 滑杆同步显示落笔时的屏幕值：8x 落笔的箭头 lineWidth 在图像
-    // 坐标里只有 1/8，按 lineWidth 反推会显示 0.1 并钳到 0.5，
-    // 一碰滑杆就跳变。thicknessScale/creationZoom 才是落笔口径。
-    CGFloat creationZoom = annotation.creationZoom > 0 ? annotation.creationZoom : 1.0;
+    // 滑杆同步显示图像坐标值：thicknessScale 记落笔倍数/颗粒，
+    // 圆角/A 区宽按画布 pt 反推，均与当前缩放无关，一碰不跳变。
     STTool target = self.currentTool;
     if (annotation.kind == STAnnotationKindArrow) {
         target = STToolArrow;
@@ -4574,12 +4662,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
             : annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolRectangle));
         _thicknessValues[STToolRectangle] = MAX(0.5, MIN(6.0, value));
         self.rectCornerRadius = MAX(0.0, MIN(36.0,
-            annotation.cornerRadius * minSide * creationZoom));
+            annotation.cornerRadius * minSide));
     } else if (annotation.kind == STAnnotationKindHighlight) {
         target = STToolHighlight;
         self.highlightStrength = MAX(0.15, MIN(0.85, annotation.strength > 0 ? annotation.strength : 0.55));
         self.highlightCornerRadius = MAX(0.0,
-            annotation.cornerRadius * minSide * creationZoom);
+            annotation.cornerRadius * minSide);
     } else if (annotation.kind == STAnnotationKindMosaic) {
         target = STToolMosaic;
         CGFloat cell = annotation.thicknessScale > 1.0 ? annotation.thicknessScale
@@ -4587,10 +4675,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.mosaicStrength = MAX(6.0, MIN(32.0, cell));
     } else if (annotation.kind == STAnnotationKindMagnifier) {
         target = STToolMagnifier;
-        // A 区滑杆是当前屏幕宽度：画布宽 × 当前缩放
+        // A 区滑杆是图像宽度：归一化宽 × 画布宽，不乘当前缩放
         self.magnifierSize = MAX(40.0, MIN(220.0,
-            annotation.rect.size.width * canvas.bounds.size.width *
-            STEditorClampedZoom(self.zoomScale)));
+            annotation.rect.size.width * canvas.bounds.size.width));
         self.magnifierZoom = MAX(1.2, MIN(4.0, annotation.strength > 0 ? annotation.strength : 2.0));
         if (annotation.color) self.toolColors[STToolMagnifier] = annotation.color;
     } else if (annotation.kind == STAnnotationKindText) {
@@ -4661,8 +4748,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
         _thicknessValues[STToolText] = MAX(0.5, MIN(10.0, value));
     } else if (annotation.kind == STAnnotationKindMagnifier) {
         self.magnifierSize = MAX(40.0, MIN(220.0,
-            annotation.rect.size.width * canvas.bounds.size.width *
-            STEditorClampedZoom(self.zoomScale)));
+            annotation.rect.size.width * canvas.bounds.size.width));
         self.magnifierZoom = MAX(1.2, MIN(4.0,
             annotation.strength > 0 ? annotation.strength : 2.0));
     } else {
@@ -4812,11 +4898,10 @@ static const NSInteger kSTEditorUndoLimit = 8;
     annotation.color = [self currentStrokeColor];
     annotation.thicknessScale = [self currentThicknessScale];
     CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width, self.canvas.bounds.size.height));
-    CGFloat zoom = STEditorClampedZoom(self.zoomScale);
-    annotation.creationZoom = zoom;
+    annotation.creationZoom = 1.0; // 旧字段：字号图像坐标固定，不随缩放折算
     annotation.creationMinSide = minSide;
     annotation.lineWidth = STEditorBaseFontSize(STToolText) *
-        [self currentThicknessScale] / (minSide * zoom);
+        [self currentThicknessScale] / minSide;
     CGPoint clamped = CGPointMake(MIN(MAX(0.02, point.x), 0.98), MIN(MAX(0.02, point.y), 0.98));
     annotation.start = clamped;
     annotation.end = clamped;
@@ -4969,6 +5054,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
         [[STEditorFramePickerController alloc]
             initWithStyle:UITableViewStyleInsetGrouped];
     picker.mode = 0;
+    picker.selectionOverride = self.localFrameIdentifier;
     __weak typeof(self) weakSelf = self;
     picker.onPick = ^(NSString *identifier) {
         [weakSelf switchFrameToIdentifier:identifier];
@@ -4992,7 +5078,9 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
 // 再套新素材（不壳上套壳）；选的正是当前素材且已套壳则不动。
 - (void)switchFrameToIdentifier:(NSString *)identifier {
     if (!identifier.length || [self editorBusy] || self.finished) return;
-    if (self.framed && [STSelectedFrame() isEqualToString:identifier])
+    NSString *effective = self.localFrameIdentifier.length
+        ? self.localFrameIdentifier : STSelectedFrame();
+    if (self.framed && [effective isEqualToString:identifier])
         return;
     if (self.framed) {
         self.frameJob.cancelled = YES;
@@ -5043,8 +5131,11 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     [self applyFrameWithIdentifier:nil];
 }
 
-// identifier 非空 = 长按切换选定的素材，先落为当前套壳再合成；
-// nil = 点按套壳，用当前选定素材。
+// identifier 非空 = 长按切换选定的素材；nil = 点按套壳，用当前
+// 选定素材（编辑器本地选定优先于全局 active.stf）。选定素材先在
+// 本进程解析壳图+quad 直接合成，发布到共享目录只是尽力同步全局
+// 选择：SpringBoard 沙盒写不了 jbroot 共享目录（EPERM 1）时也不
+// 挡本次切换，本地选定记在 localFrameIdentifier 供后续点按复用。
 - (void)applyFrameWithIdentifier:(NSString *)identifier {
     if ([self editorBusy] || self.finished || self.framed) return;
     // 与拉框直点套壳同一路径：选区图走区域套壳（居中 aspect-fit、
@@ -5053,6 +5144,8 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     // 解锁，每个壳素材切换都走此路；全分辨率合成后台补（只算图、
     // 不编码），保存/复制时等全图不降质、交付时才快速编码。
     // 预览期间 busy 锁定防标注被清。
+    NSString *effectiveIdentifier = identifier.length
+        ? identifier : self.localFrameIdentifier;
     BOOL region = self.sourceIsRegion;
     BOOL alreadyBaked = self.watermarkBaked;
     BOOL watermarkWanted = !alreadyBaked && STWatermarkShotEnabled() &&
@@ -5074,34 +5167,64 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
         @autoreleasepool {
             CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
             NSError *frameError = nil;
-            if (identifier.length &&
-                !STSetSelectedFrame(identifier, &frameError)) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    STEditorViewController *strong = weakSelf;
-                    if (!strong) return;
-                    strong.framingInFlight = NO;
-                    [strong refreshBusyState];
-                    if (!strong.finished)
-                        [strong showAlertTitle:@"套壳失败"
-                            message:frameError.localizedDescription
-                                ?: @"无法确认当前套壳，请重新选择。"];
-                });
-                return;
-            }
-            STActiveFrame *selection = [STActiveFrame openWithError:&frameError];
-            if (!selection && frameError.code == ENOENT) {
-                STSetSelectedFrame(ST_BUILTIN_ID, NULL);
-                selection = [STActiveFrame openWithError:&frameError];
-            }
+            STActiveFrame *selection = nil;
             UIImage *shell = nil;
-            STQuad quad;
-            BOOL haveShell = selection &&
-                STEditorCachedShell(selection, &shell, &quad);
+            STQuad quad = {0};
+            BOOL haveShell = NO;
+            BOOL publishFailed = NO;
+            if (effectiveIdentifier.length) {
+                // 本地解析优先：素材读不到才真失败（弹窗说明素材
+                // 问题）；共享目录写不进不再冒充素材失败。
+                NSString *resolveError = nil;
+                if (!STEditorResolveFrameShell(effectiveIdentifier,
+                                               &shell, &quad,
+                                               &resolveError)) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        STEditorViewController *strong = weakSelf;
+                        if (!strong) return;
+                        strong.framingInFlight = NO;
+                        [strong refreshBusyState];
+                        if (!strong.finished)
+                            [strong showAlertTitle:@"套壳失败"
+                                message:resolveError
+                                    ?: @"当前套壳素材无法读取，请重新选择。"];
+                    });
+                    return;
+                }
+                haveShell = shell.CGImage != nil;
+                // 尽力同步全局选择（其他进程下次套壳用新素材）；
+                // 已是全局选定就不重复发布。失败只记日志，本地
+                // 选定兜底，本次及本次编辑内后续套壳照常。
+                if (![STSelectedFrame() isEqualToString:effectiveIdentifier] &&
+                    !STSetSelectedFrame(effectiveIdentifier, &frameError)) {
+                    publishFailed = YES;
+                    STDiagLog([NSString stringWithFormat:
+                        @"editor frame publish failed id=%@ err=%ld %@; "
+                        @"applying locally", effectiveIdentifier,
+                        (long)frameError.code,
+                        frameError.localizedDescription ?: @""]);
+                }
+            } else {
+                selection = [STActiveFrame openWithError:&frameError];
+                if (!selection && frameError.code == ENOENT) {
+                    // 无全局选定：尽力落内置为全局，写不进就本地
+                    // 直接用内置壳，不再因共享目录不可写套不了壳。
+                    if (STSetSelectedFrame(ST_BUILTIN_ID, NULL))
+                        selection = [STActiveFrame openWithError:&frameError];
+                    if (!selection) {
+                        NSString *resolveError = nil;
+                        haveShell = STEditorResolveFrameShell(
+                            ST_BUILTIN_ID, &shell, &quad, &resolveError);
+                    }
+                }
+                if (selection && !haveShell)
+                    haveShell = STEditorCachedShell(selection, &shell, &quad);
+            }
             CFAbsoluteTime tShell = CFAbsoluteTimeGetCurrent();
             UIImage *preview = nil;
             STEditorImageSampler *sampler = nil;
             BOOL bakedNow = alreadyBaked;
-            if (selection) {
+            if (selection || haveShell) {
                 UIImage *smallInput = STEditorDownscaleImage(
                     previewBaseIn, previewMaxWidth, 0);
                 UIImage *current = STEditorRenderImage(smallInput, annotations)
@@ -5149,7 +5272,16 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 }
                 [strong pushUndoState];
                 [strong haptic:UIImpactFeedbackStyleMedium];
-                if (identifier.length) STPost(ST_CHANGED);
+                if (effectiveIdentifier.length) {
+                    // 发布成功：全局已是这套，本地记录清掉；失败：
+                    // 本次编辑内认本地选定，并明说全局未同步。
+                    strong.localFrameIdentifier = publishFailed
+                        ? effectiveIdentifier : nil;
+                    if (publishFailed)
+                        [strong showToast:@"已切换本次套壳；全局套壳同步失败，在设置里选一次可同步"];
+                    else
+                        STPost(ST_CHANGED);
+                }
                 strong.preFrameSnapshot = before;
                 strong.fullResolutionBaseImagePath = nil; // 全图只在内存，不再后台落盘
                 strong.framedFullImage = nil;             // 全图就绪后回填
@@ -5186,7 +5318,12 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                             if (marked) current = marked;
                         }
                         if (job.cancelled) return nil;
-                        UIImage *output = STEditorApplyFrame(selection, current, region);
+                        UIImage *output = haveShell
+                            ? (STEditorApplyShell(shell, quad, current, region)
+                               ?: (selection
+                                   ? STEditorApplyFrame(selection, current, region)
+                                   : nil))
+                            : STEditorApplyFrame(selection, current, region);
                         if (output && watermarkImage && watermarkAfter) {
                             UIImage *marked = STWatermarkApplyToImage(output, watermarkImage);
                             if (marked) output = marked;
