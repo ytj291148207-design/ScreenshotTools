@@ -2849,7 +2849,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     }];
 }
 
-// 结果/提示全走系统弹窗（UIAlertController），不再用自绘胶囊。
+// 失败/需确认提示走系统弹窗；成功提示走自动消失小胶囊
+// （showSuccessToast），不用点确定（夕熙定）。
 - (void)showToast:(NSString *)message {
     if (!message.length) return;
     __block UIViewController *presenter = self;
@@ -2873,6 +2874,50 @@ static UIImage *STEditorNormalize(UIImage *image) {
     } else {
         present();
     }
+}
+
+// 成功小提示：编辑器内胶囊只显示、自动消失，不用点确定
+// （夕熙定）。挂编辑器视图底部，不吃触摸、不抢焦点。
+- (void)showSuccessToast:(NSString *)message {
+    if (!message.length) return;
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.text = message;
+    label.font = [UIFont systemFontOfSize:14
+                                   weight:UIFontWeightSemibold];
+    label.textColor = UIColor.labelColor;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    label.layer.cornerRadius = 18;
+    label.layer.cornerCurve = kCACornerCurveContinuous;
+    label.clipsToBounds = YES;
+    label.numberOfLines = 2;
+    label.userInteractionEnabled = NO;
+    CGSize max = CGSizeMake(self.view.bounds.size.width - 64, 72);
+    CGSize fit = [label sizeThatFits:max];
+    CGFloat w = MIN(max.width + 32, fit.width + 32);
+    CGFloat h = MAX(36, fit.height + 16);
+    label.bounds = CGRectMake(0, 0, w, h);
+    label.center = CGPointMake(self.view.bounds.size.width / 2,
+        self.view.bounds.size.height -
+            self.view.safeAreaInsets.bottom - 96);
+    label.autoresizingMask =
+        UIViewAutoresizingFlexibleLeftMargin |
+        UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleTopMargin;
+    label.alpha = 0;
+    [self.view addSubview:label];
+    [UIView animateWithDuration:0.2 animations:^{
+        label.alpha = 1;
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.25 animations:^{
+            label.alpha = 0;
+        } completion:^(__unused BOOL finished) {
+            [label removeFromSuperview];
+        }];
+    });
 }
 
 - (void)applyCanvasStyle {
@@ -4414,9 +4459,10 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 UIPasteboard.generalPasteboard.image = image;
                 [STFreezeSelectController recordHistoryImage:image kind:@"copy"];
                 [strong haptic:UIImpactFeedbackStyleMedium];
-                // 与保存一致：复制后退出编辑界面，toast 在框选常驻窗口上显示。
+                // 与保存一致：复制后退出编辑界面；成功只显示
+                // 自动消失小提示（常驻窗胶囊），不用点确定。
                 [strong finishEditor];
-                [STFreezeSelectController showToast:@"已复制"];
+                [STFreezeSelectController showSuccessToast:@"已复制"];
             });
         }
     });
@@ -4828,7 +4874,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     [self.canvas setNeedsDisplay];
     [self refreshFrameButton];
     [self refreshToolButtons];
-    [self showToast:[NSString stringWithFormat:@"已裁切 %ld × %ld", (long)px.size.width, (long)px.size.height]];
+    [self showSuccessToast:[NSString stringWithFormat:@"已裁切 %ld × %ld", (long)px.size.width, (long)px.size.height]];
 }
 
 - (void)applyEditorAppearance {
@@ -4965,6 +5011,8 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
                             editor.savedEditedAssetID = createdIdentifier;
                             // 编辑保存记入历史「保存」类（套壳后保存同样走这里）。
                             [STFreezeSelectController recordHistoryImage:img kind:@"save"];
+                            [STFreezeSelectController
+                                showSuccessToast:@"已保存到相册"];
                             [editor promptDeleteOriginal]; // 保持锁定直至 finishEditor
                         });
                     }];

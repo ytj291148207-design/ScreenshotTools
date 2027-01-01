@@ -1,0 +1,57 @@
+{
+  "minVersion": "0.4",
+  "class": "DepictionTabView",
+  "tintColor": "#2E7CF6",
+  "tabs": [
+    {
+      "class": "DepictionStackView",
+      "tabname": "详情",
+      "views": [
+        {
+          "class": "DepictionHeaderView",
+          "title": "ScreenshotTools"
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "截图工具测试版"
+        },
+        {
+          "class": "DepictionSeparatorView"
+        },
+        {
+          "class": "DepictionTableTextView",
+          "title": "版本",
+          "text": "1.0.1"
+        },
+        {
+          "class": "DepictionTableTextView",
+          "title": "作者",
+          "text": "Ntonia"
+        },
+        {
+          "class": "DepictionTableTextView",
+          "title": "兼容",
+          "text": "iOS 15 – 17.3.1"
+        }
+      ]
+    },
+    {
+      "class": "DepictionStackView",
+      "tabname": "更新日志",
+      "views": [
+        {
+          "class": "DepictionHeaderView",
+          "title": "1.0.1"
+        },
+        {
+          "class": "DepictionLabelView",
+          "text": "2027.01.01"
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- 去除部分弹窗的确定按键\n- 修复全屏翻译回退问题"
+        }
+      ]
+    }
+  ]
+}

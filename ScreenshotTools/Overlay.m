@@ -36,7 +36,8 @@ extern CFNotificationCenterRef CFNotificationCenterGetDistributedCenter(void);
 static STOverlayWindow *window;
 static STOverlayController *controller;
 
-// 结果提示全走系统弹窗（UIAlertController）；状态胶囊只保留「处理中…」HUD。
+// 成功提示走顶部状态胶囊自动消失、不用点确定（夕熙定）；
+ // 失败提示仍走系统弹窗明说。
 static BOOL gSTResultAlertUp;
 static CFTimeInterval gSTResultAlertTime;
 
@@ -206,11 +207,33 @@ void STIncludeInSnapshotRecursive(UIView *view) {
     STPresentSystemAlert(alert);
     [self update];
 }
-// Asynchronous follow-up result. Same system alert.
+// 成功：顶部胶囊只显示、自动消失，不用点确定（夕熙定）。
+// 失败：仍系统弹窗明说，免错过失败原因。
 - (void)toastResult:(NSString *)message ok:(BOOL)ok {
     dispatch_async(dispatch_get_main_queue(), ^{
-        ++self.toastGeneration;
-        [self showSystemResult:message ok:ok];
+        NSUInteger generation = ++self.toastGeneration;
+        if (!ok) {
+            [self showSystemResult:message ok:ok];
+            return;
+        }
+        if (!message.length) return;
+        UINotificationFeedbackGenerator *feedback =
+            [[UINotificationFeedbackGenerator alloc] init];
+        [feedback notificationOccurred:
+            UINotificationFeedbackTypeSuccess];
+        [self showStatusText:message icon:@"check"
+                        tint:UIColor.systemGreenColor busy:NO];
+        [self update];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(1.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STOverlayController *strong = weakSelf;
+            if (!strong || strong.toastGeneration != generation)
+                return;
+            [strong clearStatus];
+            [strong update];
+        });
     });
 }
 @end
@@ -335,10 +358,10 @@ static void STURLFrameDeliver(UIImage *output, NSData *pngData,
         else
             UIPasteboard.generalPasteboard.image = output;
         if (choice == 1) {
-            STShowURLToast(@"URL套壳：已复制到粘贴板", YES);
+            STShowURLToast(@"已套壳复制到粘贴板", YES);
             return;
         }
-        // choice 3：粘贴板已复制，继续存相册，提示合并一句。
+        // choice 3：粘贴板已复制，继续存相册。
     }
     STSaveImageToAlbum(output, @"tk", ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -348,11 +371,10 @@ static void STURLFrameDeliver(UIImage *output, NSData *pngData,
                     : @"保存失败，请重试", NO);
                 return;
             }
-            if (choice == 3) {
-                STShowURLToast(@"URL套壳：已保存到相册并复制到粘贴板", YES);
-                return;
-            }
-            STShowURLToast(builtin ? @"URL套壳：已套壳当前画面（内置）" : @"URL套壳：已套壳当前画面", YES);
+            STShowURLToast(choice == 3
+                ? @"已套壳保存到相册并复制到粘贴板"
+                : @"已套壳保存到相册", YES);
+            (void)builtin;
         });
     });
 }

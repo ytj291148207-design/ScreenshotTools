@@ -781,7 +781,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     if (self.tempFinalURL) { [fm removeItemAtURL:self.tempFinalURL error:nil]; self.tempFinalURL = nil; }
     STDismissSystemAlert();
     STHideHUD();
-    [self notifyMessage:@"已取消套壳。"];
+    STShowOverlayToast(@"已取消套壳", YES);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!self.processing && !self.waitingVideo) [self releaseFastHoleBuffer];
     });
@@ -1248,7 +1248,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
             [self releaseFastHoleBuffer];
             NSLog(@"[ScreenshotTools][Perf] photoSave completion success=%@", success ? @"YES" : @"NO");
             if (success) {
-                [self notifyMessage:@"录屏套壳完成，已保存到照片。"];
+                STShowOverlayToast(@"录屏套壳完成，已保存到照片", YES);
                 [self deleteOriginalRecordingIfNeeded];
             } else [self failWithMessage:@"保存视频失败，请重试。"];
         });

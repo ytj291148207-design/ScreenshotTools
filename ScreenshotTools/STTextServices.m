@@ -275,9 +275,9 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
         return nil;
     }
     NSString *version = STDaemonHeartbeatVersion();
-    if (![version isEqualToString:@"1.0.0-source5"]) {
+    if (![version isEqualToString:@"1.0.1-source5"]) {
         STDiagLog([NSString stringWithFormat:
-            @"daemon %@ wrong build %@ require 1.0.0-source5",
+            @"daemon %@ wrong build %@ require 1.0.1-source5",
             type, version ?: @"(no version)"]);
         if (errorMessage)
             *errorMessage = [NSString stringWithFormat:
@@ -2101,6 +2101,7 @@ static void STTranslateNonSystem(NSString *text,
                                  STTranslateTarget target,
                                  BOOL bypassFailureCache,
                                  NSMutableDictionary *pin,
+                                 BOOL strictPrimary,
                                  STTranslateCompletion completion) {
     if (!gSTTranslateServiceFailedAt)
         gSTTranslateServiceFailedAt = [NSMutableDictionary dictionary];
@@ -2131,7 +2132,14 @@ static void STTranslateNonSystem(NSString *text,
         // 翻译测试入口不吃失败缓存：每次真试所选服务（原生
         // 失败第一次报、之后 120 秒被跳过且兜底成功不再报
         // 原因，主人以为不报错了）；普通翻译保留缓存。
-        if (!bypassFailureCache) {
+        // 全屏翻译（strictPrimary，夕熙定）：用哪个翻译服务
+        // 就先真试哪个，所选服务与本页已钉住的服务不吃失败
+        // 缓存跳过——翻不出来才走回退，且回退原因照常提示，
+        // 不许因 120 秒缓存静默换家。
+        BOOL strictExempt = strictPrimary &&
+            (candidate.integerValue == (NSInteger)primary ||
+             candidate.integerValue == (NSInteger)pinned);
+        if (!bypassFailureCache && !strictExempt) {
             NSDate *failedAt = gSTTranslateServiceFailedAt[candidate];
             if (failedAt && -failedAt.timeIntervalSinceNow < 120) continue;
         }
@@ -2232,16 +2240,19 @@ static void STTranslateTextSingle(NSString *text,
                                   BOOL bypassFailureCache,
                                   STTranslateTarget target,
                                   NSMutableDictionary *pin,
+                                  BOOL strictPrimary,
                                   STTranslateCompletion completion);
 static void STTranslateTextChunked(NSString *text,
                                    BOOL forceNonSystem,
                                    BOOL bypassFailureCache,
                                    STTranslateTarget target,
                                    NSMutableDictionary *pin,
+                                   BOOL strictPrimary,
                                    STTranslateCompletion completion) {
     if (text.length <= 1200) {
         STTranslateTextSingle(text, forceNonSystem,
-                              bypassFailureCache, target, pin, completion);
+                              bypassFailureCache, target, pin,
+                              strictPrimary, completion);
         return;
     }
     NSMutableArray<NSString *> *pieces = [NSMutableArray array];
@@ -2295,6 +2306,7 @@ static void STTranslateTextChunked(NSString *text,
         NSString *piece = pieces[idx++];
         STTranslateTextSingle(piece, forceNonSystem,
                               bypassFailureCache, target, pin,
+                              strictPrimary,
             ^(NSString *one, NSString *oneError) {
             if (one.length) {
                 [out addObject:[one stringByTrimmingCharactersInSet:
@@ -2317,6 +2329,7 @@ static void STTranslateTextSingle(NSString *text,
                                   BOOL bypassFailureCache,
                                   STTranslateTarget target,
                                   NSMutableDictionary *pin,
+                                  BOOL strictPrimary,
                                   STTranslateCompletion completion) {
     STTranslateService service = STTranslateServiceValue();
     if (service == STTranslateServiceSystem) {
@@ -2341,7 +2354,7 @@ static void STTranslateTextSingle(NSString *text,
         service == STTranslateServiceTencent) // 已删占位，防旧偏好
         service = STTranslateServiceGoogle;
     STTranslateNonSystem(text, service, target, bypassFailureCache, pin,
-                         completion);
+                         strictPrimary, completion);
 }
 
 // 全屏整页翻译（夕熙 2026-12-31 定版）：整页判定语言、
@@ -2407,6 +2420,7 @@ static void STTranslatePageInPlace(NSArray<NSString *> *lines,
                                    STTranslateTarget configured,
                                    BOOL forceNonSystem,
                                    BOOL bypassFailureCache,
+                                   BOOL strictPrimary,
                                    STTranslateCompletion completion) {
     NSCharacterSet *ws = NSCharacterSet.whitespaceCharacterSet;
     NSMutableArray<NSString *> *trimmed =
@@ -2545,6 +2559,7 @@ static void STTranslatePageInPlace(NSArray<NSString *> *lines,
             NSUInteger cur = rows[rowIdx++].unsignedIntegerValue;
             STTranslateTextChunked(trimmed[cur], forceNonSystem,
                                    bypassFailureCache, target, pin,
+                                   strictPrimary,
                 ^(NSString *one, NSString *oneError) {
                 if (one.length) {
                     out[cur] = STFlattenTranslatedLine(one);
@@ -2607,6 +2622,7 @@ static void STTranslatePageInPlace(NSArray<NSString *> *lines,
         STTranslateTextSingle(
             [marked componentsJoinedByString:@"\n"],
             forceNonSystem, bypassFailureCache, target, pin,
+            strictPrimary,
             ^(NSString *result, NSString *errorMessage) {
             noteError(errorMessage);
             NSDictionary<NSNumber *, NSString *> *byMarker =
@@ -2705,16 +2721,20 @@ static void STTranslateTextInternal(NSString *text,
     STTranslateTarget configured = STTranslateTargetValue();
     STTranslateTarget wholeTarget =
         STTranslateEffectiveTargetForText(configured, normalized);
+    // 全屏翻译（autoPerLine）严格先用所选翻译服务，翻不出
+    // 来才回退并提示（夕熙定）；卡片/选区/测试保持原口径。
+    BOOL strictPrimary = autoPerLine;
     if (lines.count < 2 || nonEmpty < 2) {
         STTranslateTextChunked(normalized, forceNonSystem,
                                bypassFailureCache, wholeTarget, nil,
-                               completion);
+                               strictPrimary, completion);
         return;
     }
     if (autoPerLine) {
         // 全屏：整页判定+整页上下文+标记贴回（见上方）。
         STTranslatePageInPlace(lines, configured, forceNonSystem,
-                               bypassFailureCache, completion);
+                               bypassFailureCache, strictPrimary,
+                               completion);
         return;
     }
     // 切块（卡片/选区/测试路）：连续行累计约 1000 字一块，
@@ -2773,6 +2793,7 @@ static void STTranslateTextInternal(NSString *text,
             }
             STTranslateTextChunked(line, forceNonSystem,
                                    bypassFailureCache, wholeTarget, nil,
+                                   strictPrimary,
                 ^(NSString *one, NSString *oneError) {
                 if (one.length) {
                     NSString *flat = [[one
@@ -2829,6 +2850,7 @@ static void STTranslateTextInternal(NSString *text,
         STTranslateTextChunked(
             [chunkLines componentsJoinedByString:@"\n"],
             forceNonSystem, bypassFailureCache, blockTarget, nil,
+            strictPrimary,
             ^(NSString *result, NSString *errorMessage) {
             NSString *trimmed = result;
             while ([trimmed hasSuffix:@"\n"])

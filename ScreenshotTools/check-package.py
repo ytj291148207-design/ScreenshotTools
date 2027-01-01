@@ -14,6 +14,7 @@ def check(root):
     info = plist(prefs/'Info.plist')
     assert entry['bundle'] == info['CFBundleExecutable'] == 'ScreenshotToolsSettings'
     assert entry['detail'] == info['NSPrincipalClass'] == 'ScreenshotToolsSettingsController'
+    assert entry['label'] == 'ScreenshotTools', entry
     assert not list((lib/'ControlCenter/Bundles').glob('ScreenshotToolsCC*.bundle')), 'CC modules must not ship'
     assert (lib/'Application Support/ScreenshotTools').is_dir()
     # 鱿鱼手势 Snapper3 安装检测伪装占位必须随包：空 dylib +

@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 // 同图短时间重复操作去重。编辑器保存等外部路径也走这里。
 // 常驻窗口 toast（编辑器复制退出后提示等）。
 + (void)showToast:(NSString *)text;
+// 成功小提示：自动消失胶囊，不用点确定（夕熙定）。
++ (void)showSuccessToast:(NSString *)text;
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
 // 打开历史贴图面板（URL历史入口；同 STPinView showHistory）。
 + (void)showHistory;

@@ -682,7 +682,7 @@ static BOOL STHelloKbAIRegisterOnce(void) {
         if (!image.CGImage) return;
         UIPasteboard.generalPasteboard.image = image;
         [STFreezeSelectController recordHistoryImage:image kind:@"copy"];
-        [STFreezeSelectController showToast:@"已复制"];
+        [STFreezeSelectController showSuccessToast:@"已复制"];
     }) && ok;
     if (!ok) return NO;
     gSTHelloKbAIRegistered = YES;
@@ -3295,6 +3295,7 @@ static const char STGlowOriginalImageKey;
 - (void)layoutTranslateChrome;
 - (void)handleLockScreen;
 - (void)showToast:(NSString *)text;
+- (void)showSuccessToast:(NSString *)text;
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text;
 - (NSAttributedString *)stOCRAttributedText:(NSString *)text
                                  chipsMode:(NSInteger)chipsMode;
@@ -4482,7 +4483,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             case STActionCopy:
                 UIPasteboard.generalPasteboard.image = crop;
                 [strong exitCropAnimated:NO];
-                [strong showToast:@"已复制"];
+                [strong showSuccessToast:@"已复制"];
                 break;
             case STActionSave:
                 [strong exitCropAnimated:NO];
@@ -4701,7 +4702,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             [self removePinImmediately:pin];
             UIPasteboard.generalPasteboard.image = image;
             [self addHistoryImage:image rect:rect kind:@"copy"];
-            [self showToast:@"已复制"];
+            [self showSuccessToast:@"已复制"];
             break;
         case STActionSave:
             [self removePinImmediately:pin];
@@ -4762,7 +4763,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (STEditorIsOpen()) {
         // 已有编辑器打开时 STShowEditor 静默忽略新请求，根本没进
         // 编辑：不关贴图，免得贴图白白消失。
-        [self showToast:@"编辑器已打开"];
+        [self showSuccessToast:@"编辑器已打开"];
         return;
     }
     [self removePinImmediately:pin];
@@ -4772,10 +4773,21 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // ---------- 复制/保存/分享/套壳/toast ----------
 
 - (void)saveImage:(UIImage *)image {
+    [self saveImage:image successText:@"已保存到相册"];
+}
+
+// successText 定制成功文案（套壳路显示套壳文案）；为 nil 时
+// 成功静默。
+- (void)saveImage:(UIImage *)image successText:(NSString *)successText {
     __weak typeof(self) weakSelf = self;
     STSaveImageToAlbum(image, @"tk", ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf showToast:success ? @"已保存到相册" : @"保存失败，请重试"];
+            // 保存成功只显示自动消失小提示、不用点确定
+            // （夕熙定），失败照常弹窗明说。
+            if (success) {
+                if (successText.length)
+                    [weakSelf showSuccessToast:successText];
+            } else [weakSelf showToast:@"保存失败，请重试"];
         });
     });
 }
@@ -5507,11 +5519,16 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                     [strong addHistoryImage:out
                         rect:CGRectMake(0, 0, out.size.width, out.size.height)
                         kind:choice == 1 ? @"copy" : @"save"];
-                    [strong showToast:choice == 3
-                        ? @"已套壳保存到相册并复制到粘贴板"
-                        : (choice == 1 ? @"已套壳复制到粘贴板"
-                                       : @"已套壳保存到相册")];
-                    if (choice != 1) [strong saveImage:out];
+                    // 套壳交付成功只显示自动消失小提示（夕熙定）；
+                    // 纯复制在此显示，相册路等写成功再显示套壳文案，
+                    // 不提前报成功。
+                    if (choice == 1)
+                        [strong showSuccessToast:@"已套壳复制到粘贴板"];
+                    else
+                        [strong saveImage:out
+                              successText:choice == 3
+                                  ? @"已套壳保存到相册并复制到粘贴板"
+                                  : @"已套壳保存到相册"];
                 }
             });
         });
@@ -5524,7 +5541,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             [self addHistoryImage:out
                              rect:CGRectMake(0, 0, out.size.width, out.size.height)
                              kind:@"copy" pngData:pngData];
-            [self showToast:@"已套壳复制到粘贴板"];
+            [self showSuccessToast:@"已套壳复制到粘贴板"];
             return;
         }
         // choice 3：粘贴板已复制，继续走相册交付，历史只记一条 save。
@@ -5532,14 +5549,18 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     [self addHistoryImage:out
                      rect:CGRectMake(0, 0, out.size.width, out.size.height)
                      kind:@"save" pngData:pngData];
-    [self showToast:choice == 3
-        ? @"已套壳保存到相册并复制到粘贴板"
-        : @"已套壳保存到相册"]; // 即时反馈，写相册在后台
+    // 套壳交付成功只显示自动消失小提示（夕熙定）：写相册
+    // 在后台，成功才显示、失败弹窗明说，不提前报成功。
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [weakSelf saveFramedPNGDataToAlbum:pngData
                                 completion:^(BOOL success) {
-            if (!success) [weakSelf showToast:@"保存失败，请重试"];
+            if (success)
+                [weakSelf showSuccessToast:choice == 3
+                    ? @"已套壳保存到相册并复制到粘贴板"
+                    : @"已套壳保存到相册"];
+            else
+                [weakSelf showToast:@"保存失败，请重试"];
         }];
     });
 }
@@ -5749,8 +5770,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     });
 }
 
-// 结果/错误提示全走系统弹窗（UIAlertController）：已复制/已保存/
-// 失败原因等都一样，不再用自绘胶囊。卡片面板（OCR/历史/动作条）保留。
+// 失败/需确认提示走系统弹窗（UIAlertController）；成功提示
+// 走 showSuccessToast 自动消失小胶囊、不用点确定（夕熙定）。
+// 卡片面板（OCR/历史/动作条）保留。
 - (void)showToast:(NSString *)text {
     if (!text.length) return;
     if ([text hasSuffix:@"…"]) { [self showProgressToast:text]; return; }
@@ -5804,6 +5826,12 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         present();
     }
     [self refreshWindowVisibility];
+}
+
+// 成功小提示：复用自动消失胶囊（宿主进程挂宿主视图、
+// SpringBoard 挂全局窗），只显示、不用点确定（夕熙定）。
+- (void)showSuccessToast:(NSString *)text {
+    [self showProgressToast:text];
 }
 
 // 进行中提示（识别中…/翻译中…）是 HUD 不是弹窗：保留小胶囊，
@@ -7154,7 +7182,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     switch (sender.tag) {
         case 0:
             UIPasteboard.generalPasteboard.image = image;
-            [self showToast:@"已复制"];
+            [self showSuccessToast:@"已复制"];
             break;
         case 1:
             [self saveImage:image];
@@ -7182,7 +7210,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                     strong->_historyShown = shown;
                     [strong historyViewerClose];
                     [strong->_historyGrid reloadData];
-                    [strong showToast:@"已删除"];
+                    [strong showSuccessToast:@"已删除"];
                     if (strong->_historyShown.count == 0)
                         [strong showHistory];
                 }]];
@@ -7259,7 +7287,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
                 [strong->_historyGrid deleteItemsAtIndexPaths:
                     @[[NSIndexPath indexPathForItem:(NSInteger)idx inSection:0]]];
             }
-            [strong showToast:@"已删除"];
+            [strong showSuccessToast:@"已删除"];
             if (strong->_historyShown.count == 0) [strong showHistory];
         }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -7526,7 +7554,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         return;
     }
     UIPasteboard.generalPasteboard.string = _aiLastAnswer;
-    [self showToast:@"已复制"];
+    [self showSuccessToast:@"已复制"];
 }
 
 - (void)stAISendPrompt:(NSString *)prompt {
@@ -8388,10 +8416,10 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     if (!texts.count) { [self clearTranslateSelection]; return; }
     UIPasteboard.generalPasteboard.string =
         [texts componentsJoinedByString:@"\n"];
-    NSUInteger count = texts.count;
     [self clearTranslateSelection]; // 覆盖层保留，可再长按点选别的段
-    [self showToast:count > 1
-        ? [NSString stringWithFormat:@"已复制%lu段", (unsigned long)count]
+    [self showSuccessToast:texts.count > 1
+        ? [NSString stringWithFormat:@"已复制 %lu 段",
+              (unsigned long)texts.count]
         : @"已复制"];
 }
 
@@ -10473,7 +10501,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             stringByRemovingPercentEncoding];
         if (num.length) {
             UIPasteboard.generalPasteboard.string = num;
-            [self showToast:@"已复制数字"];
+            [self showSuccessToast:@"已复制数字"];
         }
         return NO;
     }
@@ -10504,14 +10532,14 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         style:UIAlertActionStyleDefault
       handler:^(UIAlertAction *a) {
         UIPasteboard.generalPasteboard.string = shown;
-        [weakSelf showToast:isTel ? @"已复制电话号码" : @"已复制链接"];
+        [weakSelf showSuccessToast:isTel ? @"已复制电话号码" : @"已复制链接"];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
     if (![self presentViewController:alert]) {
         // 弹窗呈不出也不能直接跳转，退回复制保住用户意图。
         UIPasteboard.generalPasteboard.string = shown;
-        [self showToast:isTel ? @"已复制电话号码" : @"已复制链接"];
+        [self showSuccessToast:isTel ? @"已复制电话号码" : @"已复制链接"];
     }
     return NO;
 }
@@ -10768,9 +10796,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     UIPasteboard.generalPasteboard.string = joined;
     NSInteger mode = [objc_getAssociatedObject(tv, &STOCRSelectModeKey)
         integerValue];
-    // 多选小胶囊提示不弹系统弹窗，选中与复制键保留可继续加选。
-    if (mode != 0) [self showProgressToast:@"已复制"];
-    else [self showToast:@"已复制"];
+    // 复制成功自动消失小提示（夕熙定）：多选时选中与复制键
+    // 保留可继续加选，整段同样只显示不用点确定。
+    (void)mode;
+    [self showSuccessToast:@"已复制"];
 }
 
 // OCR 面板文字大小：滑杆 12–22pt，默认 16，存偏好下次记住。
@@ -11595,7 +11624,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
     if (text.length) UIPasteboard.generalPasteboard.string = text;
     [self dismissPanel];
-    [self showToast:@"已复制"];
+    if (text.length) [self showSuccessToast:@"已复制"];
 }
 
 // 翻译图标长按：系统弹窗（action sheet）切换目标语言，自动
@@ -11685,7 +11714,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         UIPasteboard.generalPasteboard.string =
             showingTranslated ? translated : original;
         [self dismissPanel];
-        [self showToast:showingTranslated ? @"已复制译文" : @"已复制原文"];
+        [self showSuccessToast:showingTranslated ? @"已复制译文" : @"已复制原文"];
         return;
     }
     NSString *text = objc_getAssociatedObject(sender, &STOCRTextKey);
@@ -11863,7 +11892,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             NSString *shown = payload.length > 40
                 ? [[payload substringToIndex:40] stringByAppendingString:@"…"]
                 : payload;
-            [strong showToast:[NSString stringWithFormat:@"已复制：%@", shown]];
+            [strong showSuccessToast:[NSString stringWithFormat:@"已复制：%@", shown]];
             return;
         }
         STSessionAlertController *alert = [STSessionAlertController
@@ -11891,10 +11920,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         [alert addAction:[UIAlertAction actionWithTitle:@"仅复制"
             style:UIAlertActionStyleCancel
           handler:^(UIAlertAction *a) {
-              [strong showToast:@"已复制链接"];
+              [strong showSuccessToast:@"已复制链接"];
           }]];
         if (![strong presentViewController:alert])
-            [strong showToast:@"已复制链接"];
+            [strong showSuccessToast:@"已复制链接"];
     });
 }
 
@@ -12173,6 +12202,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
 + (void)showToast:(NSString *)text {
     [[STSnapManager shared] showToast:text];
+}
+
++ (void)showSuccessToast:(NSString *)text {
+    [[STSnapManager shared] showSuccessToast:text];
 }
 
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind {
