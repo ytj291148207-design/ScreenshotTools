@@ -2862,8 +2862,9 @@ static NSArray<STEditorAnnotation *> *STEditorMapAnnotationsToSource(
         minX = MIN(minX, src[i].x); maxX = MAX(maxX, src[i].x);
         minY = MIN(minY, src[i].y); maxY = MAX(maxY, src[i].y);
     }
-    double coeff[8];
-    if (!STEditorHomography(src, dst, coeff)) return nil;
+    double coeffBuf[8];
+    if (!STEditorHomography(src, dst, coeffBuf)) return nil;
+    double c0=coeffBuf[0],c1=coeffBuf[1],c2=coeffBuf[2],c3=coeffBuf[3],c4=coeffBuf[4],c5=coeffBuf[5],c6=coeffBuf[6],c7=coeffBuf[7];
     // 原图 1px 在套壳图上占多少 px（横/竖，含 aspect-fit 内容占比），
     // 线宽等归一化量按此折算，标注粗细跟随内容缩放不突变。
     double kx = (maxX - minX) * framedSize.width *
@@ -2875,10 +2876,10 @@ static NSArray<STEditorAnnotation *> *STEditorMapAnnotationsToSource(
                                    (MIN(sourceSize.width, sourceSize.height) * k));
     if (!(lineFactor > 0) || !isfinite(lineFactor)) lineFactor = 1.0;
     CGPoint (^mapPoint)(CGPoint) = ^CGPoint(CGPoint p) {
-        double d = coeff[6] * p.x + coeff[7] * p.y + 1.0;
+        double d = c6 * p.x + c7 * p.y + 1.0;
         if (fabs(d) < 1e-12) return p;
-        double fx = (coeff[0] * p.x + coeff[1] * p.y + coeff[2]) / d;
-        double fy = (coeff[3] * p.x + coeff[4] * p.y + coeff[5]) / d;
+        double fx = (c0 * p.x + c1 * p.y + c2) / d;
+        double fy = (c3 * p.x + c4 * p.y + c5) / d;
         return CGPointMake((fx - contentRect.origin.x) / contentRect.size.width,
                            (fy - contentRect.origin.y) / contentRect.size.height);
     };
