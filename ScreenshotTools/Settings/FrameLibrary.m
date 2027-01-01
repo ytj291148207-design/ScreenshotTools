@@ -298,7 +298,8 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
                                         UIView *host) {
     if (!cell || !host) return CGRectZero;
     __block UIImageView *found = nil;
-    __block void (^walk)(UIView *) = ^(UIView *view) {
+    __block void (^walkWeak)(UIView *) = nil;
+    void (^walk)(UIView *) = ^(UIView *view) {
         for (UIView *sub in view.subviews) {
             if (found) return;
             if ([sub isKindOfClass:UIImageView.class] &&
@@ -309,9 +310,10 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
                 found = (UIImageView *)sub;
                 return;
             }
-            walk(sub);
+            if (walkWeak) walkWeak(sub);
         }
     };
+    walkWeak = walk;
     walk(cell.contentView);
     if (found) return [found convertRect:found.bounds toView:host];
     CGRect row = [cell convertRect:cell.bounds toView:host];
