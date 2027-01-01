@@ -694,7 +694,6 @@ static void STInstallSettingsRestore(void) {
         }
         STInstallExtraURLHooks(); // LS 全变体 + SB 代理 + FB 打开服务（手工签名校验装钩）
         STInstallSettingsRestore(); // 设置进程内：重开设置自动推回插件页（非设置进程直接返回）
-        STInstallFloatingViewSortTools(); // 设置进程内：八个工具塞进 floatingView arc工具栏排序（非设置进程直接返回）
         if ([NSProcessInfo.processInfo.processName isEqualToString:@"SpringBoard"]) {
             if (NSClassFromString(@"SpringBoard"))
                 %init(STInterfaceOrientationHooks);

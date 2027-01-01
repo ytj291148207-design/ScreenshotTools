@@ -3596,7 +3596,7 @@ static BOOL STEditorIsOpen(void) {
     NSTimeInterval _frameOverlayTime;
     // 滚动长截图联动预检：ping 发出后短等 alive 应答，token 防旧超时误报。
     BOOL _scrollshotPingPending;
-    BOOL _scrollshotDirect; // floatingView 直达长截图（无框选会话）
+    BOOL _scrollshotDirect; // 直达长截图（无框选会话）
     NSUInteger _scrollshotPingToken;
     BOOL _scrollshotAlertUp; // 未装弹窗在场，防连点重复弹窗
     // 长截图复制进历史守望：发 start 前记粘贴板 changeCount，
@@ -12292,8 +12292,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 // 长截图复制进历史：长截图是另一插件，复制在它进程里写粘贴板，
-// 截图工具无从直接知道。经咱们入口（底部长截图键/floatingView
-// 工具）触发时布守望：记下粘贴板 changeCount 基线，1 秒一查
+// 截图工具无从直接知道。经咱们入口（底部长截图键/状态栏
+// 动作）触发时布守望：记下粘贴板 changeCount 基线，1 秒一查
 // （只读整数，不读图），变化且是新的竖图才读图记 copy。
 // 守望 10 分钟（滚动+编辑+复制够用），到点自停；期间复制的
 // 其它竖图也会记，同图 10 分钟去重不重复占条。直达触发
@@ -12343,7 +12343,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
           w, h);
 }
 
-// floatingView「ScreenshotTools-长截图」直达：无框选会话，
+// 长截图直达（状态栏动作）：无框选会话，
 // 同底部长截图键 ping 预检口径（未装弹窗、横屏弹窗）。
 - (void)startLongCaptureDirect {
     if (_scrollshotPingPending || _scrollshotAlertUp) return;
@@ -12371,7 +12371,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     });
 }
 
-// 全屏扫码直达（floatingView 工具）：同 showFullscreenTranslate
+// 全屏扫码直达：同 showFullscreenTranslate
 // 抓屏口径（隐藏整窗、避状态栏、横屏内容旋转），抓完走 runScan。
 - (void)showFullscreenScan {
     if (_scanInFlight) return;

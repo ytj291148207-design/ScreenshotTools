@@ -2237,10 +2237,6 @@ static inline CGFloat STWatermarkBlurValue(void) {
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
-// 设置进程：把八个 ScreenshotTools 工具塞进 floatingView 的
-// arc工具栏排序（已选择/待选择），非设置进程/没装 floatingView
-// 静默跳过。实现见 Overlay.m。
-FOUNDATION_EXPORT void STInstallFloatingViewSortTools(void);
 // URL 触发直达入口（kind 口径见 Tweak.xm STURLMatchKind：1 套壳
 // 2 编辑 3 历史 4 翻译 5 标准 6 即时 7 冻结）。SpringBoard 进程内
 // 拦截到链接时直接调它，不再绕 Darwin 通知往返；其它进程仍发
