@@ -3522,16 +3522,17 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         // 提示开关（最下面新卡片，夕熙定）：每类提示一个开关，
         // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
         // （套壳去向/扫码打开等）不在此列，照常弹。
+        // 行序按标题字数短上长下（夕熙定），同字数保持原相对序；
+        // 与 STNoticeCategoryKeys() 同序，开关按下标对齐分类。
         NSArray<NSString *> *titles = @[@"复制提示", @"保存提示",
-            @"套壳提示", @"删除提示", @"编辑提示", @"进行中提示",
-            @"回退提示", @"失败提示", @"其他提示"];
+            @"套壳提示", @"回退提示", @"失败提示",
+            @"历史贴图删除提示", @"已是目标语言无需翻译提示"];
         NSArray<NSString *> *icons = @[@"copy", @"save", @"frame",
-            @"close", @"edit", @"progress", @"undo", @"warning", @"info"];
+            @"undo", @"warning", @"close", @"info"];
         NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
             UIColor.systemGreenColor, UIColor.systemOrangeColor,
-            UIColor.systemRedColor, UIColor.systemIndigoColor,
-            UIColor.systemTealColor, UIColor.systemPurpleColor,
-            UIColor.systemPinkColor, UIColor.systemGrayColor];
+            UIColor.systemPurpleColor, UIColor.systemPinkColor,
+            UIColor.systemRedColor, UIColor.systemGrayColor];
         NSUInteger row = (NSUInteger)path.row;
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = titles[row];

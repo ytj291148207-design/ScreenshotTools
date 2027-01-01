@@ -2377,10 +2377,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @end
 
 // 裁切选择框：四角/四边拖拽缩放、框内拖动平移、九宫格参考线。
+// 框挂在舞台（stageView）内与底图/画布同 center 同 transform，裁切中
+// 双指捏合缩放、双指拖动平移图片时框跟图一起走，归一化裁切范围不变；
+// 线宽/把手/热区按 displayZoomScale 反比补偿，屏幕尺寸恒定。
 @interface STCropOverlayView : UIView
 @property(nonatomic,weak) id<STCropOverlayViewDelegate> delegate;
 @property(nonatomic) CGRect cropRect;      // 自身 bounds 坐标
 @property(nonatomic) CGFloat aspectRatio;  // 宽/高；0 = 自由
+@property(nonatomic) CGFloat displayZoomScale; // 画布缩放倍数，线宽/把手按此反比保持固定屏幕尺寸
 - (void)setAspectRatioPreservingCenter:(CGFloat)ratio;
 - (CGRect)normalizedCropRect;
 @end
@@ -2396,14 +2400,32 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
         self.contentMode = UIViewContentModeRedraw;
-        self.multipleTouchEnabled = NO;
+        // 必须收多指：裁切中双指捏合/双指平移靠舞台上的手势识别器，
+        // 关多指第二根手指进不来，捏合永远不触发（原 bug）。
+        self.multipleTouchEnabled = YES;
+        _displayZoomScale = 1.0;
     }
     return self;
 }
 
+- (void)setDisplayZoomScale:(CGFloat)scale {
+    CGFloat clamped = MAX(0.05, scale > 0 ? scale : 1.0);
+    if (fabs(_displayZoomScale - clamped) < 0.001) return;
+    _displayZoomScale = clamped;
+    [self setNeedsDisplay];
+}
+
+// 1 屏幕 pt 在本视图坐标里多长：线宽/把手/热区乘它即屏幕恒定。
+- (CGFloat)screenUnit {
+    return 1.0 / MAX(0.05, _displayZoomScale > 0 ? _displayZoomScale : 1.0);
+}
+
 - (CGFloat)minCropSide {
     CGRect b = self.bounds;
-    return MAX(1.0, MIN(48.0, MIN(b.size.width, b.size.height) * 0.5));
+    // 放大后最小边按屏幕 48pt 反比缩小，才能精细裁小区域；
+    // 缩小查看时不放大最小边，避免已选小框被钳制撑大。
+    CGFloat zoom = MAX(1.0, _displayZoomScale > 0 ? _displayZoomScale : 1.0);
+    return MAX(1.0, MIN(48.0 / zoom, MIN(b.size.width, b.size.height) * 0.5));
 }
 
 - (CGRect)clampRectToBounds:(CGRect)rect {
@@ -2466,16 +2488,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (!ctx) return;
     CGRect b = self.bounds;
     CGRect c = CGRectIsEmpty(_cropRect) ? b : _cropRect;
+    CGFloat u = [self screenUnit]; // 1 屏幕 pt 的本地长度，线宽恒定不随缩放粗细
     // 框外压暗
     UIBezierPath *mask = [UIBezierPath bezierPathWithRect:b];
     [mask appendPath:[UIBezierPath bezierPathWithRect:c]];
     mask.usesEvenOddFillRule = YES;
     [[UIColor colorWithWhite:0 alpha:0.58] setFill];
     [mask fill];
-    // 九宫格参考线
-    [[UIColor colorWithWhite:1 alpha:0.4] setStroke];
+    // 九宫格参考线：黑白双描边，白图上靠黑线、黑图上靠白线，都看得见
+    // （原纯白线在白图上完全隐形）。
     UIBezierPath *grid = [UIBezierPath bezierPath];
-    grid.lineWidth = 0.75;
     for (NSInteger i = 1; i < 3; i++) {
         CGFloat x = c.origin.x + c.size.width * (CGFloat)i / 3.0;
         [grid moveToPoint:CGPointMake(x, c.origin.y)];
@@ -2484,16 +2506,23 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [grid moveToPoint:CGPointMake(c.origin.x, y)];
         [grid addLineToPoint:CGPointMake(CGRectGetMaxX(c), y)];
     }
+    grid.lineWidth = 2.4 * u;
+    [[UIColor colorWithWhite:0 alpha:0.38] setStroke];
     [grid stroke];
-    // 边框
-    [[UIColor whiteColor] setStroke];
+    grid.lineWidth = 1.0 * u;
+    [[UIColor colorWithWhite:1 alpha:0.65] setStroke];
+    [grid stroke];
+    // 边框：粗黑描边垫底 + 白线居中，任意底色都明显
     UIBezierPath *border = [UIBezierPath bezierPathWithRect:c];
-    border.lineWidth = 1.5;
+    border.lineWidth = 5.0 * u;
+    [[UIColor colorWithWhite:0 alpha:0.78] setStroke];
     [border stroke];
-    // 四角 L 形把手
-    CGFloat len = MIN(22.0, MIN(c.size.width, c.size.height) * 0.3);
+    border.lineWidth = 2.0 * u;
+    [[UIColor whiteColor] setStroke];
+    [border stroke];
+    // 四角 L 形把手：同样黑垫底 + 白面
+    CGFloat len = MIN(22.0 * u, MIN(c.size.width, c.size.height) * 0.3);
     UIBezierPath *corners = [UIBezierPath bezierPath];
-    corners.lineWidth = 4.0;
     corners.lineCapStyle = kCGLineCapRound;
     CGPoint tl = CGPointMake(c.origin.x, c.origin.y);
     CGPoint tr = CGPointMake(CGRectGetMaxX(c), c.origin.y);
@@ -2503,21 +2532,32 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [corners moveToPoint:CGPointMake(tr.x - len, tr.y)]; [corners addLineToPoint:tr]; [corners addLineToPoint:CGPointMake(tr.x, tr.y + len)];
     [corners moveToPoint:CGPointMake(br.x, br.y - len)]; [corners addLineToPoint:br]; [corners addLineToPoint:CGPointMake(br.x - len, br.y)];
     [corners moveToPoint:CGPointMake(bl.x + len, bl.y)]; [corners addLineToPoint:bl]; [corners addLineToPoint:CGPointMake(bl.x, bl.y - len)];
+    corners.lineWidth = 8.0 * u;
+    [[UIColor colorWithWhite:0 alpha:0.82] setStroke];
     [corners stroke];
-    // 自由模式下显示四边把手
+    corners.lineWidth = 4.5 * u;
+    [[UIColor whiteColor] setStroke];
+    [corners stroke];
+    // 自由模式下显示四边把手：黑胶囊垫底 + 白胶囊，白图上不隐形
     if (_aspectRatio <= 0.0001) {
-        [[UIColor whiteColor] setFill];
-        CGFloat pill = MIN(28.0, MIN(c.size.width, c.size.height) * 0.22);
+        CGFloat pill = MIN(28.0 * u, MIN(c.size.width, c.size.height) * 0.22);
+        CGFloat thick = 4.0 * u;
         CGFloat midX = CGRectGetMidX(c), midY = CGRectGetMidY(c);
         NSArray<NSValue *> *pills = @[
-            [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, c.origin.y - 2.0, pill, 4.0)],
-            [NSValue valueWithCGRect:CGRectMake(CGRectGetMaxX(c) - 2.0, midY - pill / 2.0, 4.0, pill)],
-            [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, CGRectGetMaxY(c) - 2.0, pill, 4.0)],
-            [NSValue valueWithCGRect:CGRectMake(c.origin.x - 2.0, midY - pill / 2.0, 4.0, pill)]
+            [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, c.origin.y - thick / 2.0, pill, thick)],
+            [NSValue valueWithCGRect:CGRectMake(CGRectGetMaxX(c) - thick / 2.0, midY - pill / 2.0, thick, pill)],
+            [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, CGRectGetMaxY(c) - thick / 2.0, pill, thick)],
+            [NSValue valueWithCGRect:CGRectMake(c.origin.x - thick / 2.0, midY - pill / 2.0, thick, pill)]
         ];
         for (NSValue *value in pills) {
-            UIBezierPath *pillPath = [UIBezierPath bezierPathWithRoundedRect:value.CGRectValue cornerRadius:2.0];
-            [pillPath fill];
+            CGRect r = value.CGRectValue;
+            CGRect halo = CGRectInset(r, -1.5 * u, -1.5 * u);
+            [[UIColor colorWithWhite:0 alpha:0.82] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:halo
+                                        cornerRadius:MIN(halo.size.width, halo.size.height) / 2.0] fill];
+            [[UIColor whiteColor] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:r
+                                        cornerRadius:MIN(r.size.width, r.size.height) / 2.0] fill];
         }
     }
 }
@@ -2525,7 +2565,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 #pragma mark touch handling
 - (NSInteger)handleAtPoint:(CGPoint)p {
     CGRect c = CGRectIsEmpty(_cropRect) ? self.bounds : _cropRect;
-    CGFloat tol = 28.0;
+    CGFloat tol = 28.0 * [self screenUnit]; // 热区屏幕恒定，放大后不误抓远处角
     CGPoint corners[4] = {
         CGPointMake(c.origin.x, c.origin.y),
         CGPointMake(CGRectGetMaxX(c), c.origin.y),
@@ -2536,13 +2576,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (hypot(p.x - corners[i].x, p.y - corners[i].y) <= tol) return i + 1;
     }
     if (_aspectRatio <= 0.0001) {
-        CGFloat span = 24.0;
+        CGFloat span = 24.0 * [self screenUnit];
         if (fabs(p.y - c.origin.y) <= span && p.x >= c.origin.x && p.x <= CGRectGetMaxX(c)) return 5;
         if (fabs(p.x - CGRectGetMaxX(c)) <= span && p.y >= c.origin.y && p.y <= CGRectGetMaxY(c)) return 6;
         if (fabs(p.y - CGRectGetMaxY(c)) <= span && p.x >= c.origin.x && p.x <= CGRectGetMaxX(c)) return 7;
         if (fabs(p.x - c.origin.x) <= span && p.y >= c.origin.y && p.y <= CGRectGetMaxY(c)) return 8;
     }
-    if (CGRectContainsPoint(CGRectInset(c, 4.0, 4.0), p)) return 9;
+    if (CGRectContainsPoint(CGRectInset(c, 4.0 * [self screenUnit], 4.0 * [self screenUnit]), p)) return 9;
     return 0;
 }
 
@@ -2591,6 +2631,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (event.allTouches.count > 1) { _dragHandle = 0; return; } // 双指交给捏合/平移，不拖框
     UITouch *touch = touches.anyObject;
     CGPoint p = [touch locationInView:self];
     _dragHandle = [self handleAtPoint:p];
@@ -2599,6 +2640,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (event.allTouches.count > 1) { _dragHandle = 0; return; }
     if (_dragHandle == 0) return;
     UITouch *touch = touches.anyObject;
     CGPoint p = [touch locationInView:self];
@@ -3200,20 +3242,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.view bringSubviewToFront:self.cancelButton];
     [self.view bringSubviewToFront:self.frameButton];
     [self.view bringSubviewToFront:self.saveButton];
-    // 裁切条与普通工具栏同位；裁切中保持选择框位置。
+    // 裁切条与普通工具栏同位。裁切框挂在舞台内与底图同 transform，
+    // 位置/尺寸由 applyZoomTransform 同步（上面布局里已调用），
+    // 这里不再按视图坐标摆框，否则捏合缩放会被布局打回原位。
     self.cropBar.frame = self.toolBar.frame;
     [self layoutCropBar];
-    if (self.cropOverlay) {
-        CGRect norm = [self.cropOverlay normalizedCropRect];
-        CGRect cropFrame = [self.canvas.superview convertRect:self.canvas.frame toView:self.view];
-        if (!CGRectIsEmpty(cropFrame)) {
-            self.cropOverlay.frame = cropFrame;
-            self.cropOverlay.cropRect = CGRectMake(norm.origin.x * cropFrame.size.width,
-                                                   norm.origin.y * cropFrame.size.height,
-                                                   norm.size.width * cropFrame.size.width,
-                                                   norm.size.height * cropFrame.size.height);
-        }
-    }
+    if (self.cropBar && !self.cropBar.hidden)
+        [self.view bringSubviewToFront:self.cropBar];
 }
 
 #pragma mark zoom & pan
@@ -3237,6 +3272,23 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.imageView.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
     self.canvas.center = self.imageView.center;
     self.canvas.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
+    // 裁切框与底图/画布完全同位同缩放：捏合放大、双指平移时框跟图走，
+    // 归一化裁切范围不变；布局改了图片显示尺寸时按归一化范围等比恢复。
+    if (self.cropOverlay) {
+        CGSize imageSize = self.imageView.bounds.size;
+        if (imageSize.width > 0 && imageSize.height > 0 &&
+            !CGSizeEqualToSize(self.cropOverlay.bounds.size, imageSize)) {
+            CGRect norm = [self.cropOverlay normalizedCropRect];
+            self.cropOverlay.bounds = CGRectMake(0, 0, imageSize.width, imageSize.height);
+            self.cropOverlay.cropRect = CGRectMake(norm.origin.x * imageSize.width,
+                                                   norm.origin.y * imageSize.height,
+                                                   norm.size.width * imageSize.width,
+                                                   norm.size.height * imageSize.height);
+        }
+        self.cropOverlay.center = self.imageView.center;
+        self.cropOverlay.transform = self.imageView.transform;
+        self.cropOverlay.displayZoomScale = self.zoomScale;
+    }
     if (fabs(self.canvas.displayZoomScale - self.zoomScale) > 0.001) {
         self.canvas.displayZoomScale = self.zoomScale;
         [self.canvas setNeedsDisplay];
@@ -3258,6 +3310,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
         }
         if (fabs(self.imageView.contentScaleFactor - desired) > 0.01)
             self.imageView.contentScaleFactor = desired;
+        // 裁切框线同理：放大时黑白双线不被 transform 拉糊/变淡。
+        if (self.cropOverlay &&
+            fabs(self.cropOverlay.contentScaleFactor - desired) > 0.01) {
+            self.cropOverlay.contentScaleFactor = desired;
+            [self.cropOverlay setNeedsDisplay];
+        }
     }
     BOOL zoomed = self.zoomScale > 1.02 || self.zoomScale < 0.98;
     self.zoomBadge.hidden = !zoomed;
@@ -3294,7 +3352,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.pinchTextAnnotation = nil;
         // 捏合落在选中文字上 = 缩放字号（滑杆实时跟随）；否则缩放图片。
         STEditorAnnotation *selected = [self.canvas selectedAnnotation];
-        if (selected && selected.kind == STAnnotationKindText) {
+        if (!self.cropping && selected && selected.kind == STAnnotationKindText) {
             CGPoint p = [gesture locationInView:self.canvas];
             CGRect r = CGRectInset([self.canvas canvasRectForTextAnnotation:selected], -28, -28);
             if (!CGRectIsEmpty(r) && CGRectContainsPoint(r, p)) {
@@ -3411,7 +3469,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)handleTwoFingerPan:(UIPanGestureRecognizer *)gesture {
-    if ([self editorBusy] || self.zoomScale <= 1.001) return;
+    // 裁切中双指平移图片（放大后看边角）；长图缩小查看时高度仍超舞台
+    // 也要能平移，故裁切中不卡 zoom>1，边缘由 clampZoomOffset 钳制。
+    if ([self editorBusy] || (!self.cropping && self.zoomScale <= 1.001)) return;
     CGPoint translation = [gesture translationInView:self.stageClip];
     self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x, self.zoomOffset.y + translation.y);
     [gesture setTranslation:CGPointZero inView:self.stageClip];
@@ -4765,14 +4825,17 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     self.cropAspectRatio = 0.0;
     self.canvas.selectedIndex = -1;
     [self.canvas setNeedsDisplay];
-    CGRect cropFrame = [self.canvas.superview convertRect:self.canvas.frame toView:self.view];
-    STCropOverlayView *overlay = [[STCropOverlayView alloc] initWithFrame:cropFrame];
+    // 框挂舞台内（stageClip 子树）：捏合/双指平移手势在 stageClip 上，
+    // 框若挂 self.view 盖住舞台，手指落在框上舞台收不到捏合（原 bug：
+    // 裁切中不能放大缩小）。入框前已 resetZoom，canvas.frame 即图片矩形。
+    STCropOverlayView *overlay = [[STCropOverlayView alloc] initWithFrame:self.canvas.frame];
     overlay.delegate = self;
     overlay.aspectRatio = 0.0;
     overlay.cropRect = overlay.bounds;
     overlay.alpha = 0.0;
     self.cropOverlay = overlay;
-    [self.view addSubview:overlay];
+    [self.stageView addSubview:overlay];
+    [self applyZoomTransform]; // 与底图同 center/transform/线宽补偿对齐
     [self refreshCropRatioButtons];
     [self updateCropSizeLabel];
     self.toolBar.hidden = YES;
@@ -4786,7 +4849,6 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
         overlay.alpha = 1.0;
         self.cropBar.alpha = 1.0;
     }];
-    [self showToast:@"拖动边角选择裁切范围"];
 }
 
 - (void)exitCropModeAnimated:(BOOL)animated {
@@ -4874,7 +4936,6 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     [self.canvas setNeedsDisplay];
     [self refreshFrameButton];
     [self refreshToolButtons];
-    [self showSuccessToast:[NSString stringWithFormat:@"已裁切 %ld × %ld", (long)px.size.width, (long)px.size.height]];
 }
 
 - (void)applyEditorAppearance {

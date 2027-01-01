@@ -4795,8 +4795,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 - (void)editPin:(STSnapPinView *)pin image:(UIImage *)image {
     if (STEditorIsOpen()) {
         // 已有编辑器打开时 STShowEditor 静默忽略新请求，根本没进
-        // 编辑：不关贴图，免得贴图白白消失。
-        [self showSuccessToast:@"编辑器已打开"];
+        // 编辑：不关贴图，免得贴图白白消失，也不弹提示（夕熙定）。
         return;
     }
     [self removePinImmediately:pin];

@@ -271,7 +271,6 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STWatermarkLongEnabled", @"STWatermarkRecEnabled",
                                   @"STNotice_copy", @"STNotice_save",
                                   @"STNotice_frame", @"STNotice_delete",
-                                  @"STNotice_edit", @"STNotice_progress",
                                   @"STNotice_fallback", @"STNotice_failure",
                                   @"STNotice_other"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
@@ -958,8 +957,7 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             [controller update];
         }
         else if (CFEqual(key, ST_REC_STATUS)) {
-            if (STNoticeEnabled(@"progress"))
-                [controller showStatusText:@"录屏套壳处理中…" icon:@"record" tint:nil busy:YES];
+            [controller showStatusText:@"录屏套壳处理中…" icon:@"record" tint:nil busy:YES];
             [controller update];
         }
         else if (CFEqual(key, ST_REC_STATUS_CLEAR)) {
