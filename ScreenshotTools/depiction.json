@@ -17,7 +17,7 @@
         {
           "class": "DepictionTableTextView",
           "title": "版本",
-          "text": "1.0.1"
+          "text": "1.0.2"
         },
         {
           "class": "DepictionTableTextView",
@@ -35,6 +35,35 @@
       "class": "DepictionStackView",
       "tabname": "更新日志",
       "views": [
+        {
+          "class": "DepictionLayerView",
+          "views": [
+            {
+              "class": "DepictionLabelView",
+              "text": "1.0.2",
+              "fontSize": 17,
+              "fontWeight": "bold",
+              "alignment": 0,
+              "useMargins": true
+            },
+            {
+              "class": "DepictionLabelView",
+              "text": "2027.01.01",
+              "fontSize": 17,
+              "fontWeight": "regular",
+              "textColor": "#adadad",
+              "alignment": 2,
+              "useMargins": true
+            }
+          ]
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- 卡片动作圆弧修复\n- 新增弹窗提示开关功能\n- 长截图素材套壳四角显示bug"
+        },
+        {
+          "class": "DepictionSeparatorView"
+        },
         {
           "class": "DepictionLayerView",
           "views": [

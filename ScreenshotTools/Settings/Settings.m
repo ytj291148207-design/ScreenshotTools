@@ -1194,7 +1194,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [meta addArrangedSubview:subtitle];
 
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
-    badge.text = @"v1.0.1";
+    badge.text = @"v1.0.2";
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;
@@ -3403,8 +3403,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = @"口味调节";
     self.tableView.rowHeight = 54;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    if (section == 3) return (NSInteger)STNoticeCategoryKeys().count;
     if (section == 2) return 1;
     // 动作卡片组：图标颜色 + 图标大小 + 背景圆弧 + 图标炫光 + 图标模式
     // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
@@ -3414,6 +3415,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"动作卡片";
     if (section == 1) return @"选区框";
+    if (section == 3) return @"提示";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -3466,6 +3468,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
+- (void)noticeSwitchChanged:(UISwitch *)toggle {
+    NSString *category = STNoticeCategoryKeys()[(NSUInteger)toggle.tag];
+    NSString *key = [@"STNotice_" stringByAppendingString:category];
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
 - (void)iconScaleSliderChanged:(UISlider *)slider {
     CGFloat scale = MAX(0.6, MIN(1.4, slider.value));
     CFPreferencesSetAppValue(ST_BUTTON_ICON_SCALE_KEY,
@@ -3508,6 +3518,35 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 3) {
+        // 提示开关（最下面新卡片，夕熙定）：每类提示一个开关，
+        // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
+        // （套壳去向/扫码打开等）不在此列，照常弹。
+        NSArray<NSString *> *titles = @[@"复制提示", @"保存提示",
+            @"套壳提示", @"删除提示", @"编辑提示", @"进行中提示",
+            @"回退提示", @"失败提示", @"其他提示"];
+        NSArray<NSString *> *icons = @[@"copy", @"save", @"frame",
+            @"close", @"edit", @"progress", @"undo", @"warning", @"info"];
+        NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
+            UIColor.systemGreenColor, UIColor.systemOrangeColor,
+            UIColor.systemRedColor, UIColor.systemIndigoColor,
+            UIColor.systemTealColor, UIColor.systemPurpleColor,
+            UIColor.systemPinkColor, UIColor.systemGrayColor];
+        NSUInteger row = (NSUInteger)path.row;
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = titles[row];
+        content.image = STSettingIconNamedTinted(icons[row], 26.0, colors[row]);
+        cell.contentConfiguration = content;
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = STNoticeEnabled(STNoticeCategoryKeys()[row]);
+        toggle.tag = path.row;
+        toggle.accessibilityLabel = titles[row];
+        [toggle addTarget:self action:@selector(noticeSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
     if (path.section == 2) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"恢复默认";
@@ -3694,6 +3733,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         CFPreferencesSetAppValue(ST_BUTTON_ICON_SCALE_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_CARD_CORNER_RADIUS_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_BUTTON_DISPLAY_MODE_KEY, NULL, ST_DOMAIN);
+        for (NSString *category in STNoticeCategoryKeys()) {
+            NSString *key = [@"STNotice_" stringByAppendingString:category];
+            CFPreferencesSetAppValue((__bridge CFStringRef)key, NULL, ST_DOMAIN);
+        }
         CFPreferencesAppSynchronize(ST_DOMAIN);
         STPost(ST_CHANGED);
         [self.tableView reloadData];

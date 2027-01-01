@@ -811,15 +811,41 @@ BOOL STRotateShellForAspect(CGFloat shotAspect, UIImage **overlay, STQuad *q,
 
 // ------------------------------------------------ 透明通道蒙版开口
 // 壳图屏幕开口是透明的，机身轮廓外也是透明的，单看 alpha 分不清；
-// 从屏幕区中心在 quad 包围矩形内对 alpha<128 做连通域填充，填到的
-// 才是真开口（刘海/灵动岛不透明，自然排除）。擦除蒙版 alpha：
-// 开口内 = 壳图 alpha（抗锯齿边缘半透保留）；开口外且壳图透明
-// （圆角外/轮廓外）= 255 擦掉原图；开口外但壳图不透明（岛/边框）
+// 从屏幕区中心在 quad 包围矩形内做连通域填充，填到的才是真开口
+// （刘海/灵动岛 alpha 与边框同级，自然排除）。
+// 阈值不能写死 128：长截图素材有半透明壳——开口盖半透玻璃时
+// 开口 alpha 可 >=128，写死阈值整张蒙版放弃、原图方角漏在壳外；
+// 边框半透 alpha<128 时连通域又会穿过边框漏到四角、把角当开口
+// 不擦。改按壳图实际 alpha 自适应：中心区中位 alpha=开口级 Ac，
+// quad 外四边射线最大值中位=边框级 Ab，阈值取两者中点（普通壳
+// Ac=0/Ab=255 时即旧 128，行为不变）。
+// 另加壳外连通域兜底：从图边对 alpha<壳外阈值填充，填到的是机身
+// 轮廓外（四角漏出的原图方角就在这里），开口判不出时也照擦四角。
+// 擦除蒙版 alpha：开口内 = max(0, 壳alpha-Ac)（玻璃开口不挖内容、
+// 抗锯齿边缘半透保留）；壳外/开口外透明区 = 255-壳alpha（壳盖不住
+// 的原图擦掉，轮廓抗锯齿边缘平滑过渡）；边框/岛（alpha>=阈值）
 // = 0 不擦（壳图盖上即可，长图顶段盖不到岛时也不挖透明洞）。
 // 合成时原图先方框满屏贴 quad，再 destination-out 擦开口外，
 // 最后壳图盖上——方壳满屏、圆壳跟壳，不猜圆角半径。长截图素材
-// 的 screen 矩形与自有 cfg quad 同走此路。开口连通域太小（壳图
-// 无透明开口/半透玻璃盖住）返回 nil，调用方回退原合成不擦。
+// 的 screen 矩形与自有 cfg quad 同走此路。开口与壳外都判不出
+// （全不透明方壳等）才返回 nil，调用方回退原合成不擦。
+static int STAlphaMedian(const uint8_t *buf, size_t W,
+                         int rx0, int ry0, int rx1, int ry1, int step) {
+    size_t hist[256] = {0};
+    size_t total = 0;
+    for (int y = ry0; y < ry1; y += step)
+        for (int x = rx0; x < rx1; x += step) {
+            hist[buf[((size_t)y * W + (size_t)x) * 4 + 3]]++;
+            total++;
+        }
+    if (!total) return 0;
+    size_t acc = 0;
+    for (int a = 0; a < 256; a++) {
+        acc += hist[a];
+        if (acc * 2 >= total) return a;
+    }
+    return 255;
+}
 static CGImageRef STCreateEraseMask(CGImageRef frame, int x0, int y0,
                                     int x1, int y1) {
     size_t W = CGImageGetWidth(frame), H = CGImageGetHeight(frame);
@@ -827,61 +853,196 @@ static CGImageRef STCreateEraseMask(CGImageRef frame, int x0, int y0,
         x0 < 0 || y0 < 0 || x1 > (int)W || y1 > (int)H) return NULL;
     size_t screenArea = (size_t)(x1 - x0) * (size_t)(y1 - y0);
     uint8_t *buf = calloc(W * H * 4, 1);
-    uint8_t *visited = calloc(W * H, 1);
-    uint32_t *stack = malloc(screenArea * sizeof(uint32_t));
-    if (!buf || !visited || !stack) {
-        free(buf); free(visited); free(stack);
+    uint8_t *visited = calloc(W * H, 1);   // 开口连通域
+    uint8_t *exterior = calloc(W * H, 1);  // 壳外连通域
+    uint32_t *stack = malloc(W * H * sizeof(uint32_t));
+    if (!buf || !visited || !exterior || !stack) {
+        free(buf); free(visited); free(exterior); free(stack);
         return NULL;
     }
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(buf, W, H, 8, W * 4, cs,
                                              kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(cs);
-    if (!ctx) { free(buf); free(visited); free(stack); return NULL; }
+    if (!ctx) {
+        free(buf); free(visited); free(exterior); free(stack);
+        return NULL;
+    }
     // bitmap buffer 首行 = 壳图顶行（与长截图插件实测同一约定）。
     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)W, (CGFloat)H), frame);
     CGContextRelease(ctx);
-    int seedX = (x0 + x1) / 2, seedY = (y0 + y1) / 2;
-    if (buf[((size_t)seedY * W + (size_t)seedX) * 4 + 3] >= 128) {
-        seedX = -1;
-        int midY = (y0 + y1) / 2, midX = (x0 + x1) / 2;
-        for (int x = x0; x < x1 && seedX < 0; x++)
-            if (buf[((size_t)midY * W + (size_t)x) * 4 + 3] < 128) {
-                seedX = x; seedY = midY;
-            }
-        for (int y = y0; y < y1 && seedX < 0; y++)
-            if (buf[((size_t)y * W + (size_t)midX) * 4 + 3] < 128) {
-                seedX = midX; seedY = y;
-            }
-        if (seedX < 0) { free(buf); free(visited); free(stack); return NULL; }
+    // 开口级 Ac：quad 中心 1/5 区域 alpha 中位（避开岛/刘海）。
+    int qw = x1 - x0, qh = y1 - y0;
+    int ac = STAlphaMedian(buf, W,
+        x0 + qw * 2 / 5, y0 + qh * 2 / 5,
+        x0 + qw * 3 / 5, y0 + qh * 3 / 5, 2);
+    // 边框级 Ab：quad 四边外 1/4、1/2、3/4 处向外射线的 alpha
+    // 最大值，取 12 条射线中位（侧键/阴影不带偏）。quad 贴图边
+    // 无外侧像素的射线跳过；全跳过按不透明边框计。
+    int rayMax[12], rayCount = 0;
+    const double frac[3] = {0.25, 0.5, 0.75};
+    for (int i = 0; i < 3; i++) {
+        int px = x0 + (int)(qw * frac[i]);
+        int py = y0 + (int)(qh * frac[i]);
+        int m;
+        if (y0 > 0) { // 上边框
+            m = 0;
+            for (int y = y0 - 1; y >= 0; y--)
+                m = MAX(m, buf[((size_t)y * W + (size_t)px) * 4 + 3]);
+            rayMax[rayCount++] = m;
+        }
+        if (y1 < (int)H) { // 下边框
+            m = 0;
+            for (int y = y1; y < (int)H; y++)
+                m = MAX(m, buf[((size_t)y * W + (size_t)px) * 4 + 3]);
+            rayMax[rayCount++] = m;
+        }
+        if (x0 > 0) { // 左边框
+            m = 0;
+            for (int x = x0 - 1; x >= 0; x--)
+                m = MAX(m, buf[((size_t)py * W + (size_t)x) * 4 + 3]);
+            rayMax[rayCount++] = m;
+        }
+        if (x1 < (int)W) { // 右边框
+            m = 0;
+            for (int x = x1; x < (int)W; x++)
+                m = MAX(m, buf[((size_t)py * W + (size_t)x) * 4 + 3]);
+            rayMax[rayCount++] = m;
+        }
     }
-    size_t sp = 0, count = 0;
-    size_t seed = (size_t)seedY * W + (size_t)seedX;
-    visited[seed] = 1;
-    stack[sp++] = (uint32_t)seed;
-    while (sp > 0) {
-        size_t idx = stack[--sp];
-        count++;
-        long x = (long)(idx % W), y = (long)(idx / W);
-        const long dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-        for (int i = 0; i < 4; i++) {
-            long nx = x + dx[i], ny = y + dy[i];
-            // 只在 quad 包围矩形内填充：轮廓外透明区填不到，不漏角。
-            if (nx < x0 || nx >= x1 || ny < y0 || ny >= y1) continue;
-            size_t n = (size_t)ny * W + (size_t)nx;
-            if (visited[n] || buf[n * 4 + 3] >= 128) continue;
-            visited[n] = 1;
-            stack[sp++] = (uint32_t)n;
+    int ab = 255;
+    if (rayCount) {
+        for (int i = 0; i < rayCount; i++)
+            for (int j = i + 1; j < rayCount; j++)
+                if (rayMax[j] < rayMax[i]) {
+                    int t = rayMax[i]; rayMax[i] = rayMax[j]; rayMax[j] = t;
+                }
+        ab = rayMax[rayCount / 2];
+    }
+    // 壳外级 Ae：四角小块 alpha 中位（取四角中最小者，壳贴角时
+    // 另三角仍是壳外）。与 Ab 差太小则壳外判不出，不做壳外填充。
+    int patch = (int)MIN(MIN(W, H) / 20, 16);
+    if (patch < 2) patch = 2;
+    int ae = 255;
+    const int cornerX[4] = {0, (int)W - patch, 0, (int)W - patch};
+    const int cornerY[4] = {0, 0, (int)H - patch, (int)H - patch};
+    for (int i = 0; i < 4; i++)
+        ae = MIN(ae, STAlphaMedian(buf, W, cornerX[i], cornerY[i],
+                                   cornerX[i] + patch,
+                                   cornerY[i] + patch, 1));
+    BOOL openingKnown = ab - ac >= 24;
+    int openThreshold = openingKnown ? ac + (ab - ac) / 2 : 256;
+    BOOL exteriorKnown = ab - ae >= 24;
+    int extThreshold = exteriorKnown ? ae + (ab - ae) / 2 : 0;
+    // 开口连通域：种子在 quad 中央区找 alpha 最接近 Ac 的像素
+    // （玻璃开口中心被反光/岛占时也不落进四角透明袋）。
+    size_t count = 0;
+    if (openingKnown) {
+        int seedX = -1, seedY = -1, bestDiff = 256;
+        for (int y = y0 + qh / 4; y < y0 + qh * 3 / 4; y += 2)
+            for (int x = x0 + qw / 4; x < x0 + qw * 3 / 4; x += 2) {
+                int a = buf[((size_t)y * W + (size_t)x) * 4 + 3];
+                if (a >= openThreshold) continue;
+                int diff = abs(a - ac);
+                if (diff < bestDiff) {
+                    bestDiff = diff; seedX = x; seedY = y;
+                }
+            }
+        if (seedX >= 0) {
+            size_t sp = 0;
+            size_t seed = (size_t)seedY * W + (size_t)seedX;
+            visited[seed] = 1;
+            stack[sp++] = (uint32_t)seed;
+            while (sp > 0) {
+                size_t idx = stack[--sp];
+                count++;
+                long x = (long)(idx % W), y = (long)(idx / W);
+                const long dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+                for (int i = 0; i < 4; i++) {
+                    long nx = x + dx[i], ny = y + dy[i];
+                    // 只在 quad 包围矩形内填充；自适应阈值下半透
+                    // 边框也挡得住，不穿边框漏到四角。
+                    if (nx < x0 || nx >= x1 || ny < y0 || ny >= y1)
+                        continue;
+                    size_t n = (size_t)ny * W + (size_t)nx;
+                    if (visited[n] ||
+                        buf[n * 4 + 3] >= openThreshold) continue;
+                    visited[n] = 1;
+                    stack[sp++] = (uint32_t)n;
+                }
+            }
+        }
+    }
+    BOOL openingOK = count >= screenArea / 5;
+    // 壳外连通域：图边 alpha<壳外阈值的像素为种子全图填充，
+    // 机身轮廓（alpha>=阈值）挡住；四角方角漏光区在此域内。
+    size_t extCount = 0;
+    if (exteriorKnown) {
+        size_t sp = 0;
+        for (size_t x = 0; x < W; x++) {
+            size_t top = x, bottom = (H - 1) * W + x;
+            if (buf[top * 4 + 3] < extThreshold && !exterior[top]) {
+                exterior[top] = 1; stack[sp++] = (uint32_t)top;
+            }
+            if (buf[bottom * 4 + 3] < extThreshold && !exterior[bottom]) {
+                exterior[bottom] = 1; stack[sp++] = (uint32_t)bottom;
+            }
+        }
+        for (size_t y = 0; y < H; y++) {
+            size_t left = y * W, right = y * W + (W - 1);
+            if (buf[left * 4 + 3] < extThreshold && !exterior[left]) {
+                exterior[left] = 1; stack[sp++] = (uint32_t)left;
+            }
+            if (buf[right * 4 + 3] < extThreshold && !exterior[right]) {
+                exterior[right] = 1; stack[sp++] = (uint32_t)right;
+            }
+        }
+        while (sp > 0) {
+            size_t idx = stack[--sp];
+            extCount++;
+            long x = (long)(idx % W), y = (long)(idx / W);
+            const long dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+            for (int i = 0; i < 4; i++) {
+                long nx = x + dx[i], ny = y + dy[i];
+                if (nx < 0 || nx >= (long)W || ny < 0 || ny >= (long)H)
+                    continue;
+                size_t n = (size_t)ny * W + (size_t)nx;
+                if (exterior[n] || buf[n * 4 + 3] >= extThreshold)
+                    continue;
+                exterior[n] = 1;
+                stack[sp++] = (uint32_t)n;
+            }
         }
     }
     free(stack);
-    if (count < screenArea / 5) { free(buf); free(visited); return NULL; }
+    NSLog(@"[ScreenshotTools] erase mask ac=%d ab=%d ae=%d "
+          @"openT=%d extT=%d opening=%zu/%zu exterior=%zu",
+          ac, ab, ae, openThreshold, extThreshold,
+          count, screenArea, extCount);
+    if (!openingOK && !extCount) {
+        free(buf); free(visited); free(exterior);
+        return NULL;
+    }
     for (size_t i = 0; i < W * H; i++) {
         uint8_t a = buf[i * 4 + 3];
+        int erase;
+        if (visited[i] && openingOK)
+            erase = MAX(0, (int)a - ac);
+        else if (exterior[i])
+            erase = 255 - a;
+        else if (openingOK && a < openThreshold &&
+                 (long)(i % W) >= x0 && (long)(i % W) < x1 &&
+                 (long)(i / W) >= y0 && (long)(i / W) < y1)
+            // quad 内开口外透明袋（圆角外）：壳盖不住，擦掉原图。
+            // 开口判不出时不走此路，防把玻璃开口内容整片挖掉。
+            erase = 255 - a;
+        else
+            erase = 0;
         buf[i * 4] = 0; buf[i * 4 + 1] = 0; buf[i * 4 + 2] = 0;
-        buf[i * 4 + 3] = visited[i] ? a : (a < 128 ? 255 : 0);
+        buf[i * 4 + 3] = (uint8_t)MIN(255, erase);
     }
     free(visited);
+    free(exterior);
     cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef outCtx = CGBitmapContextCreate(buf, W, H, 8, W * 4, cs,
                                                 kCGImageAlphaPremultipliedLast);

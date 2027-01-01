@@ -2622,7 +2622,7 @@ static void STToolTranslate(NSString *textPath, NSString *targetLocaleId,
 // 一段，客户端读到无版本号即知是旧进程。注意版本号在多次
 // 编译间不变，区分新旧进程仍以 pid 变化为准（postinst 比对）。
 // 心跳构建标识用于确认当前重启进程包含输出校验与裁图日志。
-static const char *STToolVersion = "1.0.1-source5";
+static const char *STToolVersion = "1.0.2-source5";
 
 static void STToolHeartbeat(void) {
     NSString *heartbeat = [STToolSharedDir()

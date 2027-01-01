@@ -97,6 +97,7 @@ static void STPresentBGMChooser(NSArray<NSURL *> *bgms, STBGMChoiceHandler handl
 }
 
 static void STShowResultAlert(NSString *title, NSString *message) {
+    if (!STNoticeAllowedForText(message.length ? message : title)) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         STDismissSystemAlert();

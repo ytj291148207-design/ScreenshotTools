@@ -2852,7 +2852,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 // 失败/需确认提示走系统弹窗；成功提示走自动消失小胶囊
 // （showSuccessToast），不用点确定（夕熙定）。
 - (void)showToast:(NSString *)message {
-    if (!message.length) return;
+    if (!message.length || !STNoticeAllowedForText(message)) return;
     __block UIViewController *presenter = self;
     while (presenter.presentedViewController)
         presenter = presenter.presentedViewController;
@@ -2879,7 +2879,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 // 成功小提示：编辑器内胶囊只显示、自动消失，不用点确定
 // （夕熙定）。挂编辑器视图底部，不吃触摸、不抢焦点。
 - (void)showSuccessToast:(NSString *)message {
-    if (!message.length) return;
+    if (!message.length || !STNoticeAllowedForText(message)) return;
     UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
     label.text = message;
     label.font = [UIFont systemFontOfSize:14
@@ -5040,7 +5040,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
 }
 
 - (void)showAlertTitle:(NSString *)title message:(NSString *)message {
-    if (self.finished) return;
+    if (self.finished || !STNoticeEnabled(@"failure")) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.finished) return;
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -5059,7 +5059,9 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     if (self.framed && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
         [self deleteOriginalScreenshotWithCompletion:^(BOOL ok, NSString *message) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!ok) {
+                if (!ok && !STNoticeEnabled(@"failure")) {
+                    [weakSelf finishEditor];
+                } else if (!ok) {
                     UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
                     [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf finishEditor]; }]];
                     [weakSelf presentViewController:fail animated:YES completion:nil];

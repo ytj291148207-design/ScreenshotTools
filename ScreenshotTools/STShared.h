@@ -559,7 +559,9 @@ static inline NSString *STButtonDisplayModeTitle(NSInteger mode) {
     return @"图标+文字";
 }
 // 动作卡片/底部条背景圆弧半径（口味调节滑杆 0–36pt，默认 24 现值；
-// 0 = 方角，36 = 大圆弧，底部条高 56 超过半高自然成胶囊端）。
+// 0 = 方角，36 = 大圆弧。设定值可超底部条半高 28，套用时须按
+// 各条实际尺寸钳到短边一半，否则连续圆角交叉成尖眼形，
+// 见 STFreezeSelect.m STClampedBarCornerRadius）。
 static inline CGFloat STActionCardCornerRadius(void) {
     STSyncPreferences();
     id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_CARD_CORNER_RADIUS_KEY, ST_DOMAIN));
@@ -1150,6 +1152,64 @@ static inline BOOL STDoodleAutoCorrectEnabled(void) {
 static inline CGFloat STDoodleAutoCorrectDelay(void) {
     return MAX(0.0, MIN(1.0,
         STFloatValue(ST_DOODLE_AUTO_CORRECT_DELAY_KEY, 0.3)));
+}
+// 提示开关（口味调节最下面「提示」卡片，夕熙定）：插件的
+// 弹窗/胶囊提示按类可关，默认全开。分类口径：
+// copy 复制（已复制/已复制译文/原文/链接/电话/数字/N段）、
+// save 保存（已保存到相册）、frame 套壳（已套壳…/录屏套壳
+// 完成/已取消套壳）、delete 删除（已删除）、edit 编辑（已裁切/
+// 编辑器已打开）、progress 进行中（识别中…/翻译中…/处理中…）、
+// fallback 回退（已改用/已走/失败已用…）、failure 失败（失败/
+// 无法/未安装/不支持/未填写等）、other 其他（目标语言/拖动边角
+// 等没归类的）。需用户选择的弹窗（套壳去向/扫码打开/目标语言
+// 选择/BGM 选择）和设置页里的测试结果不算提示，不受开关管。
+static inline NSArray<NSString *> *STNoticeCategoryKeys(void) {
+    return @[@"copy", @"save", @"frame", @"delete", @"edit",
+             @"progress", @"fallback", @"failure", @"other"];
+}
+static inline BOOL STNoticeEnabled(NSString *category) {
+    STSyncPreferences();
+    NSString *key = [@"STNotice_" stringByAppendingString:category];
+    return STFlag((__bridge CFStringRef)key, YES);
+}
+static inline NSString *STNoticeCategoryForText(NSString *text) {
+    if (!text.length) return @"other";
+    // 回退先判：文案常带「失败」二字（X失败，已用Y）。
+    if ([text containsString:@"已改用"] ||
+        [text containsString:@"已走"] ||
+        [text containsString:@"回退"] ||
+        [text containsString:@"失败，已用"] ||
+        [text containsString:@"失败,已用"] ||
+        [text containsString:@"未走"])
+        return @"fallback";
+    if ([text hasSuffix:@"…"] ||
+        [text containsString:@"处理中"] ||
+        [text containsString:@"识别中"] ||
+        [text containsString:@"翻译中"] ||
+        [text containsString:@"生成中"])
+        return @"progress";
+    // 未安装…已复制链接是失败告知，不算复制成功。
+    if ([text hasPrefix:@"未安装"] || [text containsString:@"失败"] ||
+        [text containsString:@"无法"] || [text containsString:@"不支持"] ||
+        [text containsString:@"未填写"] || [text containsString:@"未识别"] ||
+        [text containsString:@"没有"] || [text containsString:@"暂无"] ||
+        [text containsString:@"无效"] || [text containsString:@"不存在"] ||
+        [text containsString:@"请先"] || [text containsString:@"请在设置"] ||
+        [text containsString:@"未开启"] || [text containsString:@"未选择"] || [text containsString:@"打不开"] ||
+        [text containsString:@"权限"])
+        return @"failure";
+    if ([text containsString:@"已复制"]) return @"copy";
+    if ([text containsString:@"套壳"]) return @"frame";
+    if ([text containsString:@"已保存"]) return @"save";
+    if ([text containsString:@"已删除"]) return @"delete";
+    if ([text containsString:@"已裁切"] ||
+        [text containsString:@"编辑器已打开"])
+        return @"edit";
+    return @"other";
+}
+static inline BOOL STNoticeAllowedForText(NSString *text) {
+    if (!text.length) return NO;
+    return STNoticeEnabled(STNoticeCategoryForText(text));
 }
 static inline BOOL STEnabled(CFStringRef key) {
     if (CFEqual(key, ST_MASTER_KEY)) return STMasterEnabled();

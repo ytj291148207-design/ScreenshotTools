@@ -1444,6 +1444,14 @@ static void STStoreSelection(CGRect rect) {
 static const CGFloat STCardHeaderH = 44.0;
 static const CGFloat STCardToolsH = 62.0;
 static const CGFloat STCardButtonW = 54.0;
+// 背景圆弧钳制：半径超过短边一半时连续圆角上下弧交叉，
+// 两头挤成尖眼形（底部条高 56、圆弧 36 真机实测）。
+// 按各条实际尺寸钳到短边一半：动作卡片高 107 仍可真 36，
+// 底部条 36 时按 28 成标准胶囊端，不再尖头。
+static CGFloat STClampedBarCornerRadius(CGFloat radius, CGSize size) {
+    CGFloat limit = MIN(size.width, size.height) / 2.0;
+    return limit > 0 ? MIN(radius, limit) : radius;
+}
 
 // 按显示模式排按键内图标/文字：纯图标只显图标居中，纯文字只显
 // 文字居中（字号共用图标大小缩放，基准 16pt），图标+文字旧布局
@@ -1502,7 +1510,9 @@ static const CGFloat STCardButtonW = 54.0;
     _cardSizeLabel = nil; _cardHistoryButton = nil;
     _cardCloseButton = nil; _cardDivider = nil;
     _bar = [[UIView alloc] initWithFrame:CGRectZero];
-    _bar.layer.cornerRadius = STActionCardCornerRadius();
+    _bar.layer.cornerRadius = STClampedBarCornerRadius(
+        STActionCardCornerRadius(),
+        CGSizeMake(CGFLOAT_MAX, STCardHeaderH + 1 + STCardToolsH));
     _bar.layer.cornerCurve = kCACornerCurveContinuous;
     _bar.layer.shadowColor = UIColor.blackColor.CGColor;
     _bar.layer.shadowOpacity = 0.18;
@@ -1510,7 +1520,9 @@ static const CGFloat STCardButtonW = 54.0;
     _bar.layer.shadowOffset = CGSizeMake(0, 4);
     _bar.hidden = YES;
     _cardClip = [[UIView alloc] initWithFrame:CGRectZero];
-    _cardClip.layer.cornerRadius = STActionCardCornerRadius();
+    _cardClip.layer.cornerRadius = STClampedBarCornerRadius(
+        STActionCardCornerRadius(),
+        CGSizeMake(CGFLOAT_MAX, STCardHeaderH + 1 + STCardToolsH));
     _cardClip.layer.cornerCurve = kCACornerCurveContinuous;
     _cardClip.clipsToBounds = YES;
     [_bar addSubview:_cardClip];
@@ -1811,11 +1823,22 @@ static const char STGlowOriginalImageKey;
         if ([frame getRed:&r green:&g blue:&b alpha:&a])
             accent = [UIColor colorWithRed:r * 0.55 green:g * 0.55 blue:b * 0.55 alpha:1];
     }
-    // 背景圆弧跟随口味调节（0 方角–36 大圆弧），卡片/裁剪层/底部条同值。
+    // 背景圆弧跟随口味调节（0 方角–36 大圆弧），卡片/裁剪层/底部条
+    // 同一设定值，但各自按实际尺寸钳到短边一半防尖头（见
+    // STClampedBarCornerRadius）；未布局时用固定高兜底，
+    // layoutBarAnimated/layoutBottomBar 布局后再按真尺寸钳一次。
     CGFloat cardRadius = STActionCardCornerRadius();
-    _bar.layer.cornerRadius = cardRadius;
-    _cardClip.layer.cornerRadius = cardRadius;
-    _bottomBar.layer.cornerRadius = cardRadius;
+    CGSize cardSize = _bar.bounds.size;
+    if (cardSize.height <= 0)
+        cardSize = CGSizeMake(CGFLOAT_MAX, STCardHeaderH + 1 + STCardToolsH);
+    CGFloat clampedCard = STClampedBarCornerRadius(cardRadius, cardSize);
+    _bar.layer.cornerRadius = clampedCard;
+    _cardClip.layer.cornerRadius = clampedCard;
+    CGSize bottomSize = _bottomBar.bounds.size;
+    if (bottomSize.height <= 0)
+        bottomSize = CGSizeMake(CGFLOAT_MAX, 56.0);
+    _bottomBar.layer.cornerRadius =
+        STClampedBarCornerRadius(cardRadius, bottomSize);
     _cardClip.backgroundColor = cardBG;
     _cardSizeLabel.textColor = accent;
     _cardDivider.backgroundColor = [fg colorWithAlphaComponent:0.12];
@@ -1890,7 +1913,9 @@ static const char STGlowOriginalImageKey;
 - (void)buildBottomBar {
     if (_instant) return;
     _bottomBar = [[UIView alloc] initWithFrame:CGRectZero];
-    _bottomBar.layer.cornerRadius = STActionCardCornerRadius(); // 与动作卡片同圆角/背景色（applyAppearance）
+    // 与动作卡片同设定圆弧/背景色（applyAppearance），按条高 56 钳制防尖头。
+    _bottomBar.layer.cornerRadius = STClampedBarCornerRadius(
+        STActionCardCornerRadius(), CGSizeMake(CGFLOAT_MAX, 56.0));
     _bottomBar.layer.cornerCurve = kCACornerCurveContinuous;
     _bottomBar.layer.shadowColor = UIColor.blackColor.CGColor;
     _bottomBar.layer.shadowOpacity = 0.18;
@@ -2012,6 +2037,9 @@ static const char STGlowOriginalImageKey;
     _bottomBar.center = CGPointMake(CGRectGetMidX(footprint),
                                     CGRectGetMidY(footprint));
     _bottomBar.transform = CGAffineTransformMakeRotation(_chromeRotation);
+    // 按真尺寸钳圆弧：36 时钳到半高 28 成胶囊端，不尖头。
+    _bottomBar.layer.cornerRadius = STClampedBarCornerRadius(
+        STActionCardCornerRadius(), _bottomBar.bounds.size);
     // 显示键等分条宽：6 键小屏（320pt）每键约 50pt 压缩适配，键少时条随之变窄居中。
     CGFloat bw = _bottomBar.bounds.size.width /
         (CGFloat)MAX(_bottomBarButtonCount, (NSUInteger)1), barH = 56;
@@ -2393,6 +2421,11 @@ static const char STGlowOriginalImageKey;
     _bar.center = center;
     _bar.transform = CGAffineTransformMakeRotation(_chromeRotation);
     _cardClip.frame = _bar.bounds;
+    // 按真尺寸钳圆弧（宽变窄时也不超短边一半）。
+    CGFloat clampedRadius = STClampedBarCornerRadius(
+        STActionCardCornerRadius(), _bar.bounds.size);
+    _bar.layer.cornerRadius = clampedRadius;
+    _cardClip.layer.cornerRadius = clampedRadius;
     // 卡片宽/图标缩放未变时内容 frame 不用重排（每次松手
     // showBar 都全量遍历按键设 frame 是动作卡片迟滞一环）；
     // 让位判定仍每次跑。
@@ -5774,7 +5807,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // 走 showSuccessToast 自动消失小胶囊、不用点确定（夕熙定）。
 // 卡片面板（OCR/历史/动作条）保留。
 - (void)showToast:(NSString *)text {
-    if (!text.length) return;
+    if (!text.length || !STNoticeAllowedForText(text)) return;
     if ([text hasSuffix:@"…"]) { [self showProgressToast:text]; return; }
     if (![self stIsSpringBoardProcess]) {
         [self stHostShowToast:text progress:NO];
@@ -5837,7 +5870,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 // 进行中提示（识别中…/翻译中…）是 HUD 不是弹窗：保留小胶囊，
 // 免得系统弹窗挡住随后打开的 OCR/翻译卡片面板（面板保留自绘）。
 - (void)showProgressToast:(NSString *)text {
-    if (!text.length) return;
+    if (!text.length || !STNoticeAllowedForText(text)) return;
     if (![self stIsSpringBoardProcess]) {
         [self stHostShowToast:text progress:YES];
         return;
@@ -11998,6 +12031,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 - (void)showScrollshotMissingAlert {
+    if (!STNoticeEnabled(@"failure")) return;
     // 未装滚动长截图：弹窗提示去下载。框选会话不退出，关弹窗后
     // 可继续其他动作；_scrollshotAlertUp 防连点重复弹窗，呈现失败
     // （已有弹窗在场等）清标记并退回 toast，不无反应。
@@ -12023,6 +12057,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 - (void)showScrollshotLandscapeUnsupportedAlert {
+    if (!STNoticeEnabled(@"failure")) return;
     // 横屏点长截图：系统弹窗提示不支持此界面。框选会话不退出、
     // 选区保留，关弹窗后可继续其他动作或点关闭退出；与未装弹窗
     // 共用 _scrollshotAlertUp 防连点重复弹窗，呈现失败退回 toast。

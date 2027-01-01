@@ -210,6 +210,7 @@ void STIncludeInSnapshotRecursive(UIView *view) {
 // 成功：顶部胶囊只显示、自动消失，不用点确定（夕熙定）。
 // 失败：仍系统弹窗明说，免错过失败原因。
 - (void)toastResult:(NSString *)message ok:(BOOL)ok {
+    if (!STNoticeAllowedForText(message)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSUInteger generation = ++self.toastGeneration;
         if (!ok) {
@@ -267,7 +268,12 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STWatermarkEnabled", @"STWatermarkMode", @"STWatermarkBlendMode",
                                   @"STWatermarkOpacity", @"STWatermarkBlurRadius",
                                   @"STWatermarkShotEnabled", @"STWatermarkFrameEnabled",
-                                  @"STWatermarkLongEnabled", @"STWatermarkRecEnabled"];
+                                  @"STWatermarkLongEnabled", @"STWatermarkRecEnabled",
+                                  @"STNotice_copy", @"STNotice_save",
+                                  @"STNotice_frame", @"STNotice_delete",
+                                  @"STNotice_edit", @"STNotice_progress",
+                                  @"STNotice_fallback", @"STNotice_failure",
+                                  @"STNotice_other"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {
@@ -952,7 +958,8 @@ static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef
             [controller update];
         }
         else if (CFEqual(key, ST_REC_STATUS)) {
-            [controller showStatusText:@"录屏套壳处理中…" icon:@"record" tint:nil busy:YES];
+            if (STNoticeEnabled(@"progress"))
+                [controller showStatusText:@"录屏套壳处理中…" icon:@"record" tint:nil busy:YES];
             [controller update];
         }
         else if (CFEqual(key, ST_REC_STATUS_CLEAR)) {

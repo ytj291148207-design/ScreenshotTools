@@ -51,7 +51,7 @@ import pathlib,re,sys
 p=pathlib.Path(sys.argv[1]); s=p.read_text()
 s=re.sub(r'(?m)^Architecture:.*$','Architecture: iphoneos-arm64e',s)
 # 版本号不带 +roothide 后缀（主人定版）：隐根包与无根包同为
-# 纯版本号（如 1.0.1），靠 Architecture iphoneos-arm64e 区分。
+# 纯版本号（如 1.0.2），靠 Architecture iphoneos-arm64e 区分。
 s=re.sub(r'(?m)^Version: ([^+\s]+)(?:\+roothide)?[ \t]*$',r'Version: \1',s)
 # Sileo 图标走 control 的 https 远程图（file:// 本地图 Sileo 不读，
 # 隐根 jbroot 随机路径更写不死），无根/隐根共用同一 URL，不改写。
