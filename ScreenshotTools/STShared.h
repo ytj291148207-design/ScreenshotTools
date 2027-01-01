@@ -320,6 +320,23 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_LOCK_LONG_TRIGGER_ENABLED_KEY CFSTR("STLockLongTriggerEnabled")
 #define ST_LOCK_LONG_DURATION_KEY CFSTR("STLockLongDuration")
 #define ST_LOCK_LONG_MODE_KEY CFSTR("STLockLongMode")
+// 状态栏区域触发（触发模式页「状态栏」组，夕熙定）：左右区域
+// 各自开关+宽度自定义，调试红框显示区域范围；四种手势
+// （点击/长按/左滑/右滑）各自选动作，默认只有左侧开、
+// 长按=标准模式，其余手势默认关闭不抢系统行为（点状态栏
+// 回顶、下拉通知照常，手势只观察不拦截触摸）。
+// 动作值：0 关闭 / 1 标准 / 2 即时 / 3 冻结 / 4 套壳 /
+// 5 编辑 / 6 历史 / 7 全屏翻译 / 8 全屏扫码 / 9 长截图。
+#define ST_STATUS_BAR_LEFT_ENABLED_KEY CFSTR("STStatusBarLeftEnabled")
+#define ST_STATUS_BAR_RIGHT_ENABLED_KEY CFSTR("STStatusBarRightEnabled")
+#define ST_STATUS_BAR_LEFT_WIDTH_KEY CFSTR("STStatusBarLeftWidth")
+#define ST_STATUS_BAR_RIGHT_WIDTH_KEY CFSTR("STStatusBarRightWidth")
+#define ST_STATUS_BAR_DURATION_KEY CFSTR("STStatusBarLongDuration")
+#define ST_STATUS_BAR_DEBUG_KEY CFSTR("STStatusBarDebugFrame")
+#define ST_STATUS_BAR_TAP_ACTION_KEY CFSTR("STStatusBarTapAction")
+#define ST_STATUS_BAR_LONG_ACTION_KEY CFSTR("STStatusBarLongAction")
+#define ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY CFSTR("STStatusBarSwipeLeftAction")
+#define ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY CFSTR("STStatusBarSwipeRightAction")
 // 编辑工具（设置首页「编辑工具」页）：工具栏顺序存 STTool 代码排列
 // （默认 移动/涂鸦/箭头/打码/方框/高亮/文字/放大镜/裁切/撤销/重做/复制）；
 // 涂鸦自动修正默认开（苹果备忘录式）：手指按住停顿满设定秒数才把
@@ -1199,6 +1216,37 @@ static inline CGFloat STLockLongDuration(void) {
 static inline NSInteger STLockLongMode(void) {
     NSInteger mode = (NSInteger)STFloatValue(ST_LOCK_LONG_MODE_KEY, 1);
     return (mode >= 1 && mode <= 3) ? mode : 1;
+}
+static inline BOOL STStatusBarLeftEnabled(void) {
+    return STFlag(ST_STATUS_BAR_LEFT_ENABLED_KEY, YES);
+}
+static inline BOOL STStatusBarRightEnabled(void) {
+    return STFlag(ST_STATUS_BAR_RIGHT_ENABLED_KEY, NO);
+}
+static inline CGFloat STStatusBarLeftWidth(void) {
+    return MAX(40.0, MIN(200.0,
+        STFloatValue(ST_STATUS_BAR_LEFT_WIDTH_KEY, 110.0)));
+}
+static inline CGFloat STStatusBarRightWidth(void) {
+    return MAX(40.0, MIN(200.0,
+        STFloatValue(ST_STATUS_BAR_RIGHT_WIDTH_KEY, 110.0)));
+}
+static inline CGFloat STStatusBarDuration(void) {
+    return MAX(0.1, MIN(1.0,
+        STFloatValue(ST_STATUS_BAR_DURATION_KEY, 0.5)));
+}
+static inline BOOL STStatusBarDebugFrame(void) {
+    return STFlag(ST_STATUS_BAR_DEBUG_KEY, NO);
+}
+static inline NSInteger STStatusBarAction(CFStringRef key,
+                                          NSInteger defaultAction) {
+    NSInteger action = (NSInteger)STFloatValue(key, defaultAction);
+    return (action >= 0 && action <= 9) ? action : defaultAction;
+}
+static inline NSArray<NSString *> *STStatusBarActionTitles(void) {
+    return @[@"关闭", @"标准模式", @"即时模式", @"冻结模式",
+             @"套壳", @"编辑", @"历史", @"全屏翻译",
+             @"全屏扫码", @"长截图"];
 }
 static inline BOOL STDoodleAutoCorrectEnabled(void) {
     return STFlag(ST_DOODLE_AUTO_CORRECT_KEY, YES);

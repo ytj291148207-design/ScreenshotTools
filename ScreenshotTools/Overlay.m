@@ -33,6 +33,17 @@ extern CFNotificationCenterRef CFNotificationCenterGetDistributedCenter(void);
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
 @end
 
+// 状态栏区域调试红框的根控制器：旋转/尺寸变化时重排红框。
+static void STLayoutStatusBarDebugFrame(void);
+@interface STStatusDebugController : UIViewController
+@end
+@implementation STStatusDebugController
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    STLayoutStatusBarDebugFrame();
+}
+@end
+
 static STOverlayWindow *window;
 static STOverlayController *controller;
 
@@ -691,7 +702,7 @@ static BOOL STCustomTriggerDeviceLocked(void) {
     return NO;
 }
 
-static void STTriggerCustomScreenshot(NSString *source) {
+static void STTriggerCustomScreenshotMode(NSString *source, NSInteger mode) {
     void (^run)(void) = ^{
         STSyncPreferences();
         if (!STMasterEnabled() || STCustomTriggerDeviceLocked()) return;
@@ -702,7 +713,6 @@ static void STTriggerCustomScreenshot(NSString *source) {
             [STFreezeSelectController cancelCrop]; // 会话中再触发 = 取消
             return;
         }
-        NSInteger mode = STLockLongMode(); // 锁屏长按独立模式，默认标准
         NSLog(@"[ScreenshotTools] custom trigger: %@", source);
         if (mode == 1) {
             [STFreezeSelectController beginStandardCrop];
@@ -744,8 +754,12 @@ static void STCancelLockLong(void) {
 }
 
 // 设置变化：锁屏计时作废。
+static void STUpdateStatusBarDebugFrame(void);
+static void STCancelStatusBarGesture(void);
 static void STCustomTriggersSettingsChanged(void) {
     STCancelLockLong();
+    STCancelStatusBarGesture();
+    STUpdateStatusBarDebugFrame();
 }
 
 static BOOL STPhysicalButtonHook(id self, SEL _cmd, id event) {
@@ -782,7 +796,7 @@ static BOOL STPhysicalButtonHook(id self, SEL _cmd, id event) {
                                 if (!gSTLockDown || !gSTLockLongArmed ||
                                     gSTLockGeneration != generation) return;
                                 gSTLockLongArmed = NO;
-                                STTriggerCustomScreenshot(@"lock long press");
+                                STTriggerCustomScreenshotMode(@"lock long press", STLockLongMode());
                             });
                         }
                     } else {
@@ -840,6 +854,274 @@ static void STInstallCustomTriggers(void) {
     } else {
         NSLog(@"[ScreenshotTools] physical button trigger hook unavailable");
     }
+}
+
+
+// ---- 状态栏左右区域：点击/长按/左滑/右滑 ----
+// 触发模式页「状态栏」组自定义：左右区域开关+宽度、调试红框、
+// 四手势各自选动作。实现只观察 SpringBoard 收到的触摸事件
+// （UIApplication sendEvent: 钩子，原实现照常放行），不加
+// 覆盖层吃触摸：点状态栏回顶、下拉通知/控制中心行为不变。
+// 默认左侧开（左上角时间长按=标准模式）、右侧关，其余手势
+// 动作默认关闭。区域高=状态栏高，宽按设置（40–200pt）。
+static BOOL gSTStatusHookInstalled = NO;
+static BOOL gSTStatusTracking = NO;
+static BOOL gSTStatusFired = NO;
+static CGPoint gSTStatusStart = {0, 0};
+static CFTimeInterval gSTStatusStartTime = 0;
+static NSUInteger gSTStatusGeneration = 0;
+static __weak UITouch *gSTStatusTouch = nil;
+static NSString *gSTStatusSide = @"left";
+
+static void STCancelStatusBarGesture(void) {
+    gSTStatusTracking = NO;
+    gSTStatusTouch = nil;
+    gSTStatusGeneration++;
+}
+
+static CGFloat STStatusBarRegionHeight(void) {
+    CGFloat height = 0;
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *scene = (UIWindowScene *)candidate;
+        if (scene.screen != UIScreen.mainScreen) continue;
+        height = MAX(height,
+            scene.statusBarManager.statusBarFrame.size.height);
+    }
+    if (height < 20) height = 54; // 灵动岛机型兜底
+    return MIN(height, 60);
+}
+
+// 动作执行：与 floatingView 工具同口径直达，不看 URL 开关。
+static void STRunStatusBarAction(NSInteger action, NSString *gesture) {
+    if (action <= 0) return;
+    STSyncPreferences();
+    if (!STMasterEnabled() || STCustomTriggerDeviceLocked()) return;
+    NSString *source = [NSString stringWithFormat:
+        @"status bar %@ %@", gSTStatusSide, gesture];
+    switch (action) {
+        case 1: case 2: case 3:
+            STTriggerCustomScreenshotMode(source, action);
+            break;
+        case 4: STRunURLFrameAction(); break;
+        case 5: {
+            UIImage *image = STURLCreateScreenImage();
+            if (!image || !image.CGImage) {
+                STShowURLToast(@"无法获取当前画面", NO);
+                return;
+            }
+            STShowEditorInWindowCaptured(image);
+            break;
+        }
+        case 6: [STFreezeSelectController showHistory]; break;
+        case 7: [STPinView showFullscreenTranslate]; break;
+        case 8: [STPinView showFullscreenScan]; break;
+        case 9: [STPinView startLongCapture]; break;
+        default: break;
+    }
+    NSLog(@"[ScreenshotTools] %@ action %ld", source, (long)action);
+}
+
+// 返回 0 左 / 1 右 / -1 不在已开区域。point 为窗口坐标。
+static NSInteger STStatusBarSideForPoint(CGPoint point, CGFloat width) {
+    if (point.y < 0 || point.y > STStatusBarRegionHeight()) return -1;
+    if (STStatusBarLeftEnabled() && point.x <= STStatusBarLeftWidth())
+        return 0;
+    if (STStatusBarRightEnabled() &&
+        point.x >= width - STStatusBarRightWidth())
+        return 1;
+    return -1;
+}
+
+static void STStatusBarTouchBegan(UITouch *touch, CGPoint point,
+                                  CGFloat width) {
+    STCancelStatusBarGesture();
+    STSyncPreferences();
+    if (!STMasterEnabled()) return;
+    NSInteger side = STStatusBarSideForPoint(point, width);
+    if (side < 0) return;
+    gSTStatusTracking = YES;
+    gSTStatusFired = NO;
+    gSTStatusTouch = touch;
+    gSTStatusStart = point;
+    gSTStatusStartTime = CACurrentMediaTime();
+    gSTStatusSide = side == 0 ? @"left" : @"right";
+    NSInteger longAction = STStatusBarAction(
+        ST_STATUS_BAR_LONG_ACTION_KEY, 1);
+    if (longAction <= 0) return;
+    NSUInteger generation = ++gSTStatusGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(STStatusBarDuration() * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gSTStatusTracking || gSTStatusFired ||
+            gSTStatusGeneration != generation) return;
+        gSTStatusFired = YES;
+        STRunStatusBarAction(longAction, @"long press");
+    });
+}
+
+static void STStatusBarTouchMoved(UITouch *touch, CGPoint point) {
+    if (!gSTStatusTracking || touch != gSTStatusTouch ||
+        gSTStatusFired) return;
+    CGFloat dx = point.x - gSTStatusStart.x;
+    CGFloat dy = point.y - gSTStatusStart.y;
+    // 下拉通知/控制中心：纵向移动先取消，不误触左右滑。
+    if (fabs(dy) > 24 && fabs(dy) > fabs(dx)) {
+        STCancelStatusBarGesture();
+        return;
+    }
+    if (fabs(dx) >= 40 && fabs(dx) > fabs(dy) * 1.5) {
+        gSTStatusFired = YES;
+        gSTStatusGeneration++; // 作废长按计时
+        if (dx < 0)
+            STRunStatusBarAction(STStatusBarAction(
+                ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY, 0), @"swipe left");
+        else
+            STRunStatusBarAction(STStatusBarAction(
+                ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY, 0), @"swipe right");
+    }
+}
+
+static void STStatusBarTouchEnded(UITouch *touch, CGPoint point,
+                                  BOOL cancelled) {
+    if (!gSTStatusTracking || touch != gSTStatusTouch) return;
+    BOOL fired = gSTStatusFired;
+    CGFloat dx = point.x - gSTStatusStart.x;
+    CGFloat dy = point.y - gSTStatusStart.y;
+    CFTimeInterval held = CACurrentMediaTime() - gSTStatusStartTime;
+    STCancelStatusBarGesture();
+    if (cancelled || fired) return;
+    if (held < 0.3 && hypot(dx, dy) < 12)
+        STRunStatusBarAction(STStatusBarAction(
+            ST_STATUS_BAR_TAP_ACTION_KEY, 0), @"tap");
+}
+
+// floatingView 弧形工具触摸观察（定义在下方 FV 段）：它的容器
+// hitTest 恒 nil，塞进去的按键/手势永远吃不到触摸，只能在
+// sendEvent 里观察滑选/点按落点。
+static void STFVTouchEvent(UITouch *touch, CGPoint point, UIWindow *window);
+typedef void (*STSendEventIMP)(id, SEL, UIEvent *);
+static STSendEventIMP gSTOrigSendEvent = NULL;
+
+static void STSendEventHook(id self, SEL _cmd, UIEvent *event) {
+    @try {
+        if (event.type == UIEventTypeTouches) {
+            NSSet<UITouch *> *touches = event.allTouches;
+            if (touches.count == 1) {
+                UITouch *touch = touches.anyObject;
+                UIWindow *touchWindow = touch.window;
+                CGPoint point = [touch locationInView:touchWindow];
+                CGFloat width = touchWindow.bounds.size.width;
+                if (width < 1) width = UIScreen.mainScreen.bounds.size.width;
+                STFVTouchEvent(touch, point, touchWindow);
+                switch (touch.phase) {
+                    case UITouchPhaseBegan:
+                        STStatusBarTouchBegan(touch, point, width);
+                        break;
+                    case UITouchPhaseMoved:
+                        STStatusBarTouchMoved(touch, point);
+                        break;
+                    case UITouchPhaseEnded:
+                        STStatusBarTouchEnded(touch, point, NO);
+                        break;
+                    case UITouchPhaseCancelled:
+                        STStatusBarTouchEnded(touch, point, YES);
+                        break;
+                    default: break;
+                }
+            } else if (touches.count > 1) {
+                STCancelStatusBarGesture(); // 多指不触发
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    if (gSTOrigSendEvent) gSTOrigSendEvent(self, _cmd, event);
+}
+
+static void STInstallStatusBarTrigger(void) {
+    if (gSTStatusHookInstalled) return;
+    Method method = class_getInstanceMethod(UIApplication.class,
+                                            @selector(sendEvent:));
+    if (!method) return;
+    gSTOrigSendEvent = (STSendEventIMP)method_getImplementation(method);
+    MSHookMessageEx(UIApplication.class, @selector(sendEvent:),
+                    (IMP)STSendEventHook, (IMP *)&gSTOrigSendEvent);
+    gSTStatusHookInstalled = YES;
+    NSLog(@"[ScreenshotTools] status bar trigger hook installed");
+    STUpdateStatusBarDebugFrame();
+}
+
+// ---- 调试红框：左右区域范围，红边+淡红底+左右字，不吃触摸 ----
+static STOverlayWindow *gSTStatusDebugWindow = nil;
+static UIView *gSTStatusDebugLeft = nil;
+static UIView *gSTStatusDebugRight = nil;
+
+static UIView *STStatusDebugBox(NSString *title) {
+    UIView *box = [UIView new];
+    box.backgroundColor = [UIColor.systemRedColor
+        colorWithAlphaComponent:0.10];
+    box.layer.borderColor = UIColor.systemRedColor.CGColor;
+    box.layer.borderWidth = 2;
+    box.userInteractionEnabled = NO;
+    UILabel *label = [UILabel new];
+    label.text = title;
+    label.font = [UIFont boldSystemFontOfSize:11];
+    label.textColor = UIColor.systemRedColor;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    [box addSubview:label];
+    return box;
+}
+
+static void STLayoutStatusBarDebugFrame(void) {
+    if (!gSTStatusDebugWindow || !gSTStatusDebugLeft ||
+        !gSTStatusDebugRight) return;
+    CGSize size = gSTStatusDebugWindow.bounds.size;
+    CGFloat height = STStatusBarRegionHeight();
+    gSTStatusDebugLeft.frame = CGRectMake(
+        0, 0, STStatusBarLeftWidth(), height);
+    gSTStatusDebugRight.frame = CGRectMake(
+        size.width - STStatusBarRightWidth(), 0,
+        STStatusBarRightWidth(), height);
+    gSTStatusDebugLeft.hidden = !STStatusBarLeftEnabled();
+    gSTStatusDebugRight.hidden = !STStatusBarRightEnabled();
+    for (UIView *box in @[gSTStatusDebugLeft, gSTStatusDebugRight])
+        box.subviews.firstObject.frame = box.bounds;
+}
+
+static void STUpdateStatusBarDebugFrame(void) {
+    STSyncPreferences();
+    if (!STStatusBarDebugFrame()) {
+        gSTStatusDebugWindow.hidden = YES;
+        return;
+    }
+    if (!gSTStatusDebugWindow) {
+        UIWindowScene *scene = nil;
+        for (UIScene *candidate in
+             UIApplication.sharedApplication.connectedScenes) {
+            if (![candidate isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *s = (UIWindowScene *)candidate;
+            if (s.screen == UIScreen.mainScreen) { scene = s; break; }
+        }
+        gSTStatusDebugWindow = scene
+            ? [[STOverlayWindow alloc] initWithWindowScene:scene]
+            : [[STOverlayWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+        gSTStatusDebugWindow.backgroundColor = UIColor.clearColor;
+        gSTStatusDebugWindow.opaque = NO;
+        gSTStatusDebugWindow.windowLevel = UIWindowLevelStatusBar + 100;
+        STStatusDebugController *root = [STStatusDebugController new];
+        root.view.backgroundColor = UIColor.clearColor;
+        root.view.userInteractionEnabled = NO;
+        gSTStatusDebugWindow.rootViewController = root;
+        gSTStatusDebugLeft = STStatusDebugBox(@"左");
+        gSTStatusDebugRight = STStatusDebugBox(@"右");
+        [root.view addSubview:gSTStatusDebugLeft];
+        [root.view addSubview:gSTStatusDebugRight];
+    }
+    gSTStatusDebugWindow.frame = UIScreen.mainScreen.bounds;
+    gSTStatusDebugWindow.hidden = NO;
+    STLayoutStatusBarDebugFrame();
 }
 
 static void STHookTakeScreenshot(id self, SEL _cmd) {
@@ -963,9 +1245,12 @@ void STHandleURLKind(NSInteger kind) {
 // layoutSubviews/didMoveToWindow，在其弧形菜单外圈再加一圈咱们的
 // 八个工具按键：ScreenshotTools-长截图/套壳/编辑/全屏翻译/标准模式/
 // 即时模式/冻结模式/全屏扫码。不改它的二进制、不重打包；它没装/类名
-// 变了就静默跳过，卸载咱们的即消失。交互照它的滑选：手指滑到按键上
-// 高亮、松手触发（自带 pan 观察手势，不取消它的手势）；菜单停留时
-// 点按也可触发。触发延后 0.35s 等弧形菜单收起，免抓屏带上菜单。
+// 变了就静默跳过，卸载咱们的即消失。它的容器 hitTest 恒 nil
+// （反编译实证），按键/手势塞进去吃不到触摸——#421 排序页有、
+// 呼出点不动且按键露在屏幕底边。交互改走 sendEvent 全局观察：
+// 滑到按键高亮、松手触发，菜单停留点按也触发；菜单没展开
+// （弧形格子没摊开）隐藏，排布钳屏幕可见区。触发延后 0.35s
+// 等弧形菜单收起，免抓屏带上菜单。
 // 几何：收集 FVArcItem 中心做圆拟合得弧心，外圈半径=最外层工具
 // 半径+一个按键位，角度铺满现有工具的角度跨度；拟合失败退回底部
 // 一排（仍可滑选/点按），不硬塞错位。
@@ -1133,6 +1418,11 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
 }
 
 static void STFVToolRun(NSInteger index) {
+    static CFTimeInterval lastRun = 0;
+    static NSInteger lastIndex = -1;
+    CFTimeInterval nowRun = CACurrentMediaTime();
+    if (index == lastIndex && nowRun - lastRun < 0.8) return;
+    lastIndex = index; lastRun = nowRun;
     STSyncPreferences();
     if (!STMasterEnabled()) return;
     // 等弧形菜单收起再动作，免套壳/编辑/翻译/扫码抓到菜单画面。
@@ -1168,15 +1458,81 @@ static void STFVToolRun(NSInteger index) {
 @property(nonatomic, copy) NSArray<NSNumber *> *toolIndexes;
 @property(nonatomic) NSInteger highlightedIndex;
 @property(nonatomic, copy) NSString *layoutSignature;
+@property(nonatomic) BOOL menuOpen;
+@property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic) CFTimeInterval pollDeadline;
 - (void)relayoutInContainer:(UIView *)container;
+- (void)handleObservedTouch:(UITouch *)touch point:(CGPoint)point
+                     window:(UIWindow *)window;
+- (void)startPolling;
 @end
 
+static __weak STFVToolOverlay *gSTFVActiveOverlay = nil;
+static void STFVTouchEvent(UITouch *touch, CGPoint point,
+                            UIWindow *window) {
+    STFVToolOverlay *overlay = gSTFVActiveOverlay;
+    if (overlay) [overlay handleObservedTouch:touch
+                                        point:point window:window];
+}
+
 @implementation STFVToolOverlay
+
+// 容器 hitTest 恒 nil（反编译实证 mov x0,#0）：点按/滑选都收不到，
+// 靠 sendEvent 观察。按下悬浮球时菜单还没展开，moved/ended 时
+// 先重排（等弧形展开）再判定落点；松手落在咱们按键 44pt 内触发。
+- (void)handleObservedTouch:(UITouch *)touch point:(CGPoint)point
+                     window:(UIWindow *)window {
+    UIView *container = self.superview;
+    if (!container || !container.window) return;
+    // point 是触摸所在窗口坐标（悬浮球窗口/App 窗口都可能），
+    // 先换到容器窗口再换容器坐标。
+    CGPoint inWindow = window && window != container.window
+        ? [container.window convertPoint:point fromWindow:window]
+        : point;
+    CGPoint local = [container convertPoint:inWindow
+                                   fromView:container.window];
+    switch (touch.phase) {
+        case UITouchPhaseBegan:
+            [self relayoutInContainer:container];
+            break;
+        case UITouchPhaseMoved: {
+            static CFTimeInterval lastMoveLayout = 0;
+            CFTimeInterval nowMove = CACurrentMediaTime();
+            if (!self.menuOpen || nowMove - lastMoveLayout > 0.1) {
+                lastMoveLayout = nowMove;
+                [self relayoutInContainer:container];
+            }
+            if (self.menuOpen)
+                [self setHighlightedIndex:[self toolIndexAtPoint:local]];
+            break;
+        }
+        case UITouchPhaseEnded: {
+            [self relayoutInContainer:container];
+            NSInteger index = self.menuOpen
+                ? [self toolIndexAtPoint:local] : -1;
+            [self setHighlightedIndex:-1];
+            if (index >= 0) STFVToolRun(index);
+            // 菜单随松手收起，稍后重排隐藏，免按键残留在底边。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                           (int64_t)(0.45 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (self.superview)
+                    [self relayoutInContainer:self.superview];
+            });
+            break;
+        }
+        case UITouchPhaseCancelled:
+            [self setHighlightedIndex:-1];
+            break;
+        default: break;
+    }
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = UIColor.clearColor;
         self.userInteractionEnabled = YES;
+        self.hidden = YES; // 菜单展开（relayout 判定）才显示
         _highlightedIndex = -1;
         _toolButtons = [NSMutableArray array];
         [self rebuildButtons];
@@ -1293,7 +1649,7 @@ static void STFVToolRun(NSInteger index) {
 
 - (NSInteger)toolIndexAtPoint:(CGPoint)point {
     NSInteger best = -1;
-    CGFloat bestDist = 38;
+    CGFloat bestDist = 44;
     for (UIButton *btn in self.toolButtons) {
         CGFloat d = hypot(btn.center.x - point.x, btn.center.y - point.y);
         if (d < bestDist) { bestDist = d; best = btn.tag; }
@@ -1355,18 +1711,70 @@ static void STFVToolRun(NSInteger index) {
     }
 }
 
+- (void)startPolling {
+    self.pollDeadline = CACurrentMediaTime() + 3.0;
+    if (self.pollTimer) return;
+    __weak STFVToolOverlay *weakSelf = self;
+    self.pollTimer = [NSTimer
+        scheduledTimerWithTimeInterval:0.2 repeats:YES
+                                 block:^(NSTimer *timer) {
+        STFVToolOverlay *overlay = weakSelf;
+        if (!overlay || !overlay.superview) {
+            [timer invalidate];
+            return;
+        }
+        [overlay relayoutInContainer:overlay.superview];
+        // 菜单开着持续跟（展开/收起动画无 layout 钩子）；关着
+        // 只跟 attach 后 3 秒等展开，超时停表不耗电。
+        if (!overlay.menuOpen &&
+            CACurrentMediaTime() > overlay.pollDeadline) {
+            [timer invalidate];
+            overlay.pollTimer = nil;
+        }
+    }];
+}
+
 - (void)relayoutInContainer:(UIView *)container {
     if (!container || container.bounds.size.width < 10) return;
+    gSTFVActiveOverlay = self;
     self.frame = container.bounds;
     [self rebuildButtons]; // 设置里改过已选/顺序，下次打开弧形即生效
-    if (!self.toolButtons.count) return;
+    if (!self.toolButtons.count) { self.hidden = YES; return; }
     NSMutableArray<NSValue *> *points = [NSMutableArray array];
     NSMutableArray<NSNumber *> *sizes = [NSMutableArray array];
     [self collectArcItemsIn:container container:container
                      points:points sizes:sizes];
+    // 容器可能伸出屏幕外（fallback 一排曾贴屏幕底边被裁、菜单
+    // 关着也露在设置页底边）：排布只认屏幕可见区，菜单没展开
+    // （弧形格子没摊开）直接隐藏。
+    CGRect visibleRect = container.bounds;
+    if (container.window)
+        visibleRect = CGRectIntersection(container.bounds,
+            [container convertRect:container.window.bounds
+                          fromView:container.window]);
+    if (CGRectIsEmpty(visibleRect)) visibleRect = container.bounds;
+    CGFloat minPX = 1e9, maxPX = -1e9, minPY = 1e9, maxPY = -1e9;
+    for (NSValue *v in points) {
+        CGPoint pt = v.CGPointValue;
+        minPX = MIN(minPX, pt.x); maxPX = MAX(maxPX, pt.x);
+        minPY = MIN(minPY, pt.y); maxPY = MAX(maxPY, pt.y);
+    }
+    CGFloat spread = points.count
+        ? hypot(maxPX - minPX, maxPY - minPY) : 0;
+    BOOL open = container.window && !container.hidden &&
+        container.alpha > 0.05 && points.count >= 4 && spread > 120;
+    self.menuOpen = open;
+    self.hidden = !open;
+    if (!open) {
+        self.layoutSignature = nil; // 下次展开强制重排
+        return;
+    }
     // 签名未变不重排（layoutSubviews 高频调用，防抖动/死循环）。
-    NSMutableString *sig = [NSMutableString stringWithFormat:@"%.0fx%.0f|",
-        container.bounds.size.width, container.bounds.size.height];
+    NSMutableString *sig = [NSMutableString stringWithFormat:
+        @"%.0fx%.0f|%.0f,%.0f,%.0fx%.0f|",
+        container.bounds.size.width, container.bounds.size.height,
+        visibleRect.origin.x, visibleRect.origin.y,
+        visibleRect.size.width, visibleRect.size.height];
     for (NSValue *v in points) {
         CGPoint p = v.CGPointValue;
         [sig appendFormat:@"%.0f,%.0f;", p.x, p.y];
@@ -1427,9 +1835,10 @@ static void STFVToolRun(NSInteger index) {
             }
             arcCenter = CGPointMake(-sol[0] / 2, -sol[1] / 2);
             // 弧心应在容器内或近旁，半径合理才采信。
-            if (arcCenter.x > -80 && arcCenter.y > -80 &&
-                arcCenter.x < container.bounds.size.width + 80 &&
-                arcCenter.y < container.bounds.size.height + 80) {
+            if (arcCenter.x > visibleRect.origin.x - 120 &&
+                arcCenter.y > visibleRect.origin.y - 120 &&
+                arcCenter.x < CGRectGetMaxX(visibleRect) + 120 &&
+                arcCenter.y < CGRectGetMaxY(visibleRect) + 120) {
                 fitted = YES;
                 for (NSValue *v in points) {
                     CGPoint p = v.CGPointValue;
@@ -1479,24 +1888,33 @@ static void STFVToolRun(NSInteger index) {
                 if (!overlap) break;
                 r += itemSize * 0.7;
             }
-            center.x = MIN(MAX(center.x, btnSize / 2 + 4),
-                           container.bounds.size.width - btnSize / 2 - 4);
-            center.y = MIN(MAX(center.y, btnSize / 2 + 4),
-                           container.bounds.size.height - btnSize / 2 - 18);
+            center.x = MIN(MAX(center.x,
+                               visibleRect.origin.x + btnSize / 2 + 4),
+                           CGRectGetMaxX(visibleRect) - btnSize / 2 - 4);
+            center.y = MIN(MAX(center.y,
+                               visibleRect.origin.y + btnSize / 2 + 4),
+                           CGRectGetMaxY(visibleRect) - btnSize / 2 - 20);
             UIButton *btn = self.toolButtons[i];
             btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
             btn.center = center;
         }
         NSLog(@"[ScreenshotTools] floatingView tools placed arc "
-              @"center=%.0f,%.0f r=%.0f items=%lu",
+              @"center=%.0f,%.0f r=%.0f items=%lu spread=%.0f "
+              @"visible=%.0f,%.0f,%.0fx%.0f",
               arcCenter.x, arcCenter.y, radius,
-              (unsigned long)points.count);
+              (unsigned long)points.count, spread,
+              visibleRect.origin.x, visibleRect.origin.y,
+              visibleRect.size.width, visibleRect.size.height);
     } else {
-        // 拟合失败兜底：容器底部一排，仍可滑选/点按。
+        // 拟合失败兜底：可见区底部一排（8×48+间距=426 超屏宽，
+        // 按可见宽缩按键；底边留标签位，不贴屏幕底边被裁）。
         CGFloat gap = 6;
+        btnSize = MIN(btnSize,
+            (visibleRect.size.width - 16 - (count - 1) * gap) / count);
         CGFloat totalW = count * btnSize + (count - 1) * gap;
-        CGFloat startX = (container.bounds.size.width - totalW) / 2;
-        CGFloat y = container.bounds.size.height - btnSize - 34;
+        CGFloat startX = visibleRect.origin.x +
+            (visibleRect.size.width - totalW) / 2;
+        CGFloat y = CGRectGetMaxY(visibleRect) - btnSize - 48;
         for (NSInteger i = 0; i < count; i++) {
             UIButton *btn = self.toolButtons[i];
             btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
@@ -1505,7 +1923,10 @@ static void STFVToolRun(NSInteger index) {
                                      y + btnSize / 2);
         }
         NSLog(@"[ScreenshotTools] floatingView tools fallback row "
-              @"items=%lu", (unsigned long)points.count);
+              @"items=%lu spread=%.0f visible=%.0f,%.0f,%.0fx%.0f",
+              (unsigned long)points.count, spread,
+              visibleRect.origin.x, visibleRect.origin.y,
+              visibleRect.size.width, visibleRect.size.height);
     }
     [container bringSubviewToFront:self];
 }
@@ -1558,6 +1979,7 @@ static void STFVHookDidMoveToWindow(id self, SEL _cmd) {
 static void STFVAttachAndRelayout(UIView *container) {
     @try {
         STFVToolOverlay *overlay = STFVOverlayForContainer(container);
+        [overlay startPolling]; // 等展开动画摊开/收起后隐藏
         [overlay relayoutInContainer:container];
     } @catch (__unused NSException *e) {}
 }
@@ -2145,6 +2567,7 @@ void STInstallScreenshotOverlayObservers(void) {
         });
     }
     STInstallCustomTriggers(); // 锁屏长按（默认关）
+    STInstallStatusBarTrigger(); // 状态栏左右区域手势
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) STListen(names[i], STNotify);
