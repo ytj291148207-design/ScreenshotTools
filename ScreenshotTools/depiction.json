@@ -1,125 +1,125 @@
 {
-  "minVersion": "0.4",
-  "class": "DepictionTabView",
-  "tintColor": "#2E7CF6",
-  "tabs": [
+ "minVersion": "0.4",
+ "class": "DepictionTabView",
+ "tintColor": "#2E7CF6",
+ "tabs": [
+  {
+   "class": "DepictionStackView",
+   "tabname": "详情",
+   "views": [
     {
-      "class": "DepictionStackView",
-      "tabname": "详情",
-      "views": [
-        {
-          "class": "DepictionMarkdownView",
-          "markdown": "截图工具测试版"
-        },
-        {
-          "class": "DepictionSeparatorView"
-        },
-        {
-          "class": "DepictionTableTextView",
-          "title": "版本",
-          "text": "1.0.3"
-        },
-        {
-          "class": "DepictionTableTextView",
-          "title": "作者",
-          "text": "Ntonia"
-        },
-        {
-          "class": "DepictionTableTextView",
-          "title": "兼容",
-          "text": "iOS 15 – 17.3.1"
-        }
-      ]
+     "class": "DepictionMarkdownView",
+     "markdown": "截图工具测试版"
     },
     {
-      "class": "DepictionStackView",
-      "tabname": "更新日志",
-      "views": [
-        {
-          "class": "DepictionLayerView",
-          "views": [
-            {
-              "class": "DepictionLabelView",
-              "text": "1.0.3",
-              "fontSize": 17,
-              "fontWeight": "bold",
-              "alignment": 0,
-              "useMargins": true
-            },
-            {
-              "class": "DepictionLabelView",
-              "text": "2027.01.01",
-              "fontSize": 17,
-              "fontWeight": "regular",
-              "textColor": "#adadad",
-              "alignment": 2,
-              "useMargins": true
-            }
-          ]
-        },
-        {
-          "class": "DepictionMarkdownView",
-          "markdown": "- 新增截图结果自定义\n- 新增OCR自动复制开关\n- 新增联动fv分屏arc工具\n- 新增历史保留张数自定义\n- 新增OCR与翻译提示开关\n- 新增底部按键扫码等于全屏扫码\n- 修复长截图素材录屏套壳原图漏四角没彻底解决问题"
-        },
-        {
-          "class": "DepictionSeparatorView"
-        },
-        {
-          "class": "DepictionLayerView",
-          "views": [
-            {
-              "class": "DepictionLabelView",
-              "text": "1.0.2",
-              "fontSize": 17,
-              "fontWeight": "bold",
-              "alignment": 0,
-              "useMargins": true
-            },
-            {
-              "class": "DepictionLabelView",
-              "text": "2027.01.01",
-              "fontSize": 17,
-              "fontWeight": "regular",
-              "textColor": "#adadad",
-              "alignment": 2,
-              "useMargins": true
-            }
-          ]
-        },
-        {
-          "class": "DepictionMarkdownView",
-          "markdown": "- 卡片动作圆弧修复\n- 新增弹窗提示开关功能\n- 长截图素材套壳四角显示bug"
-        },
-        {
-          "class": "DepictionSeparatorView"
-        },
-        {
-          "class": "DepictionLayerView",
-          "views": [
-            {
-              "class": "DepictionLabelView",
-              "text": "1.0.1",
-              "fontSize": 17,
-              "fontWeight": "bold",
-              "alignment": 0,
-              "useMargins": true
-            },
-            {
-              "class": "DepictionLabelView",
-              "text": "2027.01.01",
-              "fontSize": 17,
-              "fontWeight": "regular",
-              "textColor": "#adadad",
-              "alignment": 2,
-              "useMargins": true
-            }
-          ]
-        },
-        {
-          "class": "DepictionMarkdownView",
-          "markdown": "- 去除部分弹窗的确定按键\n- 修复全屏翻译回退问题"
-        }
-      ]
+     "class": "DepictionSeparatorView"
+    },
+    {
+     "class": "DepictionTableTextView",
+     "title": "版本",
+     "text": "1.0.3"
+    },
+    {
+     "class": "DepictionTableTextView",
+     "title": "作者",
+     "text": "Ntonia"
+    },
+    {
+     "class": "DepictionTableTextView",
+     "title": "兼容",
+     "text": "iOS 15 – 17.3.1"
     }
-  ]
+   ]
+  },
+  {
+   "class": "DepictionStackView",
+   "tabname": "更新日志",
+   "views": [
+    {
+     "class": "DepictionLayerView",
+     "views": [
+      {
+       "class": "DepictionLabelView",
+       "text": "1.0.3",
+       "fontSize": 17,
+       "fontWeight": "bold",
+       "alignment": 0,
+       "useMargins": true
+      },
+      {
+       "class": "DepictionLabelView",
+       "text": "2027.01.01",
+       "fontSize": 17,
+       "fontWeight": "regular",
+       "textColor": "#adadad",
+       "alignment": 2,
+       "useMargins": true
+      }
+     ]
+    },
+    {
+     "class": "DepictionMarkdownView",
+     "markdown": "- 新增状态栏触发\n- 新增截图结果自定义\n- 新增OCR自动复制开关\n- 新增联动fv分屏arc工具\n- 新增历史保留张数自定义\n- 新增OCR与翻译提示开关\n- 新增底部按键扫码等于全屏扫码\n- 修复长截图素材录屏套壳原图漏四角没彻底解决问题"
+    },
+    {
+     "class": "DepictionSeparatorView"
+    },
+    {
+     "class": "DepictionLayerView",
+     "views": [
+      {
+       "class": "DepictionLabelView",
+       "text": "1.0.2",
+       "fontSize": 17,
+       "fontWeight": "bold",
+       "alignment": 0,
+       "useMargins": true
+      },
+      {
+       "class": "DepictionLabelView",
+       "text": "2027.01.01",
+       "fontSize": 17,
+       "fontWeight": "regular",
+       "textColor": "#adadad",
+       "alignment": 2,
+       "useMargins": true
+      }
+     ]
+    },
+    {
+     "class": "DepictionMarkdownView",
+     "markdown": "- 卡片动作圆弧修复\n- 新增弹窗提示开关功能\n- 长截图素材套壳四角显示bug"
+    },
+    {
+     "class": "DepictionSeparatorView"
+    },
+    {
+     "class": "DepictionLayerView",
+     "views": [
+      {
+       "class": "DepictionLabelView",
+       "text": "1.0.1",
+       "fontSize": 17,
+       "fontWeight": "bold",
+       "alignment": 0,
+       "useMargins": true
+      },
+      {
+       "class": "DepictionLabelView",
+       "text": "2027.01.01",
+       "fontSize": 17,
+       "fontWeight": "regular",
+       "textColor": "#adadad",
+       "alignment": 2,
+       "useMargins": true
+      }
+     ]
+    },
+    {
+     "class": "DepictionMarkdownView",
+     "markdown": "- 去除部分弹窗的确定按键\n- 修复全屏翻译回退问题"
+    }
+   ]
+  }
+ ]
 }
