@@ -729,13 +729,45 @@ static void STInstallSettingsRestore(void) {
                 %init(STFluidSwitcherAppearHooks);
             STInstallScreenshotOverlayObservers();
             STStartRecordingFrameMonitor();
-            // 安装/重装后桌面起来：延后后台补齐套壳素材解码缓存，
-            // 不等第一次套壳现解；不抢 respring 前台。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(3 * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                STPrewarmAllFrameDecodedCaches();
-            });
+            // 安装/重装后套壳素材解码缓存补齐：夕熙定版等系统
+            // 通知桌面起来（DidFinishLaunching）后 15 秒再开始，
+            // 不抢启动；通知错过（启动后注入）时 15 秒兜底。
+            // 只挂通知/定时器，不在 %ctor 碰 UIScreen。
+            {
+                __block BOOL launchReady = NO;
+                __block id launchObserver = nil;
+                launchObserver = [NSNotificationCenter.defaultCenter
+                    addObserverForName:
+                        UIApplicationDidFinishLaunchingNotification
+                                object:nil
+                                 queue:NSOperationQueue.mainQueue
+                            usingBlock:^(__unused NSNotification *note) {
+                    [NSNotificationCenter.defaultCenter
+                        removeObserver:launchObserver];
+                    if (launchReady) return;
+                    launchReady = YES;
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)(15 * NSEC_PER_SEC)),
+                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                            STPrewarmAllFrameDecodedCaches();
+                        });
+                }];
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW,
+                                  (int64_t)(15 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        [NSNotificationCenter.defaultCenter
+                            removeObserver:launchObserver];
+                        if (launchReady) return;
+                        launchReady = YES;
+                        dispatch_async(
+                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                            ^{
+                                STPrewarmAllFrameDecodedCaches();
+                            });
+                    });
+            }
         }
     }
 }

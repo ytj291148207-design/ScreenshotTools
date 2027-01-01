@@ -1598,8 +1598,9 @@ static UIColor *STFVNotIsOnColor(void) {
 // 2027-01-02 05:36 .ips：%ctor 安装即派 utility 队列调
 // systemImageNamed，它内部经 UITraitCollection 碰
 // UIScreen.mainScreen，UIApplicationMain 未完成直接断言崩
-// SpringBoard（同状态栏红框/HelloKbAI 陷阱）。预缓存必须等
-// DidFinishLaunching（5 秒兜底覆盖启动后注入/通知错过）。
+// SpringBoard（同状态栏红框/HelloKbAI 陷阱）。夕熙定版：
+// 等 DidFinishLaunching（桌面起来）后 15 秒再开始预缓存，
+// 不抢启动；通知错过（启动后注入）时从首次调用起 15 秒兜底。
 static NSMutableDictionary<NSString *, UIImage *> *gSTFVSymbolCache;
 static NSObject *STFVSymbolCacheLock(void) {
     static NSObject *lock;
@@ -1622,9 +1623,10 @@ static UIImage *STFVSymbolImage(NSString *name) {
     }
     return img;
 }
-static BOOL gSTFVLaunchReady = NO;
+static BOOL gSTFVLaunchReady = NO;   // 桌面起来通知已到
+static BOOL gSTFVPrecacheAllowed = NO; // 通知后 15 秒已到，可预缓存
 static void STFVPrecacheBackground(void) {
-    if (!gSTFVLaunchReady) {
+    if (!gSTFVPrecacheAllowed) {
         static BOOL waiting = NO;
         @synchronized (STFVSymbolCacheLock()) {
             if (waiting) return;
@@ -1639,16 +1641,26 @@ static void STFVPrecacheBackground(void) {
                     usingBlock:^(__unused NSNotification *note) {
             [NSNotificationCenter.defaultCenter
                 removeObserver:observer];
+            if (gSTFVLaunchReady) return;
             gSTFVLaunchReady = YES;
-            STFVPrecacheBackground();
+            // 桌面起来 15 秒后再开始，不抢启动。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(15.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                gSTFVPrecacheAllowed = YES;
+                STFVPrecacheBackground();
+            });
         }];
+        // 兜底：启动后注入错过通知，首次调用起 15 秒直接开始；
+        // 通知已到时不抢跑，等通知后 15 秒那一路。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(5.0 * NSEC_PER_SEC)),
+                                     (int64_t)(15.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [NSNotificationCenter.defaultCenter
                 removeObserver:observer];
-            if (gSTFVLaunchReady) return;
+            if (gSTFVLaunchReady || gSTFVPrecacheAllowed) return;
             gSTFVLaunchReady = YES;
+            gSTFVPrecacheAllowed = YES;
             STFVPrecacheBackground();
         });
         return;
