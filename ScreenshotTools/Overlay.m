@@ -1594,8 +1594,12 @@ static UIColor *STFVNotIsOnColor(void) {
 }
 
 // 后台预缓存：八工具 SF Symbol 图提前在 utility 队列解好存字典，
-// 呼出弧出格直接取，不在展开瞬间现解。安装后/prefs 变化时跑，
-// 不在 %ctor 同步做、不碰 UIScreen。
+// 呼出弧出格直接取，不在展开瞬间现解。安装后/prefs 变化时跑。
+// 2027-01-02 05:36 .ips：%ctor 安装即派 utility 队列调
+// systemImageNamed，它内部经 UITraitCollection 碰
+// UIScreen.mainScreen，UIApplicationMain 未完成直接断言崩
+// SpringBoard（同状态栏红框/HelloKbAI 陷阱）。预缓存必须等
+// DidFinishLaunching（5 秒兜底覆盖启动后注入/通知错过）。
 static NSMutableDictionary<NSString *, UIImage *> *gSTFVSymbolCache;
 static NSObject *STFVSymbolCacheLock(void) {
     static NSObject *lock;
@@ -1618,7 +1622,37 @@ static UIImage *STFVSymbolImage(NSString *name) {
     }
     return img;
 }
+static BOOL gSTFVLaunchReady = NO;
 static void STFVPrecacheBackground(void) {
+    if (!gSTFVLaunchReady) {
+        static BOOL waiting = NO;
+        @synchronized (STFVSymbolCacheLock()) {
+            if (waiting) return;
+            waiting = YES;
+        }
+        __block id observer = nil;
+        observer = [NSNotificationCenter.defaultCenter
+            addObserverForName:
+                UIApplicationDidFinishLaunchingNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+            [NSNotificationCenter.defaultCenter
+                removeObserver:observer];
+            gSTFVLaunchReady = YES;
+            STFVPrecacheBackground();
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(5.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter
+                removeObserver:observer];
+            if (gSTFVLaunchReady) return;
+            gSTFVLaunchReady = YES;
+            STFVPrecacheBackground();
+        });
+        return;
+    }
     static BOOL inFlight = NO;
     @synchronized (STFVSymbolCacheLock()) {
         if (inFlight) return;
