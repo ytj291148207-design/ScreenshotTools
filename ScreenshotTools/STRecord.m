@@ -1616,6 +1616,28 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     self.rasterizedTemplate = templateImage;
     CIImage *shellImage = templateImage ? [CIImage imageWithCGImage:templateImage.CGImage] : nil;
     if (!shellImage) { [self failWithMessage:@"套壳素材不可用，无法处理录屏。"]; return; }
+    // 擦除蒙版与截图套壳同一张（STFrameEraseMask，自适应半透壳）：
+    // 视频方框贴满屏幕区后先盖蒙版再盖壳，圆角外/壳外的原图方角
+    // 被压黑，半透明长截图素材录屏不再漏四角。视频无 alpha 通道，
+    // 蒙版（黑、alpha=擦除量）直接 source-over 盖视频，最终不透明
+    // 画面与截图路 destination-out 后落黑底等价。蒙版只算一次、
+    // 按输出尺寸栅格化一次，逐帧只多一层全画布合成。
+    // 无开口/壳外判不出（不透明方壳）蒙版为 nil，保持原合成。
+    CIImage *eraseMaskImage = nil;
+    UIImage *eraseMask = STFrameEraseMask(shell, quad);
+    if (eraseMask.CGImage) {
+        UIGraphicsImageRendererFormat *maskFormat = [UIGraphicsImageRendererFormat defaultFormat];
+        maskFormat.scale = 1;
+        maskFormat.opaque = NO;
+        maskFormat.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+        UIGraphicsImageRenderer *maskRenderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(outW, outH) format:maskFormat];
+        UIImage *maskTemplate = [maskRenderer imageWithActions:^(UIGraphicsImageRendererContext *rendererContext) {
+            CGContextSetInterpolationQuality(rendererContext.CGContext, kCGInterpolationHigh);
+            [eraseMask drawInRect:CGRectMake(0, 0, outW, outH)];
+        }];
+        if (maskTemplate.CGImage)
+            eraseMaskImage = [CIImage imageWithCGImage:maskTemplate.CGImage];
+    }
     // Optional watermark: either composited onto each source frame before it is
     // placed inside the phone screen, or over the whole rendered canvas after framing.
     UIImage *watermarkImage = (STWatermarkRecEnabled() && STWatermarkReady()) ? STWatermarkLoadImage() : nil;
@@ -1933,11 +1955,12 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                             if (combined) normalized = combined;
                         }
                         CIImage *render = nil;
+                        CIImage *background = nil;
                         if (rectangular) {
                             CIImage *scaled = [normalized imageByApplyingTransform:CGAffineTransformMakeScale(scaleX, scaleY)];
                             if (scaled) {
                                 CIImage *placed = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(holeX, holeCIY)];
-                                render = [shellImage imageByCompositingOverImage:[placed imageByCroppingToRect:canvas]];
+                                background = [placed imageByCroppingToRect:canvas];
                             }
                         } else {
                             CIFilter *warp = [CIFilter filterWithName:@"CIPerspectiveTransform"];
@@ -1948,8 +1971,16 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                                 CGFloat y = (shellH - quadCopy.p[i].y) * scale;
                                 [warp setValue:[CIVector vectorWithX:x Y:y] forKey:keys[i]];
                             }
-                            CIImage *background = warp.outputImage;
-                            if (background) render = [shellImage imageByCompositingOverImage:[background imageByCroppingToRect:canvas]];
+                            if (warp.outputImage)
+                                background = [warp.outputImage imageByCroppingToRect:canvas];
+                        }
+                        if (background) {
+                            // 先蒙版压掉开口外/壳外的视频方角，再盖壳；
+                            // 壳后水印（watermarkAfterFrame）在下面另叠，
+                            // 不受蒙版影响。
+                            if (eraseMaskImage)
+                                background = [eraseMaskImage imageByCompositingOverImage:background];
+                            render = [shellImage imageByCompositingOverImage:background];
                         }
                         if (render && watermarkImage && watermarkAfterFrame) {
                             CIImage *combined = STWatermarkCompositeCIImage(render, watermarkImage);

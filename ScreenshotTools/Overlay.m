@@ -272,7 +272,7 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STNotice_copy", @"STNotice_save",
                                   @"STNotice_frame", @"STNotice_delete",
                                   @"STNotice_fallback", @"STNotice_failure",
-                                  @"STNotice_other"];
+                                  @"STNotice_other", @"STHistoryRetainCount"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {
@@ -946,6 +946,446 @@ void STHandleURLKind(NSInteger kind) {
     }
 }
 
+
+// ---------------------------------------------------------------- floatingView 弧形工具塞入
+// floatingView（com.be-huge.floating-view）没有自定义工具/URL/通知
+// 注册入口，弧形工具写死在其 Swift 代码里（拆包实证：FVArcContainerView
+// + FVArcItem + FVArcLayout，工具点中内部执行不发通知）。它与咱们同在
+// SpringBoard 进程，故在咱们插件里钩 FVArcContainerView 的
+// layoutSubviews/didMoveToWindow，在其弧形菜单外圈再加一圈咱们的
+// 八个工具按键：ScreenshotTools-长截图/套壳/编辑/全屏翻译/标准模式/
+// 即时模式/冻结模式/全屏扫码。不改它的二进制、不重打包；它没装/类名
+// 变了就静默跳过，卸载咱们的即消失。交互照它的滑选：手指滑到按键上
+// 高亮、松手触发（自带 pan 观察手势，不取消它的手势）；菜单停留时
+// 点按也可触发。触发延后 0.35s 等弧形菜单收起，免抓屏带上菜单。
+// 几何：收集 FVArcItem 中心做圆拟合得弧心，外圈半径=最外层工具
+// 半径+一个按键位，角度铺满现有工具的角度跨度；拟合失败退回底部
+// 一排（仍可滑选/点按），不硬塞错位。
+#import "STMingCuteIcons.h"
+
+static NSArray<NSString *> *STFVToolNames(void) {
+    return @[@"ScreenshotTools-长截图", @"ScreenshotTools-套壳",
+             @"ScreenshotTools-编辑", @"ScreenshotTools-全屏翻译",
+             @"ScreenshotTools-标准模式", @"ScreenshotTools-即时模式",
+             @"ScreenshotTools-冻结模式", @"ScreenshotTools-全屏扫码"];
+}
+static NSArray<NSString *> *STFVToolShortNames(void) {
+    return @[@"长截图", @"套壳", @"编辑", @"全屏翻译",
+             @"标准模式", @"即时模式", @"冻结模式", @"全屏扫码"];
+}
+static NSArray<NSString *> *STFVToolIconKeys(void) {
+    // 标准=框选（fullscreen 四角）、即时=贴图（pin）、冻结=雪花
+    // （设置触发模式同口径图标）；其余与底部条/动作条同键。
+    return @[@"longshot", @"frame", @"edit", @"translate",
+             @"fullscreen", @"pin", @"snowflake", @"qrcode"];
+}
+
+static void STFVToolRun(NSInteger index) {
+    STSyncPreferences();
+    if (!STMasterEnabled()) return;
+    // 等弧形菜单收起再动作，免套壳/编辑/翻译/扫码抓到菜单画面。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!STMasterEnabled()) return;
+        switch (index) {
+            case 0: [STPinView startLongCapture]; break;
+            case 1: STRunURLFrameAction(); break;
+            case 2: {
+                // 编辑直达全屏编辑（不看触发模式，与 URL 编辑区分）。
+                UIImage *image = STURLCreateScreenImage();
+                if (!image || !image.CGImage) {
+                    [STFreezeSelectController showToast:@"无法获取当前画面"];
+                    return;
+                }
+                STShowEditorInWindowCaptured(image);
+                break;
+            }
+            case 3: [STPinView showFullscreenTranslate]; break;
+            case 4: STRunURLCropModeAction(1); break;
+            case 5: STRunURLCropModeAction(2); break;
+            case 6: STRunURLCropModeAction(3); break;
+            case 7: [STPinView showFullscreenScan]; break;
+            default: break;
+        }
+    });
+}
+
+@interface STFVToolOverlay : UIView <UIGestureRecognizerDelegate>
+@property(nonatomic, strong) NSMutableArray<UIButton *> *toolButtons;
+@property(nonatomic) NSInteger highlightedIndex;
+@property(nonatomic, copy) NSString *layoutSignature;
+- (void)relayoutInContainer:(UIView *)container;
+@end
+
+@implementation STFVToolOverlay
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.userInteractionEnabled = YES;
+        _highlightedIndex = -1;
+        _toolButtons = [NSMutableArray array];
+        NSArray<NSString *> *names = STFVToolNames();
+        NSArray<NSString *> *shortNames = STFVToolShortNames();
+        NSArray<NSString *> *iconKeys = STFVToolIconKeys();
+        for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
+            UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+            btn.tag = i;
+            btn.accessibilityLabel = names[i];
+            btn.accessibilityIdentifier = names[i];
+            btn.backgroundColor =
+                [UIColor.whiteColor colorWithAlphaComponent:0.18];
+            btn.layer.cornerRadius = 24;
+            btn.layer.cornerCurve = kCACornerCurveContinuous;
+            UIImage *icon = STMingCuteIcon(iconKeys[i]);
+            if (!icon && [iconKeys[i] isEqualToString:@"snowflake"])
+                icon = [UIImage systemImageNamed:@"snowflake"];
+            UIImageView *iv = [[UIImageView alloc] initWithImage:
+                [icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+            iv.tintColor = UIColor.whiteColor;
+            iv.contentMode = UIViewContentModeScaleAspectFit;
+            iv.userInteractionEnabled = NO;
+            iv.frame = CGRectMake(12, 7, 24, 24);
+            [btn addSubview:iv];
+            UILabel *lb = [[UILabel alloc]
+                initWithFrame:CGRectMake(-14, 48, 76, 14)];
+            lb.text = shortNames[i];
+            lb.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
+            lb.textColor = UIColor.whiteColor;
+            lb.textAlignment = NSTextAlignmentCenter;
+            lb.adjustsFontSizeToFitWidth = YES;
+            lb.minimumScaleFactor = 0.7;
+            lb.layer.shadowColor = UIColor.blackColor.CGColor;
+            lb.layer.shadowOpacity = 0.6;
+            lb.layer.shadowRadius = 2;
+            lb.layer.shadowOffset = CGSizeZero;
+            lb.userInteractionEnabled = NO;
+            [btn addSubview:lb];
+            [btn addTarget:self action:@selector(toolTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
+            [self addSubview:btn];
+            [_toolButtons addObject:btn];
+        }
+    }
+    return self;
+}
+
+// 覆盖层铺满容器但只吃咱们按键的触摸，其余穿透给 floatingView
+// 原工具/App，绝不挡它的滑选。滑选观察 pan 挂在容器上（见
+// STFVOverlayForContainer），不靠覆盖层 hitTest。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    for (UIButton *btn in self.toolButtons) {
+        CGPoint p = [btn convertPoint:point fromView:self];
+        if ([btn pointInside:p withEvent:event]) return btn;
+    }
+    return nil;
+}
+
+- (void)attachPanToContainer:(UIView *)container {
+    for (UIGestureRecognizer *gr in container.gestureRecognizers)
+        if ([gr isKindOfClass:UIPanGestureRecognizer.class] &&
+            gr.delegate == (id)self)
+            return;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handlePan:)];
+    pan.delegate = self;
+    pan.cancelsTouchesInView = NO;
+    [container addGestureRecognizer:pan];
+}
+
+- (void)toolTapped:(UIButton *)sender {
+    [self setHighlightedIndex:-1];
+    STFVToolRun(sender.tag);
+}
+
+- (void)setHighlightedIndex:(NSInteger)index {
+    if (_highlightedIndex == index) return;
+    _highlightedIndex = index;
+    for (UIButton *btn in self.toolButtons) {
+        BOOL on = btn.tag == index;
+        btn.transform = on ? CGAffineTransformMakeScale(1.25, 1.25)
+                           : CGAffineTransformIdentity;
+        btn.backgroundColor = [UIColor.whiteColor
+            colorWithAlphaComponent:on ? 0.45 : 0.18];
+    }
+}
+
+- (BOOL)menuVisible {
+    UIView *container = self.superview;
+    return container && container.window && !container.hidden &&
+           container.alpha > 0.05 && !self.hidden && self.alpha > 0.05;
+}
+
+- (NSInteger)toolIndexAtPoint:(CGPoint)point {
+    NSInteger best = -1;
+    CGFloat bestDist = 38;
+    for (UIButton *btn in self.toolButtons) {
+        CGFloat d = hypot(btn.center.x - point.x, btn.center.y - point.y);
+        if (d < bestDist) { bestDist = d; best = btn.tag; }
+    }
+    return best;
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    if (![self menuVisible]) return;
+    CGPoint point = [pan locationInView:self];
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan:
+        case UIGestureRecognizerStateChanged:
+            [self setHighlightedIndex:[self toolIndexAtPoint:point]];
+            break;
+        case UIGestureRecognizerStateEnded: {
+            NSInteger index = [self toolIndexAtPoint:point];
+            [self setHighlightedIndex:-1];
+            if (index >= 0) STFVToolRun(index);
+            break;
+        }
+        default:
+            [self setHighlightedIndex:-1];
+            break;
+    }
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    return YES; // 与 floatingView 自己的滑选手势并行，不抢不取消
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    // 按下悬浮球时菜单还没打开，此刻按可见性拒收会整段滑选都收不到；
+    // 一律接收，handlePan 里再按菜单可见+落点在按键附近判定。
+    return YES;
+}
+
+// 递归收集 FVArcItem（它的弧形按键）中心，换算到容器坐标。
+- (void)collectArcItemsIn:(UIView *)view container:(UIView *)container
+                   points:(NSMutableArray<NSValue *> *)points
+                    sizes:(NSMutableArray<NSNumber *> *)sizes {
+    for (UIView *sub in view.subviews) {
+        if (sub == self) continue;
+        NSString *cls = NSStringFromClass(sub.class);
+        if ([cls containsString:@"FVArcItem"] &&
+            ![cls containsString:@"Terrace"] &&
+            !sub.hidden && sub.alpha > 0.05 &&
+            sub.bounds.size.width > 4) {
+            CGPoint center = [sub.superview convertPoint:sub.center
+                                                  toView:container];
+            [points addObject:[NSValue valueWithCGPoint:center]];
+            [sizes addObject:@(MAX(sub.bounds.size.width,
+                                   sub.bounds.size.height))];
+        }
+        [self collectArcItemsIn:sub container:container
+                         points:points sizes:sizes];
+    }
+}
+
+- (void)relayoutInContainer:(UIView *)container {
+    if (!container || container.bounds.size.width < 10) return;
+    self.frame = container.bounds;
+    NSMutableArray<NSValue *> *points = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *sizes = [NSMutableArray array];
+    [self collectArcItemsIn:container container:container
+                     points:points sizes:sizes];
+    // 签名未变不重排（layoutSubviews 高频调用，防抖动/死循环）。
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%.0fx%.0f|",
+        container.bounds.size.width, container.bounds.size.height];
+    for (NSValue *v in points) {
+        CGPoint p = v.CGPointValue;
+        [sig appendFormat:@"%.0f,%.0f;", p.x, p.y];
+    }
+    if ([sig isEqualToString:self.layoutSignature]) return;
+    self.layoutSignature = sig;
+
+    CGFloat btnSize = 48;
+    NSArray<NSNumber *> *sortedSizes =
+        [sizes sortedArrayUsingSelector:@selector(compare:)];
+    CGFloat itemSize = sortedSizes.count
+        ? sortedSizes[sortedSizes.count / 2].doubleValue : 48;
+    itemSize = MIN(MAX(itemSize, 36), 64);
+
+    // 圆拟合弧心（代数最小二乘 x²+y²+Dx+Ey+F=0）。
+    BOOL fitted = NO;
+    CGPoint arcCenter = CGPointZero;
+    CGFloat outerRadius = 0;
+    if (points.count >= 6) {
+        double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+        double sxz = 0, syz = 0, sz = 0;
+        NSUInteger n = points.count;
+        for (NSValue *v in points) {
+            double x = v.CGPointValue.x, y = v.CGPointValue.y;
+            double z = x * x + y * y;
+            sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
+            sxz += x * z; syz += y * z; sz += z;
+        }
+        // 解 [sxx sxy sx; sxy syy sy; sx sy n] * [D E F] = [-sxz -syz -sz]
+        double a[3][4] = {{sxx, sxy, sx, -sxz},
+                          {sxy, syy, sy, -syz},
+                          {sx, sy, (double)n, -sz}};
+        BOOL ok = YES;
+        for (int col = 0; col < 3 && ok; col++) {
+            int pivot = col;
+            for (int row = col + 1; row < 3; row++)
+                if (fabs(a[row][col]) > fabs(a[pivot][col])) pivot = row;
+            if (fabs(a[pivot][col]) < 1e-6) { ok = NO; break; }
+            if (pivot != col)
+                for (int k = col; k < 4; k++) {
+                    double t = a[col][k]; a[col][k] = a[pivot][k];
+                    a[pivot][k] = t;
+                }
+            for (int row = col + 1; row < 3; row++) {
+                double f = a[row][col] / a[col][col];
+                for (int k = col; k < 4; k++) a[row][k] -= f * a[col][k];
+            }
+        }
+        if (ok) {
+            double sol[3] = {0, 0, 0};
+            for (int row = 2; row >= 0; row--) {
+                double sum = a[row][3];
+                for (int k = row + 1; k < 3; k++) sum -= a[row][k] * sol[k];
+                sol[row] = sum / a[row][row];
+            }
+            arcCenter = CGPointMake(-sol[0] / 2, -sol[1] / 2);
+            // 弧心应在容器内或近旁，半径合理才采信。
+            if (arcCenter.x > -80 && arcCenter.y > -80 &&
+                arcCenter.x < container.bounds.size.width + 80 &&
+                arcCenter.y < container.bounds.size.height + 80) {
+                fitted = YES;
+                for (NSValue *v in points) {
+                    CGPoint p = v.CGPointValue;
+                    outerRadius = MAX(outerRadius,
+                        hypot(p.x - arcCenter.x, p.y - arcCenter.y));
+                }
+            }
+        }
+    }
+
+    NSInteger count = (NSInteger)self.toolButtons.count;
+    if (fitted && outerRadius > 40) {
+        // 现有工具角度跨度（以中位角展开，避免跨 ±π 断裂）。
+        NSMutableArray<NSNumber *> *angles = [NSMutableArray array];
+        for (NSValue *v in points) {
+            CGPoint p = v.CGPointValue;
+            [angles addObject:@(atan2(p.y - arcCenter.y,
+                                      p.x - arcCenter.x))];
+        }
+        NSArray<NSNumber *> *sortedAngles =
+            [angles sortedArrayUsingSelector:@selector(compare:)];
+        double median = sortedAngles[sortedAngles.count / 2].doubleValue;
+        double minA = 1e9, maxA = -1e9;
+        for (NSNumber *num in angles) {
+            double a = num.doubleValue;
+            while (a - median > M_PI) a -= 2 * M_PI;
+            while (a - median < -M_PI) a += 2 * M_PI;
+            minA = MIN(minA, a); maxA = MAX(maxA, a);
+        }
+        if (maxA - minA < 0.6) { minA = median - 0.6; maxA = median + 0.6; }
+        CGFloat radius = outerRadius + itemSize + 16;
+        for (NSInteger i = 0; i < count; i++) {
+            double a = count > 1
+                ? minA + (maxA - minA) * i / (count - 1) : median;
+            CGFloat r = radius;
+            CGPoint center = CGPointZero;
+            // 出界/压住现有工具就往外推一档，仍出界则钳回界内。
+            for (int attempt = 0; attempt < 4; attempt++) {
+                center = CGPointMake(arcCenter.x + r * cos(a),
+                                     arcCenter.y + r * sin(a));
+                BOOL overlap = NO;
+                for (NSValue *v in points) {
+                    CGPoint p = v.CGPointValue;
+                    if (hypot(p.x - center.x, p.y - center.y) <
+                        itemSize * 0.9) { overlap = YES; break; }
+                }
+                if (!overlap) break;
+                r += itemSize * 0.7;
+            }
+            center.x = MIN(MAX(center.x, btnSize / 2 + 4),
+                           container.bounds.size.width - btnSize / 2 - 4);
+            center.y = MIN(MAX(center.y, btnSize / 2 + 4),
+                           container.bounds.size.height - btnSize / 2 - 18);
+            UIButton *btn = self.toolButtons[i];
+            btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
+            btn.center = center;
+        }
+        NSLog(@"[ScreenshotTools] floatingView tools placed arc "
+              @"center=%.0f,%.0f r=%.0f items=%lu",
+              arcCenter.x, arcCenter.y, radius,
+              (unsigned long)points.count);
+    } else {
+        // 拟合失败兜底：容器底部一排，仍可滑选/点按。
+        CGFloat gap = 6;
+        CGFloat totalW = count * btnSize + (count - 1) * gap;
+        CGFloat startX = (container.bounds.size.width - totalW) / 2;
+        CGFloat y = container.bounds.size.height - btnSize - 34;
+        for (NSInteger i = 0; i < count; i++) {
+            UIButton *btn = self.toolButtons[i];
+            btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
+            btn.center = CGPointMake(startX + btnSize / 2 +
+                                         i * (btnSize + gap),
+                                     y + btnSize / 2);
+        }
+        NSLog(@"[ScreenshotTools] floatingView tools fallback row "
+              @"items=%lu", (unsigned long)points.count);
+    }
+    [container bringSubviewToFront:self];
+}
+
+@end
+
+static void (*STFVOrigLayoutSubviews)(id, SEL);
+static void (*STFVOrigDidMoveToWindow)(id, SEL);
+
+static STFVToolOverlay *STFVOverlayForContainer(UIView *container) {
+    for (UIView *sub in container.subviews)
+        if ([sub isKindOfClass:STFVToolOverlay.class]) {
+            [(STFVToolOverlay *)sub attachPanToContainer:container];
+            return (STFVToolOverlay *)sub;
+        }
+    STFVToolOverlay *overlay =
+        [[STFVToolOverlay alloc] initWithFrame:container.bounds];
+    overlay.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [container addSubview:overlay];
+    [overlay attachPanToContainer:container];
+    return overlay;
+}
+
+static void STFVHookLayoutSubviews(id self, SEL _cmd) {
+    STFVOrigLayoutSubviews(self, _cmd);
+    @try {
+        STFVToolOverlay *overlay = STFVOverlayForContainer((UIView *)self);
+        [overlay relayoutInContainer:(UIView *)self];
+    } @catch (__unused NSException *e) {}
+}
+static void STFVHookDidMoveToWindow(id self, SEL _cmd) {
+    STFVOrigDidMoveToWindow(self, _cmd);
+    @try {
+        if (((UIView *)self).window) {
+            STFVToolOverlay *overlay =
+                STFVOverlayForContainer((UIView *)self);
+            overlay.layoutSignature = nil; // 上窗强制重排一次
+            [overlay relayoutInContainer:(UIView *)self];
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void STInstallFloatingViewTools(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = NSClassFromString(@"_TtC12floatingView18FVArcContainerView");
+    if (!cls) cls = NSClassFromString(@"floatingView.FVArcContainerView");
+    if (!cls) return; // 没装 floatingView：调用方延时重试几轮后放弃
+    installed = YES;
+    MSHookMessageEx(cls, @selector(layoutSubviews),
+                    (IMP)STFVHookLayoutSubviews,
+                    (IMP *)&STFVOrigLayoutSubviews);
+    MSHookMessageEx(cls, @selector(didMoveToWindow),
+                    (IMP)STFVHookDidMoveToWindow,
+                    (IMP *)&STFVOrigDidMoveToWindow);
+    NSLog(@"[ScreenshotTools] floatingView arc tools hooked");
+}
+
 static void STNotify(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *event = [(__bridge NSString *)name copy];
     void (^run)(void) = ^{
@@ -1079,6 +1519,16 @@ static void STSnapperNotify(CFNotificationCenterRef center, void *observer,
 }
 void STInstallScreenshotOverlayObservers(void) {
     STInstallScreenshotInterceptHooks(); // 仅 SpringBoard 调用本函数
+    // floatingView 弧形工具塞入：它 dylib 可能比咱们晚加载，
+    // 延时重试几轮，类一直不在（没装）就静默放弃。
+    STInstallFloatingViewTools();
+    for (NSNumber *delay in @[@2, @5, @10, @20]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                       (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STInstallFloatingViewTools();
+        });
+    }
     STInstallCustomTriggers(); // 锁屏长按（默认关）
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）
     CFStringRef names[] = {ST_REC_STATUS, ST_REC_STATUS_CLEAR, ST_CHANGED, ST_URL_FRAME, ST_URL_EDIT, ST_URL_HISTORY, ST_URL_TRANSLATE, ST_URL_STANDARD, ST_URL_INSTANT, ST_URL_FREEZE};

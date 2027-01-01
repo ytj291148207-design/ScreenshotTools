@@ -1056,7 +1056,7 @@ static CGImageRef STCreateEraseMask(CGImageRef frame, int x0, int y0,
 // 蒙版内存缓存：键含壳图指针（LRU 素材缓存指针稳定）+ 尺寸 + quad，
 // 换素材/旋转壳图指针变即重算；失败（无开口）也缓存空标记，
 // 不每次合成重扫像素。预热时提前算，点套壳不等待连通域填充。
-static UIImage *STEraseMaskForShell(UIImage *overlay, STQuad q) {
+UIImage *STFrameEraseMask(UIImage *overlay, STQuad q) {
     if (!overlay.CGImage) return nil;
     CGFloat w = CGImageGetWidth(overlay.CGImage);
     CGFloat h = CGImageGetHeight(overlay.CGImage);
@@ -1167,7 +1167,7 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q, B
     // 透明通道蒙版开口：壳图有透明开口时原图方框满屏后擦掉开口外
     // （圆角外不露原图、方壳满屏）；无开口回退原合成。带 blendMode
     // 绘制擦除，普通 drawInRect 忽略混合模式会把蒙版涂黑。
-    UIImage *mask=STEraseMaskForShell(overlay,q);
+    UIImage *mask=STFrameEraseMask(overlay,q);
     if (mask) {
         CGImageRef bgCG=[context createCGImage:
             [background imageByCroppingToRect:canvas] fromRect:canvas];
@@ -1410,7 +1410,7 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
         CGContextRestoreGState(cg);
         // 透明通道蒙版开口：内容方框满屏后擦上下圆角外（中段侧边
         // 由平铺壳带盖住）；蒙版不透明区不擦，灵动岛不挖透明洞。
-        UIImage *mask = STEraseMaskForShell(overlay, q);
+        UIImage *mask = STFrameEraseMask(overlay, q);
         if (mask.CGImage) {
             CGFloat eraseH = screen.size.height / 2.0;
             struct { CGFloat srcY; CGFloat dstY; } slices[2] = {
@@ -1506,7 +1506,7 @@ void STPrewarmActiveFrame(void) {
                 STQuad quad;
                 // 连透明通道蒙版一起预热，点套壳不等待连通域填充。
                 if ([frame loadShell:&shell quad:&quad reason:NULL] && shell)
-                    STEraseMaskForShell(shell, quad);
+                    STFrameEraseMask(shell, quad);
             }
         }
     });

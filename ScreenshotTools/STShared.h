@@ -422,15 +422,15 @@ static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     [full removeObject:@(ST_ACTION_BAR_CLOSE_ID)];
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, full);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）12扫码（全屏扫码）
 // （新键补末尾，旧顺序兼容）。原 4URL 已删除：id 4
 // 保留占位兼容旧顺序/隐藏位，STBottomBarOrder/HiddenMask 统一过滤，
 // 设置页与底部条都不再出现。关闭（5）固定在底部条最后：不可隐藏、
-// 不可排序，设置页不列出；其余 10 键可开关+排序。底部按键全部按
+// 不可排序，设置页不列出；其余 11 键可开关+排序。底部按键全部按
 // 全屏作用，不受选区影响（与动作卡片的选区作用区分）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
-#define ST_BOTTOM_BAR_COUNT 12
+#define ST_BOTTOM_BAR_COUNT 13
 #define ST_BOTTOM_BAR_CLOSE_ID 5
 #define ST_BOTTOM_BAR_URL_ID 4 // 已删除的底部 URL 键 id（占位兼容旧偏好）
 static inline NSUInteger STBottomBarHiddenMask(void) {
@@ -792,22 +792,36 @@ static inline UIImage *STButtonCustomIconImage(UIImage *original,
 // 3 相册与粘贴板（成品同时存相册+复制到粘贴板）。不再悬浮贴图。
 // 值 2 保留给每次询问兼容已选用户，新增双交付用 3。
 #define ST_FRAME_RESULT_KEY CFSTR("STFrameResultDestination")
+// 截图结果去向与套壳结果同四档、同值序，独立偏好键互不影响：
+// 0 相册（默认，底部「截图」键走系统原版截屏+左下预览）
+// 1 粘贴板 2 每次询问 3 相册与粘贴板（非相册档自抓屏交付，
+// 无系统预览）。设置在「套壳功能」套壳结果下一行（夕熙定）。
+#define ST_SCREENSHOT_RESULT_KEY CFSTR("STScreenshotResultDestination")
 typedef NS_ENUM(NSInteger, STFrameResultDestination) {
     STFrameResultAlbum = 0,
     STFrameResultPasteboard = 1,
     STFrameResultAsk = 2,
     STFrameResultAlbumAndPasteboard = 3
 };
-static inline NSInteger STFrameResultDestinationValue(void) {
+static inline NSInteger STResultDestinationValue(CFStringRef key) {
     STSyncPreferences();
-    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(ST_FRAME_RESULT_KEY, ST_DOMAIN));
+    id stored = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     NSInteger v = [stored isKindOfClass:NSNumber.class] ? [stored integerValue] : 0;
     return MAX(0, MIN(3, v));
+}
+static inline NSInteger STFrameResultDestinationValue(void) {
+    return STResultDestinationValue(ST_FRAME_RESULT_KEY);
+}
+static inline NSInteger STScreenshotResultDestinationValue(void) {
+    return STResultDestinationValue(ST_SCREENSHOT_RESULT_KEY);
 }
 static inline NSString *STFrameResultDestinationTitle(NSInteger v) {
     return v == 1 ? @"粘贴板" :
         (v == 2 ? @"每次询问" :
         (v == 3 ? @"相册与粘贴板" : @"相册"));
+}
+static inline NSString *STScreenshotResultDestinationTitle(NSInteger v) {
+    return STFrameResultDestinationTitle(v);
 }
 static inline NSArray<NSString *> *STButtonGlowTierNames(void) {
     return @[@"关闭", @"雪白", @"翠绿", @"冰蓝", @"芋紫", @"焰红", @"纯金",
@@ -1063,6 +1077,33 @@ static inline id STPreferenceNumber(CFStringRef key) {
     if ([mirrored isKindOfClass:NSNumber.class]) return mirrored;
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+// 贴图历史保留张数（动作按键页点「贴图」行自定义填入，夕熙定）：
+// 历史贴图（贴图/复制/保存/编辑共用一份历史）最多保留多少张，
+// 超过自动清理日期最早的（原图+缩略图一起删）。默认 50
+// （旧写死上限），可填 1–10000。读偏好域为准、镜像只兜底：
+// 设置改完发 ST_CHANGED，SpringBoard 立刻按新张数清理，
+// 若先读旧镜像会漏清这一轮（镜像由另一观察者刷新，顺序不定）。
+#define ST_HISTORY_RETAIN_COUNT_KEY CFSTR("STHistoryRetainCount")
+#define ST_HISTORY_RETAIN_DEFAULT 50
+#define ST_HISTORY_RETAIN_MAX 10000
+static inline NSUInteger STHistoryRetainCount(void) {
+    STSyncPreferences();
+    id value = CFBridgingRelease(
+        CFPreferencesCopyAppValue(ST_HISTORY_RETAIN_COUNT_KEY, ST_DOMAIN));
+    if (![value isKindOfClass:NSNumber.class])
+        value = STPreferenceNumber(ST_HISTORY_RETAIN_COUNT_KEY);
+    if (![value isKindOfClass:NSNumber.class])
+        return ST_HISTORY_RETAIN_DEFAULT;
+    NSInteger count = [value integerValue];
+    if (count < 1) return ST_HISTORY_RETAIN_DEFAULT; // 损坏值不误删历史
+    return (NSUInteger)MIN(count, ST_HISTORY_RETAIN_MAX);
+}
+static inline void STHistorySaveRetainCount(NSUInteger count) {
+    count = MAX(1, MIN(count, (NSUInteger)ST_HISTORY_RETAIN_MAX));
+    CFPreferencesSetAppValue(ST_HISTORY_RETAIN_COUNT_KEY,
+        (__bridge CFPropertyListRef)@(count), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
 }
 static inline NSArray<NSString *> *STWatermarkFallbackDirs(void);
 static inline id STWatermarkConfigValue(NSString *name) {

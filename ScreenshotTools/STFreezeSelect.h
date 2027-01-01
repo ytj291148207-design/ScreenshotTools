@@ -55,6 +55,12 @@ void STRegisterHelloKbAIButtons(void);
 // URL翻译：抓当前整屏直接全屏翻译原位覆盖（同底部翻译键；
 // 覆盖层已在时再触发=关闭）。仅 SpringBoard 主线程调用。
 + (void)showFullscreenTranslate;
+// 全屏扫码（底部扫码键/floatingView 工具）：抓当前整屏扫码，
+// 同底部扫码键口径（避状态栏、无红线）。仅 SpringBoard 主线程。
++ (void)showFullscreenScan;
+// 长截图直达（floatingView 工具）：无框选会话 ping 预检后
+// 发 start，未装/横屏同底部长截图键弹窗。仅 SpringBoard 主线程。
++ (void)startLongCapture;
 @end
 
 NS_ASSUME_NONNULL_END

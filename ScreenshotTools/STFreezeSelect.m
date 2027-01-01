@@ -14,7 +14,8 @@
 //       三击保存并关闭/长按菜单/甩到极限边缘出关闭图标。
 // 套壳成品保存成功后另以适配尺寸（宽≤62%、高≤55%）弹簧弹出悬浮贴图；
 // 长图结果可经监控窗「贴图」以适配尺寸贴出并带「长」角标。
-// 另含历史（上限 50）、OCR 与扫码（stocrtool 守护进程）、Darwin 通知入口。
+// 另含历史（保留张数可自定义，默认 50，超限删日期最早）、
+// OCR 与扫码（stocrtool 守护进程）、Darwin 通知入口。
 
 #import "STFreezeSelect.h"
 #import "STShared.h"
@@ -729,7 +730,6 @@ void STRegisterHelloKbAIButtons(void) {
 
 static NSString *const STLastRectKey = @"STLastSelectionRect";
 static const CGFloat STMinSelection = 20.0;
-static const NSUInteger STHistoryLimit = 50;
 // 历史缩略图固定最大边（px）：cell 约 128pt x3 倍屏，384 够清晰；
 // 固定尺寸让内存/落盘缓存键与打开时卡片宽无关，永不因尺寸变化失效重解。
 static const CGFloat STHistoryThumbMaxPixel = 384.0;
@@ -1922,12 +1922,12 @@ static const char STGlowOriginalImageKey;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI", @"取字", @"翻译", @"截图"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"", @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
-    NSInteger tags[12] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI", @"取字", @"翻译", @"截图", @"扫码"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"", @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot", @"qrcode"];
+    NSInteger tags[13] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
                          STActionOCR, -1, STActionCloseCrop, STActionEdit,
                          STActionTranslate, STActionAI, STActionAIText,
-                         STActionAITranslate, STActionKbShot};
+                         STActionAITranslate, STActionKbShot, STActionScan};
     NSUInteger hidden = STBottomBarHiddenMask();
     NSMutableArray<NSNumber *> *visible = [NSMutableArray array];
     for (NSNumber *num in STBottomBarOrder()) {
@@ -1936,13 +1936,13 @@ static const char STGlowOriginalImageKey;
         if (bid == ST_BOTTOM_BAR_URL_ID) continue; // 底部 URL 键已删
         if (!(hidden & (1u << (NSUInteger)bid))) [visible addObject:num];
     }
-    if (!visible.count) visible = [@[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11] mutableCopy]; // 全关回退全显（无已删 URL）
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11, @12] mutableCopy]; // 全关回退全显（无已删 URL）
     [visible addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后、永远显示
     _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
     for (NSUInteger i = 0; i < visible.count; i++) {
         NSUInteger bid = (NSUInteger)visible[i].integerValue;
-        if (bid >= titles.count || bid >= icons.count || bid >= 12) continue;
+        if (bid >= titles.count || bid >= icons.count || bid >= 13) continue;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = tags[bid];
         btn.frame = CGRectMake(i * bw, 0, bw, barH);
@@ -3300,6 +3300,8 @@ static const char STGlowOriginalImageKey;
 - (void)openLastSnap;
 - (void)showHistory;
 - (void)showFullscreenTranslate;
+- (void)showFullscreenScan;
+- (void)startLongCaptureDirect;
 - (void)hideTranslateOverlay;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind;
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind
@@ -3526,6 +3528,7 @@ static BOOL STEditorIsOpen(void) {
     NSUInteger _sessionGeneration;
     BOOL _actionInFlight;
     dispatch_queue_t _historyQueue;
+    NSUInteger _lastHistoryRetainCount; // 上次已按此张数清理过（0=未清理）
     NSCache<NSString *, UIImage *> *_historyThumbCache; // 历史缩略图内存缓存
     dispatch_queue_t _historyThumbQueue;                // 缩略图降采样并发队列
     // 套壳询问模式并行状态：弹窗与合成同时进行，点选后直接交付。
@@ -3572,6 +3575,7 @@ static BOOL STEditorIsOpen(void) {
     NSTimeInterval _frameOverlayTime;
     // 滚动长截图联动预检：ping 发出后短等 alive 应答，token 防旧超时误报。
     BOOL _scrollshotPingPending;
+    BOOL _scrollshotDirect; // floatingView 直达长截图（无框选会话）
     NSUInteger _scrollshotPingToken;
     BOOL _scrollshotAlertUp; // 未装弹窗在场，防连点重复弹窗
     // AI服务卡片：选区图 + 多轮消息（首轮带图、追问纯文本），
@@ -3618,7 +3622,15 @@ static BOOL STEditorIsOpen(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(1.5 * NSEC_PER_SEC)),
                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                    [weakSelf prewarmHistoryThumbnails];
+                    // 先按保留张数清掉超出的最早历史，再预热缩略图，
+                    // 免预热刚被删的图（设置在 SpringBoard 不在场时
+                    // 改小、或偏好被外部改过，这里兜底清一轮）。
+                    STSnapManager *strong = weakSelf;
+                    if (!strong) return;
+                    dispatch_sync(strong->_historyQueue, ^{
+                        [strong pruneHistoryToRetainLimitOnQueue];
+                    });
+                    [strong prewarmHistoryThumbnails];
                 });
         }
     }
@@ -4346,6 +4358,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             if (!strong || !strong->_scrollshotPingPending ||
                 token != strong->_scrollshotPingToken) return;
             strong->_scrollshotPingPending = NO;
+            strong->_scrollshotDirect = NO;
             [strong showScrollshotMissingAlert];
         });
         return;
@@ -4357,6 +4370,10 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         // 未拉框：纯净原生截图，整窗隐藏等合成器下屏后再截，
         // 无压暗/底部条/贴图等任何工具画面，截后恢复贴图。
         BOOL withSelection = _cropView.hasSelection;
+        // 截图结果去向（套壳功能「截图结果」，与套壳结果同四档）：
+        // 相册走下方系统原版截屏；粘贴板/相册与粘贴板/每次询问
+        // 自抓屏交付（无系统左下预览），选区入镜口径不变。
+        NSInteger screenshotDest = STScreenshotResultDestinationValue();
         _actionInFlight = YES; // 防连点叠两次系统截图
         NSUInteger generation = _sessionGeneration;
         __weak typeof(self) weakSelf = self;
@@ -4391,6 +4408,85 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             if (generation != strong->_sessionGeneration || !strong->_cropView) {
                 strong->_actionInFlight = NO;
                 [strong refreshWindowVisibility];
+                return;
+            }
+            if (screenshotDest != STFrameResultAlbum) {
+                // 非相册档自抓屏：可见性/抓屏排除已按选区口径
+                // 摆好（有选区框+双条入镜、无选区整窗隐藏纯净图），
+                // 与系统截屏同一画面；抓完先恢复排除再退出会话交付。
+                UIImage *shot = STCaptureScreenNow();
+                if (!shot.CGImage) {
+                    strong->_actionInFlight = NO;
+                    if (withSelection && strong->_cropView)
+                        STExcludeFromSnapshotRecursive(strong->_cropView);
+                    [strong refreshWindowVisibility];
+                    [strong showToast:@"截图失败，请重试"];
+                    return;
+                }
+                if (withSelection && strong->_cropView)
+                    STExcludeFromSnapshotRecursive(strong->_cropView);
+                strong->_actionInFlight = NO;
+                [strong cancelCropNotifying:YES]; // 贴图保留
+                void (^deliverShot)(NSInteger) = ^(NSInteger choice) {
+                    STSnapManager *deliverStrong = weakSelf;
+                    if (!deliverStrong) return;
+                    if (choice == 1 || choice == 3) {
+                        UIPasteboard.generalPasteboard.image = shot;
+                        if (choice == 1) {
+                            [deliverStrong showSuccessToast:@"已复制"];
+                            return;
+                        }
+                    }
+                    STSaveImageToAlbum(shot, @"tk",
+                        ^(BOOL success, NSError *error) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            STSnapManager *saveStrong = weakSelf;
+                            if (!saveStrong) return;
+                            if (success)
+                                [saveStrong showSuccessToast:choice == 3
+                                    ? @"已保存到相册并复制到粘贴板"
+                                    : @"已保存到相册"];
+                            else
+                                [saveStrong showToast:choice == 3
+                                    ? @"已复制到粘贴板，保存相册失败，请重试"
+                                    : @"保存失败，请重试"];
+                        });
+                    });
+                };
+                if (screenshotDest == STFrameResultAsk) {
+                    STSessionAlertController *sheet =
+                        [STSessionAlertController
+                            alertControllerWithTitle:@"截图完成"
+                            message:@"成品去向"
+                            preferredStyle:UIAlertControllerStyleActionSheet];
+                    [sheet addAction:[UIAlertAction
+                        actionWithTitle:@"保存到相册"
+                        style:UIAlertActionStyleDefault
+                        handler:^(UIAlertAction *a) { deliverShot(0); }]];
+                    [sheet addAction:[UIAlertAction
+                        actionWithTitle:@"复制到粘贴板"
+                        style:UIAlertActionStyleDefault
+                        handler:^(UIAlertAction *a) { deliverShot(1); }]];
+                    [sheet addAction:[UIAlertAction
+                        actionWithTitle:@"相册与粘贴板"
+                        style:UIAlertActionStyleDefault
+                        handler:^(UIAlertAction *a) { deliverShot(3); }]];
+                    [sheet addAction:[UIAlertAction
+                        actionWithTitle:@"取消"
+                        style:UIAlertActionStyleCancel handler:nil]];
+                    if (sheet.popoverPresentationController) {
+                        sheet.popoverPresentationController.sourceView =
+                            [strong rootView];
+                        sheet.popoverPresentationController.sourceRect =
+                            CGRectMake(CGRectGetMidX(strong->_window.bounds),
+                                       strong->_window.bounds.size.height - 80,
+                                       1, 1);
+                    }
+                    if (![strong presentViewController:sheet])
+                        [strong showToast:@"截图失败，请重试"];
+                } else {
+                    deliverShot(screenshotDest);
+                }
                 return;
             }
             BOOL shotOK = NO;
@@ -5975,6 +6071,62 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     return entries;
 }
 
+// 按保留张数清理：超过时删日期（time）最早的条目，原图+缩略图
+// +内存缓存一起删。entries 原地修改，调用方负责写回 index。
+// 历史队列调用。例：保留 2 张、现有 2026/12/29 与 2027/01/01
+// 两张再新增一张，删 2026/12/29 那张。
+- (void)pruneHistoryEntries:(NSMutableArray<NSDictionary *> *)entries
+                  directory:(NSString *)dir {
+    NSUInteger limit = STHistoryRetainCount();
+    _lastHistoryRetainCount = limit;
+    if (entries.count <= limit) return;
+    // 按日期升序排（同日期保持原序），最前面 excess 张就是要删的；
+    // 不只按 index 顺序删，迁移/去重挪动后顺序与日期可能不一致。
+    NSArray<NSDictionary *> *byDate =
+        [entries sortedArrayWithOptions:NSSortStable
+                       usingComparator:^NSComparisonResult(
+                           NSDictionary *a, NSDictionary *b) {
+        NSTimeInterval ta = [a[@"time"] doubleValue];
+        NSTimeInterval tb = [b[@"time"] doubleValue];
+        if (ta < tb) return NSOrderedAscending;
+        if (ta > tb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSUInteger excess = entries.count - limit;
+    for (NSUInteger i = 0; i < excess; i++) {
+        NSDictionary *entry = byDate[i];
+        NSString *file = entry[@"file"];
+        if ([file isKindOfClass:NSString.class] &&
+            [file isEqualToString:file.lastPathComponent]) {
+            [[NSFileManager defaultManager]
+                removeItemAtPath:[dir stringByAppendingPathComponent:file]
+                           error:nil];
+            NSString *thumbPath = [self historyThumbPathForFile:file];
+            if (thumbPath)
+                [[NSFileManager defaultManager]
+                    removeItemAtPath:thumbPath error:nil];
+            [_historyThumbCache removeObjectForKey:file];
+        }
+        [entries removeObject:entry];
+    }
+}
+// 设置里改小保留张数后立刻清理存量（不等下次新增）。历史队列调用。
+- (void)pruneHistoryToRetainLimitOnQueue {
+    NSString *dir = [self historyDirectory];
+    if (!dir) return;
+    NSMutableArray<NSDictionary *> *entries =
+        [[self loadHistoryEntries] mutableCopy];
+    if (entries.count <= STHistoryRetainCount()) {
+        _lastHistoryRetainCount = STHistoryRetainCount();
+        return;
+    }
+    [self pruneHistoryEntries:entries directory:dir];
+    if (![entries writeToFile:
+            [dir stringByAppendingPathComponent:@"index.plist"]
+                   atomically:YES])
+        NSLog(@"[ScreenshotTools] history index write failed");
+}
+
 - (void)addHistoryImage:(UIImage *)image rect:(CGRect)rect kind:(NSString *)kind {
     [self addHistoryImage:image rect:rect kind:kind pngData:nil];
 }
@@ -6028,6 +6180,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 [entries removeObjectAtIndex:(NSUInteger)i];
                 [entries addObject:updated];
                 [self ensureHistoryThumbnailForFile:oldFile image:image];
+                // 去重不新增也照样按保留张数清理（改小后第一次
+                // 操作恰好去重命中时不漏清）。
+                [self pruneHistoryEntries:entries directory:dir];
                 if (![entries writeToFile:
                         [dir stringByAppendingPathComponent:@"index.plist"]
                                atomically:YES])
@@ -6059,19 +6214,8 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         } mutableCopy];
         if (hash.length) entry[@"hash"] = hash;
         [entries addObject:entry];
-        while (entries.count > STHistoryLimit) {
-            NSString *old = entries.firstObject[@"file"];
-            if ([old isKindOfClass:NSString.class]) {
-                [[NSFileManager defaultManager]
-                    removeItemAtPath:[dir stringByAppendingPathComponent:old] error:nil];
-                NSString *oldThumb = [self historyThumbPathForFile:old];
-                if (oldThumb)
-                    [[NSFileManager defaultManager]
-                        removeItemAtPath:oldThumb error:nil];
-                [_historyThumbCache removeObjectForKey:old];
-            }
-            [entries removeObjectAtIndex:0];
-        }
+        // 超过保留张数自动清理日期最早的（原图+缩略图）。
+        [self pruneHistoryEntries:entries directory:dir];
         if (![entries writeToFile:
                 [dir stringByAppendingPathComponent:@"index.plist"]
                        atomically:YES])
@@ -12084,16 +12228,98 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 - (void)startScrollshotLinkage {
     // alive 应答确认滚动长截图在场：干净退出框选（贴图保留）后
     // 延迟一拍发 start，等窗口可见性落定，免它首帧抓到框选层。
-    if (!_cropView) return; // 预检期间用户已退出会话，不再触发
+    BOOL direct = _scrollshotDirect;
+    _scrollshotDirect = NO;
+    if (!_cropView && !direct) return; // 预检期间用户已退出会话，不再触发
     // 二次守卫：横屏绝不发 start（入口已拦，这里防将来新入口绕过）。
-    if ([self isLandscapeSession]) {
+    // 直达无会话时 isLandscapeSession 读旧会话状态不可信，入口已按
+    // 前台界面方向拦过，这里只查会话路。
+    if (!direct && [self isLandscapeSession]) {
         [self showScrollshotLandscapeUnsupportedAlert];
         return;
     }
-    [self cancelCropNotifying:YES];
+    if (_cropView) [self cancelCropNotifying:YES];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         STPost(ST_SCROLLSHOT_START);
+    });
+}
+
+// floatingView「ScreenshotTools-长截图」直达：无框选会话，
+// 同底部长截图键 ping 预检口径（未装弹窗、横屏弹窗）。
+- (void)startLongCaptureDirect {
+    if (_scrollshotPingPending || _scrollshotAlertUp) return;
+    [self prepareWindowForCurrentInterface];
+    UIInterfaceOrientation iface = _desiredInterfaceOrientation;
+    if (iface == UIInterfaceOrientationLandscapeLeft ||
+        iface == UIInterfaceOrientationLandscapeRight) {
+        [self showScrollshotLandscapeUnsupportedAlert];
+        return;
+    }
+    if (_cropView) [self exitCropAnimated:NO];
+    _scrollshotDirect = YES;
+    _scrollshotPingPending = YES;
+    NSUInteger token = ++_scrollshotPingToken;
+    STPost(ST_SCROLLSHOT_PING);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong || !strong->_scrollshotPingPending ||
+            token != strong->_scrollshotPingToken) return;
+        strong->_scrollshotPingPending = NO;
+        strong->_scrollshotDirect = NO;
+        [strong showScrollshotMissingAlert];
+    });
+}
+
+// 全屏扫码直达（floatingView 工具）：同 showFullscreenTranslate
+// 抓屏口径（隐藏整窗、避状态栏、横屏内容旋转），抓完走 runScan。
+- (void)showFullscreenScan {
+    if (_scanInFlight) return;
+    if (![self prepareWindowForCurrentInterface]) return;
+    [self dismissPanel];
+    if (_cropView) [self exitCropAnimated:NO];
+    UIInterfaceOrientation iface = _desiredInterfaceOrientation;
+    BOOL contentLandscape =
+        iface == UIInterfaceOrientationLandscapeLeft ||
+        iface == UIInterfaceOrientationLandscapeRight;
+    BOOL windowLandscape =
+        _window.bounds.size.width > _window.bounds.size.height;
+    BOOL rotated = contentLandscape && !windowLandscape;
+    _sessionRotation = rotated ? STContentRotation(iface) : 0;
+    _viewerRotation = _sessionRotation;
+    _sessionBoundsSize = rotated
+        ? CGSizeMake(_window.bounds.size.height,
+                     _window.bounds.size.width)
+        : _window.bounds.size;
+    CGRect bounds = CGRectMake(0, 0, _sessionBoundsSize.width,
+                               _sessionBoundsSize.height);
+    CGRect rect = bounds;
+    CGFloat topInset = rotated ? 0 : _window.safeAreaInsets.top;
+    if (topInset > 0 && topInset < rect.size.height - 40) {
+        rect.origin.y += topInset;
+        rect.size.height -= topInset;
+    }
+    CGFloat rotation = _sessionRotation;
+    _window.hidden = YES;
+    [CATransaction flush];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.16 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        UIImage *shot = STNormalizedContentImage(STCaptureScreenNow(),
+                                                 bounds.size, rotation);
+        UIImage *crop = shot.CGImage
+            ? STCropImage(shot, rect, bounds.size) : nil;
+        [strong refreshWindowVisibility];
+        if (!crop || STImageIsMostlyBlack(crop)) {
+            [strong showToast:@"无法获取当前画面"];
+            return;
+        }
+        [strong runScan:crop inRect:rect];
     });
 }
 
@@ -12134,6 +12360,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         // 设置变了：预建层图标/顺序/颜色可能过期，弃掉空闲重建。
         [self dropStandbyCrop];
         [self scheduleStandbyCrop];
+        // 贴图历史保留张数改了才清理存量（改小立刻删最早的）；
+        // 其它设置变更不读盘。张数没变时新增路径自会按上限清。
+        if (STHistoryRetainCount() != _lastHistoryRetainCount)
+            dispatch_async(_historyQueue, ^{
+                [self pruneHistoryToRetainLimitOnQueue];
+            });
         return;
     }
     if ([event hasPrefix:@"com.apple.springboard.lock"]) {
@@ -12262,6 +12494,14 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
 + (void)showFullscreenTranslate {
     [[STSnapManager shared] showFullscreenTranslate];
+}
+
++ (void)showFullscreenScan {
+    [[STSnapManager shared] showFullscreenScan];
+}
+
++ (void)startLongCapture {
+    [[STSnapManager shared] startLongCaptureDirect];
 }
 
 @end

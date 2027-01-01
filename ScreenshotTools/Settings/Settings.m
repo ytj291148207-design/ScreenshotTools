@@ -817,6 +817,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（动作条不含顶行历史/关闭，底部条不含固定关闭）
 - (NSArray<NSString *> *)actionIconNames; // 与 actionTitles 同序的 MingCute 图标名
 - (BOOL)hasActionURLKey; // 动作按键页有 URL 键可点行填写链接（底部页无）
+- (BOOL)hasPinHistoryLimitRow; // 动作按键页贴图行可点设置历史保留张数（底部页无）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
 @end
@@ -1194,7 +1195,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [meta addArrangedSubview:subtitle];
 
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
-    badge.text = @"v1.0.2";
+    badge.text = @"v1.0.3";
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;
@@ -1686,7 +1687,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"result", @"bgm", @"askBGM", @"frameNoKeep"];
+    if (section == 0) return @[@"frame", @"result", @"screenshotResult", @"bgm", @"askBGM", @"frameNoKeep"];
     // URL套壳/URL编辑已移入「URL链接」页，本页只剩录屏套壳三行。
     return @[@"rec", @"recNoKeep", @"mute"];
 }
@@ -1711,6 +1712,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     } else if ([mode isEqualToString:@"result"]) {
         content.text = @"套壳结果";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemPinkColor);
+        cell.accessoryView = STDisclosureAccessoryView();
+    } else if ([mode isEqualToString:@"screenshotResult"]) {
+        content.text = @"截图结果";
+        content.image = STSettingIconNamedTinted(@"camera", 26.0, UIColor.systemBlueColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"frameNoKeep"]) {
         content.text = @"套壳不保留原图";
@@ -1751,22 +1756,34 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if ([mode isEqualToString:@"frame"]) {
         STFrameLibraryController *library = [[STFrameLibraryController alloc] init];
         STPushSettingsChild(self, library, @"套壳素材");
-    } else if ([mode isEqualToString:@"result"]) {
+    } else if ([mode isEqualToString:@"result"] ||
+               [mode isEqualToString:@"screenshotResult"]) {
+        // 套壳结果/截图结果同四档去向（相册/粘贴板/相册与
+        // 粘贴板/每次询问），独立偏好键，改一边不影响另一边。
+        BOOL screenshot = [mode isEqualToString:@"screenshotResult"];
+        CFStringRef resultKey = screenshot ? ST_SCREENSHOT_RESULT_KEY
+                                           : ST_FRAME_RESULT_KEY;
+        NSInteger current = screenshot
+            ? STScreenshotResultDestinationValue()
+            : STFrameResultDestinationValue();
         UIAlertController *sheet = [UIAlertController
-            alertControllerWithTitle:@"套壳结果" message:@"套壳成品去向"
+            alertControllerWithTitle:screenshot ? @"截图结果" : @"套壳结果"
+            message:screenshot ? @"截图成品去向" : @"套壳成品去向"
             preferredStyle:UIAlertControllerStyleActionSheet];
         __weak typeof(self) weakSelf = self;
         // 展示顺序：相册/粘贴板/相册与粘贴板/每次询问
         // （值序 0/1/3/2，每次询问值 2 不变兼容已选用户）。
         for (NSNumber *destNumber in @[@0, @1, @3, @2]) {
             NSInteger dest = destNumber.integerValue;
-            NSString *title = STFrameResultDestinationTitle(dest);
-            if (dest == STFrameResultDestinationValue())
+            NSString *title = screenshot
+                ? STScreenshotResultDestinationTitle(dest)
+                : STFrameResultDestinationTitle(dest);
+            if (dest == current)
                 title = [title stringByAppendingString:@" ✓"];
             [sheet addAction:[UIAlertAction actionWithTitle:title
                 style:UIAlertActionStyleDefault
               handler:^(UIAlertAction *a) {
-                CFPreferencesSetAppValue(ST_FRAME_RESULT_KEY,
+                CFPreferencesSetAppValue(resultKey,
                     (__bridge CFPropertyListRef)@(dest), ST_DOMAIN);
                 CFPreferencesAppSynchronize(ST_DOMAIN);
                 STPost(ST_CHANGED);
@@ -2808,6 +2825,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)buttonCount { return 15; } // 可调 15 键（不含顶行历史/关闭）
 - (BOOL)hasActionURLKey { return YES; }
+- (BOOL)hasPinHistoryLimitRow { return YES; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
 - (NSArray<NSNumber *> *)savedOrder {
@@ -2871,6 +2889,18 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // 动作 URL 行本身可点进编辑（点按/长按链接），右侧显点按链接或「未填写」；
     // 底部页 id10 是翻译（键盘侠），hasActionURLKey=NO 不误伤。
     BOOL isActionURLRow = [self hasActionURLKey] && action == 10;
+    // 贴图行可点设置贴图历史保留张数，右侧显当前张数；
+    // 点图标仍是换图标，点行身进填张数（与 URL 行同口径）。
+    BOOL isPinHistoryRow = [self hasPinHistoryLimitRow] && action == 0;
+    if (isPinHistoryRow) {
+        content.secondaryText = [NSString stringWithFormat:
+            @"保留 %lu 张", (unsigned long)STHistoryRetainCount()];
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        cell.accessibilityHint = @"点按设置贴图历史保留张数";
+    }
     if (isActionURLRow) {
         NSString *tapLink = STURLButtonTapLink();
         content.secondaryText = tapLink.length ? tapLink : @"未填写";
@@ -2884,7 +2914,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessibilityHint = @"点按填写点按和长按链接";
     }
     cell.contentConfiguration = content;
-    cell.selectionStyle = isActionURLRow
+    cell.selectionStyle = (isActionURLRow || isPinHistoryRow)
         ? UITableViewCellSelectionStyleDefault
         : UITableViewCellSelectionStyleNone;
     // 右侧：开关 + 拖动排序条（≡），两者触摸区域分开、互不误触。
@@ -3034,11 +3064,68 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row < 0 || (NSUInteger)path.row >= self.order.count) return;
+    NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     // 点动作列表里的 URL 行直接进编辑（点按/长按链接一次填）。
-    if ([self hasActionURLKey] &&
-        path.row >= 0 && (NSUInteger)path.row < self.order.count &&
-        self.order[(NSUInteger)path.row].integerValue == 10)
+    if ([self hasActionURLKey] && action == 10)
         [self editActionURLLinks];
+    // 点贴图行填贴图历史保留张数。
+    else if ([self hasPinHistoryLimitRow] && action == 0)
+        [self editPinHistoryLimit];
+}
+// 贴图行点按：自定义填入贴图历史保留张数，超过自动清理日期
+// 最早的贴图历史照片；调小保存后立刻清理存量超出的最早照片。
+- (void)editPinHistoryLimit {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"贴图历史保留张数"
+        message:@"贴图历史最多保留多少张。超过时自动清理日期最早的"
+                 "贴图历史照片（原图和缩略图一起删）；调小后保存会"
+                 "立刻清理超出的最早照片。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = [NSString stringWithFormat:@"%lu",
+            (unsigned long)STHistoryRetainCount()];
+        field.placeholder = @"如 2";
+        field.keyboardType = UIKeyboardTypeNumberPad;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.textAlignment = NSTextAlignmentCenter;
+    }];
+    __weak typeof(self) weakSelf = self;
+    void (^saveCount)(NSUInteger) = ^(NSUInteger count) {
+        STHistorySaveRetainCount(count);
+        STPost(ST_CHANGED); // SpringBoard 收到后按新张数清理存量
+        [weakSelf.tableView reloadData];
+    };
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认（50 张）"
+        style:UIAlertActionStyleDefault
+      handler:^(__unused UIAlertAction *a) {
+        saveCount(ST_HISTORY_RETAIN_DEFAULT);
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSScanner *scanner = [NSScanner scannerWithString:text ?: @""];
+        long long value = 0;
+        if (![scanner scanLongLong:&value] || !scanner.isAtEnd ||
+            value < 1 || value > ST_HISTORY_RETAIN_MAX) {
+            [weakSelf showBarMessage:[NSString stringWithFormat:
+                @"张数要填 1–%d 的整数，如 2。未保存。",
+                ST_HISTORY_RETAIN_MAX]];
+            return;
+        }
+        saveCount((NSUInteger)value);
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITextField *field = alert.textFields.firstObject;
+            [field becomeFirstResponder];
+            [field selectAll:nil]; // 全选现值，直接打字覆盖
+        });
+    }];
 }
 // URL 行点按：一次填点按+长按两条链接，未填显「未填写」、默认为空无动作。
 - (void)editActionURLLinks {
@@ -3076,7 +3163,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             stringByTrimmingCharactersInSet:trim];
         if ((tapText.length && !STURLButtonLinkIsValid(tapText)) ||
             (longText.length && !STURLButtonLinkIsValid(longText))) {
-            [weakSelf showActionURLMessage:
+            [weakSelf showBarMessage:
                 @"链接要「开头字母://后面有字」，如 xxx://action。未保存。"];
             return;
         }
@@ -3096,7 +3183,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         });
     }];
 }
-- (void)showActionURLMessage:(NSString *)text {
+- (void)showBarMessage:(NSString *)text {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"截图工具" message:text
         preferredStyle:UIAlertControllerStyleAlert];
@@ -3220,18 +3307,19 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 
 @implementation STBottomBarSettingsController
 - (BOOL)hasActionURLKey { return NO; } // URL 键只在动作条
+- (BOOL)hasPinHistoryLimitRow { return NO; } // 底部 id0 是截图，不是贴图
 - (NSString *)barTitle { return @"底部按键"; }
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（4 URL 已删、5 关闭固定最后，均不在本页列出，4 仅占位保索引）
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）"];
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）", @"扫码"];
 }
 - (NSArray<NSString *> *)actionIconNames {
     // 按按键 id 索引（4 URL 已删占位、5 关闭不列出），与底部条同一套图标。
     return @[@"camera", @"frame", @"longshot", @"ocr", @"",
-             @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot"];
+             @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot", @"qrcode"];
 }
-- (NSInteger)buttonCount { return 10; } // 可调 10 键（不含固定关闭、已删 URL）
-- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11]; }
+- (NSInteger)buttonCount { return 11; } // 可调 11 键（不含固定关闭、已删 URL）
+- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11, @12]; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_BOTTOM_BAR_HIDDEN_KEY; }
 - (NSArray<NSNumber *> *)savedOrder {

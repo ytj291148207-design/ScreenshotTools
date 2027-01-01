@@ -27,6 +27,11 @@ FOUNDATION_EXPORT UIImage *STReadPNG(NSData *data, NSUInteger maxSide);
 // 横屏/竖屏不一致时旋转壳图+quad（录屏套壳共用）；无不一致返回 NO 不改。
 FOUNDATION_EXPORT BOOL STRotateShellForAspect(CGFloat aspect, UIImage **overlay,
                                               STQuad *quad, BOOL clockwise);
+// 透明通道擦除蒙版（黑图，alpha=擦除量）：原图方框满屏后以
+// destination-out 擦开口外/壳外，半透壳四角不漏原图。录屏套壳
+// 逐帧合成共用（视频无 alpha，蒙版直接盖在视频上再盖壳，最终
+// 不透明画面与 destination-out 等价）。无开口/壳外判不出返回 nil。
+FOUNDATION_EXPORT UIImage *STFrameEraseMask(UIImage *overlay, STQuad quad);
 FOUNDATION_EXPORT UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad quad);
 // 区域套壳：选区图 aspect-fit 居中进屏幕区、空白透明无背景、不拉伸。
 FOUNDATION_EXPORT UIImage *STCompositeRegion(UIImage *shot, UIImage *overlay, STQuad quad);
