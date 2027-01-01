@@ -1593,6 +1593,44 @@ static UIColor *STFVNotIsOnColor(void) {
     return cached;
 }
 
+// 后台预缓存：八工具 SF Symbol 图提前在 utility 队列解好存字典，
+// 呼出弧出格直接取，不在展开瞬间现解。安装后/prefs 变化时跑，
+// 不在 %ctor 同步做、不碰 UIScreen。
+static NSMutableDictionary<NSString *, UIImage *> *gSTFVSymbolCache;
+static NSObject *STFVSymbolCacheLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+static UIImage *STFVSymbolImage(NSString *name) {
+    @synchronized (STFVSymbolCacheLock()) {
+        UIImage *img = gSTFVSymbolCache[name];
+        if (img) return img;
+    }
+    UIImage *img = [UIImage systemImageNamed:name];
+    if (!img) return nil;
+    img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    @synchronized (STFVSymbolCacheLock()) {
+        if (!gSTFVSymbolCache)
+            gSTFVSymbolCache = [NSMutableDictionary dictionary];
+        gSTFVSymbolCache[name] = img;
+    }
+    return img;
+}
+static void STFVPrecacheBackground(void) {
+    static BOOL inFlight = NO;
+    @synchronized (STFVSymbolCacheLock()) {
+        if (inFlight) return;
+        inFlight = YES;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (NSString *name in STFVToolSymbolNames())
+            (void)STFVSymbolImage(name);
+        (void)STFVNotIsOnColor();
+        @synchronized (STFVSymbolCacheLock()) { inFlight = NO; }
+    });
+}
 @interface STFVToolCell : UICollectionViewCell
 @property(nonatomic, strong) UIImageView *toolIcon;
 @property(nonatomic) NSInteger toolIndex;
@@ -1648,12 +1686,11 @@ static UIColor *STFVNotIsOnColor(void) {
     if (self.alpha < 0.05) self.alpha = 1;
     self.toolIcon.tintColor = STFVNotIsOnColor();
     self.accessibilityLabel = STFVToolNames()[(NSUInteger)index];
-    UIImage *img = [UIImage systemImageNamed:
-        STFVToolSymbolNames()[(NSUInteger)index]];
-    if (!img) img = [UIImage systemImageNamed:@"qrcode.viewfinder"];
-    if (!img) img = [UIImage systemImageNamed:@"camera"];
-    self.toolIcon.image =
-        [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    UIImage *img = STFVSymbolImage(
+        STFVToolSymbolNames()[(NSUInteger)index]);
+    if (!img) img = STFVSymbolImage(@"qrcode.viewfinder");
+    if (!img) img = STFVSymbolImage(@"camera");
+    self.toolIcon.image = img;
     [self setNeedsLayout];
 }
 @end
@@ -1718,6 +1755,11 @@ static void STFVRegisterCV(UICollectionView *cv) {
     if (!cv) return;
     if (!gSTFVCVs) gSTFVCVs = [NSHashTable weakObjectsHashTable];
     [gSTFVCVs addObject:cv];
+    // 原生上色只在展开瞬间对当时 visibleCells 做一遍；reload
+    // 后重建的原生格 tint 没人设，模板图继承 window 蓝色，
+    // 没开启也全蓝。CV tint 兜底成未开启色：重建格默认灰，
+    // 开启格展开遍仍被原生显式刷成开启色，不受影响。
+    cv.tintColor = STFVNotIsOnColor();
     if (!objc_getAssociatedObject(cv, &STFVRegisteredKey)) {
         objc_setAssociatedObject(cv, &STFVRegisteredKey, @YES,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2028,7 +2070,12 @@ static STFVToolCell *STFVVisibleToolCellAtPoint(CGPoint point,
                 if (v == cv.window) break;
             }
             if (!visible) continue;
-            CGRect frame = [cell convertRect:cell.bounds toView:nil];
+            // point 是屏幕坐标（sendEvent 钩转换），cell 框也换到
+            // 屏幕坐标系，跨 window 不差 origin。
+            CGRect frame = cv.window.screen
+                ? [cell convertRect:cell.bounds
+                  toCoordinateSpace:cv.window.screen.coordinateSpace]
+                : [cell convertRect:cell.bounds toView:nil];
             if (frame.size.width <= 8 || frame.size.height <= 8)
                 continue;
             if (CGRectContainsPoint(CGRectInset(frame, -14, -14), point))
@@ -2065,50 +2112,74 @@ static void STFVResetToolCellScales(STFVToolCell *keep) {
                 cell.transform = CGAffineTransformIdentity;
 }
 static BOOL gSTFVTouchTracking = NO;
+static NSInteger gSTFVLastHitTool = -1;
+static CGPoint gSTFVLastHitCenter = {0, 0};
+static CFTimeInterval gSTFVLastHitAt = 0;
+// 原生滑选走 HID 事件层（反编译实证），与 sendEvent 平行：
+// 松手时它已同步收菜单+清选中，咱们 ended 再查 visibleCells
+// 经常查不到格。改成 moved 时记住最后命中的工具，ended 用
+// 记忆触发；moved/ended 一律不吞（吞也拦不住 HID，只会
+// 断 UIKit 触摸链），原生派发对自制 cell cast 失败直接
+// 返回、st_* 名查不到 case 也直接返回，放行安全。
 static BOOL STFVObserveTouch(UITouch *touch, CGPoint point) {
     switch (touch.phase) {
         case UITouchPhaseBegan:
             gSTFVTouchTracking = YES;
-            STFVSyncAll(@"touch began");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.6 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                STFVSyncAll(@"touch began +0.6");
-            });
+            gSTFVLastHitTool = -1;
             return NO;
         case UITouchPhaseMoved: {
             if (!gSTFVTouchTracking) return NO;
             STFVToolCell *cell =
                 STFVVisibleToolCellAtPoint(point, NO);
             STFVResetToolCellScales(cell);
-            if (!cell) return NO;
+            if (!cell) { gSTFVLastHitTool = -1; return NO; }
+            if (gSTFVLastHitTool != cell.toolIndex)
+                STFVLog(@"touch moved hit tool=%ld point=%@",
+                        (long)cell.toolIndex,
+                        NSStringFromCGPoint(point));
+            gSTFVLastHitTool = cell.toolIndex;
+            gSTFVLastHitCenter = point;
+            gSTFVLastHitAt = CACurrentMediaTime();
             cell.transform = CGAffineTransformMakeScale(1.25, 1.25);
-            return YES; // 吞掉，免原生按未知 iconName 派发
+            return NO;
         }
         case UITouchPhaseEnded:
         case UITouchPhaseCancelled: {
             BOOL tracking = gSTFVTouchTracking;
+            NSInteger lastTool = gSTFVLastHitTool;
+            CGPoint lastCenter = gSTFVLastHitCenter;
+            CFTimeInterval lastAt = gSTFVLastHitAt;
             gSTFVTouchTracking = NO;
+            gSTFVLastHitTool = -1;
             STFVResetToolCellScales(nil);
             if (!tracking || touch.phase == UITouchPhaseCancelled)
                 return NO;
             STFVToolCell *cell =
                 STFVVisibleToolCellAtPoint(point, YES);
-            if (!cell) {
+            NSInteger tool = cell ? cell.toolIndex : -1;
+            if (tool < 0 && lastTool >= 0 &&
+                CACurrentMediaTime() - lastAt < 1.5 &&
+                hypot(point.x - lastCenter.x,
+                      point.y - lastCenter.y) < 90)
+                tool = lastTool; // 菜单已被 HID 收掉，用 moved 记忆
+            if (tool < 0) {
                 NSInteger visible = STFVVisibleToolCellCount();
-                if (visible > 0)
-                    STFVLog(@"touch ended no hit point=%@ visibleOurs=%ld",
-                            NSStringFromCGPoint(point), (long)visible);
+                if (visible > 0 || lastTool >= 0)
+                    STFVLog(@"touch ended no hit point=%@ "
+                            @"visibleOurs=%ld lastTool=%ld",
+                            NSStringFromCGPoint(point),
+                            (long)visible, (long)lastTool);
                 return NO;
             }
-            STFVLog(@"trigger tool=%ld point=%@",
-                    (long)cell.toolIndex, NSStringFromCGPoint(point));
+            STFVLog(@"trigger tool=%ld point=%@ via=%@",
+                    (long)tool, NSStringFromCGPoint(point),
+                    cell ? @"cell" : @"memory");
             UIImpactFeedbackGenerator *gen =
                 [[UIImpactFeedbackGenerator alloc]
                     initWithStyle:UIImpactFeedbackStyleMedium];
             [gen impactOccurred];
-            STFVToolRun(cell.toolIndex);
-            return YES;
+            STFVToolRun(tool);
+            return NO;
         }
         default:
             return NO;
@@ -2117,7 +2188,10 @@ static BOOL STFVObserveTouch(UITouch *touch, CGPoint point) {
 static void STFVPrefsChanged(CFNotificationCenterRef center, void *observer,
                              CFStringRef name, const void *object,
                              CFDictionaryRef info) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    STFVPrecacheBackground();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(1.0 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
         STFVSyncAll(@"prefs changed");
     });
 }
@@ -2198,6 +2272,7 @@ static void STInstallFVArcTools(void) {
             STFVMethodDefined(cls, cellSel),
             countHooked, cellHooked,
             (void *)gSTFVOrigCount, (void *)gSTFVOrigCell);
+    STFVPrecacheBackground(); // 后台预缓存八工具图标
     if (!countHooked || !cellHooked) return; // 下次 bundle 加载再试
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
@@ -2969,7 +3044,13 @@ static void STSendEventHook(id self, SEL _cmd, UIEvent *event) {
                 // arc 探针先观察：探针格上的 moved/ended 吞掉
                 // 不放行（免原生越界派发崩），其余照常。
                 STHideStatusBarLongObserveTouch(touch, point);
-                if (STFVObserveTouch(touch, point)) return;
+                CGPoint fvPoint = point;
+                if (touchWindow && touchWindow.screen)
+                    fvPoint = [touchWindow
+                        convertPoint:point
+                        toCoordinateSpace:
+                            touchWindow.screen.coordinateSpace];
+                if (STFVObserveTouch(touch, fvPoint)) return;
                 switch (touch.phase) {
                     case UITouchPhaseBegan:
                         STStatusBarTouchBegan(touch, point, width);

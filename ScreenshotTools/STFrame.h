@@ -52,8 +52,17 @@ FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrameLong(UIImage *image);
 // 会话开始时调用，之后 applyOnce/readOverlayImage 直接命中缓存。
 // 任意线程可调、重复调用无副作用（素材未变时只做一次 stat 比对）。
 FOUNDATION_EXPORT void STPrewarmActiveFrame(void);
-// 扫自有套壳素材补齐落盘解码缓存（安装后/打开素材页调用，后台串行）。
+// 后台预缓存全部套壳素材（自有+滚动长截图）的落盘解码缓存：
+// 安装/注销后桌面启动调用，没缓存的逐套解码落盘；本进程只全扫
+// 一次，都缓存了就停止检查（重复调用直接返回）。索引记源 PNG
+// 大小+修改时间，重启后签名没变只 stat 跳过、不读不解。
 FOUNDATION_EXPORT void STPrewarmAllFrameDecodedCaches(void);
+// 定向补一套：新导入/改名/新选的素材自己缓存，不重扫全库。
+FOUNDATION_EXPORT void STPrewarmFrameDecodedCacheForIdentifier(NSString *identifier);
+// 取落盘解码缓存壳图（mmap，不解 PNG；无缓存返回 nil）。
+FOUNDATION_EXPORT UIImage *STDecodedCachedShell(NSString *uuid, NSData *png);
+// 现解的壳图异步落盘缓存并同步索引，下次直接命中。
+FOUNDATION_EXPORT void STCacheDecodedShell(NSString *uuid, NSData *png, UIImage *shell);
 
 // ------------------------------------------------ 滚动长截图素材兼容
 // 读 /var/mobile/ScreenshotTools/滚动长截图素材 的 manifest.json + 平铺 PNG +

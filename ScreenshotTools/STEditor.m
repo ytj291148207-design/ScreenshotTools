@@ -203,7 +203,13 @@ static BOOL STEditorResolveFrameShell(NSString *identifier,
     NSURL *folder = STFrameFolder(identifier);
     NSData *png = nil, *cfg = nil;
     if (folder && STReadFrameFolder(folder, &png, &cfg)) {
-        UIImage *shell = STReadPNG(png, 0);
+        // 先吃后台预缓存（mmap 不解 PNG）；没缓存现解一次并落盘，
+        // 下次切换直接命中，不用等全扫。
+        UIImage *shell = STDecodedCachedShell(identifier, png);
+        if (!shell) {
+            shell = STReadPNG(png, 0);
+            if (shell) STCacheDecodedShell(identifier, png, shell);
+        }
         STQuad quad;
         if (shell && STDecodeConfig(cfg, shell.size.width,
                                     shell.size.height, &quad, NULL, NULL)) {
@@ -222,7 +228,12 @@ static BOOL STEditorResolveFrameShell(NSString *identifier,
         NSString *pngPath = item[@"pngPath"];
         NSData *data = pngPath.length
             ? STReadFile([NSURL fileURLWithPath:pngPath], ST_PNG_LIMIT) : nil;
-        UIImage *shell = data.length ? STReadPNG(data, 0) : nil;
+        UIImage *shell = data.length
+            ? STDecodedCachedShell(identifier, data) : nil;
+        if (!shell && data.length) {
+            shell = STReadPNG(data, 0);
+            if (shell) STCacheDecodedShell(identifier, data, shell);
+        }
         NSArray *sizeArr = [item[@"size"] isKindOfClass:NSArray.class]
             ? item[@"size"] : nil;
         NSArray *screen = [item[@"screen"] isKindOfClass:NSArray.class]
@@ -724,6 +735,43 @@ static CGFloat STHighlightAlphaForAnnotations(NSArray<STEditorAnnotation *> *ann
     return alpha > 0.01 ? alpha : 0.55;
 }
 
+// 打码/放大镜 B 区是图像内容层（叠图特效），跟底图一样受高亮面纱
+// 压暗：洞外盖同浓度黑、洞内不盖。画布在面纱叠图层之上画标注，
+// 这里在内容画完后补盖一层等效面纱（逐洞 EOClip 排除，多洞重叠
+// 取并集仍透亮），不另加图层、不整图重绘。箭头/文字/方框/涂鸦
+// 与放大镜边框/引线是批注层，仍在面纱之上不压暗。保存渲染同口径，
+// 呈现与复制/保存一致。
+static void STDrawHighlightVeilOverImageRect(CGContextRef ctx, CGRect rect,
+                                             NSArray<STEditorAnnotation *> *highlights,
+                                             CGSize size, CGRect clipRect) {
+    if (!ctx || !highlights.count || CGRectIsEmpty(rect)) return;
+    CGRect target = CGRectIntersection(rect, clipRect);
+    if (CGRectIsEmpty(target)) return;
+    CGFloat minSide = MIN(size.width, size.height);
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx, target);
+    for (STEditorAnnotation *highlight in highlights) {
+        CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size),
+                                         CGRectMake(0, 0, size.width, size.height));
+        if (CGRectIsEmpty(hole) || !CGRectIntersectsRect(hole, target)) continue;
+        CGFloat radius = MIN(highlight.cornerRadius * minSide,
+                             MIN(hole.size.width, hole.size.height) / 2.0);
+        CGContextAddRect(ctx, CGRectMake(0, 0, size.width, size.height));
+        if (radius > 0.5 * STAnnotationFloorScale(highlight, size)) {
+            UIBezierPath *holePath = [UIBezierPath bezierPathWithRoundedRect:hole
+                                                                cornerRadius:radius];
+            CGContextAddPath(ctx, holePath.CGPath);
+        } else {
+            CGContextAddRect(ctx, hole);
+        }
+        CGContextEOClip(ctx); // 保留洞外、排除洞内；逐洞叠加即多洞并集
+    }
+    CGContextSetFillColorWithColor(ctx,
+        [UIColor colorWithWhite:0 alpha:STHighlightAlphaForAnnotations(highlights)].CGColor);
+    CGContextFillRect(ctx, target);
+    CGContextRestoreGState(ctx);
+}
+
 // ---------------------------------------------------------------- shape recognition
 // Returns -1 when the stroke should remain freehand; 0/1/2 for line/rect/ellipse.
 static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize size, CGFloat zoom,
@@ -865,7 +913,7 @@ static CGRect STMagnifierBRect(STEditorAnnotation *annotation, CGSize size) {
                       bSize.width, bSize.height);
 }
 
-static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler, UIImage *baseImage, CGRect clipRect) {
+static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler, UIImage *baseImage, CGRect clipRect, NSArray<STEditorAnnotation *> *highlights) {
     if (!ctx || !annotation || size.width <= 0 || size.height <= 0) return;
     if (annotation.kind == STAnnotationKindHighlight) return; // veil handled by caller
     CGContextSaveGState(ctx);
@@ -1011,6 +1059,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                 CGContextFillRect(ctx, CGRectIntegral(cellRect));
             }
         }
+        // 打码跟底图同层受高亮压暗（洞外暗、洞内亮），不再亮亮地浮在面纱上。
+        // 格子按 integral 填，补盖范围同样取整免右/下留 1px 亮边。
+        STDrawHighlightVeilOverImageRect(ctx,
+            CGRectIntersection(CGRectIntegral(rectCanvas),
+                               CGRectMake(0, 0, size.width, size.height)),
+            highlights, size, clipRect);
         CGContextRestoreGState(ctx);
         return;
     }
@@ -1118,6 +1172,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             }
         }
         CGContextRestoreGState(ctx);
+
+        // B 区放大图是图像内容，跟打码/底图同层受高亮压暗；
+        // 边框在补盖之后画，仍是批注层不压暗。
+        STDrawHighlightVeilOverImageRect(ctx, bRect, highlights, size, clipRect);
 
         CGContextSaveGState(ctx);
         CGContextSetStrokeColorWithColor(ctx, accent.CGColor);
@@ -2333,16 +2391,24 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     NSArray<STEditorAnnotation *> *annotations = [self.annotations copy];
 
     // 高亮面纱不在画布里画：单独叠图层 STHighlightVeilView 在底图
-    // 与本画布之间，固定灰度贴着，缩放/平移只走 transform。
+    // 与本画布之间，固定灰度贴着，缩放/平移只走 transform。打码/
+    // 放大镜 B 区在画布上补盖等效面纱（见 STDrawHighlightVeilOverImageRect），
+    // 正在拉的高亮也算，拖洞时打码明暗与面纱层同步。
+    NSMutableArray<STEditorAnnotation *> *highlights = [NSMutableArray array];
+    for (STEditorAnnotation *annotation in annotations)
+        if (annotation.kind == STAnnotationKindHighlight)
+            [highlights addObject:annotation];
+    STEditorAnnotation *activeHighlight = [self activeHighlightAnnotation];
+    if (activeHighlight) [highlights addObject:activeHighlight];
     for (STEditorAnnotation *annotation in annotations) {
         if (annotation.kind == STAnnotationKindHighlight)
             continue; // 面纱在叠图层，不再算脏区/走绘制
         if (!CGRectIntersectsRect([self dirtyRectForAnnotation:annotation], rect)) continue;
-        STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect);
+        STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect, highlights);
     }
     if (_hasActive && _active.kind != STAnnotationKindHighlight &&
         CGRectIntersectsRect([self dirtyRectForAnnotation:_active], rect)) {
-        STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect);
+        STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect, highlights);
     }
 
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
@@ -2475,7 +2541,8 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
             }
         }
         for (STEditorAnnotation *annotation in annotations) {
-            STDrawAnnotation(ctx, annotation, size, renderSampler, image, full);
+            // 打码/放大镜 B 区补盖面纱与画布呈现一致，不双重压暗底图。
+            STDrawAnnotation(ctx, annotation, size, renderSampler, image, full, highlights);
         }
     }];
 }
@@ -4918,12 +4985,36 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [canvas setNeedsDisplay];
 }
 
-// 撤销/重做步数上限：每个快照可能持有全尺寸原图引用（套壳/裁切后），40 步会累积上 GB 内存。
-static const NSInteger kSTEditorUndoLimit = 8;
+// 撤销/重做步数上限 200：标注类快照只复制标注数组、底图是同一
+// 对象引用共享，不占新图内存，200 步能一路撤到底。真正吃内存的是
+// 裁切/套壳换出的不同全尺寸图，另按不同图对象数封顶（超了丢最旧
+// 快照），SpringBoard 内存有界；内存告警仍只留最近 1 步。
+static const NSInteger kSTEditorUndoLimit = 200;
+static const NSInteger kSTEditorUndoHeavyImageLimit = 6;
+
+- (void)trimUndoStack:(NSMutableArray<STEditorSnapshot *> *)stack {
+    while (stack.count > kSTEditorUndoLimit) [stack removeObjectAtIndex:0];
+    while (stack.count > 1) {
+        NSMutableSet<NSValue *> *heavy = [NSMutableSet set];
+        for (STEditorSnapshot *snapshot in stack) {
+            STEditorSnapshot *node = snapshot;
+            for (NSInteger depth = 0; node && depth < 10; depth++) {
+                if (node.image) [heavy addObject:[NSValue valueWithPointer:(__bridge void *)node.image]];
+                if (node.framedFullImage)
+                    [heavy addObject:[NSValue valueWithPointer:(__bridge void *)node.framedFullImage]];
+                if (node.frameJob)
+                    [heavy addObject:[NSValue valueWithPointer:(__bridge void *)node.frameJob]];
+                node = node.preFrameSnapshot;
+            }
+        }
+        if ((NSInteger)heavy.count <= kSTEditorUndoHeavyImageLimit) break;
+        [stack removeObjectAtIndex:0];
+    }
+}
 
 - (void)pushUndoState {
     [self.undoStack addObject:[self makeSnapshot]];
-    while (self.undoStack.count > kSTEditorUndoLimit) [self.undoStack removeObjectAtIndex:0];
+    [self trimUndoStack:self.undoStack];
     [self.redoStack removeAllObjects];
     [self refreshToolButtons];
 }
@@ -4935,7 +5026,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     STEditorSnapshot *snapshot = self.undoStack.lastObject;
     [self.undoStack removeLastObject];
     [self.redoStack addObject:current];
-    while (self.redoStack.count > kSTEditorUndoLimit) [self.redoStack removeObjectAtIndex:0];
+    [self trimUndoStack:self.redoStack];
     [self restoreSnapshot:snapshot];
     self.canvas.alpha = 0.55;
     [UIView animateWithDuration:0.18 animations:^{ self.canvas.alpha = 1.0; }];
@@ -4948,7 +5039,7 @@ static const NSInteger kSTEditorUndoLimit = 8;
     STEditorSnapshot *snapshot = self.redoStack.lastObject;
     [self.redoStack removeLastObject];
     [self.undoStack addObject:current];
-    while (self.undoStack.count > kSTEditorUndoLimit) [self.undoStack removeObjectAtIndex:0];
+    [self trimUndoStack:self.undoStack];
     [self restoreSnapshot:snapshot];
     self.canvas.alpha = 0.55;
     [UIView animateWithDuration:0.18 animations:^{ self.canvas.alpha = 1.0; }];

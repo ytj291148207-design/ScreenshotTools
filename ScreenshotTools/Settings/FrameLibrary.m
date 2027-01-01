@@ -12,6 +12,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
 extern void STPrewarmAllFrameDecodedCaches(void); // STFrame 落盘解码缓存补齐
+extern void STPrewarmFrameDecodedCacheForIdentifier(NSString *identifier); // 新素材定向预缓存
 
 // 素材文件夹名清洗：去掉 / : 等非法字符、限制长度；不能是 UUID（避免与旧版素材/UUID 目录混淆）。
 static NSString *STSanitizeFrameFolderName(NSString *name) {
@@ -760,6 +761,8 @@ static void STMigrateLegacyFrameFolders(void) {
     }
     BOOL wasSelected=[self.selection isEqualToString:uid];
     if (wasSelected) STSetSelectedFrame(STFrameIdentifierForFolderName(newName),NULL);
+    // 改名换了 id：新 id 自己后台预缓存，不等下次全扫。
+    STPrewarmFrameDecodedCacheForIdentifier(STFrameIdentifierForFolderName(newName));
     self.selection=STSelectedFrame();
     [self reloadItems];
     [self.tableView reloadData];
@@ -815,6 +818,9 @@ static void STMigrateLegacyFrameFolders(void) {
         return;
     }
     NSString *newID=STFrameIdentifierForFolderName(dir.lastPathComponent);
+    // 新导入/编辑的素材自己后台预缓存（choose 选定也会写一份，
+    // 定向补齐保证发布失败/未选定时同样有缓存）。
+    STPrewarmFrameDecodedCacheForIdentifier(newID);
     [self.navigationController popToViewController:self animated:YES];
     [self reloadItems];
     [self.tableView reloadData];

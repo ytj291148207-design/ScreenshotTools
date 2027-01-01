@@ -1513,12 +1513,15 @@ void STPrewarmActiveFrame(void) {
 }
 
 
-// 安装后补齐：扫自有套壳素材，没落盘解码缓存的后台逐套解码
-// 落盘（已有的跳过），顺带清掉已删素材的孤儿缓存。桌面启动
-// （%ctor 延后）与打开套壳素材页时调用；utility 队列串行跑，
-// 不抢前台。长截图素材不全扫（可能上百套），选定那套由
-// STSetSelectedFrame 落盘。重复调用只做 stat 比对，近乎零成本。
-void STPrewarmAllFrameDecodedCaches(void) {
+// ------------------------------------------------ 预缓存补齐
+// 夕熙定：安装/注销后后台把没缓存的套壳素材都缓存一次（自有
+// 套壳素材 + 滚动长截图素材一起），都缓存了就停止检查，不再
+// 反复扫；后面新加入的素材导入/改名/选用时定向补缓存那一套，
+// 不重扫全库。索引文件记每套源 PNG 的大小+修改时间签名：
+// 重启后只 stat 比对，签名没变且 .rgba 在就跳过，不读 PNG、
+// 不解码；签名变了（Filza 换图）才重解那一套。utility 串行
+// 队列跑，不抢前台/套壳热路径。
+static dispatch_queue_t STDecodedCacheQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1527,70 +1530,187 @@ void STPrewarmAllFrameDecodedCaches(void) {
         dispatch_set_target_queue(queue,
             dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     });
-    dispatch_async(queue, ^{
+    return queue;
+}
+static NSString *STDecodedCacheIndexPath(void) {
+    return [STDecodedCacheFolder()
+        stringByAppendingPathComponent:@"decoded-cache-index.plist"];
+}
+static NSMutableDictionary<NSString *, NSString *> *STDecodedCacheIndex(void) {
+    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:
+        STDecodedCacheIndexPath()];
+    NSMutableDictionary *index = [NSMutableDictionary dictionary];
+    for (NSString *key in saved)
+        if ([key isKindOfClass:NSString.class] &&
+            [saved[key] isKindOfClass:NSString.class])
+            index[key] = saved[key];
+    return index;
+}
+static void STSaveDecodedCacheIndex(NSDictionary *index) {
+    NSString *path = STDecodedCacheIndexPath();
+    if ([index writeToFile:path atomically:YES])
+        [NSFileManager.defaultManager
+            setAttributes:@{NSFilePosixPermissions: @0644}
+             ofItemAtPath:path error:nil];
+}
+// 源 PNG 签名：大小+修改时间（纳秒）。只 stat，不读文件内容。
+static NSString *STFrameSourceSignature(NSString *pngPath) {
+    struct stat st;
+    if (!pngPath.length ||
+        stat(pngPath.fileSystemRepresentation, &st) ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return nil;
+    return [NSString stringWithFormat:@"%lld:%lld.%09ld",
+        (long long)st.st_size, (long long)st.st_mtimespec.tv_sec,
+        st.st_mtimespec.tv_nsec];
+}
+// 自有素材文件夹里实际用的 PNG 路径（与 STReadFrameFolder 同选法，
+// 只 stat 不读内容）；缺 PNG 或 CFG 返回 nil。
+static NSString *STOwnFramePNGPath(NSString *folder) {
+    NSArray<NSString *> *names = [NSFileManager.defaultManager
+        contentsOfDirectoryAtPath:folder error:nil];
+    NSMutableArray<NSString *> *pngs = [NSMutableArray array];
+    NSMutableArray<NSString *> *cfgs = [NSMutableArray array];
+    for (NSString *name in names) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *ext = name.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"png"]) [pngs addObject:name];
+        else if ([ext isEqualToString:@"cfg"]) [cfgs addObject:name];
+    }
+    if (!pngs.count || !cfgs.count) return nil;
+    NSString *pngName = nil;
+    if ([pngs containsObject:@"frame.png"] &&
+        [cfgs containsObject:@"frame.cfg"])
+        pngName = @"frame.png";
+    if (!pngName) {
+        for (NSString *p in pngs) {
+            if ([cfgs containsObject:
+                    [p.stringByDeletingPathExtension
+                        stringByAppendingPathExtension:@"cfg"]]) {
+                pngName = p;
+                break;
+            }
+        }
+    }
+    if (!pngName) pngName = pngs.firstObject;
+    return [folder stringByAppendingPathComponent:pngName];
+}
+// 全部可缓存素材：uuid -> 源 PNG 路径。自有套壳 + 长截图素材。
+static NSDictionary<NSString *, NSString *> *STAllFrameSources(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableDictionary *sources = [NSMutableDictionary dictionary];
+    NSString *root = STFrameLibraryFolder();
+    for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil]) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *folder = [root stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:folder isDirectory:&isDir] || !isDir)
+            continue;
+        NSString *uuid = STFrameIdentifierForFolderName(name);
+        NSString *pngPath = uuid ? STOwnFramePNGPath(folder) : nil;
+        if (uuid && pngPath) sources[uuid] = pngPath;
+    }
+    for (NSDictionary *item in STScrollshotFrameItems()) {
+        NSString *uuid = item[@"id"];
+        NSString *pngPath = item[@"pngPath"];
+        if (uuid.length && pngPath.length && !sources[uuid])
+            sources[uuid] = pngPath;
+    }
+    return sources;
+}
+// 缓存夹里已有 .rgba 的 uuid 集合（文件名 uuid-哈希.rgba）。
+static NSSet<NSString *> *STCachedFrameUUIDs(void) {
+    NSMutableSet *cached = [NSMutableSet set];
+    for (NSString *file in [NSFileManager.defaultManager
+             contentsOfDirectoryAtPath:STDecodedCacheFolder() error:nil])
+        if ([file hasSuffix:@".rgba"] && file.length > 36)
+            [cached addObject:[file substringToIndex:36]];
+    return cached;
+}
+// 补一套（队列内调用）：签名与索引一致且缓存文件在就跳过；
+// 否则读 PNG 解码落盘并更新索引。返回是否已缓存好。
+static BOOL STEnsureDecodedCache(NSString *uuid, NSString *pngPath,
+                                 NSMutableDictionary *index,
+                                 NSSet<NSString *> *cached) {
+    NSString *signature = STFrameSourceSignature(pngPath);
+    if (!signature) return NO;
+    if ([cached containsObject:uuid] &&
+        (!index[uuid] || [index[uuid] isEqualToString:signature])) {
+        // 已有缓存直接认账（旧版没索引也不重解一遍），补记签名。
+        index[uuid] = signature;
+        return YES;
+    }
+    NSData *png = STReadFile([NSURL fileURLWithPath:pngPath],
+                             ST_PNG_LIMIT);
+    UIImage *shell = png.length ? STReadPNG(png, 0) : nil;
+    if (!shell) {
+        [index removeObjectForKey:uuid];
+        return NO;
+    }
+    STWriteDecodedCacheSync(uuid, png, shell);
+    if (![NSFileManager.defaultManager
+            fileExistsAtPath:STDecodedCachePath(uuid, png)]) {
+        [index removeObjectForKey:uuid];
+        return NO;
+    }
+    index[uuid] = signature;
+    return YES;
+}
+
+void STPrewarmAllFrameDecodedCaches(void) {
+    // 本进程只全扫一次：扫完（都缓存了）后续调用直接返回，
+    // 打开素材页/重复触发都不再检查。新素材走定向补缓存。
+    static BOOL done, inFlight;
+    @synchronized (STFrameCacheLock()) {
+        if (done || inFlight) return;
+        inFlight = YES;
+    }
+    dispatch_async(STDecodedCacheQueue(), ^{
         @autoreleasepool {
-            // 旧落盘缓存位置（共享支持目录 decoded-frames）迁到
-            // 素材根 缓存/套壳解码：只移缺失、已有不覆盖，迁完
-            // 清掉旧夹（缓存可重算，清掉不丢素材）。后台串行
-            // 队列里做，不挡套壳热路径；postinst 已迁过时这里
-            // 旧夹不存在、直接跳过。
-            {
-                NSFileManager *migFM = NSFileManager.defaultManager;
-                NSString *legacy = [STSharedSupportFolder()
-                    stringByAppendingPathComponent:@"decoded-frames"];
-                BOOL legacyIsDir = NO;
-                if ([migFM fileExistsAtPath:legacy
-                                isDirectory:&legacyIsDir] && legacyIsDir) {
-                    NSString *dest = STDecodedCacheFolder();
-                    for (NSString *file in
-                         [migFM contentsOfDirectoryAtPath:legacy
-                                                    error:nil]) {
-                        NSString *src = [legacy
-                            stringByAppendingPathComponent:file];
-                        NSString *dst = [dest
-                            stringByAppendingPathComponent:file];
-                        if ([file hasSuffix:@".rgba"] &&
-                            ![migFM fileExistsAtPath:dst])
-                            [migFM moveItemAtPath:src toPath:dst
-                                            error:nil];
-                    }
-                    [migFM removeItemAtPath:legacy error:nil];
+            // 旧落盘缓存位置迁到素材根 缓存/套壳解码（只移缺失）。
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *legacy = [STSharedSupportFolder()
+                stringByAppendingPathComponent:@"decoded-frames"];
+            BOOL legacyIsDir = NO;
+            if ([fm fileExistsAtPath:legacy isDirectory:&legacyIsDir] &&
+                legacyIsDir) {
+                NSString *dest = STDecodedCacheFolder();
+                for (NSString *file in
+                     [fm contentsOfDirectoryAtPath:legacy error:nil]) {
+                    NSString *src = [legacy
+                        stringByAppendingPathComponent:file];
+                    NSString *dst = [dest
+                        stringByAppendingPathComponent:file];
+                    if ([file hasSuffix:@".rgba"] &&
+                        ![fm fileExistsAtPath:dst])
+                        [fm moveItemAtPath:src toPath:dst error:nil];
                 }
+                [fm removeItemAtPath:legacy error:nil];
             }
             STPrewarmActiveFrame();
-            NSFileManager *fm = NSFileManager.defaultManager;
-            NSString *root = STFrameLibraryFolder();
-            NSMutableSet<NSString *> *valid = [NSMutableSet set];
+            NSDictionary *sources = STAllFrameSources();
+            NSMutableSet<NSString *> *valid =
+                [NSMutableSet setWithArray:sources.allKeys];
             NSString *active = STSelectedFrame();
-            if (active.length && ![active isEqualToString:ST_BUILTIN_ID])
+            if (active.length &&
+                ![active isEqualToString:ST_BUILTIN_ID])
                 [valid addObject:active];
-            for (NSString *name in [fm contentsOfDirectoryAtPath:root
-                                                           error:nil]) {
-                if ([name hasPrefix:@"."]) continue;
-                NSString *folder = [root stringByAppendingPathComponent:name];
-                BOOL isDir = NO;
-                if (![fm fileExistsAtPath:folder isDirectory:&isDir] || !isDir)
-                    continue;
-                NSData *png = nil, *cfg = nil;
-                if (!STReadFrameFolder([NSURL fileURLWithPath:folder
-                                                   isDirectory:YES],
-                                       &png, &cfg))
-                    continue;
-                NSString *uuid = STFrameIdentifierForFolderName(name);
-                if (!uuid) continue;
-                [valid addObject:uuid];
-                NSString *path = STDecodedCachePath(uuid, png);
-                if (!path || [fm fileExistsAtPath:path]) continue;
-                UIImage *shell = STReadPNG(png, 0);
-                STQuad quad;
-                if (shell && STDecodeConfig(cfg, shell.size.width,
-                                            shell.size.height,
-                                            &quad, NULL, NULL))
-                    STWriteDecodedCacheSync(uuid, png, shell);
+            NSMutableDictionary *index = STDecodedCacheIndex();
+            NSSet<NSString *> *cached = STCachedFrameUUIDs();
+            NSUInteger filled = 0;
+            for (NSString *uuid in sources) {
+                BOOL already = [index[uuid] isEqualToString:
+                                    STFrameSourceSignature(sources[uuid])] &&
+                               [cached containsObject:uuid];
+                if (!already &&
+                    STEnsureDecodedCache(uuid, sources[uuid],
+                                         index, cached))
+                    filled++;
             }
+            // 清孤儿缓存 + 索引只留现存素材。
             NSString *cacheFolder = STDecodedCacheFolder();
-            for (NSString *file in [fm contentsOfDirectoryAtPath:cacheFolder
-                                                           error:nil]) {
+            for (NSString *file in
+                 [fm contentsOfDirectoryAtPath:cacheFolder error:nil]) {
                 if (![file hasSuffix:@".rgba"]) continue;
                 NSString *uuid = file.length > 36
                     ? [file substringToIndex:36] : nil;
@@ -1599,8 +1719,57 @@ void STPrewarmAllFrameDecodedCaches(void) {
                         [cacheFolder stringByAppendingPathComponent:file]
                                    error:nil];
             }
+            for (NSString *uuid in index.allKeys.copy)
+                if (!sources[uuid]) [index removeObjectForKey:uuid];
+            STSaveDecodedCacheIndex(index);
+            NSLog(@"[ScreenshotTools] frame decoded precache done "
+                  @"total=%lu filled=%lu",
+                  (unsigned long)sources.count, (unsigned long)filled);
+            @synchronized (STFrameCacheLock()) {
+                inFlight = NO;
+                done = YES;
+            }
         }
     });
+}
+
+// 定向补一套：新导入/改名/编辑器新选的素材自己缓存，不重扫全库。
+void STPrewarmFrameDecodedCacheForIdentifier(NSString *identifier) {
+    if (!identifier.length ||
+        [identifier isEqualToString:ST_BUILTIN_ID])
+        return;
+    NSString *uuid = [[NSUUID alloc]
+        initWithUUIDString:identifier].UUIDString ?: identifier;
+    dispatch_async(STDecodedCacheQueue(), ^{
+        @autoreleasepool {
+            // 只认这一套：自有文件夹优先，否则长截图 manifest。
+            NSString *pngPath = nil;
+            NSURL *folder = STFrameFolder(uuid);
+            if (folder) pngPath = STOwnFramePNGPath(folder.path);
+            if (!pngPath)
+                for (NSDictionary *item in STScrollshotFrameItems())
+                    if ([item[@"id"] isEqualToString:uuid]) {
+                        pngPath = item[@"pngPath"];
+                        break;
+                    }
+            if (!pngPath) return;
+            NSMutableDictionary *index = STDecodedCacheIndex();
+            if (STEnsureDecodedCache(uuid, pngPath, index,
+                                     STCachedFrameUUIDs()))
+                STSaveDecodedCacheIndex(index);
+        }
+    });
+}
+
+// 编辑器本地切换用：先取落盘解码缓存（mmap，不解 PNG），
+// 没有才由调用方现解、再 STCacheDecodedShell 落盘，下次命中。
+UIImage *STDecodedCachedShell(NSString *uuid, NSData *png) {
+    return STLoadDecodedCache(uuid, png);
+}
+void STCacheDecodedShell(NSString *uuid, NSData *png, UIImage *shell) {
+    STWriteDecodedCache(uuid, png, shell);
+    // 索引签名同步到源文件，后台全扫时这一套直接跳过。
+    STPrewarmFrameDecodedCacheForIdentifier(uuid);
 }
 
 UIImage *STApplyBuiltinDeviceFrame(UIImage *image) {
