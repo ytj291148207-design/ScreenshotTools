@@ -814,7 +814,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @interface STButtonGlowTierController : UIViewController
 @end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
-@interface STActionBarSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
+@interface STActionBarSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic, copy) NSString *pendingIconKey; // 正在换图标的按键 key
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *order; // 按键 id 排列，与顺序偏好一致
 @property(nonatomic, strong) UIView *dragSnapshot;
@@ -832,6 +832,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (BOOL)hasActionURLKey; // URL 键可点行填写链接（动作页 id10 / 底部页 id4）
 - (NSInteger)urlButtonID; // 本页 URL 键 id
 - (BOOL)hasPinHistoryLimitRow; // 动作按键页贴图行可点设置历史保留张数（底部页无）
+- (CFStringRef)customNameKey; // 长按行身自定义按键名称（动作/底部各存一份）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
 @end
@@ -2845,6 +2846,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (BOOL)hasActionURLKey { return YES; }
 - (NSInteger)urlButtonID { return 10; }
 - (BOOL)hasPinHistoryLimitRow { return YES; }
+- (CFStringRef)customNameKey { return ST_ACTION_BAR_CUSTOM_NAMES_KEY; }
+- (NSString *)displayTitleForAction:(NSInteger)action {
+    return STBarCustomName([self customNameKey], action)
+        ?: [self actionTitles][(NSUInteger)action];
+}
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
 - (NSArray<NSNumber *> *)savedOrder {
@@ -2889,8 +2895,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
+    cell.tag = action; // 长按改名按 tag 认按键
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = [self actionTitles][(NSUInteger)action];
+    NSString *defaultTitle = [self actionTitles][(NSUInteger)action];
+    NSString *customTitle = STBarCustomName([self customNameKey], action);
+    content.text = customTitle ?: defaultTitle;
     // 每行显示对应按键的 Solar 粗体双调彩色图标（底砖+主色）；
     // 预留固定尺寸保证文字左缘对齐。
     NSString *iconName = [self actionIconNames][(NSUInteger)action];
@@ -2911,6 +2920,15 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // 贴图行可点设置贴图历史保留张数，右侧显当前张数；
     // 点图标仍是换图标，点行身进填张数（与 URL 行同口径）。
     BOOL isPinHistoryRow = [self hasPinHistoryLimitRow] && action == 0;
+    if (customTitle && !isPinHistoryRow && !isActionURLRow) {
+        content.secondaryText = [NSString stringWithFormat:
+            @"默认：%@", defaultTitle];
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    }
+    cell.accessibilityHint = @"长按自定义按键名称";
     if (isPinHistoryRow) {
         content.secondaryText = [NSString stringWithFormat:
             @"保留 %lu 张", (unsigned long)STHistoryRetainCount()];
@@ -2918,7 +2936,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
         content.secondaryTextProperties.font =
             [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        cell.accessibilityHint = @"点按设置贴图历史保留张数";
+        cell.accessibilityHint = @"点按设置贴图历史保留张数，长按自定义按键名称";
     }
     if (isActionURLRow) {
         NSString *tapLink = STURLButtonTapLink();
@@ -2930,7 +2948,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         content.secondaryTextProperties.numberOfLines = 1;
         content.secondaryTextProperties.lineBreakMode =
             NSLineBreakByTruncatingMiddle;
-        cell.accessibilityHint = @"点按填写点按和长按链接";
+        cell.accessibilityHint = @"点按填写点按和长按链接，长按自定义按键名称";
     }
     cell.contentConfiguration = content;
     cell.selectionStyle = (isActionURLRow || isPinHistoryRow)
@@ -2971,13 +2989,20 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [iconTap addTarget:self action:@selector(iconTapTapped:)
       forControlEvents:UIControlEventTouchUpInside];
     [cell.contentView addSubview:iconTap];
+    // 长按行身自定义按键名称：图标区（换图标）与右侧开关/排序区
+    // 不触发，免与换图标、开关、拖动排序打架。
+    UILongPressGestureRecognizer *rename = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(renameLongPressed:)];
+    rename.minimumPressDuration = 0.45;
+    rename.delegate = self; // shouldReceiveTouch 先滤掉图标/开关/排序区
+    [cell addGestureRecognizer:rename];
     return cell;
 }
 - (void)iconTapTapped:(UIButton *)sender {
     NSInteger action = sender.tag;
     if (action < 0 || (NSUInteger)action >= [self actionIconNames].count) return;
     NSString *key = [self actionIconNames][(NSUInteger)action];
-    NSString *title = [self actionTitles][(NSUInteger)action];
+    NSString *title = [self displayTitleForAction:action];
     BOOL hasCustom = STHasCustomButtonIcon(key);
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:@"%@图标", title]
@@ -3080,6 +3105,81 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                   @"kbshot": UIColor.systemPinkColor};
     });
     return tints[name] ?: UIColor.labelColor;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+     shouldReceiveTouch:(UITouch *)touch {
+    // 只认行身长按：图标区换图标、右侧开关/排序区各自处理，
+    // 长按改名不抢它们的触摸（免拖动排序被取消）。
+    UIView *cell = gesture.view;
+    CGPoint point = [touch locationInView:cell];
+    return point.x >= 56 &&
+        point.x <= CGRectGetWidth(cell.bounds) - 110;
+}
+- (void)renameLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    UITableViewCell *cell = (UITableViewCell *)gesture.view;
+    CGPoint point = [gesture locationInView:cell];
+    // 图标区留给换图标，右侧开关+排序区留给开关/拖动。
+    if (point.x < 56 || point.x > CGRectGetWidth(cell.bounds) - 110)
+        return;
+    [self editCustomNameForAction:cell.tag];
+}
+// 长按动作/底部按键行：自定义按键名称，支持恢复默认。
+// 保存后设置页与实际按键条同步显示新名；留空保存、填回默认名
+// 或点「恢复默认名称」都恢复默认。
+- (void)editCustomNameForAction:(NSInteger)action {
+    if (action < 0 || (NSUInteger)action >= [self actionTitles].count)
+        return;
+    NSString *defaultTitle = [self actionTitles][(NSUInteger)action];
+    NSString *customTitle = STBarCustomName([self customNameKey], action);
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"自定义按键名称"
+        message:[NSString stringWithFormat:
+            @"默认名称：%@。留空保存或点恢复默认名称，即恢复默认。"
+             "最多 %d 个字。", defaultTitle,
+            ST_BAR_CUSTOM_NAME_MAX_LENGTH]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = customTitle ?: defaultTitle;
+        field.placeholder = defaultTitle;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.textAlignment = NSTextAlignmentCenter;
+        field.returnKeyType = UIReturnKeyDone;
+    }];
+    __weak typeof(self) weakSelf = self;
+    void (^applyName)(NSString *) = ^(NSString *name) {
+        STActionBarSettingsController *strong = weakSelf;
+        if (!strong) return;
+        STBarSaveCustomName([strong customNameKey], action, name);
+        STPost(ST_CHANGED);
+        [strong.tableView reloadData];
+    };
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认名称"
+        style:UIAlertActionStyleDefault
+      handler:^(__unused UIAlertAction *a) { applyName(nil); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length > ST_BAR_CUSTOM_NAME_MAX_LENGTH) {
+            [weakSelf showBarMessage:[NSString stringWithFormat:
+                @"名称最多 %d 个字。未保存。",
+                ST_BAR_CUSTOM_NAME_MAX_LENGTH]];
+            return;
+        }
+        // 留空或填回默认名都恢复默认，不留冗余自定义项。
+        applyName([text isEqualToString:defaultTitle] ? nil : text);
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITextField *field = alert.textFields.firstObject;
+            [field becomeFirstResponder];
+            [field selectAll:nil]; // 全选现名，直接打字覆盖
+        });
+    }];
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
@@ -3328,6 +3428,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (BOOL)hasActionURLKey { return YES; } // 底部 URL 恢复，与动作 URL 共用链接
 - (NSInteger)urlButtonID { return ST_BOTTOM_BAR_URL_ID; }
 - (BOOL)hasPinHistoryLimitRow { return NO; } // 底部 id0 是截图，不是贴图
+- (CFStringRef)customNameKey { return ST_BOTTOM_BAR_CUSTOM_NAMES_KEY; }
 - (NSString *)barTitle { return @"底部按键"; }
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（5 关闭固定最后不在本页列出，仅占位保索引）

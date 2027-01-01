@@ -473,6 +473,54 @@ static inline NSArray<NSNumber *> *STBottomBarOrder(void) {
 static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_BOTTOM_BAR_ORDER_KEY, order);
 }
+// 动作/底部按键自定义名称：长按设置页行身改名，动作与底部
+// 各存一份（id 口径不同、同名功能可分别命名）；字典键为 id
+// 字符串。留空/等于默认/点恢复默认即删该项，实际按键与设置页
+// 都回默认名。固定顶行历史/关闭、底部固定关闭不在设置页列出，
+// 不参与改名。
+#define ST_ACTION_BAR_CUSTOM_NAMES_KEY CFSTR("STActionBarCustomNames")
+#define ST_BOTTOM_BAR_CUSTOM_NAMES_KEY CFSTR("STBottomBarCustomNames")
+#define ST_BAR_CUSTOM_NAME_MAX_LENGTH 16
+static inline NSString *STBarCustomName(CFStringRef key, NSInteger action) {
+    if (action < 0) return nil;
+    STSyncPreferences();
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    if (![value isKindOfClass:NSDictionary.class]) return nil;
+    id name = [(NSDictionary *)value objectForKey:
+        [NSString stringWithFormat:@"%ld", (long)action]];
+    if (![name isKindOfClass:NSString.class]) return nil;
+    NSString *trimmed = [(NSString *)name stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length ||
+        trimmed.length > ST_BAR_CUSTOM_NAME_MAX_LENGTH) return nil;
+    return trimmed;
+}
+static inline void STBarSaveCustomName(CFStringRef key, NSInteger action,
+                                       NSString *name) {
+    if (action < 0) return;
+    STSyncPreferences();
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
+    NSMutableDictionary *names = [value isKindOfClass:NSDictionary.class]
+        ? [(NSDictionary *)value mutableCopy]
+        : [NSMutableDictionary dictionary];
+    NSString *idKey = [NSString stringWithFormat:@"%ld", (long)action];
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length &&
+        trimmed.length <= ST_BAR_CUSTOM_NAME_MAX_LENGTH)
+        names[idKey] = trimmed;
+    else
+        [names removeObjectForKey:idKey]; // 留空/恢复默认
+    CFPreferencesSetAppValue(key, names.count
+        ? (__bridge CFPropertyListRef)names : NULL, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
+static inline NSString *STActionBarCustomName(NSInteger action) {
+    return STBarCustomName(ST_ACTION_BAR_CUSTOM_NAMES_KEY, action);
+}
+static inline NSString *STBottomBarCustomName(NSInteger action) {
+    return STBarCustomName(ST_BOTTOM_BAR_CUSTOM_NAMES_KEY, action);
+}
 // 框选外观：动作卡片/底部条背景色、选区框色（边框/圆点/尺寸文字），存 6 位 hex。
 #define ST_CARD_BG_COLOR_KEY CFSTR("STActionCardBackgroundColor")
 #define ST_SELECTION_COLOR_KEY CFSTR("STSelectionFrameColor")
