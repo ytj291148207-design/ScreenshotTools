@@ -179,7 +179,7 @@ FOUNDATION_EXPORT BOOL STDecodeConfig(NSData *cfg, double width, double height,
 // 合成本来只需要壳图+quad（STComposite），素材文件在素材根
 // /var/mobile/ScreenshotTools 下本进程可读——发布只是为了同步
 // 全局选择，不该是本次套壳的前置条件。故：先本地解析直接套，
-// 发布降为尽力而为的全局同步，失败只记日志+提示，不挡切换。
+// 发布降为尽力而为的全局同步，失败只记日志、不提示，不挡切换。
 static BOOL STEditorResolveFrameShell(NSString *identifier,
                                       UIImage **outShell, STQuad *outQuad,
                                       NSString **outError) {
@@ -1144,8 +1144,19 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)canvas:(STCanvasView *)canvas didLiveEditAnnotation:(STEditorAnnotation *)annotation;
 @end
 
+// 高亮面纱叠图层：夹在底图与标注画布之间单独一层（底图→面纱→
+// 标注/手柄，与旧版画布内绘制顺序一致，标注仍在面纱之上不被压暗）。
+// 面纱是固定灰度+挖洞，内容只随洞几何/浓度/圆角变；缩放/平移只
+// 跟画布同 center/transform 走 GPU，不重绘。失效由画布转发
+// （setNeedsDisplay/InRect 同步失效面纱同区），不另设同步点防漏。
+@interface STHighlightVeilView : UIView
+@property(nonatomic,weak) STCanvasView *canvas;
+@property(nonatomic,readonly) BOOL showingVeil; // 当前 backing 里有面纱（删光高亮时靠它清残留）
+@end
+
 @interface STCanvasView : UIView
 @property(nonatomic,weak) id<STCanvasViewDelegate> delegate;
+@property(nonatomic,weak) STHighlightVeilView *veilView;
 @property(nonatomic,strong) NSMutableArray<STEditorAnnotation *> *annotations;
 @property(nonatomic) STTool tool;
 @property(nonatomic,strong) UIColor *strokeColor;
@@ -1161,10 +1172,15 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 @property(nonatomic) CGFloat magnifierZoom;
 @property(nonatomic) NSInteger selectedIndex;
 @property(nonatomic) CGFloat displayZoomScale; // 画布缩放倍数，手柄按此反比保持固定屏幕尺寸
+// 缩放只更新倍率（热区判定用），不整画布重绘：旧版每帧 setNeedsDisplay，
+// 高亮面纱跟着整图重填+挖洞，选中高亮捏合缩放就卡。手柄半径偏差
+// 超过 25% 才失效手柄区重画，捏合结束 force 精确恢复屏幕尺寸。
+- (void)updateDisplayZoomScale:(CGFloat)scale forceHandleRedraw:(BOOL)force;
 - (void)commitExternalAnnotation:(STEditorAnnotation *)annotation;
 - (CGRect)canvasRectForTextAnnotation:(STEditorAnnotation *)annotation;
 - (void)clampMagnifierDisplayForAnnotation:(STEditorAnnotation *)annotation;
 - (STEditorAnnotation *)selectedAnnotation;
+- (STEditorAnnotation *)activeHighlightAnnotation; // 正在拉的高亮（面纱层读）
 @end
 
 @implementation STCanvasView {
@@ -1182,6 +1198,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGFloat _editOriginalStrength;
     CGFloat _editOriginalRadius; // magnifier A 区宽度，取消手势时与 rect/end/strength 一并还原
     CGRect _editOriginalCanvasRect;
+    CGFloat _handleDrawnZoomScale; // 手柄上次实际绘制时的缩放倍率（半径已烘进 backing）
     BOOL _textTapPending;
     CGPoint _textTapStartCanvas;
     CGPoint _textTapNormalized;
@@ -1200,6 +1217,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         _annotations = [NSMutableArray array];
         _selectedIndex = -1;
         _displayZoomScale = 1.0;
+        _handleDrawnZoomScale = 1.0;
         _tool = STToolArrow;
         _strokeColor = STEditorAccentColor();
         _thicknessScale = 1.0;
@@ -1219,6 +1237,33 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         self.contentMode = UIViewContentModeRedraw;
     }
     return self;
+}
+
+- (STEditorAnnotation *)activeHighlightAnnotation {
+    return (_hasActive && _active.kind == STAnnotationKindHighlight)
+        ? _active : nil;
+}
+
+// 画布失效同步转发面纱层同区：洞几何/浓度/增删/撤销等所有改动
+// 都经画布失效，面纱跟着失效就不会漏同步。无高亮且面纱 backing
+// 本来透明时不转发，普通标注绘制不白白重填面纱层；高亮刚删光
+// 时 showingVeil 为真，转发一次把残留面纱清掉。
+- (BOOL)veilNeedsForward {
+    if (!self.veilView) return NO;
+    if (self.veilView.showingVeil || [self activeHighlightAnnotation])
+        return YES;
+    for (STEditorAnnotation *annotation in self.annotations)
+        if (annotation.kind == STAnnotationKindHighlight) return YES;
+    return NO;
+}
+- (void)setNeedsDisplay {
+    [super setNeedsDisplay];
+    if ([self veilNeedsForward]) [self.veilView setNeedsDisplay];
+}
+- (void)setNeedsDisplayInRect:(CGRect)rect {
+    [super setNeedsDisplayInRect:rect];
+    if ([self veilNeedsForward])
+        [self.veilView setNeedsDisplayInRect:rect];
 }
 
 // 标注在画布上的脏区（含线宽/箭头编号/文字阴影/手柄余量）。
@@ -1307,6 +1352,58 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 }
 - (void)invalidateFromRect:(CGRect)oldRect toAnnotation:(STEditorAnnotation *)annotation {
     [self invalidateRect:CGRectUnion(oldRect, [self dirtyRectForAnnotation:annotation])];
+}
+// 高亮拖动只脏新旧洞的差集条带：洞内部面纱/底图不变，
+// 旧版脏新旧洞并集，洞拖得越大每帧重绘面积越大，就是
+// 高亮卡。差集拆成至多 8 条矩形（旧减新 + 新减旧），
+// 每条外扩圆角余量。面纱浓度变化的全脏仍走 begin/cancel。
+- (void)invalidateHighlightHoleFrom:(CGRect)oldHole
+                                 to:(CGRect)newHole
+                                pad:(CGFloat)pad {
+    CGRect holes[2] = {oldHole, newHole};
+    for (int i = 0; i < 2; i++) {
+        CGRect a = holes[i];
+        CGRect b = holes[1 - i];
+        if (CGRectIsEmpty(a)) continue;
+        CGRect strips[4];
+        int n = 0;
+        if (CGRectIsEmpty(b) || !CGRectIntersectsRect(a, b)) {
+            strips[n++] = a;
+        } else {
+            if (CGRectGetMinX(b) > CGRectGetMinX(a))
+                strips[n++] = CGRectMake(CGRectGetMinX(a),
+                    CGRectGetMinY(a),
+                    CGRectGetMinX(b) - CGRectGetMinX(a),
+                    CGRectGetHeight(a));
+            if (CGRectGetMaxX(b) < CGRectGetMaxX(a))
+                strips[n++] = CGRectMake(CGRectGetMaxX(b),
+                    CGRectGetMinY(a),
+                    CGRectGetMaxX(a) - CGRectGetMaxX(b),
+                    CGRectGetHeight(a));
+            CGFloat midX = MAX(CGRectGetMinX(a), CGRectGetMinX(b));
+            CGFloat midW = MIN(CGRectGetMaxX(a), CGRectGetMaxX(b)) - midX;
+            if (midW > 0 && CGRectGetMinY(b) > CGRectGetMinY(a))
+                strips[n++] = CGRectMake(midX, CGRectGetMinY(a),
+                    midW, CGRectGetMinY(b) - CGRectGetMinY(a));
+            if (midW > 0 && CGRectGetMaxY(b) < CGRectGetMaxY(a))
+                strips[n++] = CGRectMake(midX, CGRectGetMaxY(b),
+                    midW, CGRectGetMaxY(a) - CGRectGetMaxY(b));
+        }
+        for (int s = 0; s < n; s++)
+            [self invalidateRect:CGRectIntersection(
+                CGRectInset(strips[s], -pad, -pad), self.bounds)];
+    }
+}
+- (CGRect)highlightHoleForAnnotation:(STEditorAnnotation *)annotation {
+    if (!annotation) return CGRectZero;
+    return CGRectIntersection(
+        STRectToCanvas(CGRectStandardize(annotation.rect),
+                       self.bounds.size), self.bounds);
+}
+- (CGFloat)highlightPadForAnnotation:(STEditorAnnotation *)annotation {
+    CGFloat minSide = MIN(self.bounds.size.width,
+                          self.bounds.size.height);
+    return annotation.cornerRadius * minSide + 2.0;
 }
 
 - (BOOL)isDrawingTool:(STTool)tool {
@@ -1405,6 +1502,30 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
              [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMinY(r))],
              [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r))],
              [NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(r), CGRectGetMaxY(r))]];
+}
+
+- (void)updateDisplayZoomScale:(CGFloat)scale forceHandleRedraw:(BOOL)force {
+    _displayZoomScale = scale;
+    // 画布内容（面纱/标注）不随缩放变，transform 由 GPU 缩放现成
+    // backing 即可；唯一随倍率变的是手柄半径。没选中/绘制中手柄
+    // 没画，直接记倍率，恢复绘制时自然按新倍率画。
+    STEditorAnnotation *selected = _hasActive ? nil : [self selectedAnnotation];
+    if (!selected) { _handleDrawnZoomScale = scale; return; }
+    CGFloat drawn = _handleDrawnZoomScale > 0 ? _handleDrawnZoomScale : scale;
+    if (fabs(scale - drawn) < 0.001) return;
+    CGFloat ratio = scale / drawn;
+    // 捏合中手柄屏幕尺寸偏差 25% 内不重绘：失效区会被系统并成
+    // 手柄包围盒，选中大高亮洞时等于整洞重填面纱，每帧做就卡。
+    if (!force && ratio > 0.8 && ratio < 1.25) return;
+    _handleDrawnZoomScale = scale;
+    CGFloat radius = MAX(5.5 / MAX(0.01, drawn),
+                         5.5 / MAX(0.01, scale)) + 2.0;
+    for (NSValue *value in [self handlesForAnnotation:selected]) {
+        CGPoint p = value.CGPointValue;
+        [self invalidateRect:CGRectIntersection(
+            CGRectMake(p.x - radius, p.y - radius,
+                       radius * 2.0, radius * 2.0), self.bounds)];
+    }
 }
 
 - (NSInteger)handleAtPoint:(CGPoint)point forAnnotation:(STEditorAnnotation *)annotation {
@@ -1970,10 +2091,17 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
         STEditorAnnotation *editing = self.annotations[(NSUInteger)_editIndex];
         CGRect oldRect = [self dirtyRectForAnnotation:editing];
+        CGRect oldHole = editing.kind == STAnnotationKindHighlight
+            ? [self highlightHoleForAnnotation:editing] : CGRectZero;
         [self applyHandleDragToPoint:p];
         // 实时同步滑杆（字号/放大镜大小倍数随手势立即跟随）
         [self.delegate canvas:self didLiveEditAnnotation:editing];
-        [self invalidateFromRect:oldRect toAnnotation:editing];
+        if (editing.kind == STAnnotationKindHighlight)
+            [self invalidateHighlightHoleFrom:oldHole
+                to:[self highlightHoleForAnnotation:editing]
+                pad:[self highlightPadForAnnotation:editing]];
+        else
+            [self invalidateFromRect:oldRect toAnnotation:editing];
         return;
     }
 
@@ -1995,6 +2123,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGRect seg = CGRectMake(MIN(prev.x, p.x), MIN(prev.y, p.y),
                                     fabs(p.x - prev.x), fabs(p.y - prev.y));
             [self invalidateRect:CGRectIntersection(CGRectInset(seg, -pad, -pad), self.bounds)];
+        } else if (_active.kind == STAnnotationKindHighlight) {
+            CGRect oldHole = [self highlightHoleForAnnotation:_active];
+            [self updateActiveToCanvasPoint:p];
+            [self invalidateHighlightHoleFrom:oldHole
+                to:[self highlightHoleForAnnotation:_active]
+                pad:[self highlightPadForAnnotation:_active]];
         } else {
             CGRect oldRect = [self dirtyRectForAnnotation:_active];
             [self updateActiveToCanvasPoint:p];
@@ -2198,33 +2332,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
     NSArray<STEditorAnnotation *> *annotations = [self.annotations copy];
 
-    // Highlight veils (StayShot "highlight" dims everything outside the chosen rects).
-    NSMutableArray<STEditorAnnotation *> *highlights = [NSMutableArray array];
+    // 高亮面纱不在画布里画：单独叠图层 STHighlightVeilView 在底图
+    // 与本画布之间，固定灰度贴着，缩放/平移只走 transform。
     for (STEditorAnnotation *annotation in annotations) {
-        if (annotation.kind == STAnnotationKindHighlight) [highlights addObject:annotation];
-    }
-    if (_hasActive && _active.kind == STAnnotationKindHighlight) [highlights addObject:_active];
-    if (highlights.count) {
-        CGFloat veil = STHighlightAlphaForAnnotations(highlights);
-        CGFloat minSide = MIN(size.width, size.height);
-        CGContextSaveGState(ctx);
-        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:veil].CGColor);
-        CGContextFillRect(ctx, rect); // 面纱只填脏区
-        CGContextSetBlendMode(ctx, kCGBlendModeClear);
-        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:1].CGColor); // 全 alpha 挖空，洞内与复制/保存一致
-        for (STEditorAnnotation *highlight in highlights) {
-            CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), self.bounds);
-            if (CGRectIsEmpty(hole)) continue;
-            CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
-            UIBezierPath *holePath = radius > 0.5 * STAnnotationFloorScale(highlight, size) ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
-                                                  : [UIBezierPath bezierPathWithRect:hole];
-            CGContextAddPath(ctx, holePath.CGPath);
-            CGContextFillPath(ctx);
-        }
-        CGContextRestoreGState(ctx);
-    }
-
-    for (STEditorAnnotation *annotation in annotations) {
+        if (annotation.kind == STAnnotationKindHighlight)
+            continue; // 面纱在叠图层，不再算脏区/走绘制
         if (!CGRectIntersectsRect([self dirtyRectForAnnotation:annotation], rect)) continue;
         STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect);
     }
@@ -2243,6 +2355,66 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 }
 
+@end
+
+@implementation STHighlightVeilView {
+    BOOL _showingVeil;
+}
+- (BOOL)showingVeil { return _showingVeil; }
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        self.userInteractionEnabled = NO; // 触摸全归画布，叠图只呈现
+        self.clipsToBounds = YES;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+// 面纱只填脏区、洞全 alpha 挖空：与旧版画布内绘制逐像素一致，
+// 洞内透出底图与复制/保存一致。拖洞时画布转发差集条带失效，
+// 这里只重填条带；缩放/平移不进本方法（transform 缩放 backing）。
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGSize size = self.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return;
+    NSMutableArray<STEditorAnnotation *> *highlights = [NSMutableArray array];
+    for (STEditorAnnotation *annotation in self.canvas.annotations) {
+        if (annotation.kind == STAnnotationKindHighlight)
+            [highlights addObject:annotation];
+    }
+    STEditorAnnotation *active = [self.canvas activeHighlightAnnotation];
+    if (active) [highlights addObject:active];
+    _showingVeil = highlights.count > 0;
+    if (!highlights.count) return; // backing 已被系统清透明
+    CGFloat veil = STHighlightAlphaForAnnotations(highlights);
+    CGFloat minSide = MIN(size.width, size.height);
+    CGContextSaveGState(ctx);
+    CGContextSetFillColorWithColor(ctx,
+        [UIColor colorWithWhite:0 alpha:veil].CGColor);
+    CGContextFillRect(ctx, rect);
+    CGContextSetBlendMode(ctx, kCGBlendModeClear);
+    CGContextSetFillColorWithColor(ctx,
+        [UIColor colorWithWhite:0 alpha:1].CGColor);
+    for (STEditorAnnotation *highlight in highlights) {
+        CGRect hole = CGRectIntersection(
+            STRectToCanvas(highlight.rect, size), self.bounds);
+        if (CGRectIsEmpty(hole) ||
+            !CGRectIntersectsRect(CGRectInset(hole, -2, -2), rect))
+            continue;
+        CGFloat radius = MIN(highlight.cornerRadius * minSide,
+                             MIN(hole.size.width, hole.size.height) / 2.0);
+        UIBezierPath *holePath =
+            radius > 0.5 * STAnnotationFloorScale(highlight, size)
+                ? [UIBezierPath bezierPathWithRoundedRect:hole
+                                            cornerRadius:radius]
+                : [UIBezierPath bezierPathWithRect:hole];
+        CGContextAddPath(ctx, holePath.CGPath);
+        CGContextFillPath(ctx);
+    }
+    CGContextRestoreGState(ctx);
+}
 @end
 
 // ---------------------------------------------------------------- renderer
@@ -3060,6 +3232,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL freezeMode;   // 冻结模式：冻结当前画面铺满整屏 + 立即显示编辑工具条（不进入带边框的编辑页）
 @property(nonatomic,strong) UIButton *cancelButton, *saveButton, *frameButton;
 @property(nonatomic,strong) STZoomImageView *imageView;
+@property(nonatomic,strong) STHighlightVeilView *veilView; // 高亮面纱叠图层（底图与画布之间）
 @property(nonatomic,strong) STCanvasView *canvas;
 @property(nonatomic,strong) UIView *stageClip;
 @property(nonatomic,strong) UIView *stageView;
@@ -3071,6 +3244,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CFTimeInterval moveInertiaLastTime;
 @property(nonatomic) CGPoint zoomOffset;
 @property(nonatomic) CGFloat pinchStartScale;
+@property(nonatomic) BOOL pinchZoomActive; // 图片捏合进行中：backing 倍率升级延到松手，捏合中只走 transform
 @property(nonatomic,strong) STEditorAnnotation *pinchTextAnnotation;
 @property(nonatomic) CGFloat pinchStartFont;
 @property(nonatomic) CGSize lastImageSize;
@@ -3199,7 +3373,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
     NSMutableArray<NSArray<NSString *> *> *items = [NSMutableArray array];
     for (NSNumber *code in STEditorToolOrder()) {
         NSArray<NSString *> *item = byCode[code];
-        if (item) [items addObject:item];
+        if (!item) continue;
+        // 设置「编辑工具」页长按改名，工具栏同步显示新名。
+        NSString *custom = STEditorToolCustomName(code.integerValue);
+        if (custom)
+            item = @[custom, item[1], item[2]];
+        [items addObject:item];
     }
     return items;
 }
@@ -3426,12 +3605,17 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.imageView.layer.borderColor = UIColor.separatorColor.CGColor;
     [self.stageView addSubview:self.imageView];
 
+    // 面纱叠图层先入舞台、画布后入：底图→面纱→标注/手柄。
+    self.veilView = [[STHighlightVeilView alloc] initWithFrame:CGRectZero];
+    [self.stageView addSubview:self.veilView];
     self.canvas = [[STCanvasView alloc] initWithFrame:CGRectZero];
     self.canvas.delegate = self;
     self.canvas.sampler = self.sampler;
     self.canvas.baseImage = self.baseImage;
     self.canvas.layer.cornerRadius = 0;
     self.canvas.clipsToBounds = YES;
+    self.canvas.veilView = self.veilView;
+    self.veilView.canvas = self.canvas;
     [self.stageView addSubview:self.canvas];
     self.zoomBadge = [[UILabel alloc] init];
     self.zoomBadge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
@@ -3642,6 +3826,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.imageView.layer.masksToBounds = YES;
         if (!CGSizeEqualToSize(self.canvas.bounds.size, CGSizeMake(dw, dh)))
             self.canvas.bounds = CGRectMake(0, 0, dw, dh);
+        if (!CGSizeEqualToSize(self.veilView.bounds.size, CGSizeMake(dw, dh)))
+            self.veilView.bounds = CGRectMake(0, 0, dw, dh);
         self.canvas.layer.cornerRadius = 0.0;
         [self clampZoomOffset];
         [self applyZoomTransform];
@@ -3681,6 +3867,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.imageView.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
     self.canvas.center = self.imageView.center;
     self.canvas.transform = CGAffineTransformMakeScale(self.zoomScale,self.zoomScale);
+    // 面纱叠图与画布同位同缩放：固定灰度贴着底图走 transform，
+    // 缩放/平移不重绘面纱。
+    self.veilView.center = self.imageView.center;
+    self.veilView.transform = self.canvas.transform;
     // 裁切框与底图/画布完全同位同缩放：捏合放大、双指平移时框跟图走，
     // 归一化裁切范围不变；布局改了图片显示尺寸时按归一化范围等比恢复。
     if (self.cropOverlay) {
@@ -3698,14 +3888,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.cropOverlay.transform = self.imageView.transform;
         self.cropOverlay.displayZoomScale = self.zoomScale;
     }
-    if (fabs(self.canvas.displayZoomScale - self.zoomScale) > 0.001) {
-        self.canvas.displayZoomScale = self.zoomScale;
-        [self.canvas setNeedsDisplay];
-    }
+    // 缩放本身不重绘画布：面纱/标注内容不变，transform 缩放现成
+    // backing。旧版倍率一变就整画布 setNeedsDisplay，选中高亮时
+    // 面纱每帧整图重填+挖洞，就是捏合缩放卡的原因。只按需失效
+    // 手柄区（捏合中偏差 25% 内不画，松手精确恢复）。
+    [self.canvas updateDisplayZoomScale:self.zoomScale
+                    forceHandleRedraw:!self.pinchZoomActive];
     // 标注矢量重绘清晰度：画布 backing 按屏幕倍率×缩放倍率栅格化，
-    // 放大时箭头/方框/文字不被 transform 拉糊。倍率量化到 0.5 档
-    // 避免捏合中频繁重分配；backing 长边封顶 6144 防内存爆。
-    {
+    // 放大时箭头/方框/文字不被 transform 拉糊。倍率量化到 0.5 档，
+    // 且捏合中不升级：跨档要重分配整块 backing 并整图重绘（含
+    // 面纱），捏合中跨档就是一下卡顿；松手在 handlePinch 结束时
+    // 再走一遍本方法补升级，捏合中短暂按旧倍率拉伸。backing
+    // 长边封顶 6144 防内存爆。
+    if (!self.pinchZoomActive) {
         CGFloat screenScale = UIScreen.mainScreen.scale;
         CGFloat quantizedZoom = ceil(self.zoomScale * 2.0) / 2.0;
         CGFloat desired = screenScale * quantizedZoom;
@@ -3716,6 +3911,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (fabs(self.canvas.contentScaleFactor - desired) > 0.01) {
             self.canvas.contentScaleFactor = desired;
             [self.canvas setNeedsDisplay];
+        }
+        // 面纱洞边同档升级，放大后洞边不被 transform 拉糊；
+        // 只在松手补升级（捏合中本块不走），且有面纱才重绘。
+        if (fabs(self.veilView.contentScaleFactor - desired) > 0.01) {
+            self.veilView.contentScaleFactor = desired;
+            if (self.veilView.showingVeil)
+                [self.veilView setNeedsDisplay];
         }
         if (fabs(self.imageView.contentScaleFactor - desired) > 0.01)
             self.imageView.contentScaleFactor = desired;
@@ -3755,7 +3957,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
 }
 
 - (void)handlePinch:(UIPinchGestureRecognizer *)gesture {
-    if ([self editorBusy]) return; // 忙碌中锁定画布：捏合改字号/缩放都不进
+    if ([self editorBusy]) {
+        // 忙碌中锁定画布：捏合改字号/缩放都不进；但结束态要清
+        // pinchZoomActive，否则 backing 倍率升级被永久延后。
+        if (gesture.state == UIGestureRecognizerStateEnded ||
+            gesture.state == UIGestureRecognizerStateCancelled ||
+            gesture.state == UIGestureRecognizerStateFailed)
+            self.pinchZoomActive = NO;
+        return;
+    }
     if (gesture.state == UIGestureRecognizerStateBegan) {
         [self stopMoveInertia]; // 捏合接管立即停惯性
         if (self.cropping) self.cropOverlay.adjusting = YES;
@@ -3776,6 +3986,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
             }
         }
         self.pinchStartScale = self.zoomScale;
+        self.pinchZoomActive = YES;
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         if (self.pinchTextAnnotation) {
             CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
@@ -3823,6 +4034,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
                gesture.state == UIGestureRecognizerStateFailed) {
         self.pinchTextAnnotation = nil;
         if (self.cropping) self.cropOverlay.adjusting = NO;
+        if (self.pinchZoomActive) {
+            self.pinchZoomActive = NO;
+            // 松手补齐捏合中延后的：backing 倍率升级到当前缩放档
+            // （标注/面纱边缘恢复锐利）+ 手柄精确恢复屏幕尺寸。
+            [self applyZoomTransform];
+        }
     }
 }
 
@@ -5274,12 +5491,11 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 [strong haptic:UIImpactFeedbackStyleMedium];
                 if (effectiveIdentifier.length) {
                     // 发布成功：全局已是这套，本地记录清掉；失败：
-                    // 本次编辑内认本地选定，并明说全局未同步。
+                    // 本次编辑内认本地选定，静默不提示同步失败
+                    // （主人定版：套壳不要同步提示）。
                     strong.localFrameIdentifier = publishFailed
                         ? effectiveIdentifier : nil;
-                    if (publishFailed)
-                        [strong showToast:@"已切换本次套壳；全局套壳同步失败，在设置里选一次可同步"];
-                    else
+                    if (!publishFailed)
                         STPost(ST_CHANGED);
                 }
                 strong.preFrameSnapshot = before;
@@ -5291,6 +5507,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 strong.canvas.sampler = sampler;
                 strong.canvas.baseImage = preview;
                 [strong.canvas.annotations removeAllObjects];
+                [strong.veilView setNeedsDisplay]; // 清面纱残留，不等布局 bounds 变化
                 strong.canvas.selectedIndex = -1;
                 strong.imageView.image = preview;
                 strong.framed = YES;

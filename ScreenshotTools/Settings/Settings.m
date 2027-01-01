@@ -930,7 +930,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @property(nonatomic, strong) UISwitch *bgmMuteSwitch;
 @end
 
-@interface STEditorToolsSettingsController : STSettingsTableController
+@interface STEditorToolsSettingsController : STSettingsTableController <UIGestureRecognizerDelegate>
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *order; // STTool 代码排列
 @property(nonatomic, strong) UIView *dragSnapshot;
 @property(nonatomic, strong) NSIndexPath *draggingPath;
@@ -1055,11 +1055,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [row setProperty:@"ScreenshotToolsSettings" forKey:@"bundle"];
         [aboutRows addObject:row];
     }
-    // 首页两组（夕熙 2027-01-02 定）：第一组 插件开关/触发
-    // 模式/套壳功能/水印功能/编辑工具/动作按键/底部按键/
-    // URL服务/提示服务/翻译服务/OCR服务/AI服务（URL服务在
-    // 提示服务上面，五项服务同一张卡片）；第二组 口味调节/
-    // 图标更改/素材跳转；底部第三组关于。
+    // 首页分组（夕熙 2027-01-02 定）：第一组 插件开关/触发
+    // 模式/套壳功能/水印功能/编辑工具/动作按键/底部按键；
+    // 服务单独一张卡片，排序 提示服务/URL服务/翻译服务/
+    // OCR服务/AI中转站服务；再下一组 口味调节/图标更改/素材跳转；
+    // 底部关于组。
     self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
         master,
@@ -1081,23 +1081,25 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"底部按键" icon:@"keys"
                       tint:UIColor.systemTealColor
                     detail:STBottomBarSettingsController.class],
-        // URL服务（原「URL链接」改名并从第二组挪入第一组，
-        // 排在提示服务上面）：图标/底砖色沿用原样不改。
-        [self st_linkNamed:@"URL服务" icon:@"url"
-                      tint:UIColor.systemOrangeColor
-                    detail:STURLLinksSettingsController.class],
-        // 提示服务：图标集无 bell，用同套 Solar 粗体双调
-        // info（橙底砖，与上方 URL服务同色系，沿用不改）。
+        // 服务单独卡片（与上方功能组分开）。
+        [PSSpecifier groupSpecifierWithName:nil],
+        // 提示服务排第一：图标集无 bell，用同套 Solar 粗体双调
+        // info（橙底砖，与下方 URL服务同色系，沿用不改）。
         [self st_linkNamed:@"提示服务" icon:@"info"
                       tint:UIColor.systemOrangeColor
                     detail:STNoticeSettingsController.class],
+        // URL服务（原「URL链接」改名，排在提示服务下面）：
+        // 图标/底砖色沿用原样不改。
+        [self st_linkNamed:@"URL服务" icon:@"url"
+                      tint:UIColor.systemOrangeColor
+                    detail:STURLLinksSettingsController.class],
         [self st_linkNamed:@"翻译服务" icon:@"translate"
                       tint:UIColor.systemGreenColor
                     detail:STTranslateSettingsController.class],
         [self st_linkNamed:@"OCR服务" icon:@"ocr"
                       tint:UIColor.systemBlueColor
                     detail:STOCRSettingsController.class],
-        [self st_linkNamed:@"AI服务" icon:@"stars"
+        [self st_linkNamed:@"AI中转站服务" icon:@"stars"
                       tint:UIColor.systemPurpleColor
                     detail:STAISettingsController.class],
         [PSSpecifier groupSpecifierWithName:nil],
@@ -1155,9 +1157,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self st_ensureSpecifiers];
-    // 关于组（第三组）：源头像行进越狱源、QQ交流群点按
+    // 关于组（最后一组）：源头像行进越狱源、QQ交流群点按
     // 直接进群（qm.qq.com 分享链接，无二维码页）、投喂开支付宝链接。
-    if (indexPath.section == 2) {
+    if (indexPath.section == [tableView numberOfSections] - 1) {
         if (indexPath.row == 0)
             [self st_openAboutURL:@"https://ntonia-ios.github.io/repo/"
                             title:@"Ntonia"];
@@ -1174,13 +1176,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSMutableArray<PSSpecifier *> *rows = [NSMutableArray array];
     for (PSSpecifier *specifier in self.stSpecifiers)
         if (specifier.name.length) [rows addObject:specifier];
-    // 第二组 flat 偏移 = 第一组实际行数（现 12：插件开关…
-    // URL服务/提示服务…AI服务），直接问表格要，不写死数字：
-    // 第一组再增删/挪行这里自动跟上，不会整组错位一格。
-    NSUInteger flat = indexPath.section == 0
-        ? (NSUInteger)indexPath.row
-        : (NSUInteger)[tableView numberOfRowsInSection:0] +
-              (NSUInteger)indexPath.row;
+    // flat 偏移 = 前面各组实际行数之和，直接问表格要，
+    // 不写死数字：分组再增删/挪行这里自动跟上，不错位。
+    NSUInteger flat = (NSUInteger)indexPath.row;
+    for (NSInteger s = 0; s < indexPath.section; s++)
+        flat += (NSUInteger)[tableView numberOfRowsInSection:s];
     if (flat >= rows.count) return;
     PSSpecifier *specifier = rows[flat];
     if (flat == 0) return; // 插件开关行：开关自己处理
@@ -1573,7 +1573,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 2) return 48.0;
+    if (indexPath.section == [tableView numberOfSections] - 1)
+        return 48.0; // 关于组
     // PSListController 未必实现行高代理，落空调用会闪退；
     // 没实现就用表格默认行高（与不重写时系统口径一致）。
     if ([PSListController instancesRespondToSelector:
@@ -1584,16 +1585,18 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView
     cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section != 2) {
+    NSInteger aboutSection = [tableView numberOfSections] - 1;
+    if (indexPath.section != aboutSection) {
         UITableViewCell *cell = [super tableView:tableView
             cellForRowAtIndexPath:indexPath];
         // 素材跳转是 PSButtonCell，系统不给右侧箭头；补上与
         // 上方链接行一致的 disclosure 箭头（点按仍走
         // didSelect 的 openAssetFolder，不进子页）。素材跳转
-        // 是第二组最后一行，按组内行数认不写死行号。
-        if (indexPath.section == 1 &&
+        // 是关于组上一组最后一行，按组数认不写死组号。
+        if (indexPath.section == aboutSection - 1 &&
             indexPath.row ==
-                [tableView numberOfRowsInSection:1] - 1) {
+                [tableView numberOfRowsInSection:
+                    aboutSection - 1] - 1) {
             cell.accessoryView = nil;
             cell.accessoryType =
                 UITableViewCellAccessoryDisclosureIndicator;
@@ -2747,12 +2750,42 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = @"编辑工具";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
+    // 本页长按只认改名（行身）与排序（≡）：关系统拖放，
+    // 免长按落到父类按空 specifiers 查行越界闪退。
+    self.tableView.dragInteractionEnabled = NO;
     self.order = [STEditorToolOrder() mutableCopy];
+}
+// 同动作/底部页：表格层上下文菜单/拖放交互与系统长按
+// 一律摘掉，只留 cell 上的改名与 grabber 上的拖动排序。
+// 编辑工具页此前没摘，长按行身闪退（2027-01-02 反馈）。
+- (void)st_stripTableLongPressCompetitors {
+    UITableView *table = self.tableView;
+    if (!table) return;
+    table.dragInteractionEnabled = NO;
+    for (id<UIInteraction> interaction in
+             [table.interactions copy]) {
+        if ([interaction isKindOfClass:
+                UIContextMenuInteraction.class] ||
+            [interaction isKindOfClass:UIDragInteraction.class] ||
+            [interaction isKindOfClass:UIDropInteraction.class])
+            [table removeInteraction:interaction];
+    }
+    for (UIGestureRecognizer *recognizer in
+             [table.gestureRecognizers copy]) {
+        if ([recognizer isKindOfClass:
+                UILongPressGestureRecognizer.class])
+            [table removeGestureRecognizer:recognizer];
+    }
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self st_stripTableLongPressCompetitors];
     if (!self.dragSnapshot) self.order = [STEditorToolOrder() mutableCopy];
     [self.tableView reloadData];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self st_stripTableLongPressCompetitors];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
@@ -2772,12 +2805,37 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (path.section == 0) {
-        NSArray *info = [self toolInfoByCode][self.order[(NSUInteger)path.row]];
-        content.text = info[0];
+        if (path.row < 0 || (NSUInteger)path.row >= self.order.count)
+            return cell;
+        NSInteger tool = self.order[(NSUInteger)path.row].integerValue;
+        NSArray *info = [self toolInfoByCode][@(tool)];
+        if (info.count < 3) return cell;
+        cell.tag = tool; // 长按改名兜底认工具（主路按 indexPath 查 order）
+        NSString *customTitle = STEditorToolCustomName(tool);
+        content.text = customTitle ?: info[0];
+        if (customTitle) {
+            content.secondaryText = [NSString stringWithFormat:
+                @"默认：%@", info[0]];
+            content.prefersSideBySideTextAndSecondaryText = YES;
+            content.secondaryTextProperties.color =
+                UIColor.secondaryLabelColor;
+            content.secondaryTextProperties.font =
+                [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        }
         content.image = STSettingIconNamedTinted(info[1], 26.0, info[2]);
         content.imageProperties.maximumSize = CGSizeMake(26, 26);
         content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
         cell.contentConfiguration = content;
+        cell.accessibilityHint = @"长按自定义工具名称";
+        // 长按行身改名：≡ 排序区不触发（shouldReceiveTouch 滤）。
+        UILongPressGestureRecognizer *rename =
+            [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(renameLongPressed:)];
+        rename.minimumPressDuration = 0.45;
+        rename.cancelsTouchesInView = YES;
+        rename.delegate = self;
+        [cell addGestureRecognizer:rename];
         UILabel *grabber = [[UILabel alloc]
             initWithFrame:CGRectMake(0, 0, 40, 44)];
         grabber.text = @"≡";
@@ -2858,6 +2916,112 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (valueLabel)
         valueLabel.text = [NSString stringWithFormat:@"%.2fs", value];
     STPost(ST_CHANGED);
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+     shouldReceiveTouch:(UITouch *)touch {
+    if (![gesture isKindOfClass:UILongPressGestureRecognizer.class] ||
+        ![gesture.view isKindOfClass:UITableViewCell.class])
+        return YES;
+    if ([touch.view isKindOfClass:UIControl.class]) return NO;
+    UIView *cell = gesture.view;
+    CGPoint point = [touch locationInView:cell];
+    // 右侧 ≡ 排序区留给拖动排序，改名只认行身。
+    return point.x <= CGRectGetWidth(cell.bounds) - 56;
+}
+- (void)renameLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (self.dragSnapshot) return;
+    UITableViewCell *cell = (UITableViewCell *)gesture.view;
+    if (![cell isKindOfClass:UITableViewCell.class]) return;
+    CGPoint point = [gesture locationInView:cell];
+    if (point.x > CGRectGetWidth(cell.bounds) - 56) return;
+    NSInteger tool = cell.tag;
+    NSIndexPath *path = [self.tableView indexPathForCell:cell];
+    if (path && path.section == 0 && path.row >= 0 &&
+        (NSUInteger)path.row < self.order.count)
+        tool = self.order[(NSUInteger)path.row].integerValue;
+    // 延一帧弹，同动作/底部改名口径，免同帧 present 打架。
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf editCustomNameForTool:tool];
+    });
+}
+// 长按编辑工具行：自定义工具名称，支持恢复默认。保存后
+// 设置页与编辑器工具栏同步显示新名。
+- (void)editCustomNameForTool:(NSInteger)tool {
+    NSArray *info = [self toolInfoByCode][@(tool)];
+    if (info.count < 3) return;
+    if (self.presentedViewController || !self.view.window ||
+        (self.navigationController &&
+         self.navigationController.topViewController != self))
+        return;
+    NSString *defaultTitle = info[0];
+    NSString *customTitle = STEditorToolCustomName(tool);
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"自定义工具名称"
+        message:[NSString stringWithFormat:
+            @"默认名称：%@。留空保存或点恢复默认名称，即恢复默认。"
+             "最多 %d 个字。", defaultTitle,
+            ST_BAR_CUSTOM_NAME_MAX_LENGTH]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = customTitle ?: defaultTitle;
+        field.placeholder = defaultTitle;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.textAlignment = NSTextAlignmentCenter;
+        field.returnKeyType = UIReturnKeyDone;
+    }];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    void (^applyName)(NSString *) = ^(NSString *name) {
+        if (!weakSelf) return;
+        STBarSaveCustomName(ST_EDITOR_TOOL_CUSTOM_NAMES_KEY,
+                            tool, name);
+        STPost(ST_CHANGED);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf.tableView reloadData];
+        });
+    };
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认名称"
+        style:UIAlertActionStyleDefault
+      handler:^(__unused UIAlertAction *a) { applyName(nil); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length > ST_BAR_CUSTOM_NAME_MAX_LENGTH) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                STEditorToolsSettingsController *strong = weakSelf;
+                if (!strong || strong.presentedViewController ||
+                    !strong.view.window) return;
+                UIAlertController *tip = [UIAlertController
+                    alertControllerWithTitle:[NSString stringWithFormat:
+                        @"名称最多 %d 个字。未保存。",
+                        ST_BAR_CUSTOM_NAME_MAX_LENGTH]
+                    message:nil
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [tip addAction:[UIAlertAction actionWithTitle:@"好"
+                    style:UIAlertActionStyleDefault handler:nil]];
+                [strong presentViewController:tip animated:YES
+                                   completion:nil];
+            });
+            return;
+        }
+        applyName([text isEqualToString:defaultTitle] ? nil : text);
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITextField *field = weakAlert.textFields.firstObject;
+            if (!field.window) return;
+            if ([field becomeFirstResponder])
+                [field selectAll:nil];
+        });
+    }];
 }
 // 按住 ≡ 拖动排序：与动作按键页同款，快照跟随、其它行让位、松手保存。
 - (void)grabberDragged:(UILongPressGestureRecognizer *)gesture {
@@ -5729,13 +5893,13 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 }
 @end
 
-// ------------------------------------------------ AI服务（中转站）
+// ------------------------------------------------ AI中转站服务
 // 地址/密钥/模型手填，模型也可点「获取模型」自动拉中转站
 // /v1/models 列表点选；运行测试发一句纯文本验证通不通。
 @implementation STAISettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"AI服务";
+    self.title = @"AI中转站服务";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
 }

@@ -622,6 +622,7 @@ static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
 // 不参与改名。
 #define ST_ACTION_BAR_CUSTOM_NAMES_KEY CFSTR("STActionBarCustomNames")
 #define ST_BOTTOM_BAR_CUSTOM_NAMES_KEY CFSTR("STBottomBarCustomNames")
+#define ST_EDITOR_TOOL_CUSTOM_NAMES_KEY CFSTR("STEditorToolCustomNames")
 #define ST_BAR_CUSTOM_NAME_MAX_LENGTH 16
 static inline NSString *STBarCustomName(CFStringRef key, NSInteger action) {
     if (action < 0) return nil;
@@ -662,6 +663,11 @@ static inline NSString *STActionBarCustomName(NSInteger action) {
 }
 static inline NSString *STBottomBarCustomName(NSInteger action) {
     return STBarCustomName(ST_BOTTOM_BAR_CUSTOM_NAMES_KEY, action);
+}
+// 编辑工具自定义名称：设置「编辑工具」页长按行身改名，键为
+// STTool 代码；编辑器工具栏与设置页同步显示，恢复口径同上。
+static inline NSString *STEditorToolCustomName(NSInteger tool) {
+    return STBarCustomName(ST_EDITOR_TOOL_CUSTOM_NAMES_KEY, tool);
 }
 // 框选外观：动作卡片/底部条背景色、选区框色（边框/圆点/尺寸文字），存 6 位 hex。
 #define ST_CARD_BG_COLOR_KEY CFSTR("STActionCardBackgroundColor")

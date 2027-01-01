@@ -1177,11 +1177,13 @@ static void STInstallCustomTriggers(void) {
 // 塞进 arc工具栏排序（默认待选择，拖进已选择保存后才进弧）。
 // 呼出弧：读数据源 arcList 本体（元素 +8 iconName、+48
 // 分类标记）判定工具弧与咱们格子位置——原生已含 st_* 时
-// 把空白原生格换成自制 cell（圆底+图标），原生过滤掉时
-// 才在工具弧末尾补格。滑选松手走 sendEvent 观察触发，并
-// 吞掉咱们格子上的 moved/ended，免原生按未知 iconName
-// 派发；原生格触摸不碰。保存钩 updateSortList 先规范化
-// 数组再放行。诊断日志 frames/arc-tools.log。
+// 把空白原生格换成自制 cell（裸图标、未开启色、无背景），
+// 原生过滤掉时才在工具弧末尾补格。滑选松手走 sendEvent
+// 观察触发，并吞掉咱们格子上的 moved/ended，免原生按
+// 未知 iconName 派发；原生格触摸不碰，弧展开时不 reload
+// 原生格（免全变开启色）。排序注入泄漏安全（不释放旧
+// buffer/新 buffer 多留引用），免返回析构崩。诊断日志
+// frames/arc-tools.log。
 static NSArray<NSString *> *STFVToolNames(void) {
     return @[@"ScreenshotTools-长截图", @"ScreenshotTools-套壳",
              @"ScreenshotTools-编辑", @"ScreenshotTools-全屏翻译",
@@ -1560,8 +1562,38 @@ static ptrdiff_t STFVFindIvarOffset(Class cls, const char *name) {
     return -1;
 }
 
+// 咱们工具没有开/关状态，图标色跟原生「未开启」色一致
+// （它偏好 arcTools_notIsOn_color，默认 #999999），不带
+// 背景圆底——原生格就是裸图标，主人反馈带背景突兀。
+static UIColor *STFVNotIsOnColor(void) {
+    static UIColor *cached;
+    static CFAbsoluteTime cachedAt;
+    if (cached && CFAbsoluteTimeGetCurrent() - cachedAt < 5)
+        return cached;
+    UIColor *color = [UIColor colorWithRed:0.6 green:0.6
+                                      blue:0.6 alpha:1.0];
+    NSDictionary *dict =
+        [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
+    id value = dict[@"arcTools_notIsOn_color"];
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *hex = [(NSString *)value
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"# "]];
+        unsigned int rgb = 0;
+        if (hex.length == 6 &&
+            [[NSScanner scannerWithString:hex] scanHexInt:&rgb])
+            color = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                    green:((rgb >> 8) & 0xFF) / 255.0
+                                     blue:(rgb & 0xFF) / 255.0
+                                    alpha:1.0];
+    }
+    cached = color;
+    cachedAt = CFAbsoluteTimeGetCurrent();
+    return cached;
+}
+
 @interface STFVToolCell : UICollectionViewCell
-@property(nonatomic, strong) UIView *toolBg;
 @property(nonatomic, strong) UIImageView *toolIcon;
 @property(nonatomic) NSInteger toolIndex;
 @end
@@ -1573,18 +1605,8 @@ static ptrdiff_t STFVFindIvarOffset(Class cls, const char *name) {
         self.contentView.backgroundColor = UIColor.clearColor;
         self.clipsToBounds = NO;
         self.contentView.clipsToBounds = NO;
-        // 圆形底衬：原生格有 bgColorView 圆底，咱们只有白图标
-        // 时在浅色画面上等于没图标（主人反馈「没图标」一环）。
-        _toolBg = [[UIView alloc] init];
-        _toolBg.backgroundColor =
-            [UIColor.blackColor colorWithAlphaComponent:0.32];
-        _toolBg.layer.borderColor =
-            [UIColor.whiteColor colorWithAlphaComponent:0.35].CGColor;
-        _toolBg.layer.borderWidth = 1;
-        _toolBg.userInteractionEnabled = NO;
-        [self.contentView addSubview:_toolBg];
         _toolIcon = [[UIImageView alloc] init];
-        _toolIcon.tintColor = UIColor.whiteColor;
+        _toolIcon.tintColor = STFVNotIsOnColor();
         _toolIcon.contentMode = UIViewContentModeScaleAspectFit;
         _toolIcon.userInteractionEnabled = NO;
         _toolIcon.layer.shadowColor = UIColor.blackColor.CGColor;
@@ -1610,11 +1632,8 @@ static ptrdiff_t STFVFindIvarOffset(Class cls, const char *name) {
     if (side < 1) side = MIN(self.bounds.size.width,
                              self.bounds.size.height);
     if (side < 1) return;
-    CGFloat bgSide = side * 0.94;
-    self.toolBg.frame = CGRectMake((b.size.width - bgSide) / 2,
-        (b.size.height - bgSide) / 2, bgSide, bgSide);
-    self.toolBg.layer.cornerRadius = bgSide / 2;
-    CGFloat iconSide = side * 0.56;
+    // 裸图标与原生格同尺寸口径（原生 glyph 约占格子七成）。
+    CGFloat iconSide = side * 0.72;
     self.toolIcon.frame = CGRectMake((b.size.width - iconSide) / 2,
         (b.size.height - iconSide) / 2, iconSide, iconSide);
 }
@@ -1627,6 +1646,7 @@ static ptrdiff_t STFVFindIvarOffset(Class cls, const char *name) {
     self.toolIndex = index;
     self.hidden = NO;
     if (self.alpha < 0.05) self.alpha = 1;
+    self.toolIcon.tintColor = STFVNotIsOnColor();
     self.accessibilityLabel = STFVToolNames()[(NSUInteger)index];
     UIImage *img = [UIImage systemImageNamed:
         STFVToolSymbolNames()[(NSUInteger)index]];
@@ -1816,7 +1836,24 @@ static void STFVSyncCV(UICollectionView *cv, NSString *why,
         ? 0 : (NSInteger)STFVSelectedToolIndexes().count;
     NSInteger expected = nativeBox.integerValue + extras;
     NSInteger cached = [cv numberOfItemsInSection:0];
-    if (cached == expected && !force) return;
+    if (cached == expected) return;
+    // 弧展开/滑动中绝不 reloadData：原生格被整批重建后
+    // bgColorView 与开/关上色状态来不及恢复，真机表现就是
+    // 原生图标全变开启色（蓝）、裸 glyph 变大。数量对不上
+    // 时延后到弧收起再同步；下一次呼出 count 钩本就返回
+    // 正确总数，不靠这次 reload 也能显示。
+    if (cv.window && cv.visibleCells.count > 0) {
+        STFVLog(@"sync deferred why=%@ cached=%ld expected=%ld "
+                @"visible=%lu", why, (long)cached, (long)expected,
+                (unsigned long)cv.visibleCells.count);
+        __weak UICollectionView *weakCV = cv;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.9 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                STFVSyncCV(weakCV, @"deferred", NO);
+            });
+        return;
+    }
     STFVLog(@"sync why=%@ cached=%ld expected=%ld force=%d window=%d",
             why, (long)cached, (long)expected, force, cv.window != nil);
     [cv.collectionViewLayout invalidateLayout];
@@ -1824,9 +1861,10 @@ static void STFVSyncCV(UICollectionView *cv, NSString *why,
     [cv.collectionViewLayout invalidateLayout];
 }
 static void STFVSyncAll(NSString *why) {
-    BOOL force = [why isEqualToString:@"prefs changed"];
+    // 不再 force reload：数量对得上就不碰原生格（force 是
+    // 保存后 prefs 变化时整批重建原生格、全蓝的嫌疑环）。
     for (UICollectionView *cv in gSTFVCVs.allObjects)
-        STFVSyncCV(cv, why, force);
+        STFVSyncCV(cv, why, NO);
 }
 typedef NSInteger (*STFVCountIMP)(id, SEL, UICollectionView *, NSInteger);
 typedef UICollectionViewCell *(*STFVCellIMP)(id, SEL, UICollectionView *,
@@ -1969,7 +2007,7 @@ static UICollectionViewCell *STFVCellHook(id self, SEL _cmd,
             STFVSetMode(cv, judged);
             __weak UICollectionView *weakCV = cv;
             dispatch_async(dispatch_get_main_queue(), ^{
-                STFVSyncCV(weakCV, @"classified", YES);
+                STFVSyncCV(weakCV, @"classified", NO);
             });
         }
     }
@@ -2177,15 +2215,12 @@ static void STInstallFVArcTools(void) {
 // 运行时按判别位自动跳过——反编译实证它自己就这么 retain
 // sortArcTools 的 w1）。数组 buffer：+0 metadata +8 refcount
 // +16 count +24 capacity<<1，元素自 +32。
-// 追加照它自己的扩容口径（反编译 grow 函数）：swift_allocObject
-// 新 buffer（metadata 借现有非空数组的）、capacity<<1、
-// 唯一引用才 memmove 旧元素+旧 count 置 0（所有权整包转移），
-// 共享引用必须逐元素 retain 拷贝（COW），否则把别人那份
-// 数组 count 清零、元素所有权被偷走，保存/释放时崩。
-// 旧版不查唯一引用直接偷，是保存崩溃的嫌疑环之一。
+// 追加：swift_allocObject 新 buffer（metadata 借现有非空
+// 数组的）、capacity<<1、旧元素逐个 retain 拷贝。所有权
+// 泄漏安全（见 STFVAppendTools 内注释）：旧 buffer 不释放、
+// 新 buffer 多留一引用，返回析构不碰咱们拼的数组。
 // 新元素 icon +1、iconName 走 small string、title/subtitle
 // 走 Foundation bridge 转 Swift String（+1）。
-typedef BOOL (*STSwiftIsUniqueFn)(void *);
 static STSwiftReleaseFn STFVBridgeRetainFn(void) {
     static STSwiftReleaseFn fn;
     static dispatch_once_t once;
@@ -2194,26 +2229,6 @@ static STSwiftReleaseFn STFVBridgeRetainFn(void) {
                                      "swift_bridgeObjectRetain");
     });
     return fn;
-}
-static STSwiftReleaseFn STFVBridgeReleaseFn(void) {
-    static STSwiftReleaseFn fn;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        fn = (STSwiftReleaseFn)dlsym(RTLD_DEFAULT,
-                                     "swift_bridgeObjectRelease");
-    });
-    return fn;
-}
-static BOOL STFVBufferIsUnique(void *buffer) {
-    static STSwiftIsUniqueFn fn;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        fn = (STSwiftIsUniqueFn)dlsym(
-            RTLD_DEFAULT,
-            "swift_isUniquelyReferenced_nonNull_native");
-    });
-    // 查不到唯一性就按共享处理（拷贝路径永远安全）。
-    return fn ? fn(buffer) : NO;
 }
 static void STFVRetainToolElement(uint8_t *elem) {
     if (*(void **)elem) CFRetain(*(void **)elem);
@@ -2232,9 +2247,7 @@ static BOOL STFVAppendTools(void **arrayPtr, void *metadata,
     void *old = *arrayPtr;
     uint64_t count = 0;
     if (!STFVArraySanity(old, &count) || !metadata) return NO;
-    if (count > 0 && !STFVBufferIsUnique(old) &&
-        !STFVBridgeRetainFn())
-        return NO;
+    if (count > 0 && !STFVBridgeRetainFn()) return NO;
     uint64_t newCap = count + toolIndexes.count + 4;
     void *fresh = allocObject(metadata, 0x20 + newCap * 56, 7);
     if (!fresh) return NO;
@@ -2242,13 +2255,17 @@ static BOOL STFVAppendTools(void **arrayPtr, void *metadata,
     uint64_t *words = fresh;
     words[2] = count + toolIndexes.count;
     words[3] = newCap << 1;
-    BOOL unique = count == 0 || STFVBufferIsUnique(old);
+    // 泄漏安全口径（2027-01-02 返回闪退 .ips：SortToolsVC
+    // dealloc→.cxx_destruct→swift_release_dealloc 坏地址）：
+    // 手工拼 Swift 数组 buffer 的所有权只要有一环对不上，
+    // 崩的都是返回析构那一刻。宁可泄漏几 KB：旧元素一律
+    // retain 拷贝（不偷唯一引用）、旧 buffer 不释放、新
+    // buffer 再多留一引用——析构永不跑到咱们拼的 buffer
+    // 与元素上，返回不崩。每次进排序页最多泄漏两份数组。
     memmove((uint8_t *)fresh + 0x20, (uint8_t *)old + 0x20,
             count * 56);
-    if (!unique) {
-        for (uint64_t e = 0; e < count; e++)
-            STFVRetainToolElement((uint8_t *)fresh + 0x20 + e * 56);
-    }
+    for (uint64_t e = 0; e < count; e++)
+        STFVRetainToolElement((uint8_t *)fresh + 0x20 + e * 56);
     NSArray<NSString *> *ids = STFVToolIDs();
     NSArray<NSString *> *names = STFVToolNames();
     NSArray<NSString *> *subtitles = STFVToolSubtitles();
@@ -2266,36 +2283,12 @@ static BOOL STFVAppendTools(void **arrayPtr, void *metadata,
         *(STSwiftStringWords *)(elem + 24) = bridgeString(names[i]);
         *(STSwiftStringWords *)(elem + 40) = bridgeString(subtitles[i]);
     }
-    if (unique && count > 0)
-        ((uint64_t *)old)[2] = 0; // 所有权整包转走，旧壳只释放自身
-    STSwiftReleaseFn bridgeRelease = STFVBridgeReleaseFn();
-    if (bridgeRelease) bridgeRelease(old);
-    else swiftRelease(old);
+    // 旧 buffer 不释放（泄漏，见上）；新 buffer 多留一引用，
+    // VC 析构/它换数组时引用只减不归零，咱们拼的 buffer
+    // 与元素永不进析构。swiftRelease 参数保留兼容签名。
+    (void)swiftRelease;
+    if (STFVBridgeRetainFn()) STFVBridgeRetainFn()(fresh);
     *arrayPtr = fresh;
-    return YES;
-}
-// 把数组换成一份干净的唯一引用 buffer（逐元素 retain 拷贝，
-// 旧 buffer 正常释放不偷元素）：保存前规范化用，堵 capacity/
-// refcount/共享状态被咱们 append 动过后它异步保存读崩。
-static BOOL STFVNormalizeToolArray(void **arrayPtr, void *metadata,
-                                   STSwiftAllocObjectFn allocObject) {
-    void *old = *arrayPtr;
-    uint64_t count = 0;
-    if (!STFVArraySanity(old, &count) || !metadata ||
-        !STFVBridgeRetainFn() || !STFVBridgeReleaseFn())
-        return NO;
-    if (count == 0) return YES;
-    void *fresh = allocObject(metadata, 0x20 + count * 56, 7);
-    if (!fresh) return NO;
-    memset((uint8_t *)fresh + 0x20, 0, count * 56);
-    ((uint64_t *)fresh)[2] = count;
-    ((uint64_t *)fresh)[3] = count << 1;
-    memmove((uint8_t *)fresh + 0x20, (uint8_t *)old + 0x20,
-            count * 56);
-    for (uint64_t e = 0; e < count; e++)
-        STFVRetainToolElement((uint8_t *)fresh + 0x20 + e * 56);
-    *arrayPtr = fresh;
-    STFVBridgeReleaseFn()(old);
     return YES;
 }
 // 补齐一个 st_* 元素的 icon/title/subtitle（占位元素三者
@@ -2315,24 +2308,18 @@ static BOOL STFVRepairToolElement(uint8_t *elem, NSUInteger idx,
     }
     NSString *title = STFVDecodeSwiftString(
         *(STSwiftStringWords *)(elem + 24));
+    // 旧空字符串不释放（泄漏安全口径同 append：宁泄漏
+    // 不让析构/释放碰咱们改过的字段）。
     if (!title.length) {
-        STSwiftStringWords oldTitle =
-            *(STSwiftStringWords *)(elem + 24);
         *(STSwiftStringWords *)(elem + 24) =
             bridgeString(STFVToolNames()[idx]);
-        if (STFVBridgeReleaseFn())
-            STFVBridgeReleaseFn()((void *)oldTitle.w1);
         repaired = YES;
     }
     NSString *subtitle = STFVDecodeSwiftString(
         *(STSwiftStringWords *)(elem + 40));
     if (!subtitle.length) {
-        STSwiftStringWords oldSub =
-            *(STSwiftStringWords *)(elem + 40);
         *(STSwiftStringWords *)(elem + 40) =
             bridgeString(STFVToolSubtitles()[idx]);
-        if (STFVBridgeReleaseFn())
-            STFVBridgeReleaseFn()((void *)oldSub.w1);
         repaired = YES;
     }
     return repaired;
@@ -2687,10 +2674,11 @@ static void STFVPrepareSortSave(id vc) {
                 STFVRepairToolElement(elem, idx, bridgeString);
         }
     }
-    BOOL okPending = STFVNormalizeToolArray(pendingPtr, metadata,
-                                            allocObject);
-    BOOL okSelected = STFVNormalizeToolArray(selectedPtr, metadata,
-                                             allocObject);
+    // 保存前不再规范化换 buffer：换 buffer 本身就是返回
+    // 析构崩的嫌疑环（见 append 泄漏安全口径）。数组原样
+    // 交给它异步保存，注入静默 3 秒防竞态已足够。
+    (void)metadata;
+    (void)allocObject;
     NSMutableArray<NSString *> *selectedNames = [NSMutableArray array];
     uint64_t finalCount = 0;
     if (STFVArraySanity(*selectedPtr, &finalCount)) {
@@ -2702,9 +2690,9 @@ static void STFVPrepareSortSave(id vc) {
         }
     }
     STFVLog(@"save prepare plistKey=%@ pending=%llu selected=%llu "
-            @"normalize=%d/%d names=%@",
+            @"names=%@",
             plistKeyStr, (unsigned long long)pendingCount,
-            (unsigned long long)selectedCount, okPending, okSelected,
+            (unsigned long long)selectedCount,
             [selectedNames componentsJoinedByString:@","]);
 }
 static void (*STFVOrigSortUpdate)(id, SEL);

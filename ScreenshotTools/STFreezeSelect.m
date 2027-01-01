@@ -4696,10 +4696,10 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                     !STAIModel().length) {
                     [strong refreshWindowVisibility];
                     [strong showToast:!STAIBaseURL().length
-                        ? @"未填写 AI 服务地址，请在设置→AI服务填写"
+                        ? @"未填写 AI 服务地址，请在设置→AI中转站服务填写"
                         : !STAIAPIKey().length
-                        ? @"未填写 AI 服务密钥，请在设置→AI服务填写"
-                        : @"未选择 AI 模型，请在设置→AI服务获取模型后选择"];
+                        ? @"未填写 AI 服务密钥，请在设置→AI中转站服务填写"
+                        : @"未选择 AI 模型，请在设置→AI中转站服务获取模型后选择"];
                     break;
                 }
                 [strong exitCropAnimated:NO];

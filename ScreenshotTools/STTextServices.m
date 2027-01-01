@@ -2928,13 +2928,13 @@ static NSString *STAINormalizedBaseURL(void) {
 // 缺配置明说缺哪项（needModel=NO 时拉模型列表不要求已选模型）。
 static NSString *STAIMissingConfigMessage(BOOL needModel) {
     if (!STAIBaseURL().length)
-        return @"未填写 AI 服务地址，请在设置→AI服务填写中转站地址";
+        return @"未填写 AI 服务地址，请在设置→AI中转站服务填写中转站地址";
     if (!STAINormalizedBaseURL())
-        return @"AI 服务地址无效，请在设置→AI服务检查中转站地址";
+        return @"AI 服务地址无效，请在设置→AI中转站服务检查中转站地址";
     if (!STAIAPIKey().length)
-        return @"未填写 AI 服务密钥，请在设置→AI服务填写密钥";
+        return @"未填写 AI 服务密钥，请在设置→AI中转站服务填写密钥";
     if (needModel && !STAIModel().length)
-        return @"未选择 AI 模型，请在设置→AI服务获取模型后选择";
+        return @"未选择 AI 模型，请在设置→AI中转站服务获取模型后选择";
     return nil;
 }
 
