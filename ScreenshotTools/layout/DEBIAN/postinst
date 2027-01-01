@@ -69,8 +69,8 @@ rm -rf "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCC.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCFrame.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCEdit.bundle" \
        "${JB}/Library/ControlCenter/Bundles/ScreenshotToolsCCLong.bundle"
-# 用户素材根 /var/mobile/ScreenshotTools/ 六夹（套壳素材/
-# 滚动长截图素材/水印素材/历史贴图/图标素材/BGM）：建齐、mobile
+# 用户素材根 /var/mobile/ScreenshotTools/ 各素材夹（套壳素材/
+# 滚动长截图素材/水印素材/历史贴图/图标素材/BGM/服务注册教程）：建齐、mobile
 # 可写，并把旧素材复制过来（只补缺失、不覆盖、不删源；运行时
 # STMigrateLegacyAssetFoldersIfNeeded 同口径兜底）。
 # 素材根改名（一次性，标记 $SHARED/asset-root-renamed 与运行时
@@ -104,7 +104,7 @@ if [ ! -f "$SHARED/asset-root-renamed" ]; then
   chown mobile:mobile "$SHARED/asset-root-renamed" 2>/dev/null
   chmod 644 "$SHARED/asset-root-renamed" 2>/dev/null
 fi
-for D in "套壳素材" "滚动长截图素材" "水印素材" "历史贴图" "图标素材" "BGM" "缓存/套壳解码"; do
+for D in "套壳素材" "滚动长截图素材" "水印素材" "历史贴图" "图标素材" "BGM" "服务注册教程" "缓存/套壳解码"; do
   mkdir -p "$ASSETS/$D" 2>/dev/null
 done
 # 落盘缓存统一收进素材根 缓存/分类子夹（历史贴图不是缓存、
@@ -233,11 +233,36 @@ copy.png         复制原文 / 复制译文 / 选中复制
 translate.png    翻译
 moveh.png        看原文 / 看译文（中文名：看原文.png 或 看译文.png）
 ST_ICON_GUIDE_EOF
+# 「服务注册教程」夹：默认教程图随设置包资源发布，安装时只补
+# 缺失到素材夹（用户同名换过的图绝不覆盖，删掉重装/打开教程
+# 自动补回默认）。说明与 Settings.m STEnsureServiceTutorialGuide
+# 逐字一致，改一处同步另一处。JB 探测失败时运行时打开教程兜底补。
+TUTORIAL_BUNDLE="${JB}/Library/PreferenceBundles/ScreenshotToolsSettings.bundle"
+for F in "百度翻译注册教程.jpg" "百度OCR获取教程.jpg"; do
+  if [ -f "$TUTORIAL_BUNDLE/$F" ] && [ ! -e "$ASSETS/服务注册教程/$F" ]; then
+    cp "$TUTORIAL_BUNDLE/$F" "$ASSETS/服务注册教程/$F" 2>/dev/null
+  fi
+done
+cat > "$ASSETS/服务注册教程/00-说明.txt" <<'ST_TUTORIAL_GUIDE_EOF' 2>/dev/null
+ScreenshotTools · 服务注册教程说明
+
+本文件夹放服务注册/获取教程长图，设置里点「注册教程」「获取教程」时读取这里的图片：
+百度翻译注册教程.jpg
+百度OCR获取教程.jpg
+
+想换图：用自己的图片同名覆盖对应文件即可（JPG/PNG 内容都可以，文件名不要改），重新打开教程生效。
+想恢复默认：删掉对应图片，再打开一次教程，插件会自动补回默认图。
+图片打不开时先检查文件权限是否为 644、所有者是否为 mobile。
+ST_TUTORIAL_GUIDE_EOF
 chown -R mobile:mobile "$ASSETS" 2>/dev/null
 chmod 755 "$ASSETS" "$ASSETS/套壳素材" "$ASSETS/滚动长截图素材" \
   "$ASSETS/水印素材" "$ASSETS/历史贴图" "$ASSETS/图标素材" \
-  "$ASSETS/BGM" "$ASSETS/缓存" "$ASSETS/缓存/套壳解码" 2>/dev/null
-chmod 644 "$ASSETS/图标素材/00-命名说明.txt" 2>/dev/null
+  "$ASSETS/BGM" "$ASSETS/服务注册教程" \
+  "$ASSETS/缓存" "$ASSETS/缓存/套壳解码" 2>/dev/null
+chmod 644 "$ASSETS/图标素材/00-命名说明.txt" \
+  "$ASSETS/服务注册教程/00-说明.txt" \
+  "$ASSETS/服务注册教程/百度翻译注册教程.jpg" \
+  "$ASSETS/服务注册教程/百度OCR获取教程.jpg" 2>/dev/null
 
 TOOL="${JB}/usr/bin/stocrtool"
 PLIST_DIR="${JB}/Library/LaunchDaemons"

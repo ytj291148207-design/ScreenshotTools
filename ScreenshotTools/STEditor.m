@@ -424,14 +424,22 @@ static CGRect STRectToNormalized(CGRect rect, CGSize size) {
                       rect.size.width / size.width, rect.size.height / size.height);
 }
 
-static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessScale, CGSize canvas) {
-    CGFloat minSide = MAX(1.0, MIN(canvas.width, canvas.height));
-    return STEditorBaseLineWidth(tool) * thicknessScale / minSide;
+// 显示缩放钳制：捏合范围 1/6–8，尺寸补偿一律按此口径，异常值回 1。
+static inline CGFloat STEditorClampedZoom(CGFloat zoom) {
+    if (!isfinite(zoom) || zoom <= 0) return 1.0;
+    return MAX(1.0 / 6.0, MIN(8.0, zoom));
 }
 
-static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
-    return MAX(1.0, normalizedWidth * MIN(size.width, size.height));
+// 标注尺寸屏幕恒定（夕熙定）：滑杆值是落笔时的屏幕 pt/倍数，写进
+// 图像坐标时除以当前显示缩放——8x 画的箭头屏幕粗细与 1x 相同，
+// 缩回全图自然变细；缩小到 1/6 画则反之。旧标注的 lineWidth
+// 不动，渲染粗细不变。
+static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessScale, CGSize canvas, CGFloat zoom) {
+    CGFloat minSide = MAX(1.0, MIN(canvas.width, canvas.height));
+    return STEditorBaseLineWidth(tool) * thicknessScale /
+           (minSide * STEditorClampedZoom(zoom));
 }
+
 
 // Average-color sampler used for mosaic cells (StayShot samples the source image per cell).
 @interface STEditorImageSampler : NSObject
@@ -530,6 +538,8 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
 @property(nonatomic) CGFloat strength; // highlight darkness alpha / magnifier zoom (B 相对 A 的放大倍数)
 @property(nonatomic) CGFloat radius; // magnifier: A 区宽度 pt（创建时）；rect=A 区，end=B 区中心（均归一化）
 @property(nonatomic) CGFloat cornerRadius; // highlight corner radius, normalized
+@property(nonatomic) CGFloat creationZoom; // 落笔时显示缩放；0=旧标注，绘制绝对下限按旧口径
+@property(nonatomic) CGFloat creationMinSide; // 落笔时画布短边 pt，与 creationZoom 一起折算下限
 // 脏区/测量缓存（不参与复制保存语义，copy 时一并带上免重算）
 @property(nonatomic) CGRect cachedPointBounds; // 归一化点集包围盒
 @property(nonatomic) NSUInteger cachedPointCount;
@@ -564,6 +574,8 @@ static inline CGFloat STCanvasLineWidth(CGFloat normalizedWidth, CGSize size) {
     copy.strength = self.strength;
     copy.radius = self.radius;
     copy.cornerRadius = self.cornerRadius;
+    copy.creationZoom = self.creationZoom;
+    copy.creationMinSide = self.creationMinSide;
     copy.cachedPointBounds = self.cachedPointBounds;
     copy.cachedPointCount = self.cachedPointCount;
     copy.cachedTextMeasure = self.cachedTextMeasure;
@@ -579,6 +591,22 @@ static NSArray<STEditorAnnotation *> *STCopyAnnotations(NSArray<STEditorAnnotati
     NSMutableArray *copy = [NSMutableArray arrayWithCapacity:annotations.count];
     for (STEditorAnnotation *annotation in annotations) [copy addObject:[annotation copy]];
     return [copy copy];
+}
+
+// 绘制里写死的绝对下限（线宽 1、箭头头 4、字号 10、马赛克格 2、
+// 放大镜边框等，单位是落笔时屏幕 pt）按创建缩放折算到当前渲染
+// 尺寸：显示画布上 =1/creationZoom（屏幕恒定），全分辨率渲染上
+// 按像素/画布比等比放大（呈现与保存一致）。旧标注 creationZoom=0
+// 时恒为 1，旧渲染逐像素不变。
+static inline CGFloat STAnnotationFloorScale(STEditorAnnotation *annotation, CGSize size) {
+    if (!annotation || annotation.creationZoom <= 0 ||
+        annotation.creationMinSide <= 0) return 1.0;
+    return MIN(size.width, size.height) /
+           (annotation.creationMinSide * annotation.creationZoom);
+}
+static inline CGFloat STCanvasLineWidthForAnnotation(STEditorAnnotation *annotation, CGSize size) {
+    return MAX(1.0 * STAnnotationFloorScale(annotation, size),
+               annotation.lineWidth * MIN(size.width, size.height));
 }
 
 static BOOL STAnnotationIsEditable(STEditorAnnotation *annotation) {
@@ -600,8 +628,10 @@ static CGFloat STHighlightAlphaForAnnotations(NSArray<STEditorAnnotation *> *ann
 
 // ---------------------------------------------------------------- shape recognition
 // Returns -1 when the stroke should remain freehand; 0/1/2 for line/rect/ellipse.
-static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize size,
+static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize size, CGFloat zoom,
                                   CGPoint *outStart, CGPoint *outEnd, CGRect *outRect) {
+    // 识别阈值是屏幕 pt：放大后画布 pt 反比缩小，小图形也能识别。
+    CGFloat u = 1.0 / STEditorClampedZoom(zoom);
     if (normalizedPoints.count < 3 || size.width <= 0 || size.height <= 0) return -1;
     CGPoint first = STPointToCanvas(normalizedPoints.firstObject.CGPointValue, size);
     CGPoint last = STPointToCanvas(normalizedPoints.lastObject.CGPointValue, size);
@@ -615,7 +645,7 @@ static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize s
     CGFloat chord = hypot(last.x - first.x, last.y - first.y);
 
     // Straight line: all points close to the chord.
-    if (chord >= 22.0) {
+    if (chord >= 22.0 * u) {
         CGFloat dx = last.x - first.x, dy = last.y - first.y;
         CGFloat maxDev = 0.0, totalDev = 0.0;
         for (NSValue *value in normalizedPoints) {
@@ -625,8 +655,8 @@ static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize s
             maxDev = MAX(maxDev, dev);
             totalDev += dev;
         }
-        CGFloat maxLimit = MAX(7.0, chord * 0.085);
-        CGFloat avgLimit = MAX(4.5, chord * 0.035);
+        CGFloat maxLimit = MAX(7.0 * u, chord * 0.085);
+        CGFloat avgLimit = MAX(4.5 * u, chord * 0.035);
         if (maxDev < maxLimit && totalDev / normalizedPoints.count < avgLimit) {
             *outStart = normalizedPoints.firstObject.CGPointValue;
             *outEnd = normalizedPoints.lastObject.CGPointValue;
@@ -636,8 +666,8 @@ static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize s
 
     // Closed loops only.
     CGFloat diagonal = hypot(boxW, boxH);
-    if (chord > MAX(26.0, diagonal * 0.30)) return -1;
-    if (boxW < 22.0 || boxH < 22.0) return -1;
+    if (chord > MAX(26.0 * u, diagonal * 0.30)) return -1;
+    if (boxW < 22.0 * u || boxH < 22.0 * u) return -1;
 
     CGFloat avgRect = 0.0, avgEllipse = 0.0;
     CGFloat cx = (minX + maxX) / 2.0, cy = (minY + maxY) / 2.0;
@@ -658,7 +688,7 @@ static NSInteger STRecognizeShape(NSArray<NSValue *> *normalizedPoints, CGSize s
     }
     avgRect /= normalizedPoints.count;
     avgEllipse /= normalizedPoints.count;
-    CGFloat limit = MAX(9.0, MIN(boxW, boxH) * 0.17);
+    CGFloat limit = MAX(9.0 * u, MIN(boxW, boxH) * 0.17);
     BOOL rectOK = avgRect < limit;
     BOOL ellipseOK = avgEllipse < limit;
     if (!rectOK && !ellipseOK) return -1;
@@ -672,8 +702,10 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
     if (annotation.sequenceNumber <= 0) return;
     CGFloat minSide = MIN(size.width, size.height);
     CGPoint s = STPointToCanvas(annotation.start, size);
-    CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
-    CGFloat radius = MAX(w * 2.6, minSide * 0.023);
+    CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
+    // 编号徽标下限随创建缩放反比：放大落笔的徽标屏幕大小不变。
+    CGFloat badgeZoom = annotation.creationZoom > 0 ? annotation.creationZoom : 1.0;
+    CGFloat radius = MAX(w * 2.6, minSide * 0.023 / badgeZoom);
     CGPoint center = CGPointMake(MIN(MAX(s.x, radius + 1.0), size.width - radius - 1.0),
                                  MIN(MAX(s.y, radius + 1.0), size.height - radius - 1.0));
     CGRect circle = CGRectMake(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0);
@@ -681,7 +713,7 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
     CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
     CGContextFillEllipseInRect(ctx, circle);
     CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1 alpha:0.92].CGColor);
-    CGContextSetLineWidth(ctx, MAX(1.0, radius * 0.14));
+    CGContextSetLineWidth(ctx, MAX(1.0 * STAnnotationFloorScale(annotation, size), radius * 0.14));
     CGContextStrokeEllipseInRect(ctx, CGRectInset(circle, radius * 0.07, radius * 0.07));
     CGContextRestoreGState(ctx);
 
@@ -700,12 +732,15 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
 
 // 放大镜标注式：rect = A 区（归一化），end = B 区中心（归一化），
 // strength = 放大倍数，B 尺寸 = A 尺寸 × 倍数（超画布时等比封顶）。
-static CGSize STMagnifierBSize(CGRect aCanvas, CGFloat zoom, CGSize size) {
+static CGSize STMagnifierBSize(CGRect aCanvas, CGFloat zoom, CGSize size, CGFloat floorScale) {
     CGFloat z = MAX(1.2, MIN(4.0, zoom > 0 ? zoom : 2.0));
     CGSize b = CGSizeMake(aCanvas.size.width * z, aCanvas.size.height * z);
     CGFloat cap = MIN(1.0, MIN(size.width * 0.92 / MAX(1.0, b.width),
                                size.height * 0.92 / MAX(1.0, b.height)));
-    return CGSizeMake(MAX(24.0, b.width * cap), MAX(18.0, b.height * cap));
+    // B 区最小尺寸是落笔屏幕 pt：放大落笔时按 floorScale 反比，
+    // 不被 24×18 画布 pt 下限撑成半屏。
+    return CGSizeMake(MAX(24.0 * floorScale, b.width * cap),
+                      MAX(18.0 * floorScale, b.height * cap));
 }
 static CGPoint STMagnifierClampedBCenter(CGPoint center, CGSize bSize, CGSize size) {
     CGFloat hx = MIN(bSize.width / 2.0, size.width / 2.0);
@@ -713,19 +748,21 @@ static CGPoint STMagnifierClampedBCenter(CGPoint center, CGSize bSize, CGSize si
     return CGPointMake(MIN(MAX(hx, center.x), MAX(hx, size.width - hx)),
                        MIN(MAX(hy, center.y), MAX(hy, size.height - hy)));
 }
-static CGPoint STMagnifierDefaultBCenter(CGRect aCanvas, CGSize bSize, CGSize size) {
+static CGPoint STMagnifierDefaultBCenter(CGRect aCanvas, CGSize bSize, CGSize size, CGFloat floorScale) {
     CGFloat cx = CGRectGetMidX(aCanvas);
-    CGFloat aboveY = CGRectGetMinY(aCanvas) - 18.0 - bSize.height / 2.0;
-    CGFloat cy = aboveY >= bSize.height / 2.0 + 4.0
+    CGFloat gap = 18.0 * floorScale; // A/B 间距屏幕恒定
+    CGFloat aboveY = CGRectGetMinY(aCanvas) - gap - bSize.height / 2.0;
+    CGFloat cy = aboveY >= bSize.height / 2.0 + 4.0 * floorScale
         ? aboveY
-        : CGRectGetMaxY(aCanvas) + 18.0 + bSize.height / 2.0;
+        : CGRectGetMaxY(aCanvas) + gap + bSize.height / 2.0;
     return STMagnifierClampedBCenter(CGPointMake(cx, cy), bSize, size);
 }
 static CGRect STMagnifierBRect(STEditorAnnotation *annotation, CGSize size) {
     CGRect a = STRectToCanvas(annotation.rect, size);
-    CGSize bSize = STMagnifierBSize(a, annotation.strength, size);
+    CGFloat fs = STAnnotationFloorScale(annotation, size);
+    CGSize bSize = STMagnifierBSize(a, annotation.strength, size, fs);
     CGPoint center = (annotation.end.x == 0 && annotation.end.y == 0)
-        ? STMagnifierDefaultBCenter(a, bSize, size)
+        ? STMagnifierDefaultBCenter(a, bSize, size, fs)
         : STMagnifierClampedBCenter(STPointToCanvas(annotation.end, size), bSize, size);
     return CGRectMake(center.x - bSize.width / 2.0, center.y - bSize.height / 2.0,
                       bSize.width, bSize.height);
@@ -742,14 +779,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGPoint s = STPointToCanvas(annotation.start, size);
         CGPoint e = STPointToCanvas(annotation.end, size);
         CGContextRestoreGState(ctx);
-        CGFloat minSide = MIN(size.width, size.height);
+        CGFloat fs = STAnnotationFloorScale(annotation, size);
         CGFloat length = hypot(e.x - s.x, e.y - s.y);
-        if (length < 1.0) return;
-        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
-        CGFloat tailHalf = MAX(0.7, w * 0.28);
-        CGFloat neckHalf = MAX(1.3, w * 0.92);
-        CGFloat headHalf = MAX(4.0, w * 2.30);
-        CGFloat headLen = MIN(length * 0.62, MAX(9.0, headHalf * 1.55));
+        if (length < 1.0 * fs) return;
+        CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
+        CGFloat tailHalf = MAX(0.7 * fs, w * 0.28);
+        CGFloat neckHalf = MAX(1.3 * fs, w * 0.92);
+        CGFloat headHalf = MAX(4.0 * fs, w * 2.30);
+        CGFloat headLen = MIN(length * 0.62, MAX(9.0 * fs, headHalf * 1.55));
         CGFloat ux = (e.x - s.x) / length, uy = (e.y - s.y) / length;
         CGPoint base = CGPointMake(e.x - ux * headLen, e.y - uy * headLen);
         CGPoint perp = CGPointMake(-uy, ux);
@@ -759,7 +796,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
         CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
         CGContextSetLineJoin(ctx, kCGLineJoinRound);
-        CGContextSetLineWidth(ctx, MAX(1.0, w * 0.30));
+        CGContextSetLineWidth(ctx, MAX(1.0 * fs, w * 0.30));
         CGContextMoveToPoint(ctx, s.x + perp.x * tailHalf, s.y + perp.y * tailHalf);
         CGContextAddLineToPoint(ctx, base.x + perp.x * neckHalf, base.y + perp.y * neckHalf);
         CGContextAddLineToPoint(ctx, base.x + perp.x * headHalf, base.y + perp.y * headHalf);
@@ -775,7 +812,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     if (annotation.kind == STAnnotationKindBrush) {
-        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
         CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
         CGContextSetFillColorWithColor(ctx, annotation.color.CGColor);
         CGContextSetLineWidth(ctx, w);
@@ -808,7 +845,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     if (annotation.kind == STAnnotationKindShape) {
-        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
         CGContextSetStrokeColorWithColor(ctx, annotation.color.CGColor);
         CGContextSetLineWidth(ctx, w);
         if (annotation.shapeKind == STShapeKindLine) {
@@ -832,7 +869,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
 
     if (annotation.kind == STAnnotationKindRectangle) {
-        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
         CGRect rect = STRectToCanvas(annotation.rect, size);
         rect = CGRectInset(rect, w / 2.0, w / 2.0);
         if (rect.size.width > 0 && rect.size.height > 0) {
@@ -844,9 +881,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             // 全局 Round lineJoin 把粗线框角磨圆。
             CGFloat radius = MIN(MAX(0.0, annotation.cornerRadius * minSide),
                                  MIN(rect.size.width, rect.size.height) / 2.0);
-            CGContextSetLineJoin(ctx, radius > 0.5 ? kCGLineJoinRound
+            CGFloat roundThreshold = 0.5 * STAnnotationFloorScale(annotation, size);
+            CGContextSetLineJoin(ctx, radius > roundThreshold ? kCGLineJoinRound
                                                    : kCGLineJoinMiter);
-            UIBezierPath *path = radius > 0.5
+            UIBezierPath *path = radius > roundThreshold
                 ? [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius]
                 : [UIBezierPath bezierPathWithRect:rect];
             CGContextAddPath(ctx, path.CGPath);
@@ -858,8 +896,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
     if (annotation.kind == STAnnotationKindMosaic) {
         CGRect rectCanvas = CGRectIntersection(STRectToCanvas(annotation.rect, size), CGRectMake(0, 0, size.width, size.height));
-        if (rectCanvas.size.width < 1 || rectCanvas.size.height < 1) { CGContextRestoreGState(ctx); return; }
-        CGFloat cell = MAX(2.0, annotation.lineWidth * MIN(size.width, size.height));
+        CGFloat mosaicFloor = STAnnotationFloorScale(annotation, size);
+        if (rectCanvas.size.width < mosaicFloor || rectCanvas.size.height < mosaicFloor) { CGContextRestoreGState(ctx); return; }
+        CGFloat cell = MAX(2.0 * STAnnotationFloorScale(annotation, size), annotation.lineWidth * MIN(size.width, size.height));
         NSInteger cols = MAX(1, (NSInteger)ceil(rectCanvas.size.width / cell));
         NSInteger rows = MAX(1, (NSInteger)ceil(rectCanvas.size.height / cell));
         for (NSInteger r = 0; r < rows; r++) {
@@ -883,11 +922,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         NSString *text = annotation.text;
         if (!text.length) { CGContextRestoreGState(ctx); return; }
         CGFloat minSide = MIN(size.width, size.height);
-        CGFloat fontSize = MAX(10.0, annotation.lineWidth * minSide);
+        CGFloat fs = STAnnotationFloorScale(annotation, size);
+        CGFloat fontSize = MAX(10.0 * fs, annotation.lineWidth * minSide);
         UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
         NSShadow *shadow = [NSShadow new];
-        shadow.shadowBlurRadius = MAX(2.0, fontSize * 0.09);
-        shadow.shadowOffset = CGSizeMake(0, MAX(1.0, fontSize * 0.04));
+        shadow.shadowBlurRadius = MAX(2.0 * fs, fontSize * 0.09);
+        shadow.shadowOffset = CGSizeMake(0, MAX(1.0 * fs, fontSize * 0.04));
         shadow.shadowColor = [UIColor colorWithWhite:0 alpha:0.42];
         NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
         paragraph.alignment = NSTextAlignmentCenter;
@@ -900,7 +940,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         };
         // start 是文字中心；长文字按画布宽度自动换行。不再把 rect 钳进画布，
         // 否则中心拖到边缘时文字视觉上卡住（与 canvasRectForTextAnnotation 一致）。
-        CGFloat maxTextWidth = MAX(40.0, size.width - 16.0);
+        CGFloat maxTextWidth = MAX(40.0 * fs, size.width - 16.0 * fs);
         CGRect measured = [text boundingRectWithSize:CGSizeMake(maxTextWidth, CGFLOAT_MAX)
                                              options:NSStringDrawingUsesLineFragmentOrigin
                                           attributes:drawAttrs context:nil];
@@ -917,7 +957,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 放大镜标注式：rect = A 区（选择区），end = B 区中心（放大显示区），
         // strength = 放大倍数。A 框 + 引线 + B 区放大图。
         CGRect aRect = STRectToCanvas(CGRectStandardize(annotation.rect), size);
-        if (aRect.size.width < 2.0 || aRect.size.height < 2.0) {
+        if (aRect.size.width < 2.0 * STAnnotationFloorScale(annotation, size) ||
+            aRect.size.height < 2.0 * STAnnotationFloorScale(annotation, size)) {
             CGContextRestoreGState(ctx);
             return;
         }
@@ -925,10 +966,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         UIColor *accent = (annotation.color && CGColorGetAlpha(annotation.color.CGColor) > 0.02)
             ? annotation.color : STEditorAccentColor();
 
-        // 引线：A 四角连到 B 对应四角。
+        CGFloat fs = STAnnotationFloorScale(annotation, size);
+        // 引线：A 四角连到 B 对应四角。边框/引线宽是落笔屏幕 pt，
+        // 放大落笔时反比缩小，不随缩放变粗。
         CGContextSaveGState(ctx);
         CGContextSetStrokeColorWithColor(ctx, [accent colorWithAlphaComponent:0.85].CGColor);
-        CGContextSetLineWidth(ctx, 1.2);
+        CGContextSetLineWidth(ctx, 1.2 * fs);
         CGPoint aCorners[4] = {
             CGPointMake(CGRectGetMinX(aRect), CGRectGetMinY(aRect)),
             CGPointMake(CGRectGetMaxX(aRect), CGRectGetMinY(aRect)),
@@ -950,7 +993,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
         // B 区：A 区内容放大显示（阴影 + 裁剪 + 边框）。
         CGContextSaveGState(ctx);
-        CGContextSetShadowWithColor(ctx, CGSizeMake(0, 3.0), 8.0,
+        CGContextSetShadowWithColor(ctx, CGSizeMake(0, 3.0 * fs), 8.0 * fs,
                                     [UIColor colorWithWhite:0 alpha:0.35].CGColor);
         CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0.08 alpha:1].CGColor);
         CGContextFillRect(ctx, bRect);
@@ -981,10 +1024,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
         CGContextSaveGState(ctx);
         CGContextSetStrokeColorWithColor(ctx, accent.CGColor);
-        CGContextSetLineWidth(ctx, 1.6);
-        CGContextStrokeRect(ctx, CGRectInset(bRect, 0.8, 0.8));
-        CGContextSetLineWidth(ctx, 1.4);
-        CGContextStrokeRect(ctx, CGRectInset(aRect, 0.7, 0.7));
+        CGContextSetLineWidth(ctx, 1.6 * fs);
+        CGContextStrokeRect(ctx, CGRectInset(bRect, 0.8 * fs, 0.8 * fs));
+        CGContextSetLineWidth(ctx, 1.4 * fs);
+        CGContextStrokeRect(ctx, CGRectInset(aRect, 0.7 * fs, 0.7 * fs));
         CGContextRestoreGState(ctx);
 
         CGContextRestoreGState(ctx);
@@ -1090,7 +1133,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGSize size = self.bounds.size;
     if (!annotation || size.width <= 0 || size.height <= 0) return self.bounds;
     CGFloat minSide = MIN(size.width, size.height);
-    CGFloat pad = MAX(28.0, STCanvasLineWidth(annotation.lineWidth, size) * 3.0);
+    CGFloat fs = STAnnotationFloorScale(annotation, size);
+    CGFloat pad = MAX(28.0 * fs, STCanvasLineWidthForAnnotation(annotation, size) * 3.0);
     CGRect r = CGRectZero;
     switch (annotation.kind) {
         case STAnnotationKindArrow: {
@@ -1098,8 +1142,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGPoint b = STPointToCanvas(annotation.end, size);
             r = CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
             if (annotation.sequenceNumber > 0)
-                pad = MAX(pad, MAX(STCanvasLineWidth(annotation.lineWidth, size) * 2.6,
-                                   minSide * 0.023) * 2.0 + 4.0);
+                pad = MAX(pad, MAX(STCanvasLineWidthForAnnotation(annotation, size) * 2.6,
+                                   minSide * 0.023 /
+                                   (annotation.creationZoom > 0 ? annotation.creationZoom : 1.0)) * 2.0 + 4.0 * fs);
             break;
         }
         case STAnnotationKindShape: {
@@ -1142,12 +1187,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
         case STAnnotationKindText:
             r = [self canvasRectForTextAnnotation:annotation];
-            pad = MAX(pad, MAX(10.0, annotation.lineWidth * minSide) * 0.25);
+            pad = MAX(pad, MAX(10.0 * fs, annotation.lineWidth * minSide) * 0.25);
             break;
         case STAnnotationKindMagnifier:
             r = CGRectUnion(STRectToCanvas(CGRectStandardize(annotation.rect), size),
                             STMagnifierBRect(annotation, size));
-            pad = MAX(pad, 20.0); // B 区阴影
+            pad = MAX(pad, 20.0 * fs); // B 区阴影
             break;
         default:
             r = STRectToCanvas(CGRectStandardize(annotation.rect), size);
@@ -1207,7 +1252,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGSizeEqualToSize(annotation.cachedTextCanvasSize, size))
         return annotation.cachedTextCanvasRect;
     CGFloat minSide = MIN(size.width, size.height);
-    CGFloat fontSize = MAX(10.0, annotation.lineWidth * minSide);
+    CGFloat fs = STAnnotationFloorScale(annotation, size);
+    CGFloat fontSize = MAX(10.0 * fs, annotation.lineWidth * minSide);
     UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
     NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
     paragraph.alignment = NSTextAlignmentCenter;
@@ -1217,7 +1263,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         NSParagraphStyleAttributeName: paragraph
     };
     // 与绘制一致：start 是中心、按画布宽换行测量、不钳 rect 进画布。
-    CGFloat maxTextWidth = MAX(40.0, size.width - 16.0);
+    CGFloat maxTextWidth = MAX(40.0 * fs, size.width - 16.0 * fs);
     CGRect measured = [annotation.text boundingRectWithSize:CGSizeMake(maxTextWidth, CGFLOAT_MAX)
                                                      options:NSStringDrawingUsesLineFragmentOrigin
                                                   attributes:attrs context:nil];
@@ -1299,9 +1345,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
         return nearest;
     }
+    // 把手热区屏幕 20pt 恒定（与放大镜同口径）：放大后不吞主体拖动。
+    CGFloat handleRadius = 20.0 / STEditorClampedZoom(self.displayZoomScale);
     for (NSUInteger i = 0; i < handles.count; i++) {
         CGPoint h = handles[i].CGPointValue;
-        if (hypot(point.x - h.x, point.y - h.y) <= 20.0) return (NSInteger)i;
+        if (hypot(point.x - h.x, point.y - h.y) <= handleRadius) return (NSInteger)i;
     }
     return -1;
 }
@@ -1323,19 +1371,21 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (annotation.kind == STAnnotationKindArrow) {
         CGPoint s = STPointToCanvas(annotation.start, size);
         CGPoint e = STPointToCanvas(annotation.end, size);
-        CGFloat w = STCanvasLineWidth(annotation.lineWidth, size);
+        CGFloat w = STCanvasLineWidthForAnnotation(annotation, size);
         CGFloat dx = e.x - s.x, dy = e.y - s.y;
         CGFloat len2 = dx * dx + dy * dy;
         CGFloat t = len2 > 1e-6 ? ((point.x - s.x) * dx + (point.y - s.y) * dy) / len2 : 0.0;
         t = MAX(0.0, MIN(1.0, t));
         CGPoint closest = CGPointMake(s.x + dx * t, s.y + dy * t);
-        return hypot(point.x - closest.x, point.y - closest.y) <= MAX(16.0, w * 1.6 + 8.0);
+        CGFloat u = 1.0 / STEditorClampedZoom(self.displayZoomScale);
+        return hypot(point.x - closest.x, point.y - closest.y) <= MAX(16.0 * u, w * 1.6 + 8.0 * u);
     }
     if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         CGRect r = STRectToCanvas(annotation.rect, size);
         if (CGRectGetWidth(r) <= 0 || CGRectGetHeight(r) <= 0) return NO;
         if (annotation.kind == STAnnotationKindHighlight) return CGRectContainsPoint(r, point);
-        CGRect expanded = CGRectInset(r, -12.0, -12.0);
+        CGFloat expand = 12.0 / STEditorClampedZoom(self.displayZoomScale);
+        CGRect expanded = CGRectInset(r, -expand, -expand);
         return CGRectContainsPoint(expanded, point);
     }
     if (annotation.kind == STAnnotationKindMagnifier) {
@@ -1350,7 +1400,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     }
     if (annotation.kind == STAnnotationKindText) {
         CGRect r = [self canvasRectForTextAnnotation:annotation];
-        return !CGRectIsEmpty(r) && CGRectContainsPoint(CGRectInset(r, -8.0, -8.0), point);
+        CGFloat expand = 8.0 / STEditorClampedZoom(self.displayZoomScale);
+        return !CGRectIsEmpty(r) && CGRectContainsPoint(CGRectInset(r, -expand, -expand), point);
     }
     return NO;
 }
@@ -1408,6 +1459,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGPoint startN = stroke.start, endN = stroke.end;
     CGRect rectN = CGRectZero;
     NSInteger recognized = STRecognizeShape(stroke.points, self.bounds.size,
+                                            self.displayZoomScale,
                                             &startN, &endN, &rectN);
     if (recognized < 0) return;
     CGRect oldRect = [self dirtyRectForAnnotation:stroke];
@@ -1543,6 +1595,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)beginActiveAtCanvasPoint:(CGPoint)p {
     STEditorAnnotation *annotation = [[STEditorAnnotation alloc] init];
     annotation.color = self.strokeColor ?: STEditorAccentColor();
+    // 尺寸屏幕恒定：滑杆值按落笔缩放反比写进图像坐标（见
+    // STNormalizedWidthForTool），creationZoom/MinSide 供绘制下限折算。
+    CGFloat zoom = STEditorClampedZoom(self.displayZoomScale);
+    CGFloat minSide = MAX(1.0, MIN(self.bounds.size.width, self.bounds.size.height));
+    annotation.creationZoom = zoom;
+    annotation.creationMinSide = minSide;
     if (self.tool == STToolMagnifier) {
         // 倍数隔离：只存标注自身 strength（+radius/rect/end），不读不写
         // 共享 thicknessScale/lineWidth，避免污染其他工具粗细。
@@ -1550,18 +1608,20 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         annotation.lineWidth = 0.0;
     } else {
         annotation.thicknessScale = self.thicknessScale;
-        annotation.lineWidth = STNormalizedWidthForTool(self.tool, self.thicknessScale, self.bounds.size);
+        annotation.lineWidth = STNormalizedWidthForTool(self.tool, self.thicknessScale, self.bounds.size, zoom);
     }
-    CGFloat minSide = MAX(1.0, MIN(self.bounds.size.width, self.bounds.size.height));
     if (self.tool == STToolMosaic) {
-        annotation.lineWidth = MAX(4.0, self.mosaicCellSize) / minSide;
+        // 颗粒滑杆是屏幕 pt；thicknessScale 记落笔颗粒值，选中后
+        // 滑杆同步/等比编辑以它为准（旧标注为 1，走 lineWidth 反推）。
+        annotation.thicknessScale = MAX(4.0, self.mosaicCellSize);
+        annotation.lineWidth = MAX(4.0, self.mosaicCellSize) / (minSide * zoom);
     } else if (self.tool == STToolHighlight) {
         annotation.strength = MAX(0.15, MIN(0.85, self.highlightAlpha));
-        annotation.cornerRadius = MAX(0.0, self.highlightCornerRadius) / minSide;
+        annotation.cornerRadius = MAX(0.0, self.highlightCornerRadius) / (minSide * zoom);
     } else if (self.tool == STToolRectangle) {
-        annotation.cornerRadius = MAX(0.0, self.rectCornerRadius) / minSide;
+        annotation.cornerRadius = MAX(0.0, self.rectCornerRadius) / (minSide * zoom);
     } else if (self.tool == STToolMagnifier) {
-        annotation.radius = MAX(40.0, self.magnifierRadius); // A 区宽度 pt
+        annotation.radius = MAX(40.0, self.magnifierRadius) / zoom; // A 区宽度画布 pt（滑杆为屏幕 pt）
         annotation.strength = MAX(1.2, MIN(4.0, self.magnifierZoom));
         if (CGColorGetAlpha(annotation.color.CGColor) < 0.02)
             annotation.color = STEditorAccentColor();
@@ -1606,8 +1666,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
             fabs(normalized.x - annotation.start.x), fabs(normalized.y - annotation.start.y)));
         CGRect aCanvas = STRectToCanvas(annotation.rect, self.bounds.size);
-        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, self.bounds.size);
-        CGPoint bCenter = STMagnifierDefaultBCenter(aCanvas, bSize, self.bounds.size);
+        CGFloat fs = STAnnotationFloorScale(annotation, self.bounds.size);
+        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, self.bounds.size, fs);
+        CGPoint bCenter = STMagnifierDefaultBCenter(aCanvas, bSize, self.bounds.size, fs);
         annotation.end = STPointToNormalized(bCenter, self.bounds.size);
     } else if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         annotation.end = normalized;
@@ -1636,7 +1697,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
     } else if (annotation.kind == STAnnotationKindBrush) {
         CGPoint last = annotation.points.lastObject.CGPointValue;
-        if (hypot(normalized.x - last.x, normalized.y - last.y) * MIN(self.bounds.size.width, self.bounds.size.height) >= 1.2) {
+        if (hypot(normalized.x - last.x, normalized.y - last.y) * MIN(self.bounds.size.width, self.bounds.size.height) >=
+            1.2 / STEditorClampedZoom(self.displayZoomScale)) { // 采样间距屏幕恒定，放大描线不折线化
             [annotation.points addObject:[NSValue valueWithCGPoint:normalized]];
         }
     }
@@ -1656,10 +1718,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             // 拖 B 角：按手指到 B 中心的距离相对手势起点的比例调倍数，
             // 保留抓取偏移（旧实现把 B 角瞬间吸到手指位置，倍数跳变）。
             // 倍数只写标注 strength，不碰共享 thicknessScale/lineWidth。
+            CGFloat fs = STAnnotationFloorScale(annotation, size);
             CGSize originalBSize = STMagnifierBSize(STRectToCanvas(original, size),
-                                                    _editOriginalStrength, size);
+                                                    _editOriginalStrength, size, fs);
             CGPoint bCenter = (_editOriginalEnd.x == 0 && _editOriginalEnd.y == 0)
-                ? STMagnifierDefaultBCenter(STRectToCanvas(original, size), originalBSize, size)
+                ? STMagnifierDefaultBCenter(STRectToCanvas(original, size), originalBSize, size, fs)
                 : STPointToCanvas(_editOriginalEnd, size);
             CGFloat startDistance = hypot(_gestureStartCanvas.x - bCenter.x,
                                           _gestureStartCanvas.y - bCenter.y);
@@ -1688,7 +1751,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             }
             CGPoint target = CGPointMake(MIN(MAX(0.0, corner.x + dx), 1.0),
                                          MIN(MAX(0.0, corner.y + dy), 1.0));
-            CGFloat minW = 24.0 / MAX(1.0, size.width), minH = 18.0 / MAX(1.0, size.height);
+            CGFloat u = 1.0 / STEditorClampedZoom(self.displayZoomScale);
+            CGFloat minW = 24.0 * u / MAX(1.0, size.width), minH = 18.0 * u / MAX(1.0, size.height);
             CGFloat x0 = MIN(fixed.x, target.x), x1 = MAX(fixed.x, target.x);
             CGFloat y0 = MIN(fixed.y, target.y), y1 = MAX(fixed.y, target.y);
             if (x1 - x0 < minW) { if (target.x < fixed.x) x0 = x1 - minW; else x1 = x0 + minW; }
@@ -1740,14 +1804,18 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGRect orig = _editOriginalCanvasRect;
             if (CGRectIsEmpty(orig)) return;
             CGPoint center = CGPointMake(CGRectGetMidX(orig), CGRectGetMidY(orig));
-            CGFloat wRatio = (p.x - center.x) / MAX(8.0, orig.size.width / 2.0);
-            CGFloat hRatio = (p.y - center.y) / MAX(8.0, orig.size.height / 2.0);
+            CGFloat u = 1.0 / STEditorClampedZoom(self.displayZoomScale);
+            CGFloat wRatio = (p.x - center.x) / MAX(8.0 * u, orig.size.width / 2.0);
+            CGFloat hRatio = (p.y - center.y) / MAX(8.0 * u, orig.size.height / 2.0);
             CGFloat factor = MAX(0.12, MAX(wRatio, hRatio));
-            CGFloat origFont = MAX(10.0, _editOriginalLineWidth * minSide);
-            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0; // 与滑杆上限 10.0 一致
-            CGFloat newFont = MAX(10.0, MIN(maxFont, origFont * factor));
+            // 字号上下限是落笔屏幕口径：放大落笔的文字画布字号小，
+            // 不能被 10pt 下限顶回大字；thicknessScale 记落笔屏幕倍数。
+            CGFloat creationZoom = annotation.creationZoom > 0 ? annotation.creationZoom : 1.0;
+            CGFloat origFont = MAX(10.0 / creationZoom, _editOriginalLineWidth * minSide);
+            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0 / creationZoom; // 与滑杆上限 10.0 一致
+            CGFloat newFont = MAX(10.0 / creationZoom, MIN(maxFont, origFont * factor));
             annotation.lineWidth = newFont / minSide;
-            annotation.thicknessScale = newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
+            annotation.thicknessScale = newFont * creationZoom / MAX(1.0, STEditorBaseFontSize(STToolText));
             return;
         }
         // 拖文字主体：中心自由跟手，只钳中心在画布内（可达全图含边缘；
@@ -1827,7 +1895,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                 _doodleHoldAnchorCanvas = p;
                 [self scheduleDoodleHoldTimer];
             }
-            CGFloat pad = MAX(16.0, STCanvasLineWidth(_active.lineWidth, self.bounds.size) * 2.0);
+            CGFloat pad = MAX(16.0 / STEditorClampedZoom(self.displayZoomScale),
+                              STCanvasLineWidthForAnnotation(_active, self.bounds.size) * 2.0);
             CGRect seg = CGRectMake(MIN(prev.x, p.x), MIN(prev.y, p.y),
                                     fabs(p.x - prev.x), fabs(p.y - prev.y));
             [self invalidateRect:CGRectIntersection(CGRectInset(seg, -pad, -pad), self.bounds)];
@@ -1843,13 +1912,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     STEditorAnnotation *annotation = _active;
     if (!annotation) return nil;
     CGSize size = self.bounds.size;
+    CGFloat u = 1.0 / STEditorClampedZoom(self.displayZoomScale);
     if (annotation.kind == STAnnotationKindMagnifier) {
         CGRect aCanvas = STRectToCanvas(annotation.rect, size);
         BOOL defaultedA = NO;
-        if (aCanvas.size.width < 24.0 || aCanvas.size.height < 18.0) {
+        if (aCanvas.size.width < 24.0 * u || aCanvas.size.height < 18.0 * u) {
             defaultedA = YES;
-            // 点按/拖太小：生成默认 A 区（宽=滑杆大小）居中于落点
-            CGFloat aw = MAX(40.0, MIN(size.width * 0.8, self.magnifierRadius));
+            // 点按/拖太小：生成默认 A 区（宽=滑杆屏幕大小）居中于落点
+            CGFloat aw = MAX(40.0 * u, MIN(size.width * 0.8, self.magnifierRadius * u));
             CGFloat ah = aw * 0.72;
             CGPoint c = STPointToCanvas(annotation.start, size);
             CGRect r = CGRectMake(MIN(MAX(0.0, c.x - aw / 2.0), MAX(0.0, size.width - aw)),
@@ -1859,9 +1929,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             aCanvas = r;
         }
         annotation.radius = aCanvas.size.width;
-        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, size);
+        CGFloat fs = STAnnotationFloorScale(annotation, size);
+        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, size, fs);
         CGPoint bCenter = (defaultedA || (annotation.end.x == 0 && annotation.end.y == 0))
-            ? STMagnifierDefaultBCenter(aCanvas, bSize, size)
+            ? STMagnifierDefaultBCenter(aCanvas, bSize, size, fs)
             : STMagnifierClampedBCenter(STPointToCanvas(annotation.end, size), bSize, size);
         annotation.end = STPointToNormalized(bCenter, size);
         return annotation;
@@ -1871,7 +1942,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGFloat minSide = MIN(size.width, size.height);
 
     if (annotation.kind == STAnnotationKindArrow) {
-        if (hypot(e.x - s.x, e.y - s.y) < 10.0) return nil;
+        if (hypot(e.x - s.x, e.y - s.y) < 10.0 * u) return nil; // 最小长度屏幕恒定，放大画小箭头不被吞
         if (self.arrowNumberingEnabled) {
             NSInteger maxSequence = 0;
             for (STEditorAnnotation *existing in self.annotations) {
@@ -1888,7 +1959,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
     if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
         CGRect r = STRectToCanvas(annotation.rect, size);
-        if (CGRectGetWidth(r) < 9.0 || CGRectGetHeight(r) < 9.0) return nil;
+        if (CGRectGetWidth(r) < 9.0 * u || CGRectGetHeight(r) < 9.0 * u) return nil;
         return annotation;
     }
 
@@ -1896,10 +1967,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 按住停顿时已修正锁定的图形：松手直接落图。锁定后把终点拖到
         // 几乎与起点/对角重合的退化图形不落图，免留看不见的撤销步。
         if (annotation.shapeKind == STShapeKindLine) {
-            if (hypot(e.x - s.x, e.y - s.y) < 2.0) return nil;
+            if (hypot(e.x - s.x, e.y - s.y) < 2.0 * u) return nil;
         } else {
             CGRect r = STRectToCanvas(annotation.rect, size);
-            if (CGRectGetWidth(r) < 2.0 || CGRectGetHeight(r) < 2.0) return nil;
+            if (CGRectGetWidth(r) < 2.0 * u || CGRectGetHeight(r) < 2.0 * u) return nil;
         }
         return annotation;
     }
@@ -1922,7 +1993,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
     if (_textTapPending) {
         _textTapPending = NO;
-        if (self.tool == STToolText && hypot(p.x - _textTapStartCanvas.x, p.y - _textTapStartCanvas.y) < 16.0) {
+        if (self.tool == STToolText && hypot(p.x - _textTapStartCanvas.x, p.y - _textTapStartCanvas.y) <
+            16.0 / STEditorClampedZoom(self.displayZoomScale)) {
             [self.delegate canvas:self requestTextAtNormalizedPoint:_textTapNormalized];
         }
         return;
@@ -2048,7 +2120,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), self.bounds);
             if (CGRectIsEmpty(hole)) continue;
             CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
-            UIBezierPath *holePath = radius > 0.5 ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
+            UIBezierPath *holePath = radius > 0.5 * STAnnotationFloorScale(highlight, size) ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
                                                   : [UIBezierPath bezierPathWithRect:hole];
             CGContextAddPath(ctx, holePath.CGPath);
             CGContextFillPath(ctx);
@@ -2112,7 +2184,7 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
                 CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
                 if (CGRectIsEmpty(hole)) continue;
                 CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
-                UIBezierPath *holePath = radius > 0.5 ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
+                UIBezierPath *holePath = radius > 0.5 * STAnnotationFloorScale(highlight, size) ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
                                                       : [UIBezierPath bezierPathWithRect:hole];
                 CGContextAddPath(ctx, holePath.CGPath);
                 CGContextFillPath(ctx);
@@ -2123,7 +2195,7 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
                 if (CGRectIsEmpty(hole)) continue;
                 CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
                 CGContextSaveGState(ctx);
-                if (radius > 0.5) {
+                if (radius > 0.5 * STAnnotationFloorScale(highlight, size)) {
                     UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius];
                     CGContextAddPath(ctx, path.CGPath);
                     CGContextClip(ctx);
@@ -2747,6 +2819,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.title = @"切换套壳素材";
         self.ownCount = (NSInteger)[[self class] ownFrameItems].count;
         self.longCount = (NSInteger)STScrollshotFrameItems().count;
+        STDiagLog([NSString stringWithFormat:
+            @"editor frame picker load own=%ld long=%ld",
+            (long)self.ownCount, (long)self.longCount]);
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
             initWithTitle:@"取消" style:UIBarButtonItemStylePlain
             target:self action:@selector(cancelPressed)];
@@ -2941,6 +3016,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL deliveringInFlight; // 复制交付中，防连点双交付
 @property(nonatomic) BOOL watermarkBaked;    // 水印已烘进当前底图（裁切保留，再套壳跳过）
 @property(nonatomic) BOOL styleUndoPushed;   // 本轮滑杆连调已入撤销栈（只入一次）
+@property(nonatomic,strong) NSTimer *frameLongPressTimer; // 长按套壳计时（TouchDown 起表）
+@property(nonatomic) BOOL frameLongPressFired; // 长按已弹选择页，松手点按须吞掉
+@property(nonatomic) CFAbsoluteTime frameLongPressFiredAt;
 @property(nonatomic) NSInteger styleUndoGeneration; // 滑杆停顿判定，过期回调不误清
 @property(nonatomic) BOOL colorUndoPushed;   // 本次取色已入撤销栈（只入一次）
 // 预编码复用：stateVersion 每次内容变更递增，渲染图/PNG 缓存按版本命中，
@@ -3327,13 +3405,17 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.frameButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.frameButton addTarget:self action:@selector(framePressed) forControlEvents:UIControlEventTouchUpInside];
     // 长按套壳切换素材：两排文件夹（套壳素材/长截图套壳素材）点进
-    // 选素材；点按仍是套壳/取消套壳。长按识别后吞掉松手点按，
-    // 不会误触发取消套壳。
-    UILongPressGestureRecognizer *frameLongPress =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:self
-            action:@selector(frameButtonLongPressed:)];
-    frameLongPress.minimumPressDuration = 0.45;
-    [self.frameButton addGestureRecognizer:frameLongPress];
+    // 选素材；点按仍是套壳/取消套壳。#433 挂在 UIButton 上的
+    // UILongPressGestureRecognizer 真机长按没效果（疑与按钮自身
+    // 触摸跟踪冲突、且松手点按无抑制），改走 UIControl 事件自计时：
+    // TouchDown 起 0.45 秒表，滑出/松手/取消停表，到时弹选择页
+    // 并置标记吞掉随后松手的 TouchUpInside，不误触发套壳/取消。
+    [self.frameButton addTarget:self action:@selector(frameButtonTouchDown)
+               forControlEvents:UIControlEventTouchDown];
+    [self.frameButton addTarget:self action:@selector(frameButtonTouchEnded)
+               forControlEvents:UIControlEventTouchUpOutside |
+                                UIControlEventTouchCancel |
+                                UIControlEventTouchDragExit];
     [self.view addSubview:self.cancelButton];
     [self.view addSubview:self.frameButton];
     [self.view addSubview:self.saveButton];
@@ -3445,14 +3527,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.stageView.transform = CGAffineTransformIdentity;
         self.stageView.bounds = CGRectMake(0, 0, bounds.size.width, clipH);
         self.stageView.center = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
-        self.imageView.frame = self.stageView.bounds;
         self.imageView.image = self.baseImage;
-        CGRect imageRect = CGRectMake((bounds.size.width-dw)/2.0,(clipH-dh)/2.0,dw,dh);
-        self.imageView.frame = imageRect;
+        // 底图/画布带 zoom transform 时绝不能写 frame：UIKit 按
+        // transform 反算 bounds，8x 下 bounds 被缩成 1/8，zoomScale
+        // 没变画面却瞬间回 1x（切工具 rebuildStylePanel 调
+        // setNeedsLayout 触发本布局，就是主人报的切工具缩回全图；
+        // 删 resetZoom 治不了这个）。只写 bounds，center/transform
+        // 由 applyZoomTransform 同步，任何布局（切工具/滑杆面板/
+        // 取色/键盘/外观）都不动缩放。
+        if (!CGSizeEqualToSize(self.imageView.bounds.size, CGSizeMake(dw, dh)))
+            self.imageView.bounds = CGRectMake(0, 0, dw, dh);
         self.imageView.layer.cornerRadius = 0.0; // 不圆角切角，与复制/保存一致
         self.imageView.layer.shadowOpacity = freeze ? 0.0 : 0.22;
         self.imageView.layer.masksToBounds = YES;
-        self.canvas.frame = imageRect;
+        if (!CGSizeEqualToSize(self.canvas.bounds.size, CGSizeMake(dw, dh)))
+            self.canvas.bounds = CGRectMake(0, 0, dw, dh);
         self.canvas.layer.cornerRadius = 0.0;
         [self clampZoomOffset];
         [self applyZoomTransform];
@@ -3575,12 +3664,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
         STEditorAnnotation *selected = [self.canvas selectedAnnotation];
         if (!self.cropping && selected && selected.kind == STAnnotationKindText) {
             CGPoint p = [gesture locationInView:self.canvas];
-            CGRect r = CGRectInset([self.canvas canvasRectForTextAnnotation:selected], -28, -28);
+            CGFloat inset = 28.0 / STEditorClampedZoom(self.zoomScale);
+            CGRect r = CGRectInset([self.canvas canvasRectForTextAnnotation:selected], -inset, -inset);
             if (!CGRectIsEmpty(r) && CGRectContainsPoint(r, p)) {
                 CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
                                                self.canvas.bounds.size.height));
                 self.pinchTextAnnotation = selected;
-                self.pinchStartFont = MAX(10.0, selected.lineWidth * minSide);
+                CGFloat creationZoom = selected.creationZoom > 0 ? selected.creationZoom : 1.0;
+                self.pinchStartFont = MAX(10.0 / creationZoom, selected.lineWidth * minSide);
                 [self pushUndoState];
                 return;
             }
@@ -3590,11 +3681,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
         if (self.pinchTextAnnotation) {
             CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
                                            self.canvas.bounds.size.height));
-            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0;
-            CGFloat newFont = MAX(10.0, MIN(maxFont, self.pinchStartFont * gesture.scale));
+            CGFloat creationZoom = self.pinchTextAnnotation.creationZoom > 0
+                ? self.pinchTextAnnotation.creationZoom : 1.0;
+            CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0 / creationZoom;
+            CGFloat newFont = MAX(10.0 / creationZoom,
+                                  MIN(maxFont, self.pinchStartFont * gesture.scale));
             self.pinchTextAnnotation.lineWidth = newFont / minSide;
             self.pinchTextAnnotation.thicknessScale =
-                newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
+                newFont * creationZoom / MAX(1.0, STEditorBaseFontSize(STToolText));
             [self canvas:self.canvas didLiveEditAnnotation:self.pinchTextAnnotation];
             [self.canvas setNeedsDisplay];
             return;
@@ -4166,15 +4260,25 @@ static UIImage *STEditorNormalize(UIImage *image) {
             self.currentTool == STToolRectangle)
             _thicknessValues[toolIndex] = slider.value;
         if (selected && (selected.kind == STAnnotationKindArrow || selected.kind == STAnnotationKindRectangle)) {
-            STTool baseTool = selected.kind == STAnnotationKindArrow ? STToolArrow : STToolRectangle;
-            selected.lineWidth = STEditorBaseLineWidth(baseTool) * slider.value / minSide;
+            if (selected.thicknessScale > 0) {
+                selected.lineWidth *= slider.value / selected.thicknessScale;
+            } else {
+                STTool baseTool = selected.kind == STAnnotationKindArrow ? STToolArrow : STToolRectangle;
+                selected.lineWidth = STEditorBaseLineWidth(baseTool) * slider.value /
+                    (minSide * STEditorClampedZoom(self.zoomScale));
+            }
             selected.thicknessScale = slider.value;
             redraw = YES;
         }
     } else if ([key isEqualToString:@"font"]) {
         _thicknessValues[STToolText] = slider.value;
         if (selected && selected.kind == STAnnotationKindText) {
-            selected.lineWidth = STEditorBaseFontSize(STToolText) * slider.value / minSide;
+            if (selected.thicknessScale > 0) {
+                selected.lineWidth *= slider.value / selected.thicknessScale;
+            } else {
+                selected.lineWidth = STEditorBaseFontSize(STToolText) * slider.value /
+                    (minSide * STEditorClampedZoom(self.zoomScale));
+            }
             selected.thicknessScale = slider.value;
             redraw = YES;
         }
@@ -4185,33 +4289,49 @@ static UIImage *STEditorNormalize(UIImage *image) {
             redraw = YES;
         }
     } else if ([key isEqualToString:@"hlRadius"]) {
+        CGFloat oldRadius = self.highlightCornerRadius;
         self.highlightCornerRadius = slider.value;
         if (selected && selected.kind == STAnnotationKindHighlight) {
-            selected.cornerRadius = slider.value / minSide;
+            // 圆角滑杆是落笔屏幕 pt：等比缩放不跳变；旧值 0 时按
+            // 当前缩放绝对设定。
+            if (oldRadius > 0) selected.cornerRadius *= slider.value / oldRadius;
+            else selected.cornerRadius = slider.value /
+                (minSide * STEditorClampedZoom(self.zoomScale));
             redraw = YES;
         }
     } else if ([key isEqualToString:@"rectRadius"]) {
+        CGFloat oldRadius = self.rectCornerRadius;
         self.rectCornerRadius = slider.value;
         self.canvas.rectCornerRadius = slider.value;
         if (selected && selected.kind == STAnnotationKindRectangle) {
-            selected.cornerRadius = slider.value / minSide;
+            if (oldRadius > 0) selected.cornerRadius *= slider.value / oldRadius;
+            else selected.cornerRadius = slider.value /
+                (minSide * STEditorClampedZoom(self.zoomScale));
             redraw = YES;
         }
     } else if ([key isEqualToString:@"mosaic"]) {
         self.mosaicStrength = slider.value;
         if (selected && selected.kind == STAnnotationKindMosaic) {
-            selected.lineWidth = slider.value / minSide;
+            CGFloat oldCell = selected.thicknessScale > 1.0
+                ? selected.thicknessScale : selected.lineWidth * minSide;
+            if (oldCell > 0) selected.lineWidth *= slider.value / oldCell;
+            else selected.lineWidth = slider.value /
+                (minSide * STEditorClampedZoom(self.zoomScale));
+            selected.thicknessScale = slider.value;
             redraw = YES;
         }
     } else if ([key isEqualToString:@"magSize"] && self.currentTool == STToolMagnifier) {
         self.magnifierSize = MAX(40.0, MIN(220.0, slider.value));
         if (selected && selected.kind == STAnnotationKindMagnifier) {
-            // A 区围绕中心等比缩放至目标宽度，B 随倍数同步
+            // A 区围绕中心等比缩放至目标宽度（滑杆为屏幕 pt，
+            // 画布目标宽除以当前缩放），B 随倍数同步
             CGSize canvasSize = self.canvas.bounds.size;
             CGRect a = STRectToCanvas(selected.rect, canvasSize);
-            if (a.size.width > 1) {
-                CGFloat ratio = self.magnifierSize / a.size.width;
-                CGSize ns = CGSizeMake(self.magnifierSize, a.size.height * ratio);
+            if (a.size.width > 0.01) {
+                CGFloat targetWidth = self.magnifierSize /
+                    STEditorClampedZoom(self.zoomScale);
+                CGFloat ratio = targetWidth / a.size.width;
+                CGSize ns = CGSizeMake(targetWidth, a.size.height * ratio);
                 CGPoint c = CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a));
                 CGRect nr = CGRectMake(MIN(MAX(0.0, c.x - ns.width / 2.0),
                                            MAX(0.0, canvasSize.width - ns.width)),
@@ -4438,32 +4558,45 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.styleUndoPushed = NO;
     self.styleUndoGeneration++;
     CGFloat minSide = MAX(1.0, MIN(canvas.bounds.size.width, canvas.bounds.size.height));
+    // 滑杆同步显示落笔时的屏幕值：8x 落笔的箭头 lineWidth 在图像
+    // 坐标里只有 1/8，按 lineWidth 反推会显示 0.1 并钳到 0.5，
+    // 一碰滑杆就跳变。thicknessScale/creationZoom 才是落笔口径。
+    CGFloat creationZoom = annotation.creationZoom > 0 ? annotation.creationZoom : 1.0;
     STTool target = self.currentTool;
     if (annotation.kind == STAnnotationKindArrow) {
         target = STToolArrow;
-        CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolArrow));
+        CGFloat value = annotation.thicknessScale > 0 ? annotation.thicknessScale
+            : annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolArrow));
         _thicknessValues[STToolArrow] = MAX(0.5, MIN(3.0, value));
     } else if (annotation.kind == STAnnotationKindRectangle) {
         target = STToolRectangle;
-        CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolRectangle));
+        CGFloat value = annotation.thicknessScale > 0 ? annotation.thicknessScale
+            : annotation.lineWidth * minSide / MAX(0.1, STEditorBaseLineWidth(STToolRectangle));
         _thicknessValues[STToolRectangle] = MAX(0.5, MIN(6.0, value));
-        self.rectCornerRadius = MAX(0.0, MIN(36.0, annotation.cornerRadius * minSide));
+        self.rectCornerRadius = MAX(0.0, MIN(36.0,
+            annotation.cornerRadius * minSide * creationZoom));
     } else if (annotation.kind == STAnnotationKindHighlight) {
         target = STToolHighlight;
         self.highlightStrength = MAX(0.15, MIN(0.85, annotation.strength > 0 ? annotation.strength : 0.55));
-        self.highlightCornerRadius = MAX(0.0, annotation.cornerRadius * minSide);
+        self.highlightCornerRadius = MAX(0.0,
+            annotation.cornerRadius * minSide * creationZoom);
     } else if (annotation.kind == STAnnotationKindMosaic) {
         target = STToolMosaic;
-        self.mosaicStrength = MAX(6.0, MIN(32.0, annotation.lineWidth * minSide));
+        CGFloat cell = annotation.thicknessScale > 1.0 ? annotation.thicknessScale
+            : annotation.lineWidth * minSide;
+        self.mosaicStrength = MAX(6.0, MIN(32.0, cell));
     } else if (annotation.kind == STAnnotationKindMagnifier) {
         target = STToolMagnifier;
+        // A 区滑杆是当前屏幕宽度：画布宽 × 当前缩放
         self.magnifierSize = MAX(40.0, MIN(220.0,
-            annotation.rect.size.width * canvas.bounds.size.width));
+            annotation.rect.size.width * canvas.bounds.size.width *
+            STEditorClampedZoom(self.zoomScale)));
         self.magnifierZoom = MAX(1.2, MIN(4.0, annotation.strength > 0 ? annotation.strength : 2.0));
         if (annotation.color) self.toolColors[STToolMagnifier] = annotation.color;
     } else if (annotation.kind == STAnnotationKindText) {
         target = STToolText;
-        CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
+        CGFloat value = annotation.thicknessScale > 0 ? annotation.thicknessScale
+            : annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
         _thicknessValues[STToolText] = MAX(0.5, MIN(10.0, value));
         if (annotation.color) self.toolColors[STToolText] = annotation.color;
     } else {
@@ -4523,11 +4656,13 @@ static const NSInteger kSTEditorUndoLimit = 8;
     [self noteStateChanged];
     CGFloat minSide = MAX(1.0, MIN(canvas.bounds.size.width, canvas.bounds.size.height));
     if (annotation.kind == STAnnotationKindText) {
-        CGFloat value = annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
+        CGFloat value = annotation.thicknessScale > 0 ? annotation.thicknessScale
+            : annotation.lineWidth * minSide / MAX(0.1, STEditorBaseFontSize(STToolText));
         _thicknessValues[STToolText] = MAX(0.5, MIN(10.0, value));
     } else if (annotation.kind == STAnnotationKindMagnifier) {
         self.magnifierSize = MAX(40.0, MIN(220.0,
-            annotation.rect.size.width * canvas.bounds.size.width));
+            annotation.rect.size.width * canvas.bounds.size.width *
+            STEditorClampedZoom(self.zoomScale)));
         self.magnifierZoom = MAX(1.2, MIN(4.0,
             annotation.strength > 0 ? annotation.strength : 2.0));
     } else {
@@ -4677,7 +4812,11 @@ static const NSInteger kSTEditorUndoLimit = 8;
     annotation.color = [self currentStrokeColor];
     annotation.thicknessScale = [self currentThicknessScale];
     CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width, self.canvas.bounds.size.height));
-    annotation.lineWidth = STEditorBaseFontSize(STToolText) * [self currentThicknessScale] / minSide;
+    CGFloat zoom = STEditorClampedZoom(self.zoomScale);
+    annotation.creationZoom = zoom;
+    annotation.creationMinSide = minSide;
+    annotation.lineWidth = STEditorBaseFontSize(STToolText) *
+        [self currentThicknessScale] / (minSide * zoom);
     CGPoint clamped = CGPointMake(MIN(MAX(0.02, point.x), 0.98), MIN(MAX(0.02, point.y), 0.98));
     annotation.start = clamped;
     annotation.end = clamped;
@@ -4797,10 +4936,35 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     [self finishEditor];
 }
 
-- (void)frameButtonLongPressed:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
+- (void)frameButtonTouchDown {
+    [self.frameLongPressTimer invalidate];
+    self.frameLongPressTimer = nil;
     if ([self editorBusy] || self.finished || self.cropping) return;
+    self.frameLongPressTimer = [NSTimer
+        scheduledTimerWithTimeInterval:0.45 target:self
+        selector:@selector(frameLongPressTimerFired) userInfo:nil repeats:NO];
+}
+
+- (void)frameButtonTouchEnded {
+    // 滑出/松手在外/系统取消：停表；长按已触发时短等松手点按来
+    // 消费标记，无点按则清掉，免误吞下一次点按套壳。
+    [self.frameLongPressTimer invalidate];
+    self.frameLongPressTimer = nil;
+    if (!self.frameLongPressFired) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        weakSelf.frameLongPressFired = NO;
+    });
+}
+
+- (void)frameLongPressTimerFired {
+    self.frameLongPressTimer = nil;
+    if ([self editorBusy] || self.finished || self.cropping) return;
+    self.frameLongPressFired = YES;
+    self.frameLongPressFiredAt = CFAbsoluteTimeGetCurrent();
     [self haptic:UIImpactFeedbackStyleMedium];
+    STDiagLog(@"editor frame longpress fired");
     STEditorFramePickerController *picker =
         [[STEditorFramePickerController alloc]
             initWithStyle:UITableViewStyleInsetGrouped];
@@ -4812,7 +4976,16 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:picker];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [self presentViewController:nav animated:YES completion:nil];
+    // 从最上层呈现：编辑器是自有高层窗口的根 VC，已有弹窗时
+    // 叠在弹窗上而不是被它盖住/呈现失败。
+    UIViewController *presenter = self;
+    while (presenter.presentedViewController)
+        presenter = presenter.presentedViewController;
+    [presenter presentViewController:nav animated:YES completion:^{
+        STDiagLog([NSString stringWithFormat:
+            @"editor frame picker presented=%d",
+            (int)(weakSelf.presentedViewController != nil)]);
+    }];
 }
 
 // 长按选定素材后切换：未套壳直接套新素材；已套壳先切回套壳前原图
@@ -4837,6 +5010,16 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
 }
 
 - (void)framePressed {
+    [self.frameLongPressTimer invalidate];
+    self.frameLongPressTimer = nil;
+    if (self.frameLongPressFired) {
+        // 长按已弹选择页：这次松手点按吞掉，不套壳/不取消套壳。
+        // 选择页已关且触发已久的残留标记不吞正常点按。
+        BOOL suppress = self.presentedViewController != nil ||
+            CFAbsoluteTimeGetCurrent() - self.frameLongPressFiredAt < 1.0;
+        self.frameLongPressFired = NO;
+        if (suppress) return;
+    }
     if ([self editorBusy] || self.finished) return;
     if (self.framed) {
         // 取消套壳：纯切回套壳前缓存图，不等后台全图/编码。

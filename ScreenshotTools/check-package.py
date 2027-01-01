@@ -65,6 +65,14 @@ def check(root):
     # 否则设置列表会像方块一样压过其他插件的圆角图标。
     # CydiaIcon.png 是软件源图标、放包里没用，不再打包。
     assert not (Path(root)/'CydiaIcon.png').exists(), 'CydiaIcon.png must not ship in deb'
+    # 服务注册教程默认图只随设置包资源发布一份（打包时由
+    # Settings/*.b64 解码），postinst/打开教程时只补缺失到素材根
+    # 「服务注册教程」夹；不再 base64 嵌进双架构二进制撑包。
+    for name, size in [('百度翻译注册教程.jpg', 610936),
+                       ('百度OCR获取教程.jpg', 286598)]:
+        data = (prefs/name).read_bytes()
+        assert len(data) == size and data[:3] == b'\xff\xd8\xff', \
+            ('tutorial image', name, len(data))
     loader = lib/'PreferenceLoader/Preferences'
     for icon, size in [(prefs/'listicon.png',29),(prefs/'listicon@2x.png',58),
                        (prefs/'listicon@3x.png',87),(prefs/'icon.png',60),
@@ -118,7 +126,7 @@ def check(root):
                   'com.apple.private.translation']:
         assert token.encode() in tool_data, ('stocrtool entitlement missing', token)
     for file, tokens in [(tweak,['STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','disableUpdateMask','STActiveFrame','applyOnce:','active.stf','CIPerspectiveTransform','left_top','template_width','template_height','PHAssetChangeRequest','套壳','长截图','录屏套壳','ocr_req_','ocr_daemon.alive','com.netskao.screenshottools.ocr.request']),
-                         (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳素材','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频','识别测试','翻译测试','ocr_daemon.alive'])]:
+                         (prefs/'ScreenshotToolsSettings',['ScreenshotToolsSettingsController','STRecFrameEnabled','STRecAskBGMEnabled','STPluginEnabled','toggleChanged:','套壳素材','STFrameLibraryController','STFrameEditor','导入 ZIP 素材包','importArchive:','archive_read_open_filename','STZipListFile','STZipExtractFile','active.stf','template_width','right_bottom','JSON 单屏（single）','CIPerspectiveTransform','exportCFG','STActiveFrame','frame.cfg', '录屏套壳','导入 BGM','导入 BGM 不保留原视频音频','识别测试','翻译测试','ocr_daemon.alive','服务注册教程','百度翻译注册教程.jpg','百度OCR获取教程.jpg'])]:
         data = file.read_bytes()
         for token in tokens:
             assert token.encode() in data or token.encode('utf-16le') in data, (file,token)

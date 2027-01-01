@@ -10,8 +10,6 @@ UIImage *STIconNamedSized(NSString *name, CGFloat pointSize);
 #import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
 #import "WatermarkZip.h"
-#import "STBaiduTutorialImage.h"
-#import "STBaiduOCRTutorialImage.h"
 #import "STAboutImages.h"
 
 #import "../STShared.h"
@@ -304,6 +302,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STEditorToolsSettingsController",
             @"STActionBarSettingsController",
             @"STBottomBarSettingsController",
+            @"STNoticeSettingsController",
             @"STTranslateSettingsController", @"STOCRSettingsController",
             @"STAISettingsController",
             @"STURLLinksSettingsController",
@@ -817,6 +816,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // 状态栏隐藏子页：截图/套壳/长截图三开关（口味调节置顶入口进）。
 @interface STHideStatusBarController : STSettingsTableController
 @end
+// 提示服务子页：9 个提示开关（2027-01-02 主人定：原口味调节
+// 「提示」组整组搬出，主页第一组「底部按键」下面进）。
+@interface STNoticeSettingsController : STSettingsTableController
+@end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic, copy) NSString *pendingIconKey; // 正在换图标的按键 key
@@ -974,8 +977,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [aboutRows addObject:row];
     }
     // 首页两组（夕熙定）：第一组 插件开关/触发模式/套壳功能/
-    // 水印功能/编辑工具/动作按键/底部按键/翻译服务/OCR服务/
-    // AI服务；第二组 URL链接/口味调节/图标更改/素材跳转；
+    // 水印功能/编辑工具/动作按键/底部按键/提示服务/翻译服务/
+    // OCR服务/AI服务；第二组 URL链接/口味调节/图标更改/素材跳转；
     // 底部第三组关于。
     self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
@@ -998,6 +1001,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"底部按键" icon:@"keys"
                       tint:UIColor.systemTealColor
                     detail:STBottomBarSettingsController.class],
+        // 提示服务：图标集无 bell，用同套 Solar 粗体双调
+        // info（橙底砖，第一组未用橙，不与上下行撞色）。
+        [self st_linkNamed:@"提示服务" icon:@"info"
+                      tint:UIColor.systemOrangeColor
+                    detail:STNoticeSettingsController.class],
         [self st_linkNamed:@"翻译服务" icon:@"translate"
                       tint:UIColor.systemGreenColor
                     detail:STTranslateSettingsController.class],
@@ -1084,9 +1092,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     NSMutableArray<PSSpecifier *> *rows = [NSMutableArray array];
     for (PSSpecifier *specifier in self.stSpecifiers)
         if (specifier.name.length) [rows addObject:specifier];
+    // 第二组 flat 偏移 = 第一组行数 11（插件开关…AI服务，
+    // 含提示服务）；第一组增删行必须同步改这里，否则第二组
+    // 四行全错位一格。
     NSUInteger flat = indexPath.section == 0
         ? (NSUInteger)indexPath.row
-        : 10 + (NSUInteger)indexPath.row;
+        : 11 + (NSUInteger)indexPath.row;
     if (flat >= rows.count) return;
     PSSpecifier *specifier = rows[flat];
     if (flat == 0) return; // 插件开关行：开关自己处理
@@ -2852,8 +2863,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (BOOL)hasPinHistoryLimitRow { return YES; }
 - (CFStringRef)customNameKey { return ST_ACTION_BAR_CUSTOM_NAMES_KEY; }
 - (NSString *)displayTitleForAction:(NSInteger)action {
+    NSArray<NSString *> *titles = [self actionTitles];
+    if (action < 0 || (NSUInteger)action >= titles.count) return @"";
     return STBarCustomName([self customNameKey], action)
-        ?: [self actionTitles][(NSUInteger)action];
+        ?: titles[(NSUInteger)action];
 }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
@@ -2883,6 +2896,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = [self barTitle];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
+    // 本页长按只认改名手势：关掉表格拖放交互，免长按被
+    // 系统拖放/父类 specifier 拖动路径接走（specifiers 为
+    // 空，按行查 specifier 必越界闪退）；排序走 ≡ 自绘拖动。
+    self.tableView.dragInteractionEnabled = NO;
     self.order = [[self savedOrder] mutableCopy];
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -2898,15 +2915,24 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    // 行数按 buttonCount 报、order 由偏好拼：两边万一脱节
+    // （旧偏好/拖动中途 reload），索引先校验，宁可空行不越界。
+    NSArray<NSString *> *titles = [self actionTitles];
+    NSArray<NSString *> *iconNames = [self actionIconNames];
+    if (path.row < 0 || (NSUInteger)path.row >= self.order.count)
+        return cell;
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
-    cell.tag = action; // 长按改名按 tag 认按键
+    if (action < 0 || (NSUInteger)action >= titles.count ||
+        (NSUInteger)action >= iconNames.count)
+        return cell;
+    cell.tag = action; // 长按改名兜底认按键（主路按 indexPath 查 order）
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    NSString *defaultTitle = [self actionTitles][(NSUInteger)action];
+    NSString *defaultTitle = titles[(NSUInteger)action];
     NSString *customTitle = STBarCustomName([self customNameKey], action);
     content.text = customTitle ?: defaultTitle;
     // 每行显示对应按键的 Solar 粗体双调彩色图标（底砖+主色）；
     // 预留固定尺寸保证文字左缘对齐。
-    NSString *iconName = [self actionIconNames][(NSUInteger)action];
+    NSString *iconName = iconNames[(NSUInteger)action];
     NSString *settingIcon = [iconName isEqualToString:@"longshot"] ? @"long"
         : [iconName isEqualToString:@"link"] ? @"url"
         : [iconName isEqualToString:@"ai"] ? @"magic"
@@ -2998,6 +3024,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UILongPressGestureRecognizer *rename = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self action:@selector(renameLongPressed:)];
     rename.minimumPressDuration = 0.45;
+    rename.cancelsTouchesInView = YES; // 认长按后取消行点按，免 URL/贴图行误进编辑叠弹
     rename.delegate = self; // shouldReceiveTouch 先滤掉图标/开关/排序区
     [cell addGestureRecognizer:rename];
     return cell;
@@ -3112,6 +3139,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
      shouldReceiveTouch:(UITouch *)touch {
+    // 只过滤挂在 cell 上的改名长按：本控制器若被父类/导航
+    // 借作别的 gestures 的 delegate，外来手势一律放行，
+    // 不拿行身坐标去拦它们（拦错会把系统手势弄死）。
+    if (![gesture isKindOfClass:UILongPressGestureRecognizer.class] ||
+        ![gesture.view isKindOfClass:UITableViewCell.class])
+        return YES;
     // 只认行身长按：图标区换图标、右侧开关/排序区各自处理，
     // 长按改名不抢它们的触摸（免拖动排序被取消）。
     UIView *cell = gesture.view;
@@ -3121,20 +3154,48 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)renameLongPressed:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
+    // 拖动排序进行中（双指一拖一长按）不弹改名：弹窗保存
+    // 会 reloadData 重建行，拖动快照/draggingPath 当场失效。
+    if (self.dragSnapshot) return;
     UITableViewCell *cell = (UITableViewCell *)gesture.view;
+    if (![cell isKindOfClass:UITableViewCell.class]) return;
     CGPoint point = [gesture locationInView:cell];
     // 图标区留给换图标，右侧开关+排序区留给开关/拖动。
     if (point.x < 56 || point.x > CGRectGetWidth(cell.bounds) - 110)
         return;
-    [self editCustomNameForAction:cell.tag];
+    // 按键 id 以当前行位置查 order 为准（tag 只兜底）：行
+    // 被 moveRow/reload 换过位时 tag 可能与屏幕行对不上。
+    NSInteger action = cell.tag;
+    NSIndexPath *path = [self.tableView indexPathForCell:cell];
+    if (path && path.row >= 0 &&
+        (NSUInteger)path.row < self.order.count)
+        action = self.order[(NSUInteger)path.row].integerValue;
+    // 延到下一 runloop 再弹：手势回调里同步 present 会与
+    // cell 上下文菜单交互查询、触摸取消同帧打架（真机长按
+    // 改名闪退嫌疑环）；异步后手指状态已定、菜单已取消。
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf editCustomNameForAction:action];
+    });
 }
 // 长按动作/底部按键行：自定义按键名称，支持恢复默认。
 // 保存后设置页与实际按键条同步显示新名；留空保存、填回默认名
 // 或点「恢复默认名称」都恢复默认。
 - (void)editCustomNameForAction:(NSInteger)action {
-    if (action < 0 || (NSUInteger)action >= [self actionTitles].count)
+    // 只认本页可调按键（固定顶行历史/关闭、底部固定关闭
+    // 不参与改名），且标题表索引先校验再取。
+    NSArray<NSString *> *titles = [self actionTitles];
+    if (action < 0 || (NSUInteger)action >= titles.count ||
+        ![[self allActionIDs] containsObject:@(action)])
         return;
-    NSString *defaultTitle = [self actionTitles][(NSUInteger)action];
+    // 已有弹窗在弹/在关（双指两行同长按、换图标 sheet 未
+    // 关）、本页不在窗口或已被子页盖住时不叠弹：叠弹是
+    // present 警告到闪退的常见环，宁可这次长按无反应。
+    if (self.presentedViewController || !self.view.window ||
+        (self.navigationController &&
+         self.navigationController.topViewController != self))
+        return;
+    NSString *defaultTitle = titles[(NSUInteger)action];
     NSString *customTitle = STBarCustomName([self customNameKey], action);
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"自定义按键名称"
@@ -3151,12 +3212,18 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         field.returnKeyType = UIReturnKeyDone;
     }];
     __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert; // handler 不强引 alert，免循环引用
     void (^applyName)(NSString *) = ^(NSString *name) {
         STActionBarSettingsController *strong = weakSelf;
         if (!strong) return;
         STBarSaveCustomName([strong customNameKey], action, name);
         STPost(ST_CHANGED);
-        [strong.tableView reloadData];
+        // reload 延到下一 runloop：handler 执行时弹窗还在
+        // 关闭动画中，同步重建整表行（含手势/开关）与关闭
+        // 转场同帧打架；异步一帧用户无感、行已安稳。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf.tableView reloadData];
+        });
     };
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
@@ -3165,7 +3232,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
       handler:^(__unused UIAlertAction *a) { applyName(nil); }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"保存"
         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-        NSString *text = [alert.textFields.firstObject.text
+        NSString *text = [weakAlert.textFields.firstObject.text
             stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (text.length > ST_BAR_CUSTOM_NAME_MAX_LENGTH) {
@@ -3179,9 +3246,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     }]];
     [self presentViewController:alert animated:YES completion:^{
         dispatch_async(dispatch_get_main_queue(), ^{
-            UITextField *field = alert.textFields.firstObject;
-            [field becomeFirstResponder];
-            [field selectAll:nil]; // 全选现名，直接打字覆盖
+            UITextField *field = weakAlert.textFields.firstObject;
+            // 弹窗已被系统收走/字段不在窗口时不抢焦点，
+            // 免对游离 textField 调 selectAll 出异常。
+            if (!field.window) return;
+            if ([field becomeFirstResponder])
+                [field selectAll:nil]; // 全选现名，直接打字覆盖
         });
     }];
 }
@@ -3307,6 +3377,23 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     }];
 }
 - (void)showBarMessage:(NSString *)text {
+    [self showBarMessage:text attempt:0];
+}
+// 提示弹窗安全呈现：调用方多在上一个弹窗的 handler 里
+// （改名超限、张数填错），那时旧弹窗还在关闭动画中，
+// 同步叠弹轻则被系统吞掉、重则转场状态异常闪退。等旧
+// 弹窗关完再弹，最多重试约 1.6 秒，仍占着就放弃提示。
+- (void)showBarMessage:(NSString *)text attempt:(NSInteger)attempt {
+    if (!self.view.window) return;
+    if (self.presentedViewController) {
+        if (attempt >= 4) return;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf showBarMessage:text attempt:attempt + 1];
+        });
+        return;
+    }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"截图工具" message:text
         preferredStyle:UIAlertControllerStyleAlert];
@@ -3315,6 +3402,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)toggleChanged:(UISwitch *)sender {
+    // tag 即按键 id，移位前校验（负数/超宽移位是未定义行为）。
+    if (![[self allActionIDs] containsObject:@(sender.tag)]) return;
     NSUInteger mask = [self hiddenMask];
     if (sender.on) {
         mask &= ~(1u << (NSUInteger)sender.tag);
@@ -3375,6 +3464,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         }
         case UIGestureRecognizerStateChanged: {
             if (!self.dragSnapshot || !self.draggingPath) return;
+            // order 与行数脱节时先停手，免 rectForRow/moveRow 越界。
+            if ([self buttonCount] <= 0 ||
+                self.order.count != (NSUInteger)[self buttonCount] ||
+                self.draggingPath.row < 0 ||
+                (NSUInteger)self.draggingPath.row >= self.order.count)
+                return;
             CGFloat minY = CGRectGetMinY([table rectForRowAtIndexPath:
                 [NSIndexPath indexPathForRow:0 inSection:0]]);
             CGFloat maxY = CGRectGetMaxY([table rectForRowAtIndexPath:
@@ -3388,6 +3483,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
             NSIndexPath *target = [table indexPathForRowAtPoint:
                 CGPointMake(CGRectGetMidX(table.bounds), centerY)];
             if (target && target.section == 0 &&
+                target.row >= 0 &&
+                (NSUInteger)target.row < self.order.count &&
                 target.row != self.draggingPath.row) {
                 NSNumber *moved = self.order[(NSUInteger)self.draggingPath.row];
                 [self.order removeObjectAtIndex:(NSUInteger)self.draggingPath.row];
@@ -3657,10 +3754,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [super viewWillAppear:animated];
     [self.tableView reloadData]; // 状态栏隐藏入口摘要随子页开关刷新
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1; // 截图隐藏状态栏置顶（夕熙定）
-    if (section == 3) return (NSInteger)STNoticeCategoryKeys().count;
     // 动作卡片组：图标颜色 + 图标大小 + 背景圆弧 + 图标炫光 + 图标模式
     // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
     // 选区框组：选区框颜色 + 选区框发光 + 选区框样式。
@@ -3670,7 +3766,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (section == 0) return @"截图";
     if (section == 1) return @"动作卡片";
     if (section == 2) return @"选区框";
-    if (section == 3) return @"提示";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -3723,14 +3818,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
-- (void)noticeSwitchChanged:(UISwitch *)toggle {
-    NSString *category = STNoticeCategoryKeys()[(NSUInteger)toggle.tag];
-    NSString *key = [@"STNotice_" stringByAppendingString:category];
-    CFPreferencesSetAppValue((__bridge CFStringRef)key,
-        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
-}
 - (void)iconScaleSliderChanged:(UISlider *)slider {
     CGFloat scale = MAX(0.6, MIN(1.4, slider.value));
     CFPreferencesSetAppValue(ST_BUTTON_ICON_SCALE_KEY,
@@ -3773,40 +3860,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (path.section == 3) {
-        // 提示开关（最下面新卡片，夕熙定）：每类提示一个开关，
-        // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
-        // （套壳去向/扫码打开等）不在此列，照常弹。
-        // 行序按标题字数短上长下（夕熙定），同字数保持原相对序；
-        // OCR识别/翻译识别排失败提示正下方（夕熙定）。与
-        // STNoticeCategoryKeys() 同序，开关按下标对齐分类。
-        NSArray<NSString *> *titles = @[@"复制提示", @"保存提示",
-            @"套壳提示", @"回退提示", @"失败提示",
-            @"OCR识别提示", @"翻译识别提示",
-            @"历史贴图删除提示", @"已是目标语言无需翻译提示"];
-        NSArray<NSString *> *icons = @[@"copy", @"save", @"frame",
-            @"undo", @"warning", @"ocr", @"translate",
-            @"close", @"info"];
-        NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
-            UIColor.systemGreenColor, UIColor.systemOrangeColor,
-            UIColor.systemPurpleColor, UIColor.systemPinkColor,
-            UIColor.systemBlueColor, UIColor.systemGreenColor,
-            UIColor.systemRedColor, UIColor.systemGrayColor];
-        NSUInteger row = (NSUInteger)path.row;
-        UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = titles[row];
-        content.image = STSettingIconNamedTinted(icons[row], 26.0, colors[row]);
-        cell.contentConfiguration = content;
-        UISwitch *toggle = [UISwitch new];
-        toggle.on = STNoticeEnabled(STNoticeCategoryKeys()[row]);
-        toggle.tag = path.row;
-        toggle.accessibilityLabel = titles[row];
-        [toggle addTarget:self action:@selector(noticeSwitchChanged:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
-    }
     if (path.section == 0) {
         // 状态栏隐藏置顶入口：点进子页面，截图/套壳/长截图
         // 三开关各自独立。右侧显已开启的类别，全关显已关闭。
@@ -4142,6 +4195,73 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     toggle.tag = path.row;
     toggle.accessibilityLabel = titles[(NSUInteger)path.row];
     [toggle addTarget:self action:@selector(hideStatusBarSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)table
+ didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+}
+@end
+
+@implementation STNoticeSettingsController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"提示服务";
+    self.tableView.rowHeight = 54;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)STNoticeCategoryKeys().count;
+}
+- (NSString *)tableView:(UITableView *)table
+ titleForHeaderInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)table
+ titleForFooterInSection:(NSInteger)section { return nil; }
+- (void)noticeSwitchChanged:(UISwitch *)toggle {
+    NSString *category = STNoticeCategoryKeys()[(NSUInteger)toggle.tag];
+    NSString *key = [@"STNotice_" stringByAppendingString:category];
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+- (UITableViewCell *)tableView:(UITableView *)table
+         cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    // 提示开关（2027-01-02 主人定：原口味调节「提示」组
+    // 整组搬到主页「提示服务」子页）：每类提示一个开关，
+    // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
+    // （套壳去向/扫码打开等）不在此列，照常弹。
+    // 行序按标题字数短上长下（夕熙定），同字数保持原相对序；
+    // OCR识别/翻译识别排失败提示正下方（夕熙定）。与
+    // STNoticeCategoryKeys() 同序，开关按下标对齐分类。
+    NSArray<NSString *> *titles = @[@"复制提示", @"保存提示",
+        @"套壳提示", @"回退提示", @"失败提示",
+        @"OCR识别提示", @"翻译识别提示",
+        @"历史贴图删除提示", @"已是目标语言无需翻译提示"];
+    NSArray<NSString *> *icons = @[@"copy", @"save", @"frame",
+        @"undo", @"warning", @"ocr", @"translate",
+        @"close", @"info"];
+    NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
+        UIColor.systemGreenColor, UIColor.systemOrangeColor,
+        UIColor.systemPurpleColor, UIColor.systemPinkColor,
+        UIColor.systemBlueColor, UIColor.systemGreenColor,
+        UIColor.systemRedColor, UIColor.systemGrayColor];
+    NSUInteger row = (NSUInteger)path.row;
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = titles[row];
+    content.image = STSettingIconNamedTinted(icons[row], 26.0, colors[row]);
+    cell.contentConfiguration = content;
+    UISwitch *toggle = [UISwitch new];
+    toggle.on = STNoticeEnabled(STNoticeCategoryKeys()[row]);
+    toggle.tag = path.row;
+    toggle.accessibilityLabel = titles[row];
+    [toggle addTarget:self action:@selector(noticeSwitchChanged:)
      forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = toggle;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -4815,12 +4935,50 @@ static UITableViewCell *STBaiduTutorialCell(NSString *title) {
     return cell;
 }
 
-static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
+// 教程图放素材根「服务注册教程」夹（夕熙定），方便同名换图：
+// 默认图只随设置包资源发布一份（打包时由 Settings/*.b64 解码，
+// 不再 base64 嵌进双架构二进制撑包），postinst 安装时已补一份
+// 到素材夹；这里打开教程时再兜底补缺失——只补缺失、绝不覆盖
+// 用户已替换的图，删掉某张再打开即自动恢复默认图。
+// 说明正文与 postinst 里那份必须逐字一致，改一处同步另一处。
+static void STEnsureServiceTutorialGuide(void) {
+    NSString *path = [STServiceTutorialFolder()
+        stringByAppendingPathComponent:@"00-说明.txt"];
+    NSString *text =
+        @"ScreenshotTools · 服务注册教程说明\n"
+        @"\n"
+        @"本文件夹放服务注册/获取教程长图，设置里点「注册教程」「获取教程」时读取这里的图片：\n"
+        @"百度翻译注册教程.jpg\n"
+        @"百度OCR获取教程.jpg\n"
+        @"\n"
+        @"想换图：用自己的图片同名覆盖对应文件即可（JPG/PNG 内容都可以，文件名不要改），重新打开教程生效。\n"
+        @"想恢复默认：删掉对应图片，再打开一次教程，插件会自动补回默认图。\n"
+        @"图片打不开时先检查文件权限是否为 644、所有者是否为 mobile。\n";
+    NSData *expected = [text dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *current = [NSData dataWithContentsOfFile:path];
+    if (![current isEqualToData:expected] &&
+        [expected writeToFile:path atomically:YES])
+        chmod(path.fileSystemRepresentation, 0644);
+}
+static UIImage *STServiceTutorialImage(NSString *fileName) {
     // 不做静态缓存：长图解码后约 16–29MB，退出查看页即释放，
-    // 下次进入重新解码（数百 KB JPEG 解码很快）。
-    NSString *base64 = [NSString stringWithUTF8String:base64CString];
-    NSData *data = [[NSData alloc]
-        initWithBase64EncodedString:base64 options:0];
+    // 下次进入重新读图（数百 KB JPEG 解码很快）。
+    STEnsureAssetFolders();
+    STEnsureServiceTutorialGuide();
+    NSString *path = [STServiceTutorialFolder()
+        stringByAppendingPathComponent:fileName];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path]) {
+        NSBundle *bundle = [NSBundle bundleForClass:
+            NSClassFromString(@"STBaiduTutorialController")];
+        NSString *bundled = [bundle
+            pathForResource:fileName.stringByDeletingPathExtension
+                     ofType:fileName.pathExtension];
+        if (bundled.length &&
+            [fm copyItemAtPath:bundled toPath:path error:nil])
+            chmod(path.fileSystemRepresentation, 0644);
+    }
+    NSData *data = [NSData dataWithContentsOfFile:path];
     return data.length ? [UIImage imageWithData:data] : nil;
 }
 
@@ -4834,7 +4992,7 @@ static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
 }
 - (NSString *)tutorialTitle { return @"注册教程"; }
 - (UIImage *)tutorialImage {
-    return STBaiduTutorialImageFromBase64(STBaiduTutorialImageBase64);
+    return STServiceTutorialImage(@"百度翻译注册教程.jpg");
 }
 - (NSString *)tutorialAccessibilityLabel {
     return @"百度翻译注册教程长图";
@@ -4872,9 +5030,11 @@ static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
     UIImage *image = [self tutorialImage];
     if (!image.CGImage) {
         UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
-        label.text = @"教程图片加载失败";
-        label.textColor = UIColor.secondaryLabelColor;
+        label.text = @"教程图片加载失败\n请检查素材「服务注册教程」夹里的同名图片，"
+                     @"删掉后重新打开教程可恢复默认图";
+        label.numberOfLines = 0;
         label.textAlignment = NSTextAlignmentCenter;
+        label.textColor = UIColor.secondaryLabelColor;
         label.translatesAutoresizingMaskIntoConstraints = NO;
         [self.view addSubview:label];
         [NSLayoutConstraint activateConstraints:@[
@@ -4960,8 +5120,7 @@ static UIImage *STBaiduTutorialImageFromBase64(const char *base64CString) {
 @implementation STBaiduOCRTutorialController
 - (NSString *)tutorialTitle { return @"获取教程"; }
 - (UIImage *)tutorialImage {
-    return STBaiduTutorialImageFromBase64(
-        STBaiduOCRTutorialImageBase64);
+    return STServiceTutorialImage(@"百度OCR获取教程.jpg");
 }
 - (NSString *)tutorialAccessibilityLabel {
     return @"百度 OCR 获取教程长图";

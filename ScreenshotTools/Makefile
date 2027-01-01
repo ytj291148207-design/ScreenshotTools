@@ -107,3 +107,22 @@ before-package::
 	    test -s "$$bundle/icon@3x.png"; \
 	  fi; \
 	done; rm -f "$(THEOS_STAGING_DIR)/CydiaIcon.png" "$(THEOS_STAGING_DIR)/var/jb/CydiaIcon.png"; rm -rf $$icon_dir
+
+	@# 服务注册教程默认图：推送工具只支持文本，两张长图以
+	@# Settings/*.b64 入仓，打包时解码成设置包资源图（只存一份，
+	@# 不再 base64 嵌进双架构二进制）。postinst/打开教程时把资源图
+	@# 只补缺失到素材根「服务注册教程」夹，用户同名换图不被覆盖。
+	@# 资源图缺失必须挂打包，不能出无教程图包。仓库里旧
+	@# STBaiduTutorialImage.h/STBaiduOCRTutorialImage.h 已无引用，
+	@# 推送工具删不掉远端文件，留着不参与编译。
+	@for prefix in "" "/var/jb"; do \
+	  base="$(THEOS_STAGING_DIR)$$prefix"; \
+	  if [ -d "$$base/Library/PreferenceBundles" ]; then \
+	    bundle="$$base/Library/PreferenceBundles/ScreenshotToolsSettings.bundle"; \
+	    mkdir -p "$$bundle"; \
+	    base64 -d Settings/baidu-translate-tutorial.b64 > "$$bundle/百度翻译注册教程.jpg" 2>/dev/null || base64 -D Settings/baidu-translate-tutorial.b64 > "$$bundle/百度翻译注册教程.jpg"; \
+	    base64 -d Settings/baidu-ocr-tutorial.b64 > "$$bundle/百度OCR获取教程.jpg" 2>/dev/null || base64 -D Settings/baidu-ocr-tutorial.b64 > "$$bundle/百度OCR获取教程.jpg"; \
+	    chmod 0644 "$$bundle/百度翻译注册教程.jpg" "$$bundle/百度OCR获取教程.jpg"; \
+	    test -s "$$bundle/百度翻译注册教程.jpg" && test -s "$$bundle/百度OCR获取教程.jpg"; \
+	  fi; \
+	done

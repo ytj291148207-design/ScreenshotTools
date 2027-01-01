@@ -20,7 +20,7 @@ static inline void STSyncPreferences(void) {
 }
 // 用户素材根目录（夕熙定）：/var/mobile/ScreenshotTools/，下分
 // 套壳素材 / 滚动长截图素材 / 水印素材 / 历史贴图 / 图标素材 /
-// BGM 六个文件夹。旧根 /var/mobile/截图工具 由
+// BGM / 服务注册教程等文件夹。旧根 /var/mobile/截图工具 由
 // STMigrateAssetRootRenameIfNeeded 一次性改名/合并过来（见下）。
 // 内部跨进程共享文件（OCR 守护 IPC、开关镜像、当前水印副本等）
 // 不在此目录，仍走各自的共享支持目录/Preferences，不随素材迁移。
@@ -50,6 +50,14 @@ static inline NSString *STCustomIconFolder(void) {
 }
 static inline NSString *STBGMFolderPath(void) {
     return [STAssetRootFolder() stringByAppendingPathComponent:@"BGM"];
+}
+// 服务注册教程图（夕熙定）：教程长图不嵌二进制，放素材根
+// 「服务注册教程」夹，用户同名替换即可换图。默认图随设置包
+// 资源发布，postinst/打开教程时只补缺失、绝不覆盖用户已换的图；
+// 删掉某张再打开教程会自动补回默认图。
+static inline NSString *STServiceTutorialFolder(void) {
+    return [STAssetRootFolder()
+        stringByAppendingPathComponent:@"服务注册教程"];
 }
 // 落盘缓存统一收进素材根「缓存」夹、按分类分子夹（夕熙定）：
 // 用户在 Filza 里一眼能看到缓存占多少、删夹即清缓存（删了
@@ -166,7 +174,7 @@ static inline void STEnsureCustomIconGuide(void) {
         [expected writeToFile:path atomically:YES])
         chmod(path.fileSystemRepresentation, 0644);
 }
-// 建齐素材根+六夹+缓存/套壳解码（755 跨进程可读）并补齐图标命名说明；
+// 建齐素材根+各素材夹+缓存/套壳解码（755 跨进程可读）并补齐图标命名说明；
 // 已存在不动作，失败静默（沙盒进程可能建不了，
 // postinst/设置/SpringBoard 会建）。
 static inline void STMigrateAssetRootRenameIfNeeded(void);
@@ -179,6 +187,7 @@ static inline void STEnsureAssetFolders(void) {
         STFrameLibraryFolder(), STScrollshotMockupFolder(),
         STWatermarkLibraryFolder(), STHistoryFolder(),
         STCustomIconFolder(), STBGMFolderPath(),
+        STServiceTutorialFolder(),
         STCacheRootFolder(), STFrameDecodedCacheFolder()];
     for (NSString *dir in dirs) {
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
