@@ -59,7 +59,7 @@
         },
         {
           "class": "DepictionMarkdownView",
-          "markdown": "- 截图结果自定义\n- 新增联动fv分屏arc工具\n- 新增OCR自动复制功能\n- 新增历史保留张数自定义\n- 新增OCR与翻译提示开关\n- 新增底部按键扫码等于全屏扫码\n- 修复长截图素材录屏套壳原图漏四角没彻底解决问题"
+          "markdown": "- 新增截图结果自定义\n- 新增联动fv分屏arc工具\n- 新增OCR自动复制功能\n- 新增历史保留张数自定义\n- 新增OCR与翻译提示开关\n- 新增底部按键扫码等于全屏扫码\n- 修复长截图素材录屏套壳原图漏四角没彻底解决问题"
         },
         {
           "class": "DepictionSeparatorView"
