@@ -859,10 +859,10 @@ static void STInstallCustomTriggers(void) {
 
 // ---- 状态栏左右区域：点击/长按/左滑/右滑 ----
 // 触发模式页「状态栏」组自定义：左右区域开关+宽度、调试红框、
-// 四手势各自选动作。实现只观察 SpringBoard 收到的触摸事件
+// 左右各自独立选四手势动作。实现只观察 SpringBoard 的触摸事件
 // （UIApplication sendEvent: 钩子，原实现照常放行），不加
 // 覆盖层吃触摸：点状态栏回顶、下拉通知/控制中心行为不变。
-// 默认左侧开（左上角时间长按=标准模式）、右侧关，其余手势
+// 默认左右全关；打开区域后长按=标准模式，其余手势
 // 动作默认关闭。区域高=状态栏高，宽按设置（40–200pt）。
 static BOOL gSTStatusHookInstalled = NO;
 static BOOL gSTStatusTracking = NO;
@@ -872,6 +872,7 @@ static CFTimeInterval gSTStatusStartTime = 0;
 static NSUInteger gSTStatusGeneration = 0;
 static __weak UITouch *gSTStatusTouch = nil;
 static NSString *gSTStatusSide = @"left";
+static NSInteger gSTStatusSideIndex = 0; // 0 左 / 1 右
 
 static void STCancelStatusBarGesture(void) {
     gSTStatusTracking = NO;
@@ -946,8 +947,8 @@ static void STStatusBarTouchBegan(UITouch *touch, CGPoint point,
     gSTStatusStart = point;
     gSTStatusStartTime = CACurrentMediaTime();
     gSTStatusSide = side == 0 ? @"left" : @"right";
-    NSInteger longAction = STStatusBarAction(
-        ST_STATUS_BAR_LONG_ACTION_KEY, 1);
+    gSTStatusSideIndex = side;
+    NSInteger longAction = STStatusBarSideAction(side, 1);
     if (longAction <= 0) return;
     NSUInteger generation = ++gSTStatusGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -974,11 +975,11 @@ static void STStatusBarTouchMoved(UITouch *touch, CGPoint point) {
         gSTStatusFired = YES;
         gSTStatusGeneration++; // 作废长按计时
         if (dx < 0)
-            STRunStatusBarAction(STStatusBarAction(
-                ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY, 0), @"swipe left");
+            STRunStatusBarAction(STStatusBarSideAction(
+                gSTStatusSideIndex, 2), @"swipe left");
         else
-            STRunStatusBarAction(STStatusBarAction(
-                ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY, 0), @"swipe right");
+            STRunStatusBarAction(STStatusBarSideAction(
+                gSTStatusSideIndex, 3), @"swipe right");
     }
 }
 
@@ -992,8 +993,8 @@ static void STStatusBarTouchEnded(UITouch *touch, CGPoint point,
     STCancelStatusBarGesture();
     if (cancelled || fired) return;
     if (held < 0.3 && hypot(dx, dy) < 12)
-        STRunStatusBarAction(STStatusBarAction(
-            ST_STATUS_BAR_TAP_ACTION_KEY, 0), @"tap");
+        STRunStatusBarAction(STStatusBarSideAction(
+            gSTStatusSideIndex, 0), @"tap");
 }
 
 // floatingView 弧形工具触摸观察（定义在下方 FV 段）：它的容器
@@ -1242,8 +1243,8 @@ void STHandleURLKind(NSInteger kind) {
 // 注册入口，弧形工具写死在其 Swift 代码里（拆包实证：FVArcContainerView
 // + FVArcItem + FVArcLayout，工具点中内部执行不发通知）。它与咱们同在
 // SpringBoard 进程，故在咱们插件里钩 FVArcContainerView 的
-// layoutSubviews/didMoveToWindow，在其弧形菜单外圈再加一圈咱们的
-// 八个工具按键：ScreenshotTools-长截图/套壳/编辑/全屏翻译/标准模式/
+// layoutSubviews/didMoveToWindow，呼出时在屏幕底部一排显示咱们的
+// 八个工具按键（主人定版，不挤外圈弧形）：ScreenshotTools-长截图/套壳/编辑/全屏翻译/标准模式/
 // 即时模式/冻结模式/全屏扫码。不改它的二进制、不重打包；它没装/类名
 // 变了就静默跳过，卸载咱们的即消失。它的容器 hitTest 恒 nil
 // （反编译实证），按键/手势塞进去吃不到触摸——#421 排序页有、
@@ -1251,28 +1252,27 @@ void STHandleURLKind(NSInteger kind) {
 // 滑到按键高亮、松手触发，菜单停留点按也触发；菜单没展开
 // （弧形格子没摊开）隐藏，排布钳屏幕可见区。触发延后 0.35s
 // 等弧形菜单收起，免抓屏带上菜单。
-// 几何：收集 FVArcItem 中心做圆拟合得弧心，外圈半径=最外层工具
-// 半径+一个按键位，角度铺满现有工具的角度跨度；拟合失败退回底部
-// 一排（仍可滑选/点按），不硬塞错位。
+// 几何：收集 FVArcItem 中心只判菜单是否展开；按键固定排在
+// 可见区底部一排，按可见宽缩放，完整不裁。
 //
 // 设置排序联动（拆 floatingView 1.6.0-6.1 prefs 实证）：
 // SortToolsVC（UITableViewController）字段 allTools/plistKey/
 // pendingTools/selectedTools，元素 FVToolsInfo{icon:UIImage?,
 // iconName:String, iconTitle:String, iconSubtitle:String} 步长 56。
-// arc 页 plistKey 来自 specifier 的 key（包内无 sortArcTools 字
-// 符串，#419 按此判断必然失败；运行时 bridge 解码真值并存自家
-// 偏好 STFVSsortPlistKey，SpringBoard 按真键读名单），两段
+// arc 页 plistKey 真值 sortArcTools（反编译 small string 立即数
+// 实证，strings 查不到；运行时仍 bridge 解码捕获存自家偏好
+// STFVSsortPlistKey，SpringBoard 按真键读名单），两段
 // 「已选择/待选择」，保存
 // updateSortList 把 selectedTools 的 iconName 数组写进
 // /var/mobile/Library/Preferences/com.be-huge.floating-view-prefs.plist
-// 该键并发 Darwin 通知。分区/弧形构建都是按 iconName
-// 查它写死的工具字典，未知名字查不到就跳过、不崩。故咱们在设置
+// 该键并发 Darwin 通知。它按已保存名单重建 selected 时 st_*
+// 不在 allTools 里会造空占位（名称图标空白），注入时原地补齐
+// 并往 allTools 塞一份。故咱们在设置
 // 进程钩 SortToolsVC loadView，把八个工具按已保存名单塞进
 // selected/pending（见 STFVInjectSortTools），主人拖动排序保存走
-// 它原生逻辑；SpringBoard 外圈按键只显示已选中的咱们工具、按保存
-// 顺序排。首次注入八个默认全进「已选择」（STFVSsortDefaulted
-// 迁移），呼出即见；迁移后严格按已选显示，全拖回待选择保存
-// 就一个不显示。容器显隐/透明度/加子视图也补挂覆盖层，防
+// 它原生逻辑；SpringBoard 底部一排只显示已选中的咱们工具、按保存
+// 顺序排。八个默认全进「待选择」，主人拖到「已选择」并保存
+// 后才在呼出菜单显示；严格按已保存名单显示。容器显隐/透明度/加子视图也补挂覆盖层，防
 // 容器在钩子前已建好、呼出只显隐时覆盖层挂不上。
 #import "STMingCuteIcons.h"
 #include <sys/stat.h>
@@ -1334,19 +1334,22 @@ static NSArray<NSString *> *STFVSavedSortNames(void) {
             [key length])
             [keys addObject:key];
     }
-    [keys addObject:@"SortToolsVC"];
+    // plistKey 真值 sortArcTools（反编译 small string 立即数实证，
+    // strings 查不到是因为它不在 cstring 里）。
     [keys addObject:@"sortArcTools"];
+    [keys addObject:@"SortToolsVC"];
     NSDictionary *dict =
         [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
     id value = nil;
     for (NSString *key in keys) {
-        value = dict[key];
-        if (![value isKindOfClass:NSArray.class]) {
-            CFTypeRef cf = CFPreferencesCopyAppValue(
-                (__bridge CFStringRef)key,
-                (__bridge CFStringRef)STFV_PREFS_DOMAIN);
-            if (cf) value = CFBridgingRelease(cf);
-        }
+        // 先走 CFPreferences（cfprefsd 权威值）：它刚保存完文件
+        // 可能还没落盘，直读文件会读到旧名单，呼出就不显示。
+        CFTypeRef cf = CFPreferencesCopyAppValue(
+            (__bridge CFStringRef)key,
+            (__bridge CFStringRef)STFV_PREFS_DOMAIN);
+        if (cf) value = CFBridgingRelease(cf);
+        if (![value isKindOfClass:NSArray.class])
+            value = dict[key];
         if ([value isKindOfClass:NSArray.class]) break;
         value = nil;
     }
@@ -1357,11 +1360,11 @@ static NSArray<NSString *> *STFVSavedSortNames(void) {
     return names;
 }
 
-// 外圈要显示的咱们工具下标（按保存顺序）；键不存在=八个全显示。
+// 底部一排要显示的咱们工具下标（按保存顺序）；未保存/未选=不显示。
 // layoutSubviews 高频调用，按偏好文件 mtime+size 缓存，不反复读盘。
 static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
     static NSArray<NSNumber *> *cached;
-    static time_t cachedMtime;
+    static int64_t cachedStamp;
     static off_t cachedSize = -1;
     struct stat st = {0};
     BOOL hasStat = stat(STFV_PREFS_PATH.UTF8String, &st) == 0;
@@ -1369,40 +1372,24 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
     BOOL hasOwn = stat("/var/mobile/Library/Preferences/"
                        "com.netskao.screenshottools.plist",
                        &ownSt) == 0;
+    // 纳秒级时间戳：同秒内保存且文件大小不变时，秒级缓存会
+    // stale，刚选好的工具呼出不显示。
+    int64_t stamp = hasStat
+        ? (int64_t)st.st_mtimespec.tv_sec * 1000000000LL +
+              st.st_mtimespec.tv_nsec : 0;
     if (hasOwn) {
-        st.st_mtime += ownSt.st_mtime;
+        stamp += (int64_t)ownSt.st_mtimespec.tv_sec * 1000000000LL +
+                 ownSt.st_mtimespec.tv_nsec;
         st.st_size += ownSt.st_size;
     }
-    if (cached && hasStat && st.st_mtime == cachedMtime &&
+    if (cached && hasStat && stamp == cachedStamp &&
         st.st_size == cachedSize)
         return cached;
     NSArray<NSString *> *saved = STFVSavedSortNames();
     NSMutableArray<NSNumber *> *indexes = [NSMutableArray array];
-    // 名单里一个咱们的都没有、且还没做过默认已选迁移
-    // （STFVSsortDefaulted，排序页首次注入时把八个默认塞进
-    // 「已选择」并置位）：八个全显示。#420 只塞待选择+置
-    // offered，主人没拖选呼出就一个都不见，故不再认 offered。
-    // 迁移后严格按已选，主人全拖回待选择保存就一个不显示。
-    BOOL defaulted = NO;
-    {
-        CFTypeRef cf = CFPreferencesCopyAppValue(
-            CFSTR("STFVSsortDefaulted"), ST_DOMAIN);
-        if (cf) {
-            defaulted = [CFBridgingRelease(cf) boolValue];
-        }
-    }
-    BOOL savedHasOurs = NO;
+    // 默认待选择：只有主人拖进「已选择」并保存的工具才显示；
+    // 键不存在、名单为空或一个咱们的都没有时，底部一排不显示。
     if (saved) {
-        NSArray<NSString *> *ids0 = STFVToolIDs();
-        for (NSString *name in saved)
-            if ([ids0 containsObject:name]) {
-                savedHasOurs = YES;
-                break;
-            }
-    }
-    if (!saved || (!savedHasOurs && !defaulted)) {
-        for (NSInteger i = 0; i < 8; i++) [indexes addObject:@(i)];
-    } else {
         NSArray<NSString *> *ids = STFVToolIDs();
         for (NSString *name in saved) {
             NSUInteger idx = [ids indexOfObject:name];
@@ -1412,7 +1399,7 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
         }
     }
     cached = [indexes copy];
-    cachedMtime = hasStat ? st.st_mtime : 0;
+    cachedStamp = stamp;
     cachedSize = hasStat ? st.st_size : -1;
     return cached;
 }
@@ -1762,7 +1749,7 @@ static void STFVTouchEvent(UITouch *touch, CGPoint point,
     CGFloat spread = points.count
         ? hypot(maxPX - minPX, maxPY - minPY) : 0;
     BOOL open = container.window && !container.hidden &&
-        container.alpha > 0.05 && points.count >= 4 && spread > 120;
+        container.alpha > 0.05 && points.count >= 3 && spread > 80;
     self.menuOpen = open;
     self.hidden = !open;
     if (!open) {
@@ -1785,149 +1772,43 @@ static void STFVTouchEvent(UITouch *touch, CGPoint point,
     }
     self.layoutSignature = sig;
 
-    CGFloat btnSize = 48;
-    NSArray<NSNumber *> *sortedSizes =
-        [sizes sortedArrayUsingSelector:@selector(compare:)];
-    CGFloat itemSize = sortedSizes.count
-        ? sortedSizes[sortedSizes.count / 2].doubleValue : 48;
-    itemSize = MIN(MAX(itemSize, 36), 64);
-
-    // 圆拟合弧心（代数最小二乘 x²+y²+Dx+Ey+F=0）。
-    BOOL fitted = NO;
-    CGPoint arcCenter = CGPointZero;
-    CGFloat outerRadius = 0;
-    if (points.count >= 6) {
-        double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-        double sxz = 0, syz = 0, sz = 0;
-        NSUInteger n = points.count;
-        for (NSValue *v in points) {
-            double x = v.CGPointValue.x, y = v.CGPointValue.y;
-            double z = x * x + y * y;
-            sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
-            sxz += x * z; syz += y * z; sz += z;
-        }
-        // 解 [sxx sxy sx; sxy syy sy; sx sy n] * [D E F] = [-sxz -syz -sz]
-        double a[3][4] = {{sxx, sxy, sx, -sxz},
-                          {sxy, syy, sy, -syz},
-                          {sx, sy, (double)n, -sz}};
-        BOOL ok = YES;
-        for (int col = 0; col < 3 && ok; col++) {
-            int pivot = col;
-            for (int row = col + 1; row < 3; row++)
-                if (fabs(a[row][col]) > fabs(a[pivot][col])) pivot = row;
-            if (fabs(a[pivot][col]) < 1e-6) { ok = NO; break; }
-            if (pivot != col)
-                for (int k = col; k < 4; k++) {
-                    double t = a[col][k]; a[col][k] = a[pivot][k];
-                    a[pivot][k] = t;
-                }
-            for (int row = col + 1; row < 3; row++) {
-                double f = a[row][col] / a[col][col];
-                for (int k = col; k < 4; k++) a[row][k] -= f * a[col][k];
-            }
-        }
-        if (ok) {
-            double sol[3] = {0, 0, 0};
-            for (int row = 2; row >= 0; row--) {
-                double sum = a[row][3];
-                for (int k = row + 1; k < 3; k++) sum -= a[row][k] * sol[k];
-                sol[row] = sum / a[row][row];
-            }
-            arcCenter = CGPointMake(-sol[0] / 2, -sol[1] / 2);
-            // 弧心应在容器内或近旁，半径合理才采信。
-            if (arcCenter.x > visibleRect.origin.x - 120 &&
-                arcCenter.y > visibleRect.origin.y - 120 &&
-                arcCenter.x < CGRectGetMaxX(visibleRect) + 120 &&
-                arcCenter.y < CGRectGetMaxY(visibleRect) + 120) {
-                fitted = YES;
-                for (NSValue *v in points) {
-                    CGPoint p = v.CGPointValue;
-                    outerRadius = MAX(outerRadius,
-                        hypot(p.x - arcCenter.x, p.y - arcCenter.y));
-                }
-            }
-        }
-    }
-
+    // 呼出底部一排（主人定版）：不再挤外圈弧形。可见区底部
+    // 横排已选工具，按可见宽缩放塞满，底边留标签+安全区，
+    // 完整不裁；滑选/点按落点判定不变。
     NSInteger count = (NSInteger)self.toolButtons.count;
-    if (fitted && outerRadius > 40) {
-        // 现有工具角度跨度（以中位角展开，避免跨 ±π 断裂）。
-        NSMutableArray<NSNumber *> *angles = [NSMutableArray array];
-        for (NSValue *v in points) {
-            CGPoint p = v.CGPointValue;
-            [angles addObject:@(atan2(p.y - arcCenter.y,
-                                      p.x - arcCenter.x))];
-        }
-        NSArray<NSNumber *> *sortedAngles =
-            [angles sortedArrayUsingSelector:@selector(compare:)];
-        double median = sortedAngles[sortedAngles.count / 2].doubleValue;
-        double minA = 1e9, maxA = -1e9;
-        for (NSNumber *num in angles) {
-            double a = num.doubleValue;
-            while (a - median > M_PI) a -= 2 * M_PI;
-            while (a - median < -M_PI) a += 2 * M_PI;
-            minA = MIN(minA, a); maxA = MAX(maxA, a);
-        }
-        if (maxA - minA < 0.6) { minA = median - 0.6; maxA = median + 0.6; }
-        CGFloat radius = outerRadius + itemSize + 16;
-        for (NSInteger i = 0; i < count; i++) {
-            double a = count > 1
-                ? minA + (maxA - minA) * i / (count - 1) : median;
-            CGFloat r = radius;
-            CGPoint center = CGPointZero;
-            // 出界/压住现有工具就往外推一档，仍出界则钳回界内。
-            for (int attempt = 0; attempt < 4; attempt++) {
-                center = CGPointMake(arcCenter.x + r * cos(a),
-                                     arcCenter.y + r * sin(a));
-                BOOL overlap = NO;
-                for (NSValue *v in points) {
-                    CGPoint p = v.CGPointValue;
-                    if (hypot(p.x - center.x, p.y - center.y) <
-                        itemSize * 0.9) { overlap = YES; break; }
-                }
-                if (!overlap) break;
-                r += itemSize * 0.7;
+    CGFloat gap = 6;
+    CGFloat btnSize = MIN(48.0,
+        (visibleRect.size.width - 16 - (count - 1) * gap) / count);
+    CGFloat totalW = count * btnSize + (count - 1) * gap;
+    CGFloat startX = visibleRect.origin.x +
+        (visibleRect.size.width - totalW) / 2;
+    CGFloat centerY = CGRectGetMaxY(visibleRect) - btnSize / 2 - 52;
+    for (NSInteger i = 0; i < count; i++) {
+        UIButton *btn = self.toolButtons[i];
+        btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
+        btn.center = CGPointMake(startX + btnSize / 2 +
+                                     i * (btnSize + gap),
+                                 centerY);
+        btn.layer.cornerRadius = btnSize / 2;
+        for (UIView *sub in btn.subviews) {
+            if ([sub isKindOfClass:UIImageView.class]) {
+                CGFloat iconSize = btnSize * 0.5;
+                sub.frame = CGRectMake((btnSize - iconSize) / 2,
+                                       (btnSize - iconSize) / 2,
+                                       iconSize, iconSize);
+            } else if ([sub isKindOfClass:UILabel.class]) {
+                CGFloat labelW = btnSize + 30;
+                sub.frame = CGRectMake((btnSize - labelW) / 2,
+                                       btnSize + 2, labelW, 14);
             }
-            center.x = MIN(MAX(center.x,
-                               visibleRect.origin.x + btnSize / 2 + 4),
-                           CGRectGetMaxX(visibleRect) - btnSize / 2 - 4);
-            center.y = MIN(MAX(center.y,
-                               visibleRect.origin.y + btnSize / 2 + 4),
-                           CGRectGetMaxY(visibleRect) - btnSize / 2 - 20);
-            UIButton *btn = self.toolButtons[i];
-            btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
-            btn.center = center;
         }
-        NSLog(@"[ScreenshotTools] floatingView tools placed arc "
-              @"center=%.0f,%.0f r=%.0f items=%lu spread=%.0f "
-              @"visible=%.0f,%.0f,%.0fx%.0f",
-              arcCenter.x, arcCenter.y, radius,
-              (unsigned long)points.count, spread,
-              visibleRect.origin.x, visibleRect.origin.y,
-              visibleRect.size.width, visibleRect.size.height);
-    } else {
-        // 拟合失败兜底：可见区底部一排（8×48+间距=426 超屏宽，
-        // 按可见宽缩按键；底边留标签位，不贴屏幕底边被裁）。
-        CGFloat gap = 6;
-        btnSize = MIN(btnSize,
-            (visibleRect.size.width - 16 - (count - 1) * gap) / count);
-        CGFloat totalW = count * btnSize + (count - 1) * gap;
-        CGFloat startX = visibleRect.origin.x +
-            (visibleRect.size.width - totalW) / 2;
-        CGFloat y = CGRectGetMaxY(visibleRect) - btnSize - 48;
-        for (NSInteger i = 0; i < count; i++) {
-            UIButton *btn = self.toolButtons[i];
-            btn.bounds = CGRectMake(0, 0, btnSize, btnSize);
-            btn.center = CGPointMake(startX + btnSize / 2 +
-                                         i * (btnSize + gap),
-                                     y + btnSize / 2);
-        }
-        NSLog(@"[ScreenshotTools] floatingView tools fallback row "
-              @"items=%lu spread=%.0f visible=%.0f,%.0f,%.0fx%.0f",
-              (unsigned long)points.count, spread,
-              visibleRect.origin.x, visibleRect.origin.y,
-              visibleRect.size.width, visibleRect.size.height);
     }
+    NSLog(@"[ScreenshotTools] floatingView tools bottom row "
+          @"count=%ld items=%lu spread=%.0f "
+          @"visible=%.0f,%.0f,%.0fx%.0f",
+          (long)count, (unsigned long)points.count, spread,
+          visibleRect.origin.x, visibleRect.origin.y,
+          visibleRect.size.width, visibleRect.size.height);
     [container bringSubviewToFront:self];
 }
 
@@ -2193,6 +2074,7 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
     Ivar *ivars = class_copyIvarList(cls, &ivarCount);
     if (!ivars) return;
     ptrdiff_t offPending = -1, offSelected = -1, offPlistKey = -1;
+    ptrdiff_t offAll = -1;
     for (unsigned int i = 0; i < ivarCount; i++) {
         NSString *name = @(ivar_getName(ivars[i]));
         if ([name isEqualToString:@"pendingTools"])
@@ -2201,6 +2083,8 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
             offSelected = ivar_getOffset(ivars[i]);
         else if ([name isEqualToString:@"plistKey"])
             offPlistKey = ivar_getOffset(ivars[i]);
+        else if ([name isEqualToString:@"allTools"])
+            offAll = ivar_getOffset(ivars[i]);
     }
     free(ivars);
     // Swift ivar 偏移含父类 UITableViewController 尺寸，可超
@@ -2283,6 +2167,93 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
                 [present addObject:iconName];
         }
     }
+    // 空占位修复：它按已保存名单重建 selected 时，st_* 不在
+    // allTools 写死名单里，造的是 icon=nil、title/subtitle 空
+    // 的占位元素（cell 直读字段，反编译实证无字典查表）——
+    // 照片里八行只有拖动手柄就是这么来的。只认 iconName 的
+    // 「已塞过」检测会跳过占位，名称图标永远不显示。原地
+    // 补齐空字段；allTools 也塞一份，之后重建查得到全信息。
+    {
+        NSArray<NSString *> *names = STFVToolNames();
+        NSArray<NSString *> *subtitles = STFVToolSubtitles();
+        NSArray<NSString *> *symbols = STFVToolSymbolNames();
+        STSwiftReleaseFn bridgeRelease = (STSwiftReleaseFn)dlsym(
+            RTLD_DEFAULT, "swift_bridgeObjectRelease");
+        BOOL repaired = NO;
+        for (int b = 0; b < 2; b++) {
+            for (uint64_t e = 0; e < counts[b]; e++) {
+                uint8_t *elem =
+                    (uint8_t *)buffers[b] + 0x20 + e * 56;
+                NSString *iconName = STFVDecodeSwiftString(
+                    *(STSwiftStringWords *)(elem + 8));
+                NSUInteger idx = iconName
+                    ? [ids indexOfObject:iconName] : NSNotFound;
+                if (idx == NSNotFound) continue;
+                if (!*(void **)elem) {
+                    UIImage *icon =
+                        [UIImage systemImageNamed:symbols[idx]];
+                    if (!icon)
+                        icon = [UIImage
+                            systemImageNamed:@"qrcode.viewfinder"];
+                    if (icon) {
+                        *(void **)elem =
+                            (__bridge_retained void *)icon;
+                        repaired = YES;
+                    }
+                }
+                NSString *title = STFVDecodeSwiftString(
+                    *(STSwiftStringWords *)(elem + 24));
+                if (!title.length) {
+                    STSwiftStringWords oldTitle =
+                        *(STSwiftStringWords *)(elem + 24);
+                    *(STSwiftStringWords *)(elem + 24) =
+                        bridgeString(names[idx]);
+                    if (bridgeRelease && oldTitle.w1)
+                        bridgeRelease((void *)oldTitle.w1);
+                    repaired = YES;
+                }
+                NSString *subtitle = STFVDecodeSwiftString(
+                    *(STSwiftStringWords *)(elem + 40));
+                if (!subtitle.length) {
+                    STSwiftStringWords oldSub =
+                        *(STSwiftStringWords *)(elem + 40);
+                    *(STSwiftStringWords *)(elem + 40) =
+                        bridgeString(subtitles[idx]);
+                    if (bridgeRelease && oldSub.w1)
+                        bridgeRelease((void *)oldSub.w1);
+                    repaired = YES;
+                }
+            }
+        }
+        if (offAll > 0 && offAll <= 4096) {
+            void **allPtr = (void **)(base + offAll);
+            uint64_t allCount = 0;
+            if (STFVArraySanity(*allPtr, &allCount)) {
+                NSMutableSet<NSString *> *inAll =
+                    [NSMutableSet set];
+                for (uint64_t e = 0; e < allCount; e++) {
+                    uint8_t *elem =
+                        (uint8_t *)*allPtr + 0x20 + e * 56;
+                    NSString *iconName = STFVDecodeSwiftString(
+                        *(STSwiftStringWords *)(elem + 8));
+                    if (iconName && [ids containsObject:iconName])
+                        [inAll addObject:iconName];
+                }
+                NSMutableArray<NSNumber *> *toAll =
+                    [NSMutableArray array];
+                for (NSUInteger i = 0; i < ids.count; i++)
+                    if (![inAll containsObject:ids[i]])
+                        [toAll addObject:@(i)];
+                if (toAll.count)
+                    STFVAppendTools(allPtr, metadata, toAll,
+                                    allocObject, swiftRelease,
+                                    bridgeString);
+            }
+        }
+        if (repaired && reload &&
+            [vc respondsToSelector:@selector(tableView)])
+            [[vc tableView] reloadData];
+    }
     if (present.count == ids.count) {
         static BOOL offeredWritten;
         if (!offeredWritten) {
@@ -2294,38 +2265,20 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
         return;
     }
     // 已保存名单里的进「已选择」（按保存顺序），其余进「待选择」。
-    // 首次迁移（STFVSsortDefaulted 未置位）且已保存名单里一个
-    // 咱们的都没有：八个默认全进「已选择」，呼出弧形即见；
-    // 主人之后拖回待选择保存才是不显示（迁移标记已置位）。
+    // 默认待选择：首次注入不替主人选，主人拖选并保存后才显示。
     NSArray<NSString *> *saved = STFVSavedSortNames();
-    BOOL defaulted = NO;
-    {
-        CFTypeRef cf = CFPreferencesCopyAppValue(
-            CFSTR("STFVSsortDefaulted"), ST_DOMAIN);
-        if (cf) defaulted = [CFBridgingRelease(cf) boolValue];
-    }
-    BOOL savedHasOurs = NO;
-    for (NSString *name in saved)
-        if ([ids containsObject:name]) { savedHasOurs = YES; break; }
-    BOOL defaultSelectAll = !defaulted && !savedHasOurs;
     NSMutableArray<NSNumber *> *toSelected = [NSMutableArray array];
     NSMutableArray<NSNumber *> *toPending = [NSMutableArray array];
-    if (defaultSelectAll) {
-        for (NSUInteger i = 0; i < ids.count; i++)
-            if (![present containsObject:ids[i]])
-                [toSelected addObject:@(i)];
-    } else {
-        for (NSString *name in saved) {
-            NSUInteger idx = [ids indexOfObject:name];
-            if (idx != NSNotFound && ![present containsObject:name] &&
-                ![toSelected containsObject:@(idx)])
-                [toSelected addObject:@(idx)];
-        }
-        for (NSUInteger i = 0; i < ids.count; i++)
-            if (![present containsObject:ids[i]] &&
-                ![toSelected containsObject:@(i)])
-                [toPending addObject:@(i)];
+    for (NSString *name in saved) {
+        NSUInteger idx = [ids indexOfObject:name];
+        if (idx != NSNotFound && ![present containsObject:name] &&
+            ![toSelected containsObject:@(idx)])
+            [toSelected addObject:@(idx)];
     }
+    for (NSUInteger i = 0; i < ids.count; i++)
+        if (![present containsObject:ids[i]] &&
+            ![toSelected containsObject:@(i)])
+            [toPending addObject:@(i)];
     BOOL okSelected = STFVAppendTools(selectedPtr, metadata, toSelected,
                                       allocObject, swiftRelease,
                                       bridgeString);
@@ -2333,9 +2286,6 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
                                      allocObject, swiftRelease,
                                      bridgeString);
     if (!okSelected && !okPending) return;
-    if (!defaulted)
-        CFPreferencesSetAppValue(CFSTR("STFVSsortDefaulted"),
-                                 kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesSetAppValue(CFSTR("STFVSsortOffered"),
                              kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);

@@ -295,7 +295,9 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         tableNames = [NSSet setWithArray:@[
-            @"STTriggerModeController", @"STFrameSettingsController",
+            @"STTriggerModeController",
+            @"STStatusBarLeftController", @"STStatusBarRightController",
+            @"STFrameSettingsController",
             @"STFrameLibraryController", @"STScrollshotFrameLibraryController",
             @"STWatermarkSettingsController",
             @"STWatermarkLibraryController",
@@ -759,6 +761,16 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 
 @interface STTriggerModeController : STSettingsTableController
+@end
+// 状态栏左右区域子页：父页行保留开关、点行进本页选该边
+// 点击/长按/左滑/右滑动作。左右分开类名，导航路径恢复
+// 按类名实例化时不丢是哪一边。
+@interface STStatusBarRegionController : STSettingsTableController
+- (NSInteger)side; // 0 左 / 1 右，子类定
+@end
+@interface STStatusBarLeftController : STStatusBarRegionController
+@end
+@interface STStatusBarRightController : STStatusBarRegionController
 @end
 @interface STOCRSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
@@ -3971,9 +3983,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 4; // iOS 原生 / 标准 / 即时 / 冻结
     if (section == 1) return 5; // 锁屏长按开关 / 秒数 / 标准 / 即时 / 冻结
-    // 状态栏：左开关 / 右开关 / 左宽度 / 右宽度 / 长按秒数 /
-    // 调试红框 / 点击 / 长按 / 左滑 / 右滑动作
-    return 10;
+    // 状态栏：左区域（开关+点进子页）/ 右区域（同）/ 左宽度 /
+    // 右宽度 / 长按秒数 / 调试红框。左右四手势动作在各自
+    // 子页里选，不再平铺八行。
+    return 6;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
     NSArray<NSString *> *titles = @[@"触发模式", @"锁屏键", @"状态栏"];
@@ -3997,6 +4010,37 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [toggle addTarget:self action:@selector(triggerSwitchChanged:)
      forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = toggle;
+    return cell;
+}
+// 区域行：开关保留在行上，右侧带箭头，点行（开关外）
+// 进该边子页选四手势动作。accessoryView 占了原生箭头
+// 位置，箭头自绘在开关右边。
+- (UITableViewCell *)regionSwitchCellTitle:(NSString *)title
+                                      icon:(NSString *)icon
+                                     color:(UIColor *)color
+                                        on:(BOOL)on tag:(NSInteger)tag {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = title;
+    content.image = STSettingIconNamedTinted(icon, 26.0, color);
+    cell.contentConfiguration = content;
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 72, 32)];
+    UISwitch *toggle = [UISwitch new];
+    toggle.on = on;
+    toggle.tag = tag;
+    toggle.accessibilityLabel = title;
+    [toggle addTarget:self action:@selector(triggerSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+    [box addSubview:toggle];
+    UILabel *chevron = [[UILabel alloc]
+        initWithFrame:CGRectMake(54, 0, 18, 32)];
+    chevron.text = @"›";
+    chevron.font = [UIFont systemFontOfSize:22 weight:UIFontWeightSemibold];
+    chevron.textColor = UIColor.tertiaryLabelColor;
+    chevron.textAlignment = NSTextAlignmentCenter;
+    [box addSubview:chevron];
+    cell.accessoryView = box;
     return cell;
 }
 // 滑杆行：锁屏长按秒数。
@@ -4066,22 +4110,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     cell.accessoryView = box;
     return cell;
 }
-// 手势动作行：右侧显示当前动作，点按弹列表选。
-- (UITableViewCell *)gestureActionCellTitle:(NSString *)title
-                                       icon:(NSString *)icon
-                                      color:(UIColor *)color
-                                     action:(NSInteger)action {
-    UITableViewCell *cell = [[UITableViewCell alloc]
-        initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = title;
-    content.image = STSettingIconNamedTinted(icon, 26.0, color);
-    content.secondaryText = STStatusBarActionTitles()[(NSUInteger)action];
-    content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
-    cell.contentConfiguration = content;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    return cell;
-}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     if (path.section == 0) {
@@ -4132,11 +4160,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (path.section == 2) {
         switch (path.row) {
             case 0:
-                return [self switchCellTitle:@"左侧区域" icon:@"moveh"
+                return [self regionSwitchCellTitle:@"左侧区域" icon:@"moveh"
                     color:UIColor.systemBlueColor
                     on:STStatusBarLeftEnabled() tag:2];
             case 1:
-                return [self switchCellTitle:@"右侧区域" icon:@"moveh"
+                return [self regionSwitchCellTitle:@"右侧区域" icon:@"moveh"
                     color:UIColor.systemTealColor
                     on:STStatusBarRightEnabled() tag:3];
             case 2:
@@ -4155,24 +4183,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                 return [self switchCellTitle:@"调试红框" icon:@"rect"
                     color:UIColor.systemRedColor
                     on:STStatusBarDebugFrame() tag:5];
-            case 6:
-                return [self gestureActionCellTitle:@"点击" icon:@"check"
-                    color:UIColor.systemOrangeColor
-                    action:STStatusBarAction(ST_STATUS_BAR_TAP_ACTION_KEY, 0)];
-            case 7:
-                return [self gestureActionCellTitle:@"长按" icon:@"progress"
-                    color:UIColor.systemIndigoColor
-                    action:STStatusBarAction(ST_STATUS_BAR_LONG_ACTION_KEY, 1)];
-            case 8:
-                return [self gestureActionCellTitle:@"左滑" icon:@"moveh"
-                    color:UIColor.systemPurpleColor
-                    action:STStatusBarAction(
-                        ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY, 0)];
             default:
-                return [self gestureActionCellTitle:@"右滑" icon:@"moveh"
-                    color:UIColor.systemPinkColor
-                    action:STStatusBarAction(
-                        ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY, 0)];
+                break;
         }
     }
     return [[UITableViewCell alloc]
@@ -4219,44 +4231,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         // 锁屏长按模式：行 2/3/4 = 标准 1 / 即时 2 / 冻结 3。
         CFPreferencesSetAppValue(ST_LOCK_LONG_MODE_KEY,
             (__bridge CFPropertyListRef)@(path.row - 1), ST_DOMAIN);
-    } else if (path.section == 2 && path.row >= 6 && path.row <= 9) {
-        // 状态栏四手势动作：行 6 点击 / 7 长按 / 8 左滑 / 9 右滑，
-        // 弹系统列表选动作（关闭/标准/即时/冻结/套壳/编辑/
-        // 历史/全屏翻译/全屏扫码/长截图），当前项带勾。
-        NSArray<NSString *> *gestures = @[@"点击", @"长按", @"左滑", @"右滑"];
-        CFStringRef keys[] = {ST_STATUS_BAR_TAP_ACTION_KEY,
-                              ST_STATUS_BAR_LONG_ACTION_KEY,
-                              ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY,
-                              ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY};
-        NSInteger defaults[] = {0, 1, 0, 0};
-        NSInteger idx = path.row - 6;
-        CFStringRef key = keys[idx];
-        NSInteger current = STStatusBarAction(key, defaults[idx]);
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:gestures[(NSUInteger)idx]
-            message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-        NSArray<NSString *> *titles = STStatusBarActionTitles();
-        for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
-            NSString *title = i == current
-                ? [@"✓ " stringByAppendingString:titles[(NSUInteger)i]]
-                : titles[(NSUInteger)i];
-            [alert addAction:[UIAlertAction actionWithTitle:title
-                style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) {
-                    CFPreferencesSetAppValue(key,
-                        (__bridge CFPropertyListRef)@(i), ST_DOMAIN);
-                    CFPreferencesAppSynchronize(ST_DOMAIN);
-                    STPost(ST_CHANGED);
-                    [table reloadData];
-                }]];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-            style:UIAlertActionStyleCancel handler:nil]];
-        alert.popoverPresentationController.sourceView =
-            [table cellForRowAtIndexPath:path];
-        alert.popoverPresentationController.sourceRect =
-            [table cellForRowAtIndexPath:path].bounds;
-        [self presentViewController:alert animated:YES completion:nil];
+    } else if (path.section == 2 && (path.row == 0 || path.row == 1)) {
+        // 左/右区域行：开关留在行上（点开关只开关），点行
+        // 其余位置进该边子页选点击/长按/左滑/右滑动作。
+        BOOL left = path.row == 0;
+        STStatusBarRegionController *child = left
+            ? [[STStatusBarLeftController alloc] init]
+            : [[STStatusBarRightController alloc] init];
+        STPushSettingsChild(self, child, left ? @"左侧区域" : @"右侧区域");
         return;
     } else {
         return; // 开关/滑杆行不走行选择
@@ -4265,6 +4247,88 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     STPost(ST_CHANGED);
     [table reloadData];
 }
+@end
+
+@implementation STStatusBarRegionController
+- (NSInteger)side { return 0; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = [self side] == 0 ? @"左侧区域" : @"右侧区域";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table
+    numberOfRowsInSection:(NSInteger)section { return 4; }
+- (NSString *)tableView:(UITableView *)table
+    titleForHeaderInSection:(NSInteger)section { return @"手势动作"; }
+- (UITableViewCell *)tableView:(UITableView *)table
+    cellForRowAtIndexPath:(NSIndexPath *)path {
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    NSArray<NSString *> *titles = @[@"点击", @"长按", @"左滑", @"右滑"];
+    NSArray<NSString *> *icons = @[@"check", @"progress", @"moveh", @"moveh"];
+    NSArray<UIColor *> *colors = @[
+        UIColor.systemOrangeColor, UIColor.systemIndigoColor,
+        UIColor.systemPurpleColor, UIColor.systemPinkColor];
+    NSInteger gesture = path.row;
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = titles[(NSUInteger)gesture];
+    content.image = STSettingIconNamedTinted(icons[(NSUInteger)gesture],
+        26.0, colors[(NSUInteger)gesture]);
+    NSInteger action = STStatusBarSideAction([self side], gesture);
+    content.secondaryText = STStatusBarActionTitles()[(NSUInteger)action];
+    content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+    cell.contentConfiguration = content;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    NSInteger side = [self side];
+    NSInteger gesture = path.row;
+    NSArray<NSString *> *gestures = @[@"点击", @"长按", @"左滑", @"右滑"];
+    NSString *title = [NSString stringWithFormat:@"%@%@",
+        side == 0 ? @"左侧" : @"右侧", gestures[(NSUInteger)gesture]];
+    CFStringRef key = STStatusBarSideActionKey(side, gesture);
+    NSInteger current = STStatusBarSideAction(side, gesture);
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSString *> *titles = STStatusBarActionTitles();
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+        NSString *item = i == current
+            ? [@"✓ " stringByAppendingString:titles[(NSUInteger)i]]
+            : titles[(NSUInteger)i];
+        [alert addAction:[UIAlertAction actionWithTitle:item
+            style:UIAlertActionStyleDefault
+            handler:^(__unused UIAlertAction *action) {
+                CFPreferencesSetAppValue(key,
+                    (__bridge CFPropertyListRef)@(i), ST_DOMAIN);
+                CFPreferencesAppSynchronize(ST_DOMAIN);
+                STPost(ST_CHANGED);
+                [table reloadData];
+            }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+    alert.popoverPresentationController.sourceView = cell ?: table;
+    alert.popoverPresentationController.sourceRect =
+        cell ? cell.bounds : table.bounds;
+    [self presentViewController:alert animated:YES completion:nil];
+}
+@end
+@implementation STStatusBarLeftController
+- (NSInteger)side { return 0; }
+@end
+@implementation STStatusBarRightController
+- (NSInteger)side { return 1; }
 @end
 
 // ------------------------------------------------ OCR / 翻译服务设置

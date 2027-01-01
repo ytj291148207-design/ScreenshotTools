@@ -516,7 +516,9 @@ static UIViewController *STSettingsPageForName(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         tableNames = [NSSet setWithArray:@[
-            @"STTriggerModeController", @"STFrameSettingsController",
+            @"STTriggerModeController",
+            @"STStatusBarLeftController", @"STStatusBarRightController",
+            @"STFrameSettingsController",
             @"STFrameLibraryController",
             @"STScrollshotFrameLibraryController",
             @"STWatermarkSettingsController",

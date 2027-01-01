@@ -321,10 +321,10 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_LOCK_LONG_DURATION_KEY CFSTR("STLockLongDuration")
 #define ST_LOCK_LONG_MODE_KEY CFSTR("STLockLongMode")
 // 状态栏区域触发（触发模式页「状态栏」组，夕熙定）：左右区域
-// 各自开关+宽度自定义，调试红框显示区域范围；四种手势
-// （点击/长按/左滑/右滑）各自选动作，默认只有左侧开、
-// 长按=标准模式，其余手势默认关闭不抢系统行为（点状态栏
-// 回顶、下拉通知照常，手势只观察不拦截触摸）。
+// 各自开关+宽度自定义，调试红框显示区域范围；左右区域各自
+// 独立选四种手势（点击/长按/左滑/右滑）的动作，互不影响，
+// 默认左右全关；打开区域后长按=标准模式，其余手势默认关闭
+// 不抢系统行为（点状态栏回顶、下拉通知照常，只观察不拦截）。
 // 动作值：0 关闭 / 1 标准 / 2 即时 / 3 冻结 / 4 套壳 /
 // 5 编辑 / 6 历史 / 7 全屏翻译 / 8 全屏扫码 / 9 长截图。
 #define ST_STATUS_BAR_LEFT_ENABLED_KEY CFSTR("STStatusBarLeftEnabled")
@@ -333,10 +333,20 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_STATUS_BAR_RIGHT_WIDTH_KEY CFSTR("STStatusBarRightWidth")
 #define ST_STATUS_BAR_DURATION_KEY CFSTR("STStatusBarLongDuration")
 #define ST_STATUS_BAR_DEBUG_KEY CFSTR("STStatusBarDebugFrame")
+// 旧版四手势全局动作键：只作左右独立键未写过时的初始兜底，
+// 升级后两边先沿用旧选择，之后在设置里改哪边只写哪边。
 #define ST_STATUS_BAR_TAP_ACTION_KEY CFSTR("STStatusBarTapAction")
 #define ST_STATUS_BAR_LONG_ACTION_KEY CFSTR("STStatusBarLongAction")
 #define ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY CFSTR("STStatusBarSwipeLeftAction")
 #define ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY CFSTR("STStatusBarSwipeRightAction")
+#define ST_STATUS_BAR_LEFT_TAP_ACTION_KEY CFSTR("STStatusBarLeftTapAction")
+#define ST_STATUS_BAR_LEFT_LONG_ACTION_KEY CFSTR("STStatusBarLeftLongAction")
+#define ST_STATUS_BAR_LEFT_SWIPE_LEFT_ACTION_KEY CFSTR("STStatusBarLeftSwipeLeftAction")
+#define ST_STATUS_BAR_LEFT_SWIPE_RIGHT_ACTION_KEY CFSTR("STStatusBarLeftSwipeRightAction")
+#define ST_STATUS_BAR_RIGHT_TAP_ACTION_KEY CFSTR("STStatusBarRightTapAction")
+#define ST_STATUS_BAR_RIGHT_LONG_ACTION_KEY CFSTR("STStatusBarRightLongAction")
+#define ST_STATUS_BAR_RIGHT_SWIPE_LEFT_ACTION_KEY CFSTR("STStatusBarRightSwipeLeftAction")
+#define ST_STATUS_BAR_RIGHT_SWIPE_RIGHT_ACTION_KEY CFSTR("STStatusBarRightSwipeRightAction")
 // 编辑工具（设置首页「编辑工具」页）：工具栏顺序存 STTool 代码排列
 // （默认 移动/涂鸦/箭头/打码/方框/高亮/文字/放大镜/裁切/撤销/重做/复制）；
 // 涂鸦自动修正默认开（苹果备忘录式）：手指按住停顿满设定秒数才把
@@ -1218,7 +1228,7 @@ static inline NSInteger STLockLongMode(void) {
     return (mode >= 1 && mode <= 3) ? mode : 1;
 }
 static inline BOOL STStatusBarLeftEnabled(void) {
-    return STFlag(ST_STATUS_BAR_LEFT_ENABLED_KEY, YES);
+    return STFlag(ST_STATUS_BAR_LEFT_ENABLED_KEY, NO);
 }
 static inline BOOL STStatusBarRightEnabled(void) {
     return STFlag(ST_STATUS_BAR_RIGHT_ENABLED_KEY, NO);
@@ -1242,6 +1252,40 @@ static inline NSInteger STStatusBarAction(CFStringRef key,
                                           NSInteger defaultAction) {
     NSInteger action = (NSInteger)STFloatValue(key, defaultAction);
     return (action >= 0 && action <= 9) ? action : defaultAction;
+}
+// side：0 左 / 1 右；gesture：0 点击 / 1 长按 / 2 左滑 / 3 右滑。
+static inline CFStringRef STStatusBarSideActionKey(NSInteger side,
+                                                   NSInteger gesture) {
+    CFStringRef keys[2][4] = {
+        {ST_STATUS_BAR_LEFT_TAP_ACTION_KEY,
+         ST_STATUS_BAR_LEFT_LONG_ACTION_KEY,
+         ST_STATUS_BAR_LEFT_SWIPE_LEFT_ACTION_KEY,
+         ST_STATUS_BAR_LEFT_SWIPE_RIGHT_ACTION_KEY},
+        {ST_STATUS_BAR_RIGHT_TAP_ACTION_KEY,
+         ST_STATUS_BAR_RIGHT_LONG_ACTION_KEY,
+         ST_STATUS_BAR_RIGHT_SWIPE_LEFT_ACTION_KEY,
+         ST_STATUS_BAR_RIGHT_SWIPE_RIGHT_ACTION_KEY}};
+    if (side < 0 || side > 1 || gesture < 0 || gesture > 3)
+        return ST_STATUS_BAR_LEFT_TAP_ACTION_KEY;
+    return keys[side][gesture];
+}
+static inline NSInteger STStatusBarSideAction(NSInteger side,
+                                              NSInteger gesture) {
+    NSInteger defaultAction = gesture == 1 ? 1 : 0;
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        STStatusBarSideActionKey(side, gesture), ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class]) {
+        NSInteger action = [value integerValue];
+        return (action >= 0 && action <= 9) ? action : defaultAction;
+    }
+    // 独立键没写过：沿用旧全局选择，两边初始一致，改一边后
+    // 另一边仍读旧值不受影响。
+    CFStringRef legacyKeys[4] = {
+        ST_STATUS_BAR_TAP_ACTION_KEY, ST_STATUS_BAR_LONG_ACTION_KEY,
+        ST_STATUS_BAR_SWIPE_LEFT_ACTION_KEY,
+        ST_STATUS_BAR_SWIPE_RIGHT_ACTION_KEY};
+    if (gesture < 0 || gesture > 3) return defaultAction;
+    return STStatusBarAction(legacyKeys[gesture], defaultAction);
 }
 static inline NSArray<NSString *> *STStatusBarActionTitles(void) {
     return @[@"关闭", @"标准模式", @"即时模式", @"冻结模式",
