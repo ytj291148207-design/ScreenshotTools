@@ -7806,7 +7806,23 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
         if (!strong || generation != strong->_ocrGeneration) return;
         [strong hideScanLine];
         strong->_ocrInFlight = NO; // 先清再呈现（呈现会作废代次）
-        if (text.length)
+        if (text.length && STOCRAutoCopyEnabled()) {
+            // 识别自动复制（夕熙定）：直接复制不弹卡片。
+            // 只在 OCR 入口生效，翻译入口 runTranslate 不走
+            // 这里、照常弹卡片。回退说明（百度/腾讯没密钥或
+            // 失败回退系统 Vision）不许吞：先出「已复制」
+            // 胶囊，说明随后接上（各自受复制/回退提示开关管）。
+            UIPasteboard.generalPasteboard.string = text;
+            [strong showSuccessToast:@"已复制"];
+            if (message.length) {
+                NSString *notice = message;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(1.8 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    [weakSelf showProgressToast:notice];
+                });
+            }
+        } else if (text.length)
             [strong showOCRResult:text translated:nil notice:message];
         else if (message.length) [strong showToast:message];
     });

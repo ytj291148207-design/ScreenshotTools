@@ -763,6 +763,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @interface STOCRSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
 @property(nonatomic, strong) UISwitch *filterSpacesSwitch;
+@property(nonatomic, strong) UISwitch *autoCopySwitch;
 @end
 @interface STTranslateSettingsController : STSettingsTableController
 @property(nonatomic) BOOL testRunning;
@@ -3615,15 +3616,19 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
         // （套壳去向/扫码打开等）不在此列，照常弹。
         // 行序按标题字数短上长下（夕熙定），同字数保持原相对序；
-        // 与 STNoticeCategoryKeys() 同序，开关按下标对齐分类。
+        // OCR识别/翻译识别排失败提示正下方（夕熙定）。与
+        // STNoticeCategoryKeys() 同序，开关按下标对齐分类。
         NSArray<NSString *> *titles = @[@"复制提示", @"保存提示",
             @"套壳提示", @"回退提示", @"失败提示",
+            @"OCR识别提示", @"翻译识别提示",
             @"历史贴图删除提示", @"已是目标语言无需翻译提示"];
         NSArray<NSString *> *icons = @[@"copy", @"save", @"frame",
-            @"undo", @"warning", @"close", @"info"];
+            @"undo", @"warning", @"ocr", @"translate",
+            @"close", @"info"];
         NSArray<UIColor *> *colors = @[UIColor.systemBlueColor,
             UIColor.systemGreenColor, UIColor.systemOrangeColor,
             UIColor.systemPurpleColor, UIColor.systemPinkColor,
+            UIColor.systemBlueColor, UIColor.systemGreenColor,
             UIColor.systemRedColor, UIColor.systemGrayColor];
         NSUInteger row = (NSUInteger)path.row;
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
@@ -4647,11 +4652,16 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     self.filterSpacesSwitch.accessibilityLabel = @"自动过滤空格";
     [self.filterSpacesSwitch addTarget:self action:@selector(filterSpacesChanged:)
                       forControlEvents:UIControlEventValueChanged];
+    self.autoCopySwitch = [UISwitch new];
+    self.autoCopySwitch.accessibilityLabel = @"识别自动复制";
+    [self.autoCopySwitch addTarget:self action:@selector(autoCopyChanged:)
+                  forControlEvents:UIControlEventValueChanged];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     self.filterSpacesSwitch.on = STOCRFilterSpacesEnabled();
+    self.autoCopySwitch.on = STOCRAutoCopyEnabled();
 }
 - (void)filterSpacesChanged:(UISwitch *)sender {
     CFPreferencesSetAppValue(ST_OCR_FILTER_SPACES_KEY,
@@ -4659,10 +4669,16 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
 }
+- (void)autoCopyChanged:(UISwitch *)sender {
+    CFPreferencesSetAppValue(ST_OCR_AUTO_COPY_KEY,
+        sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return (NSInteger)STOCRServiceTitles().count + 1;
+        case 0: return (NSInteger)STOCRServiceTitles().count + 2;
         case 1: return 1;
         case 2: return 4; // 百度 OCR：密钥两行 + 获取API + 获取教程
         default: return 3; // 腾讯 OCR：密钥两行 + 获取API
@@ -4680,15 +4696,23 @@ static UITableViewCell *STServiceTestCell(NSString *title, BOOL running) {
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     switch (path.section) {
         case 0: {
-            if (path.row == (NSInteger)STOCRServiceTitles().count) {
+            if (path.row >= (NSInteger)STOCRServiceTitles().count) {
+                // 服务列表下两行开关：自动过滤空格 / 识别自动
+                // 复制（开时 OCR 识别完直接复制、不弹卡片，
+                // 翻译弹卡片不受影响，夕熙定）。
+                BOOL autoCopy =
+                    path.row > (NSInteger)STOCRServiceTitles().count;
                 UITableViewCell *cell = [[UITableViewCell alloc]
                     initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
                 UIListContentConfiguration *content = [cell defaultContentConfiguration];
-                content.text = @"自动过滤空格";
-                content.image = STSettingIconNamedTinted(@"ocr", 26.0,
-                                                         UIColor.systemIndigoColor);
+                content.text = autoCopy ? @"识别自动复制" : @"自动过滤空格";
+                content.image = STSettingIconNamedTinted(
+                    autoCopy ? @"copy" : @"ocr", 26.0,
+                    autoCopy ? UIColor.systemBlueColor
+                             : UIColor.systemIndigoColor);
                 cell.contentConfiguration = content;
-                cell.accessoryView = self.filterSpacesSwitch;
+                cell.accessoryView = autoCopy ? self.autoCopySwitch
+                                              : self.filterSpacesSwitch;
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 return cell;
             }

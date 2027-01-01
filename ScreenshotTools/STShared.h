@@ -877,6 +877,7 @@ static inline UIColor *STContrastingForegroundColor(UIColor *background) {
 #define ST_OCR_TENCENT_SECRET_ID_KEY CFSTR("STOCRTencentSecretId")
 #define ST_OCR_TENCENT_SECRET_KEY_KEY CFSTR("STOCRTencentSecretKey")
 #define ST_OCR_FILTER_SPACES_KEY CFSTR("STOCRFilterSpaces")
+#define ST_OCR_AUTO_COPY_KEY CFSTR("STOCRAutoCopy")
 #define ST_TRANSLATE_SERVICE_KEY CFSTR("STTranslateService")
 #define ST_TRANSLATE_TARGET_KEY CFSTR("STTranslateTarget")
 #define ST_TRANSLATE_TARGET_AUTO_DEFAULT_KEY CFSTR("STTranslateTargetAutoDefaultV1")
@@ -1159,6 +1160,14 @@ static inline BOOL STRawEnabled(CFStringRef key) {
 static inline BOOL STOCRFilterSpacesEnabled(void) {
     return STFlag(ST_OCR_FILTER_SPACES_KEY, NO);
 }
+// OCR 识别自动复制（默认关，夕熙定）：开时点 OCR 识别完直接
+// 把文字复制到粘贴板、不弹结果卡片。只管 OCR 入口
+// （runOCR：动作条/底部/贴图长按），翻译入口（runTranslate
+// 选区翻译、全屏翻译）照常弹卡片/原位译文，不受影响；
+// 设置页识别测试也不受影响。识别失败/回退说明照常提示。
+static inline BOOL STOCRAutoCopyEnabled(void) {
+    return STFlag(ST_OCR_AUTO_COPY_KEY, NO);
+}
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
 FOUNDATION_EXPORT void STSetForcedActiveState(BOOL forced);
@@ -1204,16 +1213,20 @@ static inline CGFloat STDoodleAutoCorrectDelay(void) {
 // save 保存（已保存到相册）、frame 套壳（已套壳…/录屏套壳
 // 完成/已取消套壳）、fallback 回退（已改用/已走/失败已用…）、
 // failure 失败（失败/
-// 无法/未安装/不支持/未填写等）、delete 历史贴图删除（已删除）、
-// other 已是目标语言无需翻译（目标语言等没归类的）。进行中提示（识别中…/翻译中…/处理中…）不设开关、
-// 照常显示（夕熙定删进行中提示开关）。需用户选择的弹窗（套壳去向/扫码打开/目标语言
-// 选择/BGM 选择）和设置页里的测试结果不算提示，不受开关管。
+// 无法/未安装/不支持/未填写等）、ocr OCR识别（识别中…）、
+// translate 翻译识别（翻译中…）、delete 历史贴图删除（已删除）、
+// other 已是目标语言无需翻译（目标语言等没归类的）。其余进行中
+// 提示（处理中…/生成中…等）不设开关、照常显示。需用户选择的
+// 弹窗（套壳去向/扫码打开/目标语言选择/BGM 选择）和设置页里
+// 的测试结果不算提示，不受开关管。
 // 顺序与口味调节「提示」卡片行序一致：标题字数短上长下
-// （夕熙定），设置页标题/图标/颜色数组按同序对齐，改行名
-// 长度或增删开关时两边一起调。
+// （夕熙定），OCR识别/翻译识别排失败提示正下方（夕熙定），
+// 设置页标题/图标/颜色数组按同序对齐，改行名长度或增删
+// 开关时两边一起调。
 static inline NSArray<NSString *> *STNoticeCategoryKeys(void) {
     return @[@"copy", @"save", @"frame",
-             @"fallback", @"failure", @"delete", @"other"];
+             @"fallback", @"failure", @"ocr", @"translate",
+             @"delete", @"other"];
 }
 static inline BOOL STNoticeEnabled(NSString *category) {
     STSyncPreferences();
@@ -1230,6 +1243,11 @@ static inline NSString *STNoticeCategoryForText(NSString *text) {
         [text containsString:@"失败,已用"] ||
         [text containsString:@"未走"])
         return @"fallback";
+    // OCR/翻译识别进行中胶囊各有开关（夕熙定）：只认以
+    // 识别中…/翻译中…结尾的进行中文案；带回退措辞的
+    // （已走…翻译中…）已在上面归回退，不被这里抢走。
+    if ([text hasSuffix:@"识别中…"]) return @"ocr";
+    if ([text hasSuffix:@"翻译中…"]) return @"translate";
     // progress 仅作内部识别（无开关，见 STNoticeAllowedForText）。
     if ([text hasSuffix:@"…"] ||
         [text containsString:@"处理中"] ||

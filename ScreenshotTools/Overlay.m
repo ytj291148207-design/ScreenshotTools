@@ -272,7 +272,9 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STNotice_copy", @"STNotice_save",
                                   @"STNotice_frame", @"STNotice_delete",
                                   @"STNotice_fallback", @"STNotice_failure",
-                                  @"STNotice_other", @"STHistoryRetainCount"];
+                                  @"STNotice_ocr", @"STNotice_translate",
+                                  @"STNotice_other", @"STHistoryRetainCount",
+                                  @"STOCRAutoCopy"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {
@@ -972,16 +974,19 @@ void STHandleURLKind(NSInteger kind) {
 // SortToolsVC（UITableViewController）字段 allTools/plistKey/
 // pendingTools/selectedTools，元素 FVToolsInfo{icon:UIImage?,
 // iconName:String, iconTitle:String, iconSubtitle:String} 步长 56。
-// arc 页 plistKey=@"sortArcTools" 两段「已选择/待选择」，保存
+// arc 页 plistKey 来自 specifier 的 key（包内无 sortArcTools 字
+// 符串，#419 按此判断必然失败；运行时 bridge 解码真值并存自家
+// 偏好 STFVSsortPlistKey，SpringBoard 按真键读名单），两段
+// 「已选择/待选择」，保存
 // updateSortList 把 selectedTools 的 iconName 数组写进
 // /var/mobile/Library/Preferences/com.be-huge.floating-view-prefs.plist
-// 的 sortArcTools 键并发 Darwin 通知。分区/弧形构建都是按 iconName
+// 该键并发 Darwin 通知。分区/弧形构建都是按 iconName
 // 查它写死的工具字典，未知名字查不到就跳过、不崩。故咱们在设置
 // 进程钩 SortToolsVC loadView，把八个工具按已保存名单塞进
 // selected/pending（见 STFVInjectSortTools），主人拖动排序保存走
 // 它原生逻辑；SpringBoard 外圈按键只显示已选中的咱们工具、按保存
-// 顺序排。sortArcTools 键还不存在（从没保存过排序）时八个全显示，
-// 保 #418 行为；一旦保存过就严格按已选显示，一个没选就不显示。
+// 顺序排。名单里一个咱们的都没有且排序页还没塞成功过时八个
+// 全显示；塞过之后严格按已选显示，一个没选就不显示。
 #import "STMingCuteIcons.h"
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -1002,7 +1007,7 @@ static NSArray<NSString *> *STFVToolIconKeys(void) {
     return @[@"longshot", @"frame", @"edit", @"translate",
              @"fullscreen", @"pin", @"snowflake", @"qrcode"];
 }
-// 排序页 iconName（持久 ID，进 sortArcTools 名单；≤15 字节可走
+// 排序页 iconName（持久 ID，进已选名单；≤15 字节可走
 // Swift small string 编码，见 STFVSmallString）。
 static NSArray<NSString *> *STFVToolIDs(void) {
     return @[@"st_longshot", @"st_frame", @"st_edit", @"st_translate",
@@ -1029,17 +1034,34 @@ static NSString *const STFV_PREFS_DOMAIN =
     @"com.be-huge.floating-view-prefs";
 
 // 读它保存的已选 iconName 名单；键不存在返回 nil（与空名单区分）。
+// 真键名由设置进程注入时捕获存自家偏好；还没捕获到时按
+// specifier key 口径猜 @"SortToolsVC"（staticTextCell 前缀），
+// 再兜底旧猜测 sortArcTools。
 static NSArray<NSString *> *STFVSavedSortNames(void) {
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    CFTypeRef captured = CFPreferencesCopyAppValue(
+        CFSTR("STFVSsortPlistKey"), ST_DOMAIN);
+    if (captured) {
+        id key = CFBridgingRelease(captured);
+        if ([key isKindOfClass:NSString.class] &&
+            [key length])
+            [keys addObject:key];
+    }
+    [keys addObject:@"SortToolsVC"];
+    [keys addObject:@"sortArcTools"];
     NSDictionary *dict =
         [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
-    id value = dict[@"sortArcTools"];
-    if (![value isKindOfClass:NSArray.class]) {
-        CFTypeRef cf = CFPreferencesCopyAppValue(
-            CFSTR("sortArcTools"),
-            (__bridge CFStringRef)STFV_PREFS_DOMAIN);
-        if (cf) {
-            value = CFBridgingRelease(cf);
+    id value = nil;
+    for (NSString *key in keys) {
+        value = dict[key];
+        if (![value isKindOfClass:NSArray.class]) {
+            CFTypeRef cf = CFPreferencesCopyAppValue(
+                (__bridge CFStringRef)key,
+                (__bridge CFStringRef)STFV_PREFS_DOMAIN);
+            if (cf) value = CFBridgingRelease(cf);
         }
+        if ([value isKindOfClass:NSArray.class]) break;
+        value = nil;
     }
     if (![value isKindOfClass:NSArray.class]) return nil;
     NSMutableArray<NSString *> *names = [NSMutableArray array];
@@ -1054,14 +1076,42 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
     static NSArray<NSNumber *> *cached;
     static time_t cachedMtime;
     static off_t cachedSize = -1;
-    struct stat st;
+    struct stat st = {0};
     BOOL hasStat = stat(STFV_PREFS_PATH.UTF8String, &st) == 0;
+    struct stat ownSt;
+    BOOL hasOwn = stat("/var/mobile/Library/Preferences/"
+                       "com.netskao.screenshottools.plist",
+                       &ownSt) == 0;
+    if (hasOwn) {
+        st.st_mtime += ownSt.st_mtime;
+        st.st_size += ownSt.st_size;
+    }
     if (cached && hasStat && st.st_mtime == cachedMtime &&
         st.st_size == cachedSize)
         return cached;
     NSArray<NSString *> *saved = STFVSavedSortNames();
     NSMutableArray<NSNumber *> *indexes = [NSMutableArray array];
-    if (!saved) {
+    // 名单里一个咱们的都没有、且排序页还没成功塞过（主人从没
+    // 机会选）：八个全显示。塞过之后（STFVSsortOffered）严格
+    // 按已选，主人全拖回待选择保存就一个不显示。
+    BOOL offered = NO;
+    {
+        CFTypeRef cf = CFPreferencesCopyAppValue(
+            CFSTR("STFVSsortOffered"), ST_DOMAIN);
+        if (cf) {
+            offered = [CFBridgingRelease(cf) boolValue];
+        }
+    }
+    BOOL savedHasOurs = NO;
+    if (saved) {
+        NSArray<NSString *> *ids0 = STFVToolIDs();
+        for (NSString *name in saved)
+            if ([ids0 containsObject:name]) {
+                savedHasOurs = YES;
+                break;
+            }
+    }
+    if (!saved || (!savedHasOurs && !offered)) {
         for (NSInteger i = 0; i < 8; i++) [indexes addObject:@(i)];
     } else {
         NSArray<NSString *> *ids = STFVToolIDs();
@@ -1488,6 +1538,30 @@ static void STFVHookDidMoveToWindow(id self, SEL _cmd) {
     } @catch (__unused NSException *e) {}
 }
 
+// 类自己没重写的方法（FVArcContainerView 的 layoutSubviews/
+// didMoveToWindow、SortToolsVC 的 viewWillAppear:，反编译方法表
+// 实证）不能直接 MSHookMessageEx：ElleKit/substrate 对继承方法
+// 可能挂到父类或挂不上，#419 八个功能两处都没见。自己没实现
+// 就 class_addMethod 只加到这个类，原实现取父类的。
+static BOOL STFVHookMethod(Class cls, SEL sel, IMP hook, IMP *orig) {
+    if (!cls || !sel || !hook) return NO;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL own = NO;
+    for (unsigned int i = 0; i < count; i++)
+        if (method_getName(methods[i]) == sel) own = YES;
+    free(methods);
+    if (own) {
+        MSHookMessageEx(cls, sel, hook, orig);
+        return YES;
+    }
+    Method inherited = class_getInstanceMethod(cls, sel);
+    if (!inherited) return NO;
+    if (orig) *orig = method_getImplementation(inherited);
+    return class_addMethod(cls, sel, hook,
+                           method_getTypeEncoding(inherited));
+}
+
 static void STInstallFloatingViewTools(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -1495,12 +1569,12 @@ static void STInstallFloatingViewTools(void) {
     if (!cls) cls = NSClassFromString(@"floatingView.FVArcContainerView");
     if (!cls) return; // 没装 floatingView：调用方延时重试几轮后放弃
     installed = YES;
-    MSHookMessageEx(cls, @selector(layoutSubviews),
-                    (IMP)STFVHookLayoutSubviews,
-                    (IMP *)&STFVOrigLayoutSubviews);
-    MSHookMessageEx(cls, @selector(didMoveToWindow),
-                    (IMP)STFVHookDidMoveToWindow,
-                    (IMP *)&STFVOrigDidMoveToWindow);
+    STFVHookMethod(cls, @selector(layoutSubviews),
+                   (IMP)STFVHookLayoutSubviews,
+                   (IMP *)&STFVOrigLayoutSubviews);
+    STFVHookMethod(cls, @selector(didMoveToWindow),
+                   (IMP)STFVHookDidMoveToWindow,
+                   (IMP *)&STFVOrigDidMoveToWindow);
     NSLog(@"[ScreenshotTools] floatingView arc tools hooked");
 }
 
@@ -1533,9 +1607,26 @@ static STSwiftStringWords STFVSmallString(NSString *s) {
     return out;
 }
 
-// 只认 small string 与 immortal 字面量（它写死的 iconName/plistKey
-// 就这两种）；认不出返回 nil，调用方放弃注入。
+// Swift String 解码走官方 bridge（small/immortal/bridged 全认），
+// 手工解码只作 bridge 符号缺失时兜底。bridge 返回不释放（小
+// 泄漏换不崩），拷贝一份回来。
+typedef NSString *(*STBridgeToObjCFn)(uint64_t, uint64_t);
 static NSString *STFVDecodeSwiftString(STSwiftStringWords s) {
+    static STBridgeToObjCFn bridgeToObjC;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        bridgeToObjC = (STBridgeToObjCFn)dlsym(
+            RTLD_DEFAULT,
+            "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    });
+    if (bridgeToObjC) {
+        @try {
+            NSString *str = bridgeToObjC(s.w0, s.w1);
+            if ([str isKindOfClass:NSString.class])
+                return [str copy];
+        } @catch (__unused NSException *e) {}
+        return nil;
+    }
     if ((s.w1 >> 60) == 0xE) { // small string
         NSUInteger len = (s.w1 >> 56) & 0xF;
         if (len > 15) return nil;
@@ -1610,7 +1701,7 @@ static BOOL STFVAppendTools(void **arrayPtr, void *metadata,
     return YES;
 }
 
-static void STFVInjectSortTools(id vc) {
+static void STFVInjectSortTools(id vc, BOOL reload) {
     Class cls = [vc class];
     unsigned int ivarCount = 0;
     Ivar *ivars = class_copyIvarList(cls, &ivarCount);
@@ -1626,16 +1717,44 @@ static void STFVInjectSortTools(id vc) {
             offPlistKey = ivar_getOffset(ivars[i]);
     }
     free(ivars);
+    // Swift ivar 偏移含父类 UITableViewController 尺寸，可超
+    // 512（#419 上限 512 可能直接误杀）；放宽到 4096 仍防野值。
     if (offPending <= 0 || offSelected <= 0 || offPlistKey <= 0 ||
-        offPending > 512 || offSelected > 512 || offPlistKey > 512)
+        offPending > 4096 || offSelected > 4096 ||
+        offPlistKey > 4096)
         return;
     uint8_t *base = (__bridge void *)vc;
     STSwiftStringWords plistKey =
         *(STSwiftStringWords *)(base + offPlistKey);
-    // 只进 arc 工具排序页；它别的排序页（单段）不塞。
-    if (![STFVDecodeSwiftString(plistKey)
-            isEqualToString:@"sortArcTools"])
+    NSString *plistKeyStr = STFVDecodeSwiftString(plistKey);
+    NSString *title = [vc respondsToSelector:@selector(title)]
+        ? [vc title] : nil;
+    // 只进 arc 工具排序页（标题 arc工具栏排序）；三屏工具栏
+    // 排序同类不同页不塞。plistKey 真值捕获存自家偏好，
+    // SpringBoard 按真键读已选名单。
+    BOOL isArcPage =
+        [title.lowercaseString containsString:@"arc"] ||
+        [plistKeyStr.lowercaseString containsString:@"arc"] ||
+        [plistKeyStr isEqualToString:@"SortToolsVC"];
+    if (!isArcPage) {
+        static BOOL loggedSkip = NO;
+        if (!loggedSkip) {
+            loggedSkip = YES;
+            NSLog(@"[ScreenshotTools] floatingView sort skip "
+                  @"title=%@ plistKey=%@", title, plistKeyStr);
+        }
         return;
+    }
+    if (plistKeyStr.length) {
+        static NSString *capturedKey;
+        if (![capturedKey isEqualToString:plistKeyStr]) {
+            capturedKey = [plistKeyStr copy];
+            CFPreferencesSetAppValue(
+                CFSTR("STFVSsortPlistKey"),
+                (__bridge CFStringRef)plistKeyStr, ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+        }
+    }
     void **pendingPtr = (void **)(base + offPending);
     void **selectedPtr = (void **)(base + offSelected);
     uint64_t pendingCount = 0, selectedCount = 0;
@@ -1678,7 +1797,16 @@ static void STFVInjectSortTools(id vc) {
                 [present addObject:iconName];
         }
     }
-    if (present.count == ids.count) return;
+    if (present.count == ids.count) {
+        static BOOL offeredWritten;
+        if (!offeredWritten) {
+            offeredWritten = YES;
+            CFPreferencesSetAppValue(CFSTR("STFVSsortOffered"),
+                                     kCFBooleanTrue, ST_DOMAIN);
+            CFPreferencesAppSynchronize(ST_DOMAIN);
+        }
+        return;
+    }
     // 已保存名单里的进「已选择」（按保存顺序），其余进「待选择」。
     NSArray<NSString *> *saved = STFVSavedSortNames();
     NSMutableArray<NSNumber *> *toSelected = [NSMutableArray array];
@@ -1700,7 +1828,10 @@ static void STFVInjectSortTools(id vc) {
                                      allocObject, swiftRelease,
                                      bridgeString);
     if (!okSelected && !okPending) return;
-    if ([vc respondsToSelector:@selector(tableView)]) {
+    CFPreferencesSetAppValue(CFSTR("STFVSsortOffered"),
+                             kCFBooleanTrue, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    if (reload && [vc respondsToSelector:@selector(tableView)]) {
         UITableView *table = [vc tableView];
         [table reloadData];
     }
@@ -1713,8 +1844,28 @@ static void STFVInjectSortTools(id vc) {
 static void (*STFVOrigSortLoadView)(id, SEL);
 static void STFVHookSortLoadView(id self, SEL _cmd) {
     STFVOrigSortLoadView(self, _cmd);
-    @try { STFVInjectSortTools(self); }
+    @try { STFVInjectSortTools(self, YES); }
     @catch (__unused NSException *e) {}
+}
+static void (*STFVOrigSortViewWillAppear)(id, SEL, BOOL);
+static void STFVHookSortViewWillAppear(id self, SEL _cmd,
+                                       BOOL animated) {
+    STFVOrigSortViewWillAppear(self, _cmd, animated);
+    @try { STFVInjectSortTools(self, YES); }
+    @catch (__unused NSException *e) {}
+}
+// 它的 loadView 异步（后台拼名单、回主线程 reload）填充
+// pending/selected，loadView 后立刻塞会被异步结果整包覆盖
+// （#419 排序页没见八个的主因）。数据源每次被问行数前都
+// 检查补塞（已塞过直接返回），异步覆盖后下一次 reload 的
+// 行数查询即补回；此处不 reload 防递归。
+static NSInteger (*STFVOrigSortNumberOfRows)(id, SEL, id, NSInteger);
+static NSInteger STFVHookSortNumberOfRows(id self, SEL _cmd,
+                                          id tableView,
+                                          NSInteger section) {
+    @try { STFVInjectSortTools(self, NO); }
+    @catch (__unused NSException *e) {}
+    return STFVOrigSortNumberOfRows(self, _cmd, tableView, section);
 }
 
 void STInstallFloatingViewSortTools(void) {
@@ -1751,9 +1902,16 @@ void STInstallFloatingViewSortTools(void) {
     }
     if (![cls isSubclassOfClass:UITableViewController.class]) return;
     installed = YES;
-    MSHookMessageEx(cls, @selector(loadView),
-                    (IMP)STFVHookSortLoadView,
-                    (IMP *)&STFVOrigSortLoadView);
+    STFVHookMethod(cls, @selector(loadView),
+                   (IMP)STFVHookSortLoadView,
+                   (IMP *)&STFVOrigSortLoadView);
+    STFVHookMethod(cls, @selector(viewWillAppear:),
+                   (IMP)STFVHookSortViewWillAppear,
+                   (IMP *)&STFVOrigSortViewWillAppear);
+    STFVHookMethod(cls,
+                   @selector(tableView:numberOfRowsInSection:),
+                   (IMP)STFVHookSortNumberOfRows,
+                   (IMP *)&STFVOrigSortNumberOfRows);
     NSLog(@"[ScreenshotTools] floatingView sort tools hooked");
 }
 
