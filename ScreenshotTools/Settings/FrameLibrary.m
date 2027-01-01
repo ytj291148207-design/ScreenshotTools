@@ -100,11 +100,25 @@ static BOOL STPreviewHiding;
 static CGRect STPreviewFittedRect(CGSize imageSize, UIView *host) {
     CGRect bounds = host.bounds;
     UIEdgeInsets safe = host.safeAreaInsets;
+    // 整个机壳完整显示、四边留边：左右各留屏宽 10%、上
+    // 下各留屏高 10%（且不侵入安全区），底部在 10% 之外
+    // 再留素材名一行（间距 14 + 行高 22，同
+    // STPreviewNameRect）。框内 aspectFit 等比缩放，永不
+    // 铺满、永不裁切；某一边先到限时另一边边距只会更大。
+    CGFloat insetX = MAX(bounds.size.width * 0.10,
+                         MAX(safe.left, safe.right));
+    CGFloat insetTop = MAX(bounds.size.height * 0.10, safe.top);
+    CGFloat insetBottom = MAX(bounds.size.height * 0.10,
+                              safe.bottom) + 14.0 + 22.0;
+    CGFloat maxW = MAX(bounds.size.width - insetX * 2.0, 48.0);
+    CGFloat boxH = MAX(bounds.size.height - insetTop - insetBottom,
+                       48.0);
+    // 高素材不比旧版（安全区高 - 132）更大，免得按 10%
+    // 重算后反而更铺满；旧上限更小时在框内居中，上下
+    // 边距随之大于 10%。
     CGFloat availH = bounds.size.height - safe.top - safe.bottom;
-    CGFloat maxW = MAX(bounds.size.width - 48.0, 48.0);
-    // 上下各留边距，底部再留素材名一行。
-    CGFloat maxH = MAX(availH - 132.0, 48.0);
-    CGSize size = CGSizeMake(48, 48);
+    CGFloat maxH = MIN(boxH, MAX(availH - 132.0, 48.0));
+    CGSize size = CGSizeMake(MIN(48.0, maxW), MIN(48.0, maxH));
     if (imageSize.width > 0 && imageSize.height > 0) {
         CGFloat scale = MIN(maxW / imageSize.width,
                             maxH / imageSize.height);
@@ -112,7 +126,7 @@ static CGRect STPreviewFittedRect(CGSize imageSize, UIView *host) {
                           imageSize.height * scale);
     }
     return CGRectMake((bounds.size.width - size.width) / 2.0,
-                      safe.top + (availH - size.height) / 2.0 - 18.0,
+                      insetTop + (boxH - size.height) / 2.0,
                       size.width, size.height);
 }
 static CGRect STPreviewNameRect(CGRect imageRect, UIView *host) {
@@ -273,23 +287,53 @@ void STShowSettingsFrameMaterialPreview(
         }
     });
 }
+// 递归摘一棵视图子树的长按竞争者。2027-01-02 07:22
+// Preferences .ips：UIGestureRecognizerTarget _sendAction →
+// QuickPrefs.dylib+0x9348 → 转发 → UIResponder
+// doesNotRecognizeSelector，栈上无本 bundle——崩的是第三方
+// 后挂的长按手势，其 handler 按 PSTableCell/PSListController
+// 的 specifier 路子发消息，本页是无 specifier 的普通
+// UITableViewCell，必然转发失败。旧版只摘 table 本身的
+// 手势/交互，挂在 cell、contentView、accessory（ⓘ）子树
+// 上的、以及出现之后才挂的（willDisplay/layout/异步）
+// 全漏。摘前先 enabled=NO：同一实例被对方重新挂回时
+// 仍是禁用态，不靠摘除时机赌。只摘 UILongPress 类（含
+// 子类）与上下文菜单/拖放交互；tap、滚动/右滑的 pan、
+// ⓘ 的 UIButton touchUpInside 都不碰，短按选用、右滑
+// 删除、滚动照常。本页子树无文本框，不存在误摘编辑菜单
+// 长按的问题。
+static void STStripLongPressCompetitorsInView(
+    UIView *view, UIGestureRecognizer *keepGesture) {
+    if (!view) return;
+    for (id<UIInteraction> interaction in [view.interactions copy]) {
+        if ([interaction isKindOfClass:UIContextMenuInteraction.class] ||
+            [interaction isKindOfClass:UIDragInteraction.class] ||
+            [interaction isKindOfClass:UIDropInteraction.class])
+            [view removeInteraction:interaction];
+    }
+    for (UIGestureRecognizer *recognizer in
+             [view.gestureRecognizers copy]) {
+        if (recognizer == keepGesture) continue;
+        if ([recognizer isKindOfClass:
+                UILongPressGestureRecognizer.class]) {
+            recognizer.enabled = NO;
+            [view removeGestureRecognizer:recognizer];
+        }
+    }
+    for (UIView *subview in [view.subviews copy])
+        STStripLongPressCompetitorsInView(subview, keepGesture);
+}
+void STStripSettingsViewLongPressCompetitors(
+    UIView *view, UIGestureRecognizer *keepGesture) {
+    STStripLongPressCompetitorsInView(view, keepGesture);
+}
 void STStripSettingsTableLongPressCompetitors(
     UITableView *table, UIGestureRecognizer *keepGesture) {
     if (!table) return;
     table.dragInteractionEnabled = NO;
-    for (id<UIInteraction> interaction in [table.interactions copy]) {
-        if ([interaction isKindOfClass:UIContextMenuInteraction.class] ||
-            [interaction isKindOfClass:UIDragInteraction.class] ||
-            [interaction isKindOfClass:UIDropInteraction.class])
-            [table removeInteraction:interaction];
-    }
-    for (UIGestureRecognizer *recognizer in
-             [table.gestureRecognizers copy]) {
-        if (recognizer == keepGesture) continue;
-        if ([recognizer isKindOfClass:
-                UILongPressGestureRecognizer.class])
-            [table removeGestureRecognizer:recognizer];
-    }
+    // table 本身 + 已出生格子的整棵子树一并摘；还没出生
+    // 的格子靠两页 willDisplayCell 逐格摘。
+    STStripLongPressCompetitorsInView(table, keepGesture);
 }
 // 行内缩略图在 host 坐标系的位置：预览从这里放大、松手
 // 缩回这里。contentConfiguration 的图在 contentView 子树
@@ -423,6 +467,31 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     if (table && self.previewLongPress.view != table)
         [table addGestureRecognizer:self.previewLongPress];
 }
+// 延迟重摘：第三方（QuickPrefs .ips 实证）/父类可能在本页
+// viewWill/DidAppear 之后才把长按挂到 table 或格子上
+// （layout、didMoveToWindow、异步 hook），同步摘一遍赌不
+// 住顺序。下一 runloop + 0.4 秒各补摘一遍整表子树；长按
+// 阈值 0.45 秒，补摘落在手势能触发之前，用户已按住时
+// 摘掉竞争者同样让它发不出来，本页预览手势保留不动。
+// 弱引用 self：已 pop/dealloc 就不摘，摘的也只是本页
+// 自己的 table，盖在子页下面时摘它无副作用。
+- (void)st_stripLongPressCompetitorsSoon {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!weakSelf) return;
+        [weakSelf st_installPreviewLongPress];
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, weakSelf.previewLongPress);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf) return;
+        [weakSelf st_installPreviewLongPress];
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, weakSelf.previewLongPress);
+    });
+}
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self
         name:UIApplicationWillEnterForegroundNotification object:nil];
@@ -436,6 +505,10 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     self.selection=STSelectedFrame();
     [self reloadItems];
     [self.tableView reloadData];
+    // reload 后全是新格子（reuseIdentifier=nil）：逐格靠
+    // willDisplayCell 摘，回前台无 viewWillAppear 时再靠
+    // 延迟整表补摘兜住后挂的。
+    [self st_stripLongPressCompetitorsSoon];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -448,12 +521,23 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     STStripSettingsTableLongPressCompetitors(self.tableView,
                                              self.previewLongPress);
     [self refreshFrameLibraryFromDisk];
+    [self st_stripLongPressCompetitorsSoon];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self st_installPreviewLongPress];
     STStripSettingsTableLongPressCompetitors(self.tableView,
                                              self.previewLongPress);
+    [self st_stripLongPressCompetitorsSoon];
+}
+// 旋转/尺寸变化会让格子重新 layout，第三方若在 layout 里
+// 补挂长按，出现时的摘除就失效；转场后延迟补摘一遍。
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:
+           (id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size
+          withTransitionCoordinator:coordinator];
+    [self st_stripLongPressCompetitorsSoon];
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -511,7 +595,25 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 - (UIView *)tableView:(UITableView *)table viewForFooterInSection:(NSInteger)section { return nil; }
 - (void)tableView:(UITableView *)table willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {}
 - (void)tableView:(UITableView *)table willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {}
-- (void)tableView:(UITableView *)table willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path {}
+- (void)tableView:(UITableView *)table willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path {
+    // 逐格摘长按竞争者（2027-01-02 QuickPrefs .ips）：格子
+    // 是 reuseIdentifier=nil 的普通 UITableViewCell，滚动/
+    // reload 后才出生，出现时整表摘不到它们；第三方挂在
+    // cell/contentView/accessory 子树上的长按只能在这里
+    // 摘。同步摘一遍，再下一 runloop 补摘一遍，兜住对方
+    // 在 layout/didMoveToWindow（willDisplay 之后）才挂的；
+    // 长按阈值 0.45 秒，补摘远在能触发之前。只摘长按类，
+    // 短按选用/右滑删除/ⓘ/滚动不受影响。
+    STStripSettingsViewLongPressCompetitors(cell,
+                                            self.previewLongPress);
+    __weak UITableViewCell *weakCell = cell;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (weakCell)
+            STStripSettingsViewLongPressCompetitors(
+                weakCell, weakSelf.previewLongPress);
+    });
+}
 // 私有标题对齐同理越界（2027-01-01 04:49 .ips），其余
 // 可选代理一并给安全默认，口径同子页基类，不许落到父类
 // 按 specifier 取行/取组。右滑删除按 canEdit（素材行）。
@@ -629,7 +731,12 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         if (on) cell.accessibilityTraits|=UIAccessibilityTraitSelected;
         if (item) cell.accessoryView=STDetailAccessoryButton(self,@selector(frameDetailButtonTapped:));
     }
-    cell.contentConfiguration=c; return cell;
+    cell.contentConfiguration=c;
+    // 出生即摘一遍（对方若在 cell init 时就挂了长按）；
+    // willDisplayCell 还会再摘 + 异步补摘，见该处注释。
+    STStripSettingsViewLongPressCompetitors(cell,
+                                            self.previewLongPress);
+    return cell;
 }
 - (void)choose:(NSString *)uid completion:(dispatch_block_t)completion {
     [self setReading:YES];

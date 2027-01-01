@@ -767,6 +767,9 @@ static void STDrawHighlightVeilOverImageRect(CGContextRef ctx, CGRect rect,
         }
         CGContextEOClip(ctx); // 保留洞外、排除洞内；逐洞叠加即多洞并集
     }
+    // SourceAtop：只压已有像素、alpha 原样保留。普通叠加会在透明
+    // 区留下一层半透明黑（透明背景变灰），atop 则透明处仍透明。
+    CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop);
     CGContextSetFillColorWithColor(ctx,
         [UIColor colorWithWhite:0 alpha:STHighlightAlphaForAnnotations(highlights)].CGColor);
     CGContextFillRect(ctx, target);
@@ -779,9 +782,12 @@ static void STDrawHighlightVeilOverImageRect(CGContextRef ctx, CGRect rect,
 // 普通黑面纱只能得到 (1-浓度)·C，壳跟着灰；按壳 alpha 调浓度
 // （浓度·(1-壳alpha)）半透明壳 over 暗原图仍灰，都不 exact。
 // 改画「壳色调图」：RGB 取壳预乘色 S、alpha 恒满，以面纱浓度
-// 绘制时预乘 RGBA 同乘浓度，叠到底图上正好 (1-浓度)·C+浓度·S：
-// 不透明壳处全恢复、透明开口处 S=0 即普通黑面纱、半透明壳面只
-// 压其下原图那份。壳外透明区 S=0，仍是黑面纱，与未套壳口径一致。
+// 用 SourceAtop 绘制：RGB 正好 (1-浓度)·C+浓度·S（不透明壳处
+// 全恢复、透明开口处 S=0 即普通黑面纱、半透明壳面只压其下原图
+// 那份），且 atop 保留底图 alpha——壳外/区域空白等透明区仍
+// 透明，不再被普通叠加留下一层半透明黑变灰。呈现层是独立
+// 图层、atop 不到下面的底图，故呈现时面纱层自己画底图再 atop
+// （见 STHighlightVeilView），与保存渲染同一公式。
 // canvasSize 是底图画布尺寸（壳图拉满整幅，与 STComposite 把壳
 // drawInRect:canvas 同对齐），band 是要生成的横带（呈现层整幅
 // 缓存一张、保存渲染分带生成免全图中间位图）。
@@ -800,10 +806,39 @@ static UIImage *STHighlightShellTintImage(UIImage *shell, CGSize canvasSize,
     CGColorSpaceRelease(space);
     if (!ctx) return nil;
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    UIGraphicsPushContext(ctx);
-    [shell drawInRect:CGRectMake(-band.origin.x, -band.origin.y,
-                                 canvasSize.width, canvasSize.height)];
-    UIGraphicsPopContext();
+    // 裸 bitmap context 原点在左下、未经 UIKit 翻转：直接
+    // drawInRect: 的上下方向取决于 UIKit 对 CTM 的猜测，真机上
+    // 色调图与底图壳本体对不齐时壳处取到的是透明开口的 S=0，
+    // 等效黑面纱、壳照样灰。照采样器同款显式翻转 CTM 后用
+    // CGContextDrawImage，数据行序恒为自上而下、band 切片精确。
+    // 壳图方向非 Up 时先烘正（PNG 解码/旋转/裁切产物恒 Up，
+    // 这里只兜底，不走常路）。
+    UIImage *upShell = shell;
+    if (shell.imageOrientation != UIImageOrientationUp) {
+        UIGraphicsImageRendererFormat *fmt =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = 1; fmt.opaque = NO;
+        fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+            initWithSize:shell.size format:fmt];
+        upShell = [renderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *rctx) {
+                (void)rctx;
+                [shell drawInRect:CGRectMake(0, 0, shell.size.width,
+                                             shell.size.height)];
+            }] ?: shell;
+    }
+    CGContextTranslateCTM(ctx, 0, (CGFloat)h);
+    CGContextScaleCTM(ctx, 1, -1);
+    // 翻转后 user y 向上：整图顶边须高出窗口顶 band.origin.y，
+    // 故 rect origin.y = band高 + band.origin.y - 画布高（整幅
+    // band 时为 0，与采样器同式）；写 -band.origin.y 会切到
+    // 上一带，保存时壳色调与底图错位、壳照样灰。
+    CGContextDrawImage(ctx, CGRectMake(-band.origin.x,
+                                       band.size.height + band.origin.y -
+                                           canvasSize.height,
+                                       canvasSize.width, canvasSize.height),
+                       upShell.CGImage);
     uint8_t *px = CGBitmapContextGetData(ctx);
     if (!px) { CGContextRelease(ctx); return nil; }
     // 只改 alpha 恒满，预乘 RGB（壳色 S）原样保留。
@@ -833,7 +868,8 @@ static BOOL STDrawHighlightShellTint(CGContextRef ctx, UIImage *shell,
         UIImage *tint = STHighlightShellTintImage(shell, size, band);
         if (!tint) continue;
         UIGraphicsPushContext(ctx);
-        [tint drawInRect:band blendMode:kCGBlendModeNormal alpha:veilAlpha];
+        // SourceAtop 保底图 alpha：透明区不留半透明黑。
+        [tint drawInRect:band blendMode:kCGBlendModeSourceAtop alpha:veilAlpha];
         UIGraphicsPopContext();
         drewAny = YES;
     }
@@ -1220,24 +1256,21 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
         CGContextSaveGState(ctx);
         CGContextClipToRect(ctx, bRect);
-        if (baseImage && baseImage.CGImage && baseImage.size.width > 0 && baseImage.size.height > 0) {
-            CGRect norm = CGRectStandardize(annotation.rect);
-            CGFloat pxW = (CGFloat)CGImageGetWidth(baseImage.CGImage);
-            CGFloat pxH = (CGFloat)CGImageGetHeight(baseImage.CGImage);
-            CGRect cropPx = CGRectIntegral(CGRectIntersection(
-                CGRectMake(norm.origin.x * pxW, norm.origin.y * pxH,
-                           norm.size.width * pxW, norm.size.height * pxH),
-                CGRectMake(0, 0, pxW, pxH)));
-            if (cropPx.size.width > 1 && cropPx.size.height > 1) {
-                CGImageRef cropped = CGImageCreateWithImageInRect(baseImage.CGImage, cropPx);
-                if (cropped) {
-                    UIImage *zoomImage = [UIImage imageWithCGImage:cropped
-                                                              scale:1
-                                                        orientation:baseImage.imageOrientation];
-                    [zoomImage drawInRect:bRect];
-                    CGImageRelease(cropped);
-                }
-            }
+        if (baseImage && baseImage.CGImage && baseImage.size.width > 0 && baseImage.size.height > 0 &&
+            aRect.size.width > 0.5 && aRect.size.height > 0.5) {
+            // B 区内容直接取未压暗的底图 A 区放大：整图按 A->B
+            // 映射变换绘制，不经 CGImage 裁切（裁切按像素坐标取，
+            // 底图带 orientation/scale 时取到的不是 A 区，B 区会
+            // 显示错位/暗区像被高亮压灰）。画布在本层之上、面纱
+            // 在下，B 区恒亮，不补盖面纱。
+            CGFloat kx = bRect.size.width / aRect.size.width;
+            CGFloat ky = bRect.size.height / aRect.size.height;
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+            CGContextTranslateCTM(ctx,
+                CGRectGetMinX(bRect) - CGRectGetMinX(aRect) * kx,
+                CGRectGetMinY(bRect) - CGRectGetMinY(aRect) * ky);
+            CGContextScaleCTM(ctx, kx, ky);
+            [baseImage drawInRect:CGRectMake(0, 0, size.width, size.height)];
         }
         CGContextRestoreGState(ctx);
 
@@ -1281,6 +1314,18 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 // 裁切后为同比例裁过的壳图）。非空时面纱改画壳色调图，壳本体
 // 不压暗、只压壳内原图；nil（没套壳）走普通黑面纱，行为不变。
 @property(nonatomic,strong) UIImage *shellImage;
+// 当前底图（与画布 baseImage 同步）。底图带 alpha（套壳/区域
+// 透明空白）或含壳时，面纱层自己画底图再 SourceAtop 压面纱、
+// 同时藏起下面的 imageView：独立图层普通叠加保不住底图 alpha
+// （透明区留半透明黑变灰、壳色调图公式只在 atop 下成立），
+// 合成进同一 backing 才与保存渲染逐像素同口径。不透明无壳
+// 底图仍走旧的纯面纱叠加，不多画一遍底图。
+@property(nonatomic,strong) UIImage *baseImage;
+@property(nonatomic,weak) UIView *imageViewToHide; // 面纱接管底图时藏起，防半透明区双重合成
+@property(nonatomic) CGFloat baseShadowOpacity;    // 接管底图时同步 imageView 阴影（冻结为 0）
+// 标注增删/底图/壳图变化后同步接管状态；接管开关翻转时整层
+// 重绘（脏区条带只够增量，接管首帧必须整幅画底图）。
+- (void)syncBaseVisibility;
 @end
 
 @interface STCanvasView : UIView
@@ -1387,10 +1432,15 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 }
 - (void)setNeedsDisplay {
     [super setNeedsDisplay];
+    // 接管状态先同步（高亮增删可能翻转面纱是否自己画底图），
+    // 再转发脏区；删光高亮且面纱 backing 本就透明时也要同步，
+    // 否则 imageView 被藏着回不来、底图消失。
+    [self.veilView syncBaseVisibility];
     if ([self veilNeedsForward]) [self.veilView setNeedsDisplay];
 }
 - (void)setNeedsDisplayInRect:(CGRect)rect {
     [super setNeedsDisplayInRect:rect];
+    [self.veilView syncBaseVisibility];
     if ([self veilNeedsForward])
         [self.veilView setNeedsDisplayInRect:rect];
 }
@@ -2472,15 +2522,23 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             [highlights addObject:annotation];
     STEditorAnnotation *activeHighlight = [self activeHighlightAnnotation];
     if (activeHighlight) [highlights addObject:activeHighlight];
-    for (STEditorAnnotation *annotation in annotations) {
-        if (annotation.kind == STAnnotationKindHighlight)
-            continue; // 面纱在叠图层，不再算脏区/走绘制
-        if (!CGRectIntersectsRect([self dirtyRectForAnnotation:annotation], rect)) continue;
-        STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect, highlights);
-    }
-    if (_hasActive && _active.kind != STAnnotationKindHighlight &&
-        CGRectIntersectsRect([self dirtyRectForAnnotation:_active], rect)) {
-        STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect, highlights);
+    // 放大镜最后画：B 区放大图恒亮，不被后加的打码补盖面纱或
+    // 其他标注盖住（按落笔顺序画时，放大镜之后加的打码会连
+    // B 区一起压暗，看着像放大镜受高亮影响）。保存渲染同序。
+    for (NSInteger pass = 0; pass < 2; pass++) {
+        for (STEditorAnnotation *annotation in annotations) {
+            if (annotation.kind == STAnnotationKindHighlight)
+                continue; // 面纱在叠图层，不再算脏区/走绘制
+            if ((annotation.kind == STAnnotationKindMagnifier) != (pass == 1))
+                continue;
+            if (!CGRectIntersectsRect([self dirtyRectForAnnotation:annotation], rect)) continue;
+            STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect, highlights);
+        }
+        if (_hasActive && _active.kind != STAnnotationKindHighlight &&
+            ((_active.kind == STAnnotationKindMagnifier) == (pass == 1)) &&
+            CGRectIntersectsRect([self dirtyRectForAnnotation:_active], rect)) {
+            STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect, highlights);
+        }
     }
 
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
@@ -2497,6 +2555,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 
 @implementation STHighlightVeilView {
     BOOL _showingVeil;
+    BOOL _baseTakeover;       // 当前是否自己画底图（imageView 已藏）
     UIImage *_tintImage;      // 壳色调图缓存（浓度绘制时乘，不随浓度重建）
     UIImage *_tintShell;      // 缓存对应的壳图（指针比对，换壳重建）
     CGSize _tintPixelSize;    // 缓存对应的像素尺寸（bounds/倍率变重建）
@@ -2508,7 +2567,46 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _tintImage = nil;
     _tintShell = nil;
     _tintPixelSize = CGSizeZero;
+    [self syncBaseVisibility];
     if (_showingVeil) [self setNeedsDisplay]; // 已有面纱时立即换口径重画
+}
+- (void)setBaseImage:(UIImage *)baseImage {
+    if (_baseImage == baseImage) return;
+    _baseImage = baseImage;
+    [self syncBaseVisibility];
+    if (_showingVeil) [self setNeedsDisplay]; // 接管中换底图整幅重画
+}
+- (BOOL)hasHighlight {
+    if ([self.canvas activeHighlightAnnotation]) return YES;
+    for (STEditorAnnotation *annotation in self.canvas.annotations)
+        if (annotation.kind == STAnnotationKindHighlight) return YES;
+    return NO;
+}
+// 接管条件：有高亮，且底图带 alpha 或含壳（普通叠加保不住
+// alpha/壳色调公式）。不透明无壳底图不接管，旧纯面纱叠加足够。
+- (BOOL)needsBaseTakeover {
+    if (![self hasHighlight] || !self.baseImage.CGImage) return NO;
+    return self.shellImage.CGImage != nil ||
+           STEditorImageHasAlpha(self.baseImage);
+}
+- (void)syncBaseVisibility {
+    BOOL takeover = [self needsBaseTakeover];
+    if (takeover == _baseTakeover) {
+        // 状态未翻转也要保证 imageView 显隐与接管一致（视图
+        // 重建/恢复快照后 imageViewToHide 可能刚接上）。
+        if (self.imageViewToHide.hidden != takeover)
+            self.imageViewToHide.hidden = takeover;
+        return;
+    }
+    _baseTakeover = takeover;
+    self.imageViewToHide.hidden = takeover;
+    // 接管时阴影改挂面纱层（alpha 形状与底图一致）；不接管时
+    // 面纱透明无阴影，阴影归 imageView。clipsToBounds 必须关，
+    // 否则阴影被 bounds 裁掉；drawRect 本就只画 bounds 内。
+    self.layer.shadowOpacity = takeover ? self.baseShadowOpacity : 0.0f;
+    // 翻转首帧整幅重绘：接管要整幅画底图+面纱，退出要整幅清
+    // 掉 backing 里的底图残留，脏区条带都不够。
+    [self setNeedsDisplay];
 }
 // 壳色调图按 backing 像素尺寸缓存一张：长边封顶 2048、且不超
 // 壳图本身像素（底图预览本就限宽，色调图再大只是白占内存；
@@ -2541,14 +2639,45 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
         self.userInteractionEnabled = NO; // 触摸全归画布，叠图只呈现
-        self.clipsToBounds = YES;
+        self.clipsToBounds = NO; // 接管底图时阴影要溢出 bounds
+        self.layer.masksToBounds = NO;
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.0f;
+        self.layer.shadowRadius = 18;
+        self.layer.shadowOffset = CGSizeMake(0, 7);
         self.contentMode = UIViewContentModeRedraw;
     }
     return self;
 }
-// 面纱只填脏区、洞全 alpha 挖空：与旧版画布内绘制逐像素一致，
-// 洞内透出底图与复制/保存一致。拖洞时画布转发差集条带失效，
-// 这里只重填条带；缩放/平移不进本方法（transform 缩放 backing）。
+// 洞外裁剪（逐洞 EOClip 排除，多洞重叠取并集），调用方已
+// SaveGState 并先 ClipToRect 脏区。裁剪 AA 即洞边过渡。
+- (void)clipOutsideHoles:(NSArray<STEditorAnnotation *> *)highlights
+                    size:(CGSize)size {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGFloat minSide = MIN(size.width, size.height);
+    for (STEditorAnnotation *highlight in highlights) {
+        CGRect hole = CGRectIntersection(
+            STRectToCanvas(highlight.rect, size), self.bounds);
+        if (CGRectIsEmpty(hole)) continue;
+        CGFloat radius = MIN(highlight.cornerRadius * minSide,
+                             MIN(hole.size.width, hole.size.height) / 2.0);
+        CGContextAddRect(ctx, self.bounds);
+        if (radius > 0.5 * STAnnotationFloorScale(highlight, size)) {
+            UIBezierPath *holePath =
+                [UIBezierPath bezierPathWithRoundedRect:hole
+                                           cornerRadius:radius];
+            CGContextAddPath(ctx, holePath.CGPath);
+        } else {
+            CGContextAddRect(ctx, hole);
+        }
+        CGContextEOClip(ctx); // 保留洞外、排除洞内
+    }
+}
+// 面纱只填脏区：拖洞时画布转发差集条带失效，这里只重画条带；
+// 缩放/平移不进本方法（transform 缩放 backing）。接管模式下
+// 条带里先重画底图再 atop 面纱，与保存渲染同公式：壳本体不
+// 灰、只压壳内原图、透明区仍透明。非接管（不透明无壳）旧
+// 路径：黑面纱叠加+洞 Clear，洞内透出底图。
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
@@ -2562,35 +2691,27 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     STEditorAnnotation *active = [self.canvas activeHighlightAnnotation];
     if (active) [highlights addObject:active];
     _showingVeil = highlights.count > 0;
+    [self syncBaseVisibility]; // 兜底：任何漏同步的增删在此纠正
     if (!highlights.count) return; // backing 已被系统清透明
     CGFloat veil = STHighlightAlphaForAnnotations(highlights);
-    CGFloat minSide = MIN(size.width, size.height);
-    // 套壳底图：面纱改画壳色调图（浓度乘在绘制 alpha 上），壳
-    // 本体不灰、只压壳内原图，半透明壳面同口径；洞内逐洞 EOClip
-    // 排除（多洞重叠取并集），裁剪 AA 即洞边过渡。只栅格化脏区，
-    // 拖洞仍只重画差集条带。色调图生成失败退回下面黑面纱。
-    UIImage *tint = [self shellTintImageForBoundsSize:size];
-    if (tint) {
+    if (_baseTakeover) {
+        // 先画底图（上下文已裁到脏区，只栅格化脏区），再洞外
+        // atop 壳色调图/黑面纱。色调图生成失败退黑 atop：壳会
+        // 跟着压暗，但 alpha 保住、透明区不变灰，不双重压暗。
+        [self.baseImage drawInRect:self.bounds];
         CGContextSaveGState(ctx);
-        CGContextClipToRect(ctx, rect); // 只动脏区，区外旧面纱不叠画
-        for (STEditorAnnotation *highlight in highlights) {
-            CGRect hole = CGRectIntersection(
-                STRectToCanvas(highlight.rect, size), self.bounds);
-            if (CGRectIsEmpty(hole)) continue;
-            CGFloat radius = MIN(highlight.cornerRadius * minSide,
-                                 MIN(hole.size.width, hole.size.height) / 2.0);
-            CGContextAddRect(ctx, self.bounds);
-            if (radius > 0.5 * STAnnotationFloorScale(highlight, size)) {
-                UIBezierPath *holePath =
-                    [UIBezierPath bezierPathWithRoundedRect:hole
-                                               cornerRadius:radius];
-                CGContextAddPath(ctx, holePath.CGPath);
-            } else {
-                CGContextAddRect(ctx, hole);
-            }
-            CGContextEOClip(ctx); // 保留洞外、排除洞内；逐洞叠加即多洞并集
+        CGContextClipToRect(ctx, rect); // 只动脏区，区外不叠画
+        [self clipOutsideHoles:highlights size:size];
+        UIImage *tint = [self shellTintImageForBoundsSize:size];
+        if (tint) {
+            [tint drawInRect:self.bounds
+                   blendMode:kCGBlendModeSourceAtop alpha:veil];
+        } else {
+            CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop);
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:0 alpha:veil].CGColor);
+            CGContextFillRect(ctx, self.bounds);
         }
-        [tint drawInRect:self.bounds blendMode:kCGBlendModeNormal alpha:veil];
         CGContextRestoreGState(ctx);
         return;
     }
@@ -2601,6 +2722,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGContextSetBlendMode(ctx, kCGBlendModeClear);
     CGContextSetFillColorWithColor(ctx,
         [UIColor colorWithWhite:0 alpha:1].CGColor);
+    CGFloat minSide = MIN(size.width, size.height);
     for (STEditorAnnotation *highlight in highlights) {
         CGRect hole = CGRectIntersection(
             STRectToCanvas(highlight.rect, size), self.bounds);
@@ -2650,46 +2772,41 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
         if (highlights.count) {
             CGFloat minSide = MIN(size.width, size.height);
             CGContextSaveGState(ctx);
-            // 套壳底图画壳色调图代替黑面纱（壳不灰、只压原图）；
-            // 生成失败退回黑面纱，不双重压暗。
+            // 洞外裁剪后 SourceAtop 压面纱，与呈现层接管模式同
+            // 公式：套壳画壳色调图（壳不灰、只压壳内原图），无壳
+            // 或色调图生成失败画黑 atop；atop 保底图 alpha，壳外
+            // /区域空白透明区仍透明，不留半透明黑。洞内不压，
+            // 不再 Clear 挖洞重绘底图。
+            for (STEditorAnnotation *highlight in highlights) {
+                CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
+                if (CGRectIsEmpty(hole)) continue;
+                CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
+                CGContextAddRect(ctx, full);
+                if (radius > 0.5 * STAnnotationFloorScale(highlight, size)) {
+                    UIBezierPath *holePath = [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius];
+                    CGContextAddPath(ctx, holePath.CGPath);
+                } else {
+                    CGContextAddRect(ctx, hole);
+                }
+                CGContextEOClip(ctx); // 保留洞外、排除洞内；多洞并集
+            }
             if (!STDrawHighlightShellTint(ctx, shellImage, size, highlightAlpha)) {
+                CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop);
                 CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:highlightAlpha].CGColor);
                 CGContextFillRect(ctx, full);
             }
-            // 与画布呈现一致：先把高亮洞连同底图一起 Clear 挖空，再重绘底图，
-            // 半透明/透明底在洞内与呈现完全一致（直接盖绘会被面纱污染）。
-            CGContextSetBlendMode(ctx, kCGBlendModeClear);
-            CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:1].CGColor);
-            for (STEditorAnnotation *highlight in highlights) {
-                CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
-                if (CGRectIsEmpty(hole)) continue;
-                CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
-                UIBezierPath *holePath = radius > 0.5 * STAnnotationFloorScale(highlight, size) ? [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius]
-                                                      : [UIBezierPath bezierPathWithRect:hole];
-                CGContextAddPath(ctx, holePath.CGPath);
-                CGContextFillPath(ctx);
-            }
             CGContextRestoreGState(ctx);
-            for (STEditorAnnotation *highlight in highlights) {
-                CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size), full);
-                if (CGRectIsEmpty(hole)) continue;
-                CGFloat radius = MIN(highlight.cornerRadius * minSide, MIN(hole.size.width, hole.size.height) / 2.0);
-                CGContextSaveGState(ctx);
-                if (radius > 0.5 * STAnnotationFloorScale(highlight, size)) {
-                    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:radius];
-                    CGContextAddPath(ctx, path.CGPath);
-                    CGContextClip(ctx);
-                } else {
-                    CGContextClipToRect(ctx, hole);
-                }
-                [image drawInRect:full];
-                CGContextRestoreGState(ctx);
-            }
         }
-        for (STEditorAnnotation *annotation in annotations) {
-            // 打码补盖面纱与画布呈现一致，不双重压暗底图；
-            // 放大镜不受高亮影响，B 区不补盖、保持亮。
-            STDrawAnnotation(ctx, annotation, size, renderSampler, image, full, highlights);
+        // 放大镜最后画，与画布呈现同序：B 区恒亮，不被打码补盖
+        // 面纱或其他标注盖住。
+        for (NSInteger pass = 0; pass < 2; pass++) {
+            for (STEditorAnnotation *annotation in annotations) {
+                if ((annotation.kind == STAnnotationKindMagnifier) != (pass == 1))
+                    continue;
+                // 打码补盖面纱与画布呈现一致，不双重压暗底图；
+                // 放大镜不受高亮影响，B 区不补盖、保持亮。
+                STDrawAnnotation(ctx, annotation, size, renderSampler, image, full, highlights);
+            }
         }
     }];
 }
@@ -3678,8 +3795,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
     overlay.alpha = 0;
     UIImageView *imageView = [UIImageView new];
-    // 原图完整显示：透明底、原轮廓，aspect-fit 尽量大但不溢出，
-    // 窄长素材也整张可见；不圆角裁剪、不垫灰底砖。
+    // 原图完整显示：透明底、原轮廓，aspect-fit 整机壳完整可见、
+    // 四边留边距，不铺满不裁切；不圆角裁剪、不垫灰底砖。
     imageView.contentMode = UIViewContentModeScaleAspectFit;
     imageView.backgroundColor = UIColor.clearColor;
     imageView.clipsToBounds = NO;
@@ -3707,17 +3824,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
         initWithTarget:self action:@selector(framePreviewTapped)]];
     [host addSubview:overlay];
     UILayoutGuide *safe = overlay.safeAreaLayoutGuide;
+    // 四边钉边距（左右各 24、上下各留出名称区）而非只给上限：
+    // 只给 lessThanOrEqual 时 imageView 尺寸靠 intrinsic 猜，
+    // 大图会顶满甚至溢出裁切。框定死后 aspect-fit 保证整个
+    // 机壳完整落在边距内，窄长/横向素材都不裁。
     [NSLayoutConstraint activateConstraints:@[
-        [imageView.centerXAnchor
-            constraintEqualToAnchor:overlay.centerXAnchor],
-        [imageView.centerYAnchor
-            constraintEqualToAnchor:safe.centerYAnchor constant:-24],
-        [imageView.widthAnchor
-            constraintLessThanOrEqualToAnchor:overlay.widthAnchor
-                                     constant:-32],
-        [imageView.heightAnchor
-            constraintLessThanOrEqualToAnchor:safe.heightAnchor
-                                     constant:-96],
+        [imageView.leadingAnchor
+            constraintEqualToAnchor:overlay.leadingAnchor constant:24],
+        [imageView.trailingAnchor
+            constraintEqualToAnchor:overlay.trailingAnchor constant:-24],
+        [imageView.topAnchor
+            constraintEqualToAnchor:safe.topAnchor constant:24],
+        [imageView.bottomAnchor
+            constraintEqualToAnchor:safe.bottomAnchor constant:-64],
         [nameLabel.centerXAnchor
             constraintEqualToAnchor:overlay.centerXAnchor],
         [nameLabel.bottomAnchor
@@ -4205,6 +4324,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.canvas.clipsToBounds = YES;
     self.canvas.veilView = self.veilView;
     self.veilView.canvas = self.canvas;
+    self.veilView.imageViewToHide = self.imageView;
+    self.veilView.baseImage = self.baseImage;
     self.veilView.shellImage = self.framedShellImage; // 恢复快照先于建视图时也不丢
     [self.stageView addSubview:self.canvas];
     self.zoomBadge = [[UILabel alloc] init];
@@ -4413,6 +4534,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
             self.imageView.bounds = CGRectMake(0, 0, dw, dh);
         self.imageView.layer.cornerRadius = 0.0; // 不圆角切角，与复制/保存一致
         self.imageView.layer.shadowOpacity = freeze ? 0.0 : 0.22;
+        self.veilView.baseShadowOpacity = freeze ? 0.0 : 0.22;
+        if (self.imageView.hidden) // 面纱接管底图时阴影挂面纱层
+            self.veilView.layer.shadowOpacity = freeze ? 0.0f : 0.22f;
         self.imageView.layer.masksToBounds = YES;
         if (!CGSizeEqualToSize(self.canvas.bounds.size, CGSizeMake(dw, dh)))
             self.canvas.bounds = CGRectMake(0, 0, dw, dh);
@@ -5474,6 +5598,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.canvas.annotations setArray:STCopyAnnotations(snapshot.annotations)];
     self.canvas.selectedIndex = -1;
     self.imageView.image = self.baseImage;
+    self.veilView.baseImage = self.baseImage; // 标注已换，同步接管状态
     [self applyCanvasStyle];
     if (styleChanged) [self rebuildStylePanel]; // 滑杆/颜色/编号开关与恢复的样式一致
     [self.view setNeedsLayout];
@@ -5557,9 +5682,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
 static const NSInteger kSTEditorUndoLimit = 200;
 static const NSInteger kSTEditorUndoHeavyImageLimit = 6;
 
+// 裁剪永不丢第一步：第一步是进编辑器时的无特效初始态，丢了
+// 就再也撤不到底（旧逻辑超限从最旧开始删，套壳/裁切几次后
+// 初始态先被删掉）。超限改删第二步起的中间步，保住初始态与
+// 最近步骤；中间步标注快照不占图内存，删掉只是少几步粒度。
 - (void)trimUndoStack:(NSMutableArray<STEditorSnapshot *> *)stack {
-    while (stack.count > kSTEditorUndoLimit) [stack removeObjectAtIndex:0];
-    while (stack.count > 1) {
+    while (stack.count > kSTEditorUndoLimit)
+        [stack removeObjectAtIndex:1];
+    while (stack.count > 2) {
         NSMutableSet<NSValue *> *heavy = [NSMutableSet set];
         for (STEditorSnapshot *snapshot in stack) {
             STEditorSnapshot *node = snapshot;
@@ -5573,23 +5703,76 @@ static const NSInteger kSTEditorUndoHeavyImageLimit = 6;
             }
         }
         if ((NSInteger)heavy.count <= kSTEditorUndoHeavyImageLimit) break;
-        [stack removeObjectAtIndex:0];
+        [stack removeObjectAtIndex:1]; // 保第一步（初始态）与最近一步
     }
 }
 
+// 两快照是否画面等价（底图/套壳态/标注/样式全同）：重复入栈
+// 会让一次撤销看起来没反应（撤到一模一样的画面），入栈与
+// 撤销/重做都跳过等价步，保证每按一次撤销都真退一步、且能
+// 一路撤到无特效初始态。
+- (BOOL)snapshot:(STEditorSnapshot *)a equalsSnapshot:(STEditorSnapshot *)b {
+    if (!a || !b) return NO;
+    if (a.image != b.image || a.framed != b.framed ||
+        a.framedShellImage != b.framedShellImage ||
+        !((a.framedIdentifier == b.framedIdentifier) ||
+          [a.framedIdentifier isEqualToString:b.framedIdentifier ?: @""]))
+        return NO;
+    if (a.annotations.count != b.annotations.count) return NO;
+    for (NSUInteger i = 0; i < a.annotations.count; i++) {
+        STEditorAnnotation *x = a.annotations[i], *y = b.annotations[i];
+        if (x.kind != y.kind || x.shapeKind != y.shapeKind ||
+            x.sequenceNumber != y.sequenceNumber ||
+            !CGPointEqualToPoint(x.start, y.start) ||
+            !CGPointEqualToPoint(x.end, y.end) ||
+            !CGRectEqualToRect(CGRectStandardize(x.rect),
+                               CGRectStandardize(y.rect)) ||
+            fabs(x.lineWidth - y.lineWidth) > 1e-9 ||
+            fabs(x.strength - y.strength) > 1e-9 ||
+            fabs(x.radius - y.radius) > 1e-9 ||
+            fabs(x.cornerRadius - y.cornerRadius) > 1e-9 ||
+            !((x.text == y.text) || [x.text isEqualToString:y.text ?: @""]) ||
+            !((x.color == y.color) || [x.color isEqual:y.color]) ||
+            ![x.points isEqualToArray:y.points])
+            return NO;
+    }
+    return [a.toolColors isEqualToArray:b.toolColors ?: @[]] &&
+           [a.thicknessValues isEqualToArray:b.thicknessValues ?: @[]] &&
+           fabs(a.highlightStrength - b.highlightStrength) < 1e-9 &&
+           fabs(a.highlightCornerRadius - b.highlightCornerRadius) < 1e-9 &&
+           fabs(a.rectCornerRadius - b.rectCornerRadius) < 1e-9 &&
+           fabs(a.mosaicStrength - b.mosaicStrength) < 1e-9 &&
+           fabs(a.magnifierSize - b.magnifierSize) < 1e-9 &&
+           fabs(a.magnifierZoom - b.magnifierZoom) < 1e-9 &&
+           a.arrowNumberingEnabled == b.arrowNumberingEnabled;
+}
+
 - (void)pushUndoState {
-    [self.undoStack addObject:[self makeSnapshot]];
-    [self trimUndoStack:self.undoStack];
+    STEditorSnapshot *snapshot = [self makeSnapshot];
+    // 与栈顶等价不重复入栈（滑杆分组重置/捏合开始等无变化
+    // 入栈点），免撤销按一次画面不动像撤不到底。
+    if (![self snapshot:snapshot equalsSnapshot:self.undoStack.lastObject]) {
+        [self.undoStack addObject:snapshot];
+        [self trimUndoStack:self.undoStack];
+    }
     [self.redoStack removeAllObjects];
     [self refreshToolButtons];
 }
 
 - (void)undoPressed {
     if ([self editorBusy] || !self.undoStack.count) return;
-    [self haptic:UIImpactFeedbackStyleLight];
     STEditorSnapshot *current = [self makeSnapshot];
-    STEditorSnapshot *snapshot = self.undoStack.lastObject;
-    [self.undoStack removeLastObject];
+    // 跳过与当前画面等价的步（历史重复入栈残留），一次撤销
+    // 必退到真正不同的画面；栈底初始态与当前不同则必达。
+    STEditorSnapshot *snapshot = nil;
+    while (self.undoStack.count) {
+        snapshot = self.undoStack.lastObject;
+        [self.undoStack removeLastObject];
+        if (![self snapshot:snapshot equalsSnapshot:current]) break;
+        snapshot = nil;
+    }
+    if (!snapshot) { [self refreshToolButtons]; return; }
+    [self haptic:UIImpactFeedbackStyleLight];
     [self.redoStack addObject:current];
     [self trimUndoStack:self.redoStack];
     [self restoreSnapshot:snapshot];
@@ -5599,10 +5782,16 @@ static const NSInteger kSTEditorUndoHeavyImageLimit = 6;
 
 - (void)redoPressed {
     if ([self editorBusy] || !self.redoStack.count) return;
-    [self haptic:UIImpactFeedbackStyleLight];
     STEditorSnapshot *current = [self makeSnapshot];
-    STEditorSnapshot *snapshot = self.redoStack.lastObject;
-    [self.redoStack removeLastObject];
+    STEditorSnapshot *snapshot = nil;
+    while (self.redoStack.count) {
+        snapshot = self.redoStack.lastObject;
+        [self.redoStack removeLastObject];
+        if (![self snapshot:snapshot equalsSnapshot:current]) break;
+        snapshot = nil;
+    }
+    if (!snapshot) { [self refreshToolButtons]; return; }
+    [self haptic:UIImpactFeedbackStyleLight];
     [self.undoStack addObject:current];
     [self trimUndoStack:self.undoStack];
     [self restoreSnapshot:snapshot];
@@ -6002,19 +6191,69 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     }
     if ([self editorBusy] || self.finished) return;
     if (self.framed) {
-        // 取消套壳：纯切回套壳前缓存图，不等后台全图/编码。
-        // 只置 cancelled 让后台尽早放弃（重做回来保存时 delivery
-        // 会重算），主线程零重渲染、零等待。
+        // 取消套壳：切回套壳前缓存图，不等后台全图/编码；只置
+        // cancelled 让后台尽早放弃（重做回来保存时 delivery 会
+        // 重算）。套壳后新画的标注活在套壳图坐标里，必须按旧壳
+        // quad 逆映射回原图坐标、与套壳前标注合并后一起恢复
+        // （与切换素材同一逻辑）；直接恢复套壳前快照会把这批
+        // 标注整批丢掉。映射不了就明说并停在当前画面，绝不
+        // 静默丢标注。
         CFAbsoluteTime cancelStart = CFAbsoluteTimeGetCurrent();
-        self.frameJob.cancelled = YES;
-        if (self.preFrameSnapshot) {
-            [self pushUndoState];
-            STEditorSnapshot *snapshot = self.preFrameSnapshot;
-            self.preFrameSnapshot = nil;
-            [self restoreSnapshot:snapshot];
-        } else {
+        if (!self.preFrameSnapshot) {
+            if (self.canvas.annotations.count) {
+                // 内存告警已释放套壳前原图：没有干净原图可映射，
+                // 让主人选：停在当前画面保标注，或放弃标注取消。
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:@"无法保留标注取消套壳"
+                    message:@"套壳前原图已被系统回收内存时释放，套壳后画的标注无法映射回原图。继续取消将丢弃这些标注。"
+                    preferredStyle:UIAlertControllerStyleAlert];
+                __weak typeof(self) weakSelf = self;
+                [alert addAction:[UIAlertAction actionWithTitle:@"保留标注"
+                    style:UIAlertActionStyleCancel handler:nil]];
+                [alert addAction:[UIAlertAction actionWithTitle:@"丢弃标注取消套壳"
+                    style:UIAlertActionStyleDestructive
+                    handler:^(__unused UIAlertAction *action) {
+                        STEditorViewController *strong = weakSelf;
+                        if (!strong || [strong editorBusy] || !strong.framed)
+                            return;
+                        strong.frameJob.cancelled = YES;
+                        [strong undoPressed];
+                    }]];
+                [self presentViewController:alert animated:YES completion:nil];
+                return;
+            }
+            self.frameJob.cancelled = YES;
             [self undoPressed];
+            return;
         }
+        STEditorSnapshot *snapshot = self.preFrameSnapshot;
+        if (self.canvas.annotations.count) {
+            if (self.frameQuadNormalized.count < 8) {
+                [self showAlertTitle:@"无法取消套壳"
+                             message:@"当前套壳的屏幕区位置未知，取消会让已有标注错位或丢失，已取消操作。当前编辑未受影响，可先保存或复制。"];
+                return;
+            }
+            NSArray<STEditorAnnotation *> *mapped =
+                STEditorMapAnnotationsToSource(
+                    STCopyAnnotations(self.canvas.annotations),
+                    self.frameQuadNormalized, self.frameContentRect,
+                    self.baseImage.size, snapshot.image.size);
+            if (!mapped) {
+                [self showAlertTitle:@"无法取消套壳"
+                             message:@"已有标注无法映射回原图，已取消操作。当前编辑未受影响，可先保存或复制。"];
+                return;
+            }
+            // 合并快照：原图/样式/更早的套壳前快照全保留，标注
+            // = 套壳前标注 + 逆映射回来的套壳后标注。
+            STEditorSnapshot *merged = [self copyOfSnapshot:snapshot];
+            merged.annotations = [STCopyAnnotations(snapshot.annotations)
+                arrayByAddingObjectsFromArray:mapped];
+            snapshot = merged;
+        }
+        self.frameJob.cancelled = YES;
+        [self pushUndoState]; // 撤销可回套壳态（含套壳后标注原样）
+        self.preFrameSnapshot = nil;
+        [self restoreSnapshot:snapshot];
         STDiagLog([NSString stringWithFormat:
             @"editor unframe %.0fms",
             (CFAbsoluteTimeGetCurrent() - cancelStart) * 1000.0]);
@@ -6292,6 +6531,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 strong.frameContentRect = newContentRect;
                 strong.framedShellImage = veilShell;
                 strong.veilView.shellImage = veilShell; // 面纱只压壳内原图
+                strong.veilView.baseImage = preview; // 标注已清，退出接管露底图
                 strong.watermarkBaked = bakedNow;
                 [strong noteStateChanged];
                 NSUInteger framedVersion = strong.stateVersion;
@@ -6610,6 +6850,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     [self.canvas.annotations removeAllObjects];
     self.canvas.selectedIndex = -1;
     self.imageView.image = self.baseImage;
+    self.veilView.baseImage = self.baseImage; // 标注已烘进裁切图，退出接管
     [self exitCropModeAnimated:NO];
     [self.view setNeedsLayout];
     [self.canvas setNeedsDisplay];
@@ -6844,8 +7085,10 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     self.renderedImageCache = nil;
     self.renderedPNGCache = nil;
     STEditorClearShellCache();
-    // 内存告警：只保留最近 1 步撤销、丢弃重做栈与套壳前快照，尽快把全尺寸原图还回去。
-    while (self.undoStack.count > 1) [self.undoStack removeObjectAtIndex:0];
+    // 内存告警：保留第一步（无特效初始态，底图与原图共享不
+    // 额外占图）与最近 1 步、丢中间步/重做栈/套壳前快照，
+    // 尽快把全尺寸中间图还回去；撤到底的能力不丢。
+    while (self.undoStack.count > 2) [self.undoStack removeObjectAtIndex:1];
     [self.redoStack removeAllObjects];
     self.preFrameSnapshot = nil;
 }

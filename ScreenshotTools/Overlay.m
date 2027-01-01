@@ -1179,8 +1179,10 @@ static void STInstallCustomTriggers(void) {
 // 分类标记）判定工具弧与咱们格子位置——原生已含 st_* 时
 // 把空白原生格换成自制 cell（裸图标、未开启色、无背景），
 // 原生过滤掉时才在工具弧末尾补格。滑选松手走 sendEvent
-// 观察触发，并吞掉咱们格子上的 moved/ended，免原生按
-// 未知 iconName 派发；原生格触摸不碰，弧展开时不 reload
+// 逐指观察触发（不吞事件）：滑到咱们格即粘性选中放大
+// 变开启色，漂出弧外不丢、滑到原生格才让位，松手/取消
+// 同门触发、无时间过期，菜单被 HID 先收靠选中记忆；
+// 原生格触摸不碰，弧展开时不 reload
 // 原生格（免全变开启色）。排序注入泄漏安全（不释放旧
 // buffer/新 buffer 多留引用），免返回析构崩。诊断日志
 // frames/arc-tools.log。
@@ -1593,6 +1595,30 @@ static UIColor *STFVNotIsOnColor(void) {
     return cached;
 }
 
+// 选中态颜色跟原生「开启」色一致：优先读它偏好
+// arcTools_isOn_color（与 notIsOn 同口径命名），读不到用
+// 系统蓝——真机原生开启格就是蓝色。只在选中变化时读一次
+// 文件，不进 moved 高频路径。
+static UIColor *STFVIsOnColor(void) {
+    NSDictionary *dict =
+        [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
+    id value = dict[@"arcTools_isOn_color"];
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *hex = [(NSString *)value
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"# "]];
+        unsigned int rgb = 0;
+        if (hex.length == 6 &&
+            [[NSScanner scannerWithString:hex] scanHexInt:&rgb])
+            return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                   green:((rgb >> 8) & 0xFF) / 255.0
+                                    blue:(rgb & 0xFF) / 255.0
+                                   alpha:1.0];
+    }
+    return UIColor.systemBlueColor;
+}
+
 // 后台预缓存：八工具 SF Symbol 图提前在 utility 队列解好存字典，
 // 呼出弧出格直接取，不在展开瞬间现解。安装后/prefs 变化时跑。
 // 2027-01-02 05:36 .ips：%ctor 安装即派 utility 队列调
@@ -1680,6 +1706,8 @@ static void STFVPrecacheBackground(void) {
 @interface STFVToolCell : UICollectionViewCell
 @property(nonatomic, strong) UIImageView *toolIcon;
 @property(nonatomic) NSInteger toolIndex;
+@property(nonatomic) BOOL arcSelected;
+- (void)setArcSelected:(BOOL)selected animated:(BOOL)animated;
 @end
 @implementation STFVToolCell
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -1704,10 +1732,42 @@ static void STFVPrecacheBackground(void) {
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.toolIndex = -1;
+    _arcSelected = NO;
     self.transform = CGAffineTransformIdentity;
+    self.toolIcon.tintColor = STFVNotIsOnColor();
     self.alpha = 1;
     self.hidden = NO;
     self.toolIcon.image = nil;
+}
+// 选中态跟原生一致：图标放大 + 换开启色，滑到即变、滑走
+// 即恢复，主人不用猜松手会不会触发。moved 高频重申同一
+// 状态时只直设不重启动画；布局若把 transform 冲掉，下一
+// 个 moved 也能补回。
+- (void)setArcSelected:(BOOL)selected animated:(BOOL)animated {
+    CGAffineTransform transform = selected
+        ? CGAffineTransformMakeScale(1.25, 1.25)
+        : CGAffineTransformIdentity;
+    if (_arcSelected == selected) {
+        // 状态没变只补 transform（布局冲掉时），不读偏好
+        // 文件、不打断正在跑的放大动画。
+        if (!CGAffineTransformEqualToTransform(self.transform,
+                                               transform) &&
+            self.layer.animationKeys.count == 0)
+            self.transform = transform;
+        return;
+    }
+    _arcSelected = selected;
+    UIColor *tint = selected ? STFVIsOnColor()
+                             : STFVNotIsOnColor();
+    if (animated) {
+        [UIView animateWithDuration:0.15 animations:^{
+            self.transform = transform;
+            self.toolIcon.tintColor = tint;
+        }];
+    } else {
+        self.transform = transform;
+        self.toolIcon.tintColor = tint;
+    }
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -1733,6 +1793,8 @@ static void STFVPrecacheBackground(void) {
         return;
     }
     self.toolIndex = index;
+    _arcSelected = NO;
+    self.transform = CGAffineTransformIdentity;
     self.hidden = NO;
     if (self.alpha < 0.05) self.alpha = 1;
     self.toolIcon.tintColor = STFVNotIsOnColor();
@@ -2106,130 +2168,307 @@ static UICollectionViewCell *STFVCellHook(id self, SEL _cmd,
     }
     return cell;
 }
-static STFVToolCell *STFVVisibleToolCellAtPoint(CGPoint point,
-                                                BOOL allowNearest) {
-    STFVToolCell *nearest = nil;
-    CGFloat nearestDist = 48;
+// 原生滑选走 HID 事件层（反编译实证），与 sendEvent 平行：
+// 它按扇区选最近的格、选中震动、松手同步收菜单派发，
+// 咱们 ended 再查 visibleCells 经常查不到格。旧版靠 moved
+// 命中记忆 + ended 1.5s/<90pt 触发，真机「滑到震动、松手
+// 没启动」就是三道门叠出来的：moved 一滑出格子+14pt 就
+// 清记忆（原生扇区比格子大，震动后手指漂出/冲出弧外很
+// 常见）、静止按住超过 1.5s 没 moved 事件记忆过期、
+// UIKit 给 cancelled 而不是 ended 时直接丢弃。改成原生
+// 口径：选中是粘性的——滑到最近格（咱们的）即选中放大
+// 变色，漂到弧外空区不丢，只有明确滑到别的格（原生格
+// 明显更近）或拉远到取消区才解除；松手/取消用同一道门
+// 触发，不设时间过期（手指还按着选中就还有效），菜单被
+// HID 先收掉时用选中记忆触发。moved/ended 一律不吞（吞
+// 也拦不住 HID，只会断 UIKit 触摸链），原生派发对自制
+// cell cast 失败直接返回、st_* 名查不到 case 也直接
+// 返回，放行安全。判定全程认触摸对象：第二根手指不抢、
+// 不清选中；began 漏掉（多指事件被旧门挡下等）时 moved
+// 直接接管，不再整段手势瞎掉。
+static __weak UITouch *gSTFVSelectionTouch;
+static NSInteger gSTFVSelectedTool = -1;
+static CGPoint gSTFVSelectedCenter = {0, 0};
+static __weak STFVToolCell *gSTFVSelectedCell;
+static NSMutableDictionary<NSValue *, NSValue *> *gSTFVLastPoints;
+static CFTimeInterval gSTFVSelectedAt = 0;
+
+// 收集含咱们格子的弧里全部可见格（原生格作竞争者：滑到
+// 原生工具时它明显更近，咱们必须让位不误触）。point 与
+// 格框统一屏幕坐标，跨 window 不差 origin。菜单已收
+// （格子隐藏/alpha 掉）时返回空，调用方靠选中记忆。
+static NSArray<NSDictionary *> *STFVVisibleArcCells(void) {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     for (UICollectionView *cv in gSTFVCVs.allObjects) {
         if (!cv.window) continue;
+        NSMutableArray<NSDictionary *> *entries =
+            [NSMutableArray array];
+        BOOL hasOurs = NO;
         for (UICollectionViewCell *cell in cv.visibleCells) {
-            if (![cell isKindOfClass:STFVToolCell.class]) continue;
-            if (((STFVToolCell *)cell).toolIndex < 0) continue;
             BOOL visible = YES;
             for (UIView *v = cell; v; v = v.superview) {
-                if (v.hidden || v.alpha < 0.05) { visible = NO; break; }
+                if (v.hidden || v.alpha < 0.05) {
+                    visible = NO; break;
+                }
                 if (v == cv.window) break;
             }
             if (!visible) continue;
-            // point 是屏幕坐标（sendEvent 钩转换），cell 框也换到
-            // 屏幕坐标系，跨 window 不差 origin。
             CGRect frame = cv.window.screen
                 ? [cell convertRect:cell.bounds
                   toCoordinateSpace:cv.window.screen.coordinateSpace]
                 : [cell convertRect:cell.bounds toView:nil];
             if (frame.size.width <= 8 || frame.size.height <= 8)
                 continue;
-            if (CGRectContainsPoint(CGRectInset(frame, -14, -14), point))
-                return (STFVToolCell *)cell;
-            if (allowNearest) {
-                CGFloat dx = CGRectGetMidX(frame) - point.x;
-                CGFloat dy = CGRectGetMidY(frame) - point.y;
-                CGFloat dist = hypot(dx, dy);
-                if (dist < nearestDist) {
-                    nearestDist = dist;
-                    nearest = (STFVToolCell *)cell;
-                }
+            NSInteger tool = -1;
+            if ([cell isKindOfClass:STFVToolCell.class]) {
+                tool = ((STFVToolCell *)cell).toolIndex;
+                if (tool < 0) continue;
+                hasOurs = YES;
             }
+            [entries addObject:@{
+                @"cell": cell,
+                @"tool": @(tool),
+                @"center": [NSValue valueWithCGPoint:
+                    CGPointMake(CGRectGetMidX(frame),
+                                CGRectGetMidY(frame))],
+                @"frame": [NSValue valueWithCGRect:frame],
+            }];
         }
+        if (hasOurs) [out addObjectsFromArray:entries];
     }
-    return nearest;
+    return out;
 }
-static NSInteger STFVVisibleToolCellCount(void) {
-    NSInteger count = 0;
-    for (UICollectionView *cv in gSTFVCVs.allObjects) {
-        if (!cv.window) continue;
-        for (UICollectionViewCell *cell in cv.visibleCells)
-            if ([cell isKindOfClass:STFVToolCell.class] &&
-                ((STFVToolCell *)cell).toolIndex >= 0)
-                count++;
-    }
-    return count;
+static CGFloat STFVPointDist(CGPoint a, CGPoint b) {
+    return hypot(a.x - b.x, a.y - b.y);
 }
-static void STFVResetToolCellScales(STFVToolCell *keep) {
+static CGFloat STFVSegmentDist(CGPoint p, CGPoint a, CGPoint b) {
+    CGFloat dx = b.x - a.x, dy = b.y - a.y;
+    CGFloat len2 = dx * dx + dy * dy;
+    CGFloat t = len2 > 0
+        ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2 : 0;
+    t = MAX(0, MIN(1, t));
+    return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+static void STFVApplySelectionVisual(STFVToolCell *keep) {
     for (UICollectionView *cv in gSTFVCVs.allObjects)
         for (UICollectionViewCell *cell in cv.visibleCells)
-            if ([cell isKindOfClass:STFVToolCell.class] && cell != keep &&
-                !CGAffineTransformIsIdentity(cell.transform))
-                cell.transform = CGAffineTransformIdentity;
+            if ([cell isKindOfClass:STFVToolCell.class])
+                [(STFVToolCell *)cell
+                    setArcSelected:(cell == keep) animated:YES];
+    if (keep) [keep setArcSelected:YES animated:YES];
 }
-static BOOL gSTFVTouchTracking = NO;
-static NSInteger gSTFVLastHitTool = -1;
-static CGPoint gSTFVLastHitCenter = {0, 0};
-static CFTimeInterval gSTFVLastHitAt = 0;
-// 原生滑选走 HID 事件层（反编译实证），与 sendEvent 平行：
-// 松手时它已同步收菜单+清选中，咱们 ended 再查 visibleCells
-// 经常查不到格。改成 moved 时记住最后命中的工具，ended 用
-// 记忆触发；moved/ended 一律不吞（吞也拦不住 HID，只会
-// 断 UIKit 触摸链），原生派发对自制 cell cast 失败直接
-// 返回、st_* 名查不到 case 也直接返回，放行安全。
-static BOOL STFVObserveTouch(UITouch *touch, CGPoint point) {
+static void STFVSelectTool(NSInteger tool, CGPoint center,
+                           STFVToolCell *cell, UITouch *touch,
+                           NSString *why) {
+    if (tool != gSTFVSelectedTool) {
+        gSTFVSelectedAt = CACurrentMediaTime();
+        STFVLog(@"touch select tool=%ld via=%@",
+                (long)tool, why);
+    }
+    gSTFVSelectedTool = tool;
+    gSTFVSelectedCenter = center;
+    gSTFVSelectedCell = cell;
+    gSTFVSelectionTouch = touch;
+    STFVApplySelectionVisual(cell);
+}
+static void STFVClearSelection(NSString *why) {
+    // 没选中时不扫 visibleCells：began 对 SpringBoard 每
+    // 次点按都走这里，高频路径只做常数判断。
+    if (gSTFVSelectedTool < 0 && !gSTFVSelectedCell) return;
+    if (gSTFVSelectedTool >= 0)
+        STFVLog(@"touch deselect tool=%ld why=%@",
+                (long)gSTFVSelectedTool, why);
+    gSTFVSelectedTool = -1;
+    gSTFVSelectedCell = nil;
+    gSTFVSelectionTouch = nil;
+    STFVApplySelectionVisual(nil);
+}
+// 按当前触点更新选中。stickyLimit：已选中时漂出多远还
+// 算选中（moved 118，松手放宽到 140 容冲出弧外抬手；
+// 取消 118）。返回更新后是否选中咱们的工具。
+static BOOL STFVEvaluateSelection(CGPoint point,
+                                  CGPoint prevPoint,
+                                  BOOL hasPrev,
+                                  CGFloat stickyLimit,
+                                  CGFloat enterRadius,
+                                  UITouch *touch,
+                                  NSString *why) {
+    NSArray<NSDictionary *> *entries = STFVVisibleArcCells();
+    if (entries.count == 0)
+        return gSTFVSelectedTool >= 0; // 菜单已收，靠记忆
+    NSDictionary *nearestOurs = nil, *nearestOther = nil;
+    NSDictionary *segNearestOurs = nil;
+    NSDictionary *selectedEntry = nil;
+    CGFloat distOurs = CGFLOAT_MAX, distOther = CGFLOAT_MAX;
+    CGFloat segOurs = CGFLOAT_MAX, segOther = CGFLOAT_MAX;
+    BOOL segOK = hasPrev &&
+        STFVPointDist(point, prevPoint) <= 160;
+    for (NSDictionary *entry in entries) {
+        CGPoint center = [entry[@"center"] CGPointValue];
+        CGFloat dist = STFVPointDist(point, center);
+        CGFloat seg = segOK
+            ? STFVSegmentDist(center, prevPoint, point)
+            : CGFLOAT_MAX;
+        NSInteger tool = [entry[@"tool"] integerValue];
+        if (tool >= 0) {
+            if (dist < distOurs) {
+                distOurs = dist; nearestOurs = entry;
+            }
+            if (seg < segOurs) {
+                segOurs = seg; segNearestOurs = entry;
+            }
+            if (tool == gSTFVSelectedTool)
+                selectedEntry = entry;
+        } else {
+            if (dist < distOther) {
+                distOther = dist; nearestOther = entry;
+            }
+            if (seg < segOther) segOther = seg;
+        }
+    }
+    // 进入：咱们是最近格且进了扇区（中心 62pt 内或格框
+    // 外扩 18pt 内），或快速滑过时轨迹段擦过咱们格心
+    // 44pt 内（moved 事件稀疏、终点已冲出弧外也算滑到）。
+    // 原生格明显更近时不抢，扇区边界不误触原生工具。
+    BOOL entered = NO;
+    if (nearestOurs && distOurs <= distOther + 2) {
+        CGRect frame = [nearestOurs[@"frame"] CGRectValue];
+        entered = distOurs <= enterRadius ||
+            CGRectContainsPoint(CGRectInset(frame, -18, -18),
+                                point);
+    }
+    NSDictionary *enterEntry = entered ? nearestOurs : nil;
+    if (!entered && segNearestOurs && segOK &&
+        segOurs <= 44 && segOurs <= segOther + 2 &&
+        distOurs <= stickyLimit &&
+        !(distOther < 40 && distOther < distOurs - 8))
+        enterEntry = segNearestOurs;
+    if (enterEntry) {
+        STFVSelectTool([enterEntry[@"tool"] integerValue],
+                       [enterEntry[@"center"] CGPointValue],
+                       enterEntry[@"cell"], touch, why);
+        return YES;
+    }
+    if (gSTFVSelectedTool < 0) return NO;
+    // 粘性保持：漂到空区/弧外不丢选中，只有原生格明显
+    // 更近（真滑到原生工具上）或拉远过取消区才解除。
+    CGPoint center = selectedEntry
+        ? [selectedEntry[@"center"] CGPointValue]
+        : gSTFVSelectedCenter;
+    CGFloat distSelected = STFVPointDist(point, center);
+    if (nearestOther && distOther < distSelected - 8) {
+        STFVClearSelection(@"native nearer");
+        return NO;
+    }
+    if (distSelected > stickyLimit) {
+        STFVClearSelection(@"pulled away");
+        return NO;
+    }
+    gSTFVSelectedCenter = center;
+    gSTFVSelectionTouch = touch;
+    if (selectedEntry)
+        gSTFVSelectedCell = selectedEntry[@"cell"];
+    STFVApplySelectionVisual(gSTFVSelectedCell);
+    return YES;
+}
+static NSValue *STFVTouchKey(UITouch *touch) {
+    return [NSValue valueWithNonretainedObject:touch];
+}
+static void STFVFinishTouch(UITouch *touch, CGPoint point,
+                            BOOL pointReliable, BOOL cancelled) {
+    NSValue *lastBox = gSTFVLastPoints[STFVTouchKey(touch)];
+    BOOL hasLast = lastBox != nil;
+    CGPoint lastPoint = hasLast ? lastBox.CGPointValue
+                                : gSTFVSelectedCenter;
+    // 坐标不可靠（松手时 touch.window 已没了，point 是
+    // 窗口坐标冒充屏幕坐标）就用这根手指最后一个可靠
+    // 触点：抬手位置离它只有几 pt，拿错坐标系判距离
+    // 必误杀。
+    CGPoint release = pointReliable ? point : lastPoint;
+    if (pointReliable)
+        // 松手终点判定进入半径收紧到 48：点按悬浮球开关
+        // 菜单不许顺带选中弧上工具；已选中靠粘性 140 容
+        // 冲出弧外抬手，快速滑过靠轨迹段判定。
+        STFVEvaluateSelection(release, lastPoint, hasLast,
+                              cancelled ? 118 : 140, 48, touch,
+                              cancelled ? @"cancelled"
+                                        : @"ended");
+    NSInteger tool = gSTFVSelectedTool;
+    CGFloat dist = tool >= 0
+        ? STFVPointDist(release, gSTFVSelectedCenter) : -1;
+    BOOL fire = tool >= 0 && dist <= (cancelled ? 118 : 140);
+    if (tool >= 0 || STFVVisibleArcCells().count > 0)
+        STFVLog(@"touch finish phase=%@ tool=%ld fire=%d "
+                @"dist=%.0f held=%.2fs point=%@ reliable=%d",
+                cancelled ? @"cancelled" : @"ended",
+                (long)tool, fire, dist,
+                tool >= 0
+                    ? CACurrentMediaTime() - gSTFVSelectedAt : 0,
+                NSStringFromCGPoint(release), pointReliable);
+    STFVClearSelection(@"finish");
+    [gSTFVLastPoints removeObjectForKey:STFVTouchKey(touch)];
+    if (!fire) return;
+    UIImpactFeedbackGenerator *gen =
+        [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium];
+    [gen impactOccurred];
+    STFVToolRun(tool);
+}
+static BOOL STFVObserveTouch(UITouch *touch, CGPoint point,
+                             BOOL pointReliable) {
+    if (!gSTFVLastPoints)
+        gSTFVLastPoints = [NSMutableDictionary dictionary];
     switch (touch.phase) {
-        case UITouchPhaseBegan:
-            gSTFVTouchTracking = YES;
-            gSTFVLastHitTool = -1;
+        case UITouchPhaseBegan: {
+            // began 不判选中：按在悬浮球上呼出菜单不许顺带
+            // 选中弧上工具，滑到才选、点按工具靠 ended 终
+            // 点判定。选中主人手指已消失（ended 漏掉）时
+            // 旧选中作废，免粘到下一段手势误触发。
+            if (gSTFVSelectedTool >= 0 && !gSTFVSelectionTouch)
+                STFVClearSelection(@"stale owner");
+            if (pointReliable)
+                gSTFVLastPoints[STFVTouchKey(touch)] =
+                    [NSValue valueWithCGPoint:point];
             return NO;
-        case UITouchPhaseMoved: {
-            if (!gSTFVTouchTracking) return NO;
-            STFVToolCell *cell =
-                STFVVisibleToolCellAtPoint(point, NO);
-            STFVResetToolCellScales(cell);
-            if (!cell) { gSTFVLastHitTool = -1; return NO; }
-            if (gSTFVLastHitTool != cell.toolIndex)
-                STFVLog(@"touch moved hit tool=%ld point=%@",
-                        (long)cell.toolIndex,
-                        NSStringFromCGPoint(point));
-            gSTFVLastHitTool = cell.toolIndex;
-            gSTFVLastHitCenter = point;
-            gSTFVLastHitAt = CACurrentMediaTime();
-            cell.transform = CGAffineTransformMakeScale(1.25, 1.25);
+        }
+        case UITouchPhaseMoved:
+        case UITouchPhaseStationary: {
+            // 选中归属别的手指时不干扰；没选中时任何手指
+            // 滑到咱们格都可选中（掌根先按住、滑选手指后
+            // 到也不瞎）。began 漏掉的手指 moved 直接接管。
+            if (gSTFVSelectionTouch &&
+                gSTFVSelectionTouch != touch)
+                return NO;
+            if (!pointReliable) return NO; // 坏坐标不清选中
+            NSValue *lastBox =
+                gSTFVLastPoints[STFVTouchKey(touch)];
+            STFVEvaluateSelection(
+                point,
+                lastBox ? lastBox.CGPointValue : point,
+                lastBox != nil, 118, 62, touch, @"moved");
+            gSTFVLastPoints[STFVTouchKey(touch)] =
+                [NSValue valueWithCGPoint:point];
             return NO;
         }
         case UITouchPhaseEnded:
         case UITouchPhaseCancelled: {
-            BOOL tracking = gSTFVTouchTracking;
-            NSInteger lastTool = gSTFVLastHitTool;
-            CGPoint lastCenter = gSTFVLastHitCenter;
-            CFTimeInterval lastAt = gSTFVLastHitAt;
-            gSTFVTouchTracking = NO;
-            gSTFVLastHitTool = -1;
-            STFVResetToolCellScales(nil);
-            if (!tracking || touch.phase == UITouchPhaseCancelled)
-                return NO;
-            STFVToolCell *cell =
-                STFVVisibleToolCellAtPoint(point, YES);
-            NSInteger tool = cell ? cell.toolIndex : -1;
-            if (tool < 0 && lastTool >= 0 &&
-                CACurrentMediaTime() - lastAt < 1.5 &&
-                hypot(point.x - lastCenter.x,
-                      point.y - lastCenter.y) < 90)
-                tool = lastTool; // 菜单已被 HID 收掉，用 moved 记忆
-            if (tool < 0) {
-                NSInteger visible = STFVVisibleToolCellCount();
-                if (visible > 0 || lastTool >= 0)
-                    STFVLog(@"touch ended no hit point=%@ "
-                            @"visibleOurs=%ld lastTool=%ld",
-                            NSStringFromCGPoint(point),
-                            (long)visible, (long)lastTool);
+            if (gSTFVSelectionTouch &&
+                gSTFVSelectionTouch != touch) {
+                [gSTFVLastPoints
+                    removeObjectForKey:STFVTouchKey(touch)];
+                return NO; // 别的手指抬起不触发不清选中
+            }
+            if (gSTFVSelectedTool < 0 &&
+                touch.phase == UITouchPhaseCancelled) {
+                [gSTFVLastPoints
+                    removeObjectForKey:STFVTouchKey(touch)];
                 return NO;
             }
-            STFVLog(@"trigger tool=%ld point=%@ via=%@",
-                    (long)tool, NSStringFromCGPoint(point),
-                    cell ? @"cell" : @"memory");
-            UIImpactFeedbackGenerator *gen =
-                [[UIImpactFeedbackGenerator alloc]
-                    initWithStyle:UIImpactFeedbackStyleMedium];
-            [gen impactOccurred];
-            STFVToolRun(tool);
+            // 没选中也走 finish 终点判定：began/moved 全漏
+            // 的点按、快速滑放，终点/轨迹在咱们格就触发。
+            STFVFinishTouch(touch, point, pointReliable,
+                            touch.phase ==
+                                UITouchPhaseCancelled);
             return NO;
         }
         default:
@@ -3086,22 +3325,32 @@ static void STSendEventHook(id self, SEL _cmd, UIEvent *event) {
     @try {
         if (event.type == UIEventTypeTouches) {
             NSSet<UITouch *> *touches = event.allTouches;
+            // arc 观察逐指喂：旧版只认单指事件，事件里混进
+            // 第二指（掌根/另一指残留）时整段滑选被挡在门
+            // 外，原生 HID 照样震动、咱们松手没记忆不触发。
+            // 观察内部认触摸对象，第二指不抢不清；一律不
+            // 吞，原实现照常放行。touch.window 为 nil 时
+            // locationInView: 给的是窗口坐标不是屏幕坐标，
+            // 标不可靠，arc 侧改用最后可靠触点判松手。
+            for (UITouch *fvTouch in touches) {
+                UIWindow *fvWindow = fvTouch.window;
+                CGPoint fvPoint = [fvTouch
+                    locationInView:fvWindow];
+                BOOL fvReliable = fvWindow != nil;
+                if (fvWindow && fvWindow.screen)
+                    fvPoint = [fvWindow
+                        convertPoint:fvPoint
+                        toCoordinateSpace:
+                            fvWindow.screen.coordinateSpace];
+                STFVObserveTouch(fvTouch, fvPoint, fvReliable);
+            }
             if (touches.count == 1) {
                 UITouch *touch = touches.anyObject;
                 UIWindow *touchWindow = touch.window;
                 CGPoint point = [touch locationInView:touchWindow];
                 CGFloat width = touchWindow.bounds.size.width;
                 if (width < 1) width = UIScreen.mainScreen.bounds.size.width;
-                // arc 探针先观察：探针格上的 moved/ended 吞掉
-                // 不放行（免原生越界派发崩），其余照常。
                 STHideStatusBarLongObserveTouch(touch, point);
-                CGPoint fvPoint = point;
-                if (touchWindow && touchWindow.screen)
-                    fvPoint = [touchWindow
-                        convertPoint:point
-                        toCoordinateSpace:
-                            touchWindow.screen.coordinateSpace];
-                if (STFVObserveTouch(touch, fvPoint)) return;
                 switch (touch.phase) {
                     case UITouchPhaseBegan:
                         STStatusBarTouchBegan(touch, point, width);

@@ -1702,6 +1702,28 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (table && self.previewLongPress.view != table)
         [table addGestureRecognizer:self.previewLongPress];
 }
+// 延迟重摘（同套壳素材页）：第三方（2027-01-02 QuickPrefs
+// .ips）/父类可能在本页出现之后才把长按挂到 table 或格子
+// 上，同步摘一遍赌不住顺序；下一 runloop + 0.4 秒各补摘
+// 一遍整表子树，落在长按阈值 0.45 秒能触发之前，本页
+// 预览手势保留。弱引用 self，已 pop/dealloc 就不摘。
+- (void)st_stripLongPressCompetitorsSoon {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!weakSelf) return;
+        [weakSelf st_installPreviewLongPress];
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, weakSelf.previewLongPress);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf) return;
+        [weakSelf st_installPreviewLongPress];
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, weakSelf.previewLongPress);
+    });
+}
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self
         name:UIApplicationWillEnterForegroundNotification object:nil];
@@ -1711,6 +1733,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.selection = STSelectedFrame();
     self.items = [self st_sortedScrollshotItems];
     [self.tableView reloadData];
+    // reload 后全是新格子（reuseIdentifier=nil）：逐格靠
+    // willDisplayCell 摘，回前台无 viewWillAppear 时再靠
+    // 延迟整表补摘兜住后挂的。
+    [self st_stripLongPressCompetitorsSoon];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1723,12 +1749,23 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                                              self.previewLongPress);
     // 每次回来重扫：素材包刚解压进统一目录不用杀设置。
     [self refreshScrollshotLibraryFromDisk];
+    [self st_stripLongPressCompetitorsSoon];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self st_installPreviewLongPress];
     STStripSettingsTableLongPressCompetitors(self.tableView,
                                              self.previewLongPress);
+    [self st_stripLongPressCompetitorsSoon];
+}
+// 旋转/尺寸变化会让格子重新 layout，第三方若在 layout 里
+// 补挂长按，出现时的摘除就失效；转场后延迟补摘一遍。
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:
+           (id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size
+          withTransitionCoordinator:coordinator];
+    [self st_stripLongPressCompetitorsSoon];
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -1752,6 +1789,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                                            UIColor.systemTealColor);
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.contentConfiguration = c;
+        STStripSettingsViewLongPressCompetitors(
+            cell, self.previewLongPress);
         return cell;
     }
     NSDictionary *item = self.items[path.row];
@@ -1776,7 +1815,33 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                                 : UIColor.labelColor;
     if (on) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
     cell.contentConfiguration = c;
+    // 出生即摘一遍长按竞争者（对方若在 cell init 时就挂
+    // 了）；willDisplayCell 还会再摘 + 异步补摘。
+    STStripSettingsViewLongPressCompetitors(cell,
+                                            self.previewLongPress);
     return cell;
+}
+- (void)tableView:(UITableView *)table
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)path {
+    // 基类整行高亮照常（本页此前靠继承基类实现）。
+    [super tableView:table willDisplayCell:cell
+        forRowAtIndexPath:path];
+    // 逐格摘长按竞争者（2027-01-02 QuickPrefs .ips，同套壳
+    // 素材页）：格子 reuseIdentifier=nil、滚动/reload 后才
+    // 出生，出现时整表摘不到；挂在 cell/contentView 子树
+    // 上的第三方长按只能在这里摘。同步一遍 + 下一 runloop
+    // 补摘，兜住对方在 layout/didMoveToWindow 才挂的；只
+    // 摘长按类，短按选用/滚动不受影响（本页无右滑删除）。
+    STStripSettingsViewLongPressCompetitors(cell,
+                                            self.previewLongPress);
+    __weak UITableViewCell *weakCell = cell;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (weakCell)
+            STStripSettingsViewLongPressCompetitors(
+                weakCell, weakSelf.previewLongPress);
+    });
 }
 // 长按素材放大预览：只看壳样子，不选用、不改当前套壳；
 // 松手关闭回列表原位置（不重载、不滚动）。原图按

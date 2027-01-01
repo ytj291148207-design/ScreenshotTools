@@ -45,13 +45,25 @@ FOUNDATION_EXPORT void STHideSettingsFrameMaterialPreview(BOOL animated);
 // 行内缩略图在 host 坐标系的位置（预览放大起点/缩回终点）。
 FOUNDATION_EXPORT CGRect STSettingsFramePreviewSourceRect(
     UITableViewCell *cell, UIView *host);
-// 摘掉表格层系统长按竞争者（上下文菜单/拖放交互 + 表格
-// 自带长按手势，保留 keepGesture 本页预览手势）：设置子页
-// specifiers 为空，系统长按落到 PSListController 按
+// 摘掉长按竞争者（保留 keepGesture 本页预览手势）：设置
+// 子页 specifiers 为空，系统长按落到 PSListController 按
 // indexPath 查空数组越界闪退（同动作/底部/编辑工具改名页
-// 口径）；素材页长按此前闪退就是这条路没摘。每次出现
-// （viewWillAppear/viewDidAppear）都要重摘，父类可能在
-// 自己的出现流程里把交互重新挂回来。
+// 口径）。2027-01-02 07:22 Preferences .ips 证明只摘
+// table 本身不够：手势 action 直接进第三方 QuickPrefs.dylib
+// 再转发 doesNotRecognizeSelector 崩，挂点不在 table 上，
+// 而在 cell/contentView 子树、或本页出现之后才被后挂。
+// 故摘除范围扩到整棵子树（table→cell→contentView/accessory
+// 全部后代）：上下文菜单/拖放交互 + 一切非本页
+// UILongPressGestureRecognizer（含子类）。只摘长按类，
+// 短按选用（tap/选中）、右滑删除与滚动（pan）不碰，
+// ⓘ 是 UIButton 的 touchUpInside 也不受影响。
+// STStripSettingsViewLongPressCompetitors 给 willDisplayCell
+// 单摘一格用（新格子滚动/reload 后才出生，出现时摘不到）；
+// 表格版另关 dragInteractionEnabled。每次出现
+// （viewWillAppear/viewDidAppear）+ 延迟一拍都要重摘，
+// 父类/第三方可能在自己的出现、layout 流程里重新挂回。
+FOUNDATION_EXPORT void STStripSettingsViewLongPressCompetitors(
+    UIView *view, UIGestureRecognizer *keepGesture);
 FOUNDATION_EXPORT void STStripSettingsTableLongPressCompetitors(
     UITableView *table, UIGestureRecognizer *keepGesture);
 
