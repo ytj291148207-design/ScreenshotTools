@@ -1816,7 +1816,7 @@ static id STFVHookTerraceCell(id self, SEL _cmd,
             if (off > 0 && off <= 4096) {
                 void *list = *(void **)((__bridge void *)self + off);
                 uint64_t count = 0;
-                NSInteger item = [indexPath item];
+                NSInteger item = [(NSIndexPath *)indexPath item];
                 if (STFVArraySanity(list, &count) && item >= 0 &&
                     (uint64_t)item < count) {
                     uint8_t *elem =
