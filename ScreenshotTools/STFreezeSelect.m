@@ -3319,6 +3319,9 @@ static const char STGlowOriginalImageKey;
 - (void)registerDarwinNotifications;
 - (void)handleDarwinEvent:(NSString *)event;
 - (void)startScrollshotLinkage;
+- (void)armScrollshotCopyHistoryWatch;
+- (void)pollScrollshotCopyHistoryWatch:(NSUInteger)token left:(NSUInteger)left;
+- (void)recordScrollshotCopiedImageIfTall;
 - (void)showScrollshotMissingAlert;
 - (BOOL)isLandscapeSession;
 - (void)showScrollshotLandscapeUnsupportedAlert;
@@ -3578,6 +3581,11 @@ static BOOL STEditorIsOpen(void) {
     BOOL _scrollshotDirect; // floatingView 直达长截图（无框选会话）
     NSUInteger _scrollshotPingToken;
     BOOL _scrollshotAlertUp; // 未装弹窗在场，防连点重复弹窗
+    // 长截图复制进历史守望：发 start 前记粘贴板 changeCount，
+    // 之后粘贴板出现新的竖图（长截图成品复制）即记 copy。
+    // token 防旧守望与新一轮叠加；10 分钟到点自停。
+    NSUInteger _scrollshotCopyWatchToken;
+    NSInteger _scrollshotPasteboardChangeCount;
     // AI服务卡片：选区图 + 多轮消息（首轮带图、追问纯文本），
     // 流式增量逐段进卡片；关卡片取消 task 并作废代次。
     UIImage *_aiImage;
@@ -12126,6 +12134,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
             @"com.netskao.screenshottools.snap.openlast",
             @"com.netskao.screenshottools.snap.history",
             (__bridge NSString *)ST_SCROLLSHOT_ALIVE,
+            (__bridge NSString *)ST_SCROLLSHOT_COPIED,
             @"com.netskao.screenshottools.ocrhostsheet.ack",
             @"com.netskao.screenshottools.systranslatepopup.ack",
             @"com.netskao.screenshottools.systranslatepopup.fail",
@@ -12239,10 +12248,64 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         return;
     }
     if (_cropView) [self cancelCropNotifying:YES];
+    __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        // 发 start 前先布守望记基线，长截图复制成品进历史。
+        [weakSelf armScrollshotCopyHistoryWatch];
         STPost(ST_SCROLLSHOT_START);
     });
+}
+
+// 长截图复制进历史：长截图是另一插件，复制在它进程里写粘贴板，
+// 截图工具无从直接知道。经咱们入口（底部长截图键/floatingView
+// 工具）触发时布守望：记下粘贴板 changeCount 基线，1 秒一查
+// （只读整数，不读图），变化且是新的竖图才读图记 copy。
+// 守望 10 分钟（滚动+编辑+复制够用），到点自停；期间复制的
+// 其它竖图也会记，同图 10 分钟去重不重复占条。直达触发
+// （长截图自己的入口）靠它发 ST_SCROLLSHOT_COPIED 通知补记。
+- (void)armScrollshotCopyHistoryWatch {
+    NSUInteger token = ++_scrollshotCopyWatchToken;
+    _scrollshotPasteboardChangeCount =
+        UIPasteboard.generalPasteboard.changeCount;
+    [self pollScrollshotCopyHistoryWatch:token left:600];
+}
+
+- (void)pollScrollshotCopyHistoryWatch:(NSUInteger)token
+                                  left:(NSUInteger)left {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STSnapManager *strong = weakSelf;
+        if (!strong || token != strong->_scrollshotCopyWatchToken)
+            return;
+        UIPasteboard *pb = UIPasteboard.generalPasteboard;
+        if (pb.changeCount != strong->_scrollshotPasteboardChangeCount) {
+            strong->_scrollshotPasteboardChangeCount = pb.changeCount;
+            if (pb.hasImages)
+                [strong recordScrollshotCopiedImageIfTall];
+        }
+        if (left > 1)
+            [strong pollScrollshotCopyHistoryWatch:token left:left - 1];
+    });
+}
+
+// 读粘贴板成品图记历史：只认竖图（高>宽，长截图/长套壳成品
+// 都是竖长；横图/方图不是长截图成品不记）。守望与 copied
+// 通知共用，同图去重由 addHistoryImage 兜底。
+- (void)recordScrollshotCopiedImageIfTall {
+    UIImage *image = UIPasteboard.generalPasteboard.image;
+    if (!image.CGImage) return;
+    NSUInteger w = CGImageGetWidth(image.CGImage);
+    NSUInteger h = CGImageGetHeight(image.CGImage);
+    if (!w || h <= w) return;
+    [self addHistoryImage:image
+                     rect:CGRectMake(0, 0, image.size.width,
+                                     image.size.height)
+                     kind:@"copy"];
+    NSLog(@"[ScreenshotTools] scrollshot copy recorded to history %zux%zu",
+          w, h);
 }
 
 // floatingView「ScreenshotTools-长截图」直达：无框选会话，
@@ -12347,6 +12410,22 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     if ([event isEqualToString:
             @"com.netskao.screenshottools.systranslatepopup.fail"]) {
         [self stSystemTranslatePopupFailed];
+        return;
+    }
+    if ([event isEqualToString:(__bridge NSString *)ST_SCROLLSHOT_COPIED]) {
+        // 长截图复制完成（它写完粘贴板后发）：成品图记历史。
+        // 延后一拍读粘贴板，免通知先于粘贴板落定到达读到旧图；
+        // 基线同步推进，守望路不再重复读同一张（去重亦兜底）。
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            strong->_scrollshotPasteboardChangeCount =
+                UIPasteboard.generalPasteboard.changeCount;
+            [strong recordScrollshotCopiedImageIfTall];
+        });
         return;
     }
     if ([event isEqualToString:(__bridge NSString *)ST_SCROLLSHOT_ALIVE]) {
@@ -12463,9 +12542,15 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind {
+    [self recordHistoryImage:image kind:kind pngData:nil];
+}
+
++ (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind
+                   pngData:(NSData *)pngData {
     if (!image.CGImage) return;
     CGRect rect = CGRectMake(0, 0, image.size.width, image.size.height);
-    [[STSnapManager shared] addHistoryImage:image rect:rect kind:kind];
+    [[STSnapManager shared] addHistoryImage:image rect:rect kind:kind
+                                    pngData:pngData];
 }
 
 + (void)showHistory {

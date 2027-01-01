@@ -312,7 +312,8 @@ static void STMigrateLegacyFrameFolders(void) {
             c.image=thumb;
             c.imageProperties.maximumSize=CGSizeMake(48, 48);
             c.imageProperties.reservedLayoutSize=CGSizeMake(48, 48);
-            c.imageProperties.cornerRadius=10.0;
+            // 素材原样展示，不加圆角裁切（同长截图素材页）。
+            c.imageProperties.cornerRadius=0;
         } else {
             c.image=STSettingIconNamed(on?@"check":@"circle", 26.0);
             c.imageProperties.tintColor=on?UIColor.systemBlueColor:UIColor.tertiaryLabelColor;
@@ -612,8 +613,8 @@ static void STMigrateLegacyFrameFolders(void) {
     UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale=UIScreen.mainScreen.scale; fmt.opaque=NO;
     UIImage *thumb=[[[UIGraphicsImageRenderer alloc] initWithSize:target format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [[UIColor colorWithWhite:0.5 alpha:0.12] setFill];
-        UIRectFill(CGRectMake(0, 0, target.width, target.height));
+        // 透明底原样展示机壳，不垫灰色方砖（垫了就像被
+        // 圆角矩形框住，机壳轮廓看不清）。
         CGFloat sc=MIN(target.width/image.size.width, target.height/image.size.height);
         CGFloat w=image.size.width*sc, h=image.size.height*sc;
         [image drawInRect:CGRectMake((target.width-w)/2.0, (target.height-h)/2.0, w, h)];

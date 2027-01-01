@@ -27,6 +27,10 @@ NS_ASSUME_NONNULL_BEGIN
 // 成功小提示：自动消失胶囊，不用点确定（夕熙定）。
 + (void)showSuccessToast:(NSString *)text;
 + (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind;
+// pngData 非空时历史直接写这份成品数据（URL 套壳与相册/粘贴板
+// 共用一次编码），不再对同一张图二次编码。
++ (void)recordHistoryImage:(UIImage *)image kind:(NSString *)kind
+                   pngData:(NSData *_Nullable)pngData;
 // 打开历史贴图面板（URL历史入口；同 STPinView showHistory）。
 + (void)showHistory;
 @end

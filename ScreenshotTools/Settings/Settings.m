@@ -1593,7 +1593,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         c.image = thumb;
         c.imageProperties.maximumSize = CGSizeMake(48, 48);
         c.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
-        c.imageProperties.cornerRadius = 10.0;
+        // 素材原样展示：机壳本身窄长，圆角会把上下角/侧键
+        // 裁成圆角矩形，不许加圆角。
+        c.imageProperties.cornerRadius = 0;
     } else {
         c.image = STSettingIconNamed(on ? @"check" : @"circle", 26.0);
         c.imageProperties.tintColor = on ? UIColor.systemBlueColor
@@ -2322,6 +2324,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     content.image = [self thumbnailForImage:image side:48.0] ?: STSettingIconNamed(@"watermarkPhoto", 26.0);
     content.imageProperties.maximumSize = CGSizeMake(48, 48);
     content.imageProperties.reservedLayoutSize = CGSizeMake(48, 48);
+    // 素材原样展示，不加圆角裁切（同套壳/长截图素材页）。
+    content.imageProperties.cornerRadius = 0;
     if (on) content.textProperties.color = UIColor.systemBlueColor;
     cell.contentConfiguration = content;
     cell.accessoryView = STDetailAccessoryButton(self, @selector(watermarkDetailButtonTapped:));

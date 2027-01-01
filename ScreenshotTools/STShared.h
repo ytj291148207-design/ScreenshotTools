@@ -309,6 +309,10 @@ static const char kSTSourceFingerprintTag[] = "STF3";
 #define ST_SCROLLSHOT_PING CFSTR("com.netskao.scrollshot.ping")
 #define ST_SCROLLSHOT_ALIVE CFSTR("com.netskao.scrollshot.alive")
 #define ST_SCROLLSHOT_START CFSTR("com.netskao.scrollshot.start")
+// 长截图复制完成通知（滚动长截图写完粘贴板后发）：截图工具收到后
+// 读粘贴板成品图记入历史。长截图直达触发（不经截图工具入口）靠
+// 这条；经截图工具入口触发的另有粘贴板变化守望兜底，两路同图去重。
+#define ST_SCROLLSHOT_COPIED CFSTR("com.netskao.scrollshot.copied")
 #define ST_TRIGGER_MODE_KEY CFSTR("STTriggerMode")
 // 自定义触发（触发模式页）：锁屏键长按，默认关，秒数 0.1–1.0；
 // 长按进哪种框选模式独立选择（1 标准 / 2 即时 / 3 冻结，默认标准），
@@ -2063,6 +2067,10 @@ static inline CGFloat STWatermarkBlurValue(void) {
 }
 
 FOUNDATION_EXPORT void STInstallScreenshotOverlayObservers(void);
+// 设置进程：把八个 ScreenshotTools 工具塞进 floatingView 的
+// arc工具栏排序（已选择/待选择），非设置进程/没装 floatingView
+// 静默跳过。实现见 Overlay.m。
+FOUNDATION_EXPORT void STInstallFloatingViewSortTools(void);
 // URL 触发直达入口（kind 口径见 Tweak.xm STURLMatchKind：1 套壳
 // 2 编辑 3 历史 4 翻译 5 标准 6 即时 7 冻结）。SpringBoard 进程内
 // 拦截到链接时直接调它，不再绕 Darwin 通知往返；其它进程仍发
