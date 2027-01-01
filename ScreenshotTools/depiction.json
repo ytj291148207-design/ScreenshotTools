@@ -8,10 +8,6 @@
       "tabname": "详情",
       "views": [
         {
-          "class": "DepictionHeaderView",
-          "title": "ScreenshotTools"
-        },
-        {
           "class": "DepictionMarkdownView",
           "markdown": "截图工具测试版"
         },
@@ -41,11 +37,7 @@
       "views": [
         {
           "class": "DepictionHeaderView",
-          "title": "1.0.1"
-        },
-        {
-          "class": "DepictionLabelView",
-          "text": "2027.01.01"
+          "title": "1.0.1  2027.01.01"
         },
         {
           "class": "DepictionMarkdownView",
