@@ -157,6 +157,11 @@ static void STApplyStatusBarHidden(void) {
     }
     [CATransaction commit];
     [CATransaction flush]; // 落定后再抓，免抓到隐藏前一帧
+    // flush 只是把提交送进渲染服务，同步抓屏（动作按键复制/保存
+    // 走 STCaptureScreenNow）仍可能抓到提交前一帧，状态栏还在。
+    // 等约两帧让渲染服务合成完再抓；不用 runloop 自旋免重入，
+    // 34ms 延迟换成品干净。
+    usleep(34000);
 }
 
 static void STRestoreStatusBarsIfIdle(void) {
@@ -1569,6 +1574,7 @@ void STHandleURLKind(NSInteger kind) {
 #import "STMingCuteIcons.h"
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static NSArray<NSString *> *STFVToolNames(void) {
     return @[@"ScreenshotTools-长截图", @"ScreenshotTools-套壳",
@@ -1640,6 +1646,12 @@ static NSArray<NSString *> *STFVSavedSortNames(void) {
         @"rectangle.on.rectangle", @"airplane", @"magnifyingglass",
         @"network", @"sidebar.squares.right", @"flashlight.on.fill",
         @"wifi", @"lock.iphone", @"qrcode.viewfinder", @"power"]];
+    // 保存格式兜底：条目可能是字符串，也可能是带 iconName 的
+    // 字典；键名也可能与捕获/猜测都不一致。递归抽字符串、
+    // 并把偏好文件里所有键都纳入候选，按认得出条目数打分，
+    // 免添加了保存了、呼出却读不到名单不显示。
+    for (NSString *key in dict.allKeys)
+        if (![keys containsObject:key]) [keys addObject:key];
     NSArray<NSString *> *best = nil;
     NSInteger bestScore = -1;
     for (NSString *key in keys) {
@@ -1650,15 +1662,25 @@ static NSArray<NSString *> *STFVSavedSortNames(void) {
             (__bridge CFStringRef)key,
             (__bridge CFStringRef)STFV_PREFS_DOMAIN);
         if (cf) value = CFBridgingRelease(cf);
-        if (![value isKindOfClass:NSArray.class])
-            value = dict[key];
+        if (!value) value = dict[key];
         if (![value isKindOfClass:NSArray.class]) continue;
         NSMutableArray<NSString *> *names = [NSMutableArray array];
         NSInteger score = 0;
         for (id item in (NSArray *)value) {
-            if (![item isKindOfClass:NSString.class]) continue;
-            [names addObject:item];
-            if ([known containsObject:item]) score++;
+            NSString *name = nil;
+            if ([item isKindOfClass:NSString.class]) name = item;
+            else if ([item isKindOfClass:NSDictionary.class]) {
+                for (NSString *field in @[@"iconName", @"name",
+                                          @"id", @"title"]) {
+                    id v = item[field];
+                    if ([v isKindOfClass:NSString.class]) {
+                        name = v; break;
+                    }
+                }
+            }
+            if (!name) continue;
+            [names addObject:name];
+            if ([known containsObject:name]) score++;
         }
         if (score > bestScore) {
             bestScore = score;
@@ -1882,6 +1904,16 @@ static void STFVTouchEvent(UITouch *touch, CGPoint point,
             // 这一刻主动同步所有工具弧并 reload 对齐，弧摊开
             // 前咱们格子就在。节流在同步函数内。
             STFVSyncAllTerraces();
+            // 弧摊开动画中 reload 可能被吞：摊开后补两轮同步
+            // （节流 0.5s，延后轮次绕开节流窗口）。
+            for (NSNumber *delay in @[@0.55, @1.1]) {
+                dispatch_after(dispatch_time(
+                    DISPATCH_TIME_NOW,
+                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    STFVSyncAllTerraces();
+                });
+            }
             break;
         case UITouchPhaseMoved: {
             static CFTimeInterval lastMove = 0;
@@ -2096,6 +2128,14 @@ static NSHashTable *STFVTerraceRegistry(void) {
 static void STFVCollectTerraces(UIView *view, Class cls,
                                 NSMutableArray *out) {
     if ([view isKindOfClass:cls]) [out addObject:view];
+    // terrace 本身可能不在视图树里（只把它的 collectionView
+    // 挂进容器）：从 collectionView 的 dataSource 反找，
+    // 免扫不到实例、同步永远没对象、呼出不显示。
+    if ([view isKindOfClass:UICollectionView.class]) {
+        id ds = ((UICollectionView *)view).dataSource;
+        if ([ds isKindOfClass:cls] && ![out containsObject:ds])
+            [out addObject:ds];
+    }
     for (UIView *sub in view.subviews)
         STFVCollectTerraces(sub, cls, out);
 }
@@ -2124,6 +2164,22 @@ static void STFVSyncAllTerraces(void) {
                 [STFVTerraceRegistry() addObject:terrace];
         }
         if (!terraces.count) return;
+        // 注册表里的实例可能已失效/不是当前呼出那层：先试同步，
+        // 一个都没同步成才重扫窗口树补新实例。
+        BOOL anySync = NO;
+        for (id terrace in terraces)
+            if (STFVSyncArcList(terrace)) anySync = YES;
+        if (!anySync) {
+            NSMutableArray *found = [NSMutableArray array];
+            for (UIWindow *window in
+                 UIApplication.sharedApplication.windows)
+                STFVCollectTerraces(window, cls, found);
+            for (id terrace in found) {
+                [STFVTerraceRegistry() addObject:terrace];
+                if (![terraces containsObject:terrace])
+                    [terraces addObject:terrace];
+            }
+        }
         ptrdiff_t offCV = STFVIvarOffset(cls, @"collectionView");
         ptrdiff_t offList = STFVIvarOffset(cls, @"arcList");
         NSUInteger synced = 0;
@@ -2142,10 +2198,15 @@ static void STFVSyncAllTerraces(void) {
                 !STFVArraySanity(list, &count))
                 continue;
             UICollectionView *collection = cv;
-            if ([collection numberOfSections] > 0 &&
-                [collection numberOfItemsInSection:0] !=
-                    (NSInteger)count)
+            // 不只数量对不上才 reload：布局 attributes 可能按
+            // 原生数量缓存，数量对上也不排咱们格子。同步成功
+            // 就强制 reload+失效布局（同步本身有 0.5s 节流）。
+            if ([collection numberOfSections] > 0) {
                 [collection reloadData];
+                [collection.collectionViewLayout
+                    invalidateLayout];
+            }
+            (void)count;
         }
         static CFTimeInterval lastDiag = 0;
         if (nowSync - lastDiag > 2) {

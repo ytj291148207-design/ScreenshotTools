@@ -1198,6 +1198,13 @@ static inline BOOL STOCRAutoCopyEnabled(void) {
 // 视图，抓屏瞬间 hidden+alpha 0 并 flush，抓完恢复原值。
 #define ST_HIDE_STATUS_BAR_KEY CFSTR("STHideStatusBarInScreenshot")
 static inline BOOL STHideStatusBarInScreenshotEnabled(void) {
+    // 偏好域为准、镜像兜底（同总开关口径）：镜像优先时设置里
+    // 刚打开、镜像还是旧关值，动作按键截图就不隐藏状态栏。
+    STSyncPreferences();
+    id value = CFBridgingRelease(
+        CFPreferencesCopyAppValue(ST_HIDE_STATUS_BAR_KEY, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class])
+        return [value boolValue];
     return STFlag(ST_HIDE_STATUS_BAR_KEY, NO);
 }
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
