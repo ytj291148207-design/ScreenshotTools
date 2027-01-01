@@ -94,7 +94,7 @@ jobs:
           bash build-roothide.sh "$R" "$H"
           python3 prepare-frame-dir.py "$R" "$H"
           test "$(dpkg-deb -f "$R" Version)" = "$VERSION"
-          test "$(dpkg-deb -f "$H" Version)" = "${VERSION}+roothide"
+          test "$(dpkg-deb -f "$H" Version)" = "${VERSION}"
           test "$(dpkg-deb -f "$R" Architecture)" = iphoneos-arm64
           test "$(dpkg-deb -f "$H" Architecture)" = iphoneos-arm64e
           dpkg-deb -x "$R" "$RUNNER_TEMP/st-rootless"
