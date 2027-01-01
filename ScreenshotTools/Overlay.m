@@ -985,8 +985,10 @@ void STHandleURLKind(NSInteger kind) {
 // 进程钩 SortToolsVC loadView，把八个工具按已保存名单塞进
 // selected/pending（见 STFVInjectSortTools），主人拖动排序保存走
 // 它原生逻辑；SpringBoard 外圈按键只显示已选中的咱们工具、按保存
-// 顺序排。名单里一个咱们的都没有且排序页还没塞成功过时八个
-// 全显示；塞过之后严格按已选显示，一个没选就不显示。
+// 顺序排。首次注入八个默认全进「已选择」（STFVSsortDefaulted
+// 迁移），呼出即见；迁移后严格按已选显示，全拖回待选择保存
+// 就一个不显示。容器显隐/透明度/加子视图也补挂覆盖层，防
+// 容器在钩子前已建好、呼出只显隐时覆盖层挂不上。
 #import "STMingCuteIcons.h"
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -1091,15 +1093,17 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
         return cached;
     NSArray<NSString *> *saved = STFVSavedSortNames();
     NSMutableArray<NSNumber *> *indexes = [NSMutableArray array];
-    // 名单里一个咱们的都没有、且排序页还没成功塞过（主人从没
-    // 机会选）：八个全显示。塞过之后（STFVSsortOffered）严格
-    // 按已选，主人全拖回待选择保存就一个不显示。
-    BOOL offered = NO;
+    // 名单里一个咱们的都没有、且还没做过默认已选迁移
+    // （STFVSsortDefaulted，排序页首次注入时把八个默认塞进
+    // 「已选择」并置位）：八个全显示。#420 只塞待选择+置
+    // offered，主人没拖选呼出就一个都不见，故不再认 offered。
+    // 迁移后严格按已选，主人全拖回待选择保存就一个不显示。
+    BOOL defaulted = NO;
     {
         CFTypeRef cf = CFPreferencesCopyAppValue(
-            CFSTR("STFVSsortOffered"), ST_DOMAIN);
+            CFSTR("STFVSsortDefaulted"), ST_DOMAIN);
         if (cf) {
-            offered = [CFBridgingRelease(cf) boolValue];
+            defaulted = [CFBridgingRelease(cf) boolValue];
         }
     }
     BOOL savedHasOurs = NO;
@@ -1111,7 +1115,7 @@ static NSArray<NSNumber *> *STFVSelectedToolIndexes(void) {
                 break;
             }
     }
-    if (!saved || (!savedHasOurs && !offered)) {
+    if (!saved || (!savedHasOurs && !defaulted)) {
         for (NSInteger i = 0; i < 8; i++) [indexes addObject:@(i)];
     } else {
         NSArray<NSString *> *ids = STFVToolIDs();
@@ -1202,7 +1206,10 @@ static void STFVToolRun(NSInteger index) {
             btn.accessibilityLabel = names[i];
             btn.accessibilityIdentifier = names[i];
             btn.backgroundColor =
-                [UIColor.whiteColor colorWithAlphaComponent:0.18];
+                [UIColor.blackColor colorWithAlphaComponent:0.32];
+            btn.layer.borderWidth = 1;
+            btn.layer.borderColor =
+                [UIColor.whiteColor colorWithAlphaComponent:0.35].CGColor;
             btn.layer.cornerRadius = 24;
             btn.layer.cornerCurve = kCACornerCurveContinuous;
             UIImage *icon = STMingCuteIcon(iconKeys[i]);
@@ -1272,8 +1279,9 @@ static void STFVToolRun(NSInteger index) {
         BOOL on = btn.tag == index;
         btn.transform = on ? CGAffineTransformMakeScale(1.25, 1.25)
                            : CGAffineTransformIdentity;
-        btn.backgroundColor = [UIColor.whiteColor
-            colorWithAlphaComponent:on ? 0.45 : 0.18];
+        btn.backgroundColor = on
+            ? [UIColor.whiteColor colorWithAlphaComponent:0.45]
+            : [UIColor.blackColor colorWithAlphaComponent:0.32];
     }
 }
 
@@ -1363,7 +1371,10 @@ static void STFVToolRun(NSInteger index) {
         CGPoint p = v.CGPointValue;
         [sig appendFormat:@"%.0f,%.0f;", p.x, p.y];
     }
-    if ([sig isEqualToString:self.layoutSignature]) return;
+    if ([sig isEqualToString:self.layoutSignature]) {
+        [container bringSubviewToFront:self];
+        return;
+    }
     self.layoutSignature = sig;
 
     CGFloat btnSize = 48;
@@ -1503,6 +1514,9 @@ static void STFVToolRun(NSInteger index) {
 
 static void (*STFVOrigLayoutSubviews)(id, SEL);
 static void (*STFVOrigDidMoveToWindow)(id, SEL);
+static void (*STFVOrigSetHidden)(id, SEL, BOOL);
+static void (*STFVOrigSetAlpha)(id, SEL, CGFloat);
+static void (*STFVOrigAddSubview)(id, SEL, UIView *);
 
 static STFVToolOverlay *STFVOverlayForContainer(UIView *container) {
     for (UIView *sub in container.subviews)
@@ -1536,6 +1550,44 @@ static void STFVHookDidMoveToWindow(id self, SEL _cmd) {
             [overlay relayoutInContainer:(UIView *)self];
         }
     } @catch (__unused NSException *e) {}
+}
+
+// 容器可能在钩子装上前已建好，呼出只是显隐/透明度动画、不再
+// layout/上窗（#420 排序页有、呼出没见的另一半原因）：显隐、
+// 透明度、加子视图时都补挂覆盖层并重排。
+static void STFVAttachAndRelayout(UIView *container) {
+    @try {
+        STFVToolOverlay *overlay = STFVOverlayForContainer(container);
+        [overlay relayoutInContainer:container];
+    } @catch (__unused NSException *e) {}
+}
+static void STFVHookSetHidden(id self, SEL _cmd, BOOL hidden) {
+    STFVOrigSetHidden(self, _cmd, hidden);
+    if (!hidden) STFVAttachAndRelayout((UIView *)self);
+}
+static BOOL STFVAttachThrottled(void) {
+    static CFTimeInterval last = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - last < 0.3) return YES;
+    last = now;
+    return NO;
+}
+static void STFVHookSetAlpha(id self, SEL _cmd, CGFloat alpha) {
+    STFVOrigSetAlpha(self, _cmd, alpha);
+    if (alpha > 0.05 && !((UIView *)self).hidden &&
+        !STFVAttachThrottled())
+        STFVAttachAndRelayout((UIView *)self);
+}
+static void STFVHookAddSubview(id self, SEL _cmd, UIView *view) {
+    STFVOrigAddSubview(self, _cmd, view);
+    if (![view isKindOfClass:STFVToolOverlay.class] &&
+        !STFVAttachThrottled())
+        STFVAttachAndRelayout((UIView *)self);
+}
+static void STFVScanExistingContainers(UIView *view, Class cls) {
+    if ([view isKindOfClass:cls]) STFVAttachAndRelayout(view);
+    for (UIView *sub in view.subviews)
+        STFVScanExistingContainers(sub, cls);
 }
 
 // 类自己没重写的方法（FVArcContainerView 的 layoutSubviews/
@@ -1575,6 +1627,18 @@ static void STInstallFloatingViewTools(void) {
     STFVHookMethod(cls, @selector(didMoveToWindow),
                    (IMP)STFVHookDidMoveToWindow,
                    (IMP *)&STFVOrigDidMoveToWindow);
+    STFVHookMethod(cls, @selector(setHidden:),
+                   (IMP)STFVHookSetHidden,
+                   (IMP *)&STFVOrigSetHidden);
+    STFVHookMethod(cls, @selector(setAlpha:),
+                   (IMP)STFVHookSetAlpha,
+                   (IMP *)&STFVOrigSetAlpha);
+    STFVHookMethod(cls, @selector(addSubview:),
+                   (IMP)STFVHookAddSubview,
+                   (IMP *)&STFVOrigAddSubview);
+    // 已建好的容器立刻补挂，不等下一次 layout。
+    for (UIWindow *window in UIApplication.sharedApplication.windows)
+        STFVScanExistingContainers(window, cls);
     NSLog(@"[ScreenshotTools] floatingView arc tools hooked");
 }
 
@@ -1808,19 +1872,38 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
         return;
     }
     // 已保存名单里的进「已选择」（按保存顺序），其余进「待选择」。
+    // 首次迁移（STFVSsortDefaulted 未置位）且已保存名单里一个
+    // 咱们的都没有：八个默认全进「已选择」，呼出弧形即见；
+    // 主人之后拖回待选择保存才是不显示（迁移标记已置位）。
     NSArray<NSString *> *saved = STFVSavedSortNames();
+    BOOL defaulted = NO;
+    {
+        CFTypeRef cf = CFPreferencesCopyAppValue(
+            CFSTR("STFVSsortDefaulted"), ST_DOMAIN);
+        if (cf) defaulted = [CFBridgingRelease(cf) boolValue];
+    }
+    BOOL savedHasOurs = NO;
+    for (NSString *name in saved)
+        if ([ids containsObject:name]) { savedHasOurs = YES; break; }
+    BOOL defaultSelectAll = !defaulted && !savedHasOurs;
     NSMutableArray<NSNumber *> *toSelected = [NSMutableArray array];
     NSMutableArray<NSNumber *> *toPending = [NSMutableArray array];
-    for (NSString *name in saved) {
-        NSUInteger idx = [ids indexOfObject:name];
-        if (idx != NSNotFound && ![present containsObject:name] &&
-            ![toSelected containsObject:@(idx)])
-            [toSelected addObject:@(idx)];
+    if (defaultSelectAll) {
+        for (NSUInteger i = 0; i < ids.count; i++)
+            if (![present containsObject:ids[i]])
+                [toSelected addObject:@(i)];
+    } else {
+        for (NSString *name in saved) {
+            NSUInteger idx = [ids indexOfObject:name];
+            if (idx != NSNotFound && ![present containsObject:name] &&
+                ![toSelected containsObject:@(idx)])
+                [toSelected addObject:@(idx)];
+        }
+        for (NSUInteger i = 0; i < ids.count; i++)
+            if (![present containsObject:ids[i]] &&
+                ![toSelected containsObject:@(i)])
+                [toPending addObject:@(i)];
     }
-    for (NSUInteger i = 0; i < ids.count; i++)
-        if (![present containsObject:ids[i]] &&
-            ![toSelected containsObject:@(i)])
-            [toPending addObject:@(i)];
     BOOL okSelected = STFVAppendTools(selectedPtr, metadata, toSelected,
                                       allocObject, swiftRelease,
                                       bridgeString);
@@ -1828,6 +1911,9 @@ static void STFVInjectSortTools(id vc, BOOL reload) {
                                      allocObject, swiftRelease,
                                      bridgeString);
     if (!okSelected && !okPending) return;
+    if (!defaulted)
+        CFPreferencesSetAppValue(CFSTR("STFVSsortDefaulted"),
+                                 kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesSetAppValue(CFSTR("STFVSsortOffered"),
                              kCFBooleanTrue, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
