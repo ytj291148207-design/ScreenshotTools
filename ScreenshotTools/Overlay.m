@@ -183,12 +183,12 @@ static void STRestoreStatusBarsIfIdle(void) {
     [CATransaction flush];
 }
 
-BOOL STHideStatusBarForCaptureBegin(void) {
-    if (!STHideStatusBarInScreenshotEnabled()) return NO;
+BOOL STHideStatusBarForCaptureBegin(STHideStatusBarKind kind) {
+    if (!STHideStatusBarEnabled(kind)) return NO;
     if (![NSThread isMainThread]) {
         __block BOOL engaged = NO;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            engaged = STHideStatusBarForCaptureBegin();
+            engaged = STHideStatusBarForCaptureBegin(kind);
         });
         return engaged;
     }
@@ -211,10 +211,14 @@ void STHideStatusBarForCaptureEnd(void) {
 
 // 长截图是另一插件连续抓帧（CARenderServerSnapshot），没法逐帧
 // 隐藏：联动 start（咱们底部键/状态栏/URL 触发都发这条
-// Darwin 通知）起会话期隐藏，复制完成通知/粘贴板守望命中/超时
-// 恢复。状态栏在滚动期间屏幕上也不可见，成品首帧干净。
+// Darwin 通知）起会话期隐藏。状态栏只会进成品首帧顶部，后续
+// 帧顶部在拼接安全区内不写入，所以首帧落定后就必须恢复，
+// 不能等保存/复制/删除——那三个按键在长截图插件里，保存和
+// 删除没有任何完成信号回传咱们，等它们只会让状态栏一直藏着
+// （真机已报：保存/复制/删除都点了状态栏还不回来）。复制完成
+// 通知/粘贴板守望命中可提前恢复，定时恢复是主路。
 static void STHideStatusBarLongSessionBegin(void) {
-    if (!STHideStatusBarInScreenshotEnabled()) return;
+    if (!STHideStatusBarEnabled(STHideStatusBarKindLong)) return;
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             STHideStatusBarLongSessionBegin();
@@ -226,11 +230,13 @@ static void STHideStatusBarLongSessionBegin(void) {
     NSUInteger generation = ++gSTHideStatusBarLongGeneration;
     if (!wasActive && gSTHideStatusBarDepth == 0)
         STApplyStatusBarHidden();
-    // 超时兜底恢复：取消长截图没完成通知时不让状态栏一直没。
-    // 180s 够一轮滚动采集；状态栏只在成品首帧出现，之后帧的
-    // 顶部是滚动内容，恢复晚了也不进成品。
+    // 首帧落定即恢复：start 后长截图立刻抓首帧，5s 足够首帧
+    // 抓完（含慢设备/界面加载）；之后帧的顶部不进成品，恢复
+    // 不污染长图。原 180s 等完成信号的口径已废——保存/删除
+    // 无信号、复制通知长截图未必发，用户点完按键状态栏还藏
+    // 着就是这么来的。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(180 * NSEC_PER_SEC)),
+                                 (int64_t)(5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (generation == gSTHideStatusBarLongGeneration)
             STHideStatusBarLongSessionEnd();
@@ -255,6 +261,12 @@ static void STHideStatusBarNotify(CFNotificationCenterRef center, void *observer
                                   CFDictionaryRef userInfo) {
     if (CFEqual(name, ST_SCROLLSHOT_COPIED))
         STHideStatusBarLongSessionEnd();
+    else if (CFEqual(name, ST_CHANGED)) {
+        // 长截图开关关掉立刻恢复，别等定时。
+        if (!STHideStatusBarEnabled(STHideStatusBarKindLong))
+            STHideStatusBarLongSessionEnd();
+    } else if (CFStringHasPrefix(name, CFSTR("com.apple.springboard.lock")))
+        STHideStatusBarLongSessionEnd(); // 锁屏即结束会话隐藏
     else // ST_SCROLLSHOT_START / 长截图 URL 触发
         STHideStatusBarLongSessionBegin();
 }
@@ -327,6 +339,11 @@ static void STInstallHideStatusBarHooks(void) {
     STListen(ST_SCROLLSHOT_START, STHideStatusBarNotify);
     STListen(ST_SCROLLSHOT_COPIED, STHideStatusBarNotify);
     STListen(CFSTR("com.ntonia.scrollshotcc.urlstart"), STHideStatusBarNotify);
+    STListen(ST_CHANGED, STHideStatusBarNotify);
+    STListen(CFSTR("com.apple.springboard.lockcomplete"),
+             STHideStatusBarNotify);
+    STListen(CFSTR("com.apple.springboard.lockstate"),
+             STHideStatusBarNotify);
     NSLog(@"[ScreenshotTools] hide status bar in screenshot hooks installed");
 }
 
@@ -530,7 +547,9 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STNotice_ocr", @"STNotice_translate",
                                   @"STNotice_other", @"STHistoryRetainCount",
                                   @"STOCRAutoCopy",
-                                  @"STHideStatusBarInScreenshot"];
+                                  @"STHideStatusBarInScreenshot",
+                                  @"STHideStatusBarInFrame",
+                                  @"STHideStatusBarInLongshot"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {
@@ -554,12 +573,16 @@ static void STWriteSharedFlagsMirror(void) {
 // 由 ntoria:// 链接触发（任意 App 内的 UIApplication / LSApplicationWorkspace openURL hook 发出 Darwin 通知）。
 // 直接抓取当前屏幕画面（UICreateScreenUIImage，同冰蓝 SnapFrame 的做法）。
 static UIImage *STURLCreateScreenImageInner(void);
-static UIImage *STURLCreateScreenImage(void) {
-    // 截图隐藏状态栏：抓前藏、抓完恢复（套壳/编辑/冻结/即时源图）。
-    BOOL hideStatusBar = STHideStatusBarForCaptureBegin();
+static UIImage *STURLCreateScreenImageForKind(STHideStatusBarKind kind) {
+    // 状态栏隐藏按类别开关：抓前藏、抓完恢复。
+    BOOL hideStatusBar = STHideStatusBarForCaptureBegin(kind);
     UIImage *result = STURLCreateScreenImageInner();
     if (hideStatusBar) STHideStatusBarForCaptureEnd();
     return result;
+}
+// 框选会话源图（触发/冻结/即时）：截图与套壳共用，任一开就藏。
+static UIImage *STURLCreateScreenImage(void) {
+    return STURLCreateScreenImageForKind(STHideStatusBarKindSession);
 }
 static UIImage *STURLCreateScreenImageInner(void) {
     static UIImage *(*createScreenImage)(void) = NULL;
@@ -672,8 +695,9 @@ static void STURLFrameAskChose(NSInteger choice, NSUInteger generation) {
 }
 
 static void STRunURLFrameAction(void) {
-    // 先抓屏再弹窗，免得询问弹窗被抓进画面。
-    UIImage *image = STURLCreateScreenImage();
+    // 先抓屏再弹窗，免得询问弹窗被抓进画面。套壳源图走套壳开关。
+    UIImage *image =
+        STURLCreateScreenImageForKind(STHideStatusBarKindFrame);
     if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
     NSInteger dest = STFrameResultDestinationValue();
     NSUInteger generation = ++gURLFrameGeneration;
@@ -795,7 +819,8 @@ static void STRunURLEditAction(void) {
         [STFreezeSelectController beginWithImage:shot mode:triggerMode];
         return;
     }
-    UIImage *image = STURLCreateScreenImage();
+    UIImage *image =
+        STURLCreateScreenImageForKind(STHideStatusBarKindScreenshot);
     if (!image || !image.CGImage) { STShowURLToast(@"无法获取当前画面", NO); return; }
     STShowEditorInWindowCaptured(image);   // 抓屏图片：没有相册原图可删
 }
@@ -1512,7 +1537,8 @@ static void STRunStatusBarAction(NSInteger action, NSString *gesture) {
             break;
         case 4: STRunURLFrameAction(); break;
         case 5: {
-            UIImage *image = STURLCreateScreenImage();
+            UIImage *image = STURLCreateScreenImageForKind(
+                STHideStatusBarKindScreenshot);
             if (!image || !image.CGImage) {
                 STShowURLToast(@"无法获取当前画面", NO);
                 return;
@@ -1755,7 +1781,8 @@ static void STUpdateStatusBarDebugFrame(void) {
 // 原生截图放行路（触发模式原生/底部截图键相册去向）：截图隐藏
 // 状态栏开时先藏再调原实现，系统抓屏异步完成，延后恢复。
 static void STCallNativeScreenshot(void (^call)(void)) {
-    BOOL hideStatusBar = STHideStatusBarForCaptureBegin();
+    BOOL hideStatusBar =
+        STHideStatusBarForCaptureBegin(STHideStatusBarKindScreenshot);
     call();
     if (hideStatusBar) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,

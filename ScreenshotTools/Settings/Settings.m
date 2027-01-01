@@ -308,6 +308,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STAISettingsController",
             @"STURLLinksSettingsController",
             @"STAppearanceSettingsController",
+            @"STHideStatusBarController",
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",
@@ -812,6 +813,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @property(nonatomic) NSInteger colorTarget; // 0 = 卡片背景, 1 = 选区框, 2 = 图标颜色
 @end
 @interface STButtonGlowTierController : UIViewController
+@end
+// 状态栏隐藏子页：截图/套壳/长截图三开关（口味调节置顶入口进）。
+@interface STHideStatusBarController : STSettingsTableController
 @end
 // 按键条选择基类（动作条/底部条共用开关+拖动排序，子类只提供标题/按键表/偏好读写）。
 @interface STActionBarSettingsController : STSettingsTableController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
@@ -3610,6 +3614,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = @"口味调节";
     self.tableView.rowHeight = 54;
 }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData]; // 状态栏隐藏入口摘要随子页开关刷新
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1; // 截图隐藏状态栏置顶（夕熙定）
@@ -3670,12 +3678,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [self.tableView reloadData];
-}
-- (void)hideStatusBarSwitchChanged:(UISwitch *)toggle {
-    CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_KEY,
-        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
-    CFPreferencesAppSynchronize(ST_DOMAIN);
-    STPost(ST_CHANGED);
 }
 - (void)glowSwitchChanged:(UISwitch *)toggle {
     CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY,
@@ -3768,18 +3770,27 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         return cell;
     }
     if (path.section == 0) {
-        // 截图隐藏状态栏置顶：套壳/长截图成品同样不带状态栏。
+        // 状态栏隐藏置顶入口：点进子页面，截图/套壳/长截图
+        // 三开关各自独立。右侧显已开启的类别，全关显已关闭。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"截图隐藏状态栏";
+        content.text = @"状态栏隐藏";
+        NSMutableArray<NSString *> *on = [NSMutableArray array];
+        if (STHideStatusBarEnabled(STHideStatusBarKindScreenshot))
+            [on addObject:@"截图"];
+        if (STHideStatusBarEnabled(STHideStatusBarKindFrame))
+            [on addObject:@"套壳"];
+        if (STHideStatusBarEnabled(STHideStatusBarKindLong))
+            [on addObject:@"长截图"];
+        content.secondaryText = on.count
+            ? [on componentsJoinedByString:@"、"] : @"已关闭";
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
         content.image = STSettingIconNamedTinted(@"camera", 26.0, UIColor.systemBlueColor);
         cell.contentConfiguration = content;
-        UISwitch *toggle = [UISwitch new];
-        toggle.on = STHideStatusBarInScreenshotEnabled();
-        toggle.accessibilityLabel = @"截图隐藏状态栏";
-        [toggle addTarget:self action:@selector(hideStatusBarSwitchChanged:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
     if (path.section == 3) {
@@ -3955,8 +3966,16 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (path.section == 0) {
+        STHideStatusBarController *next =
+            [[STHideStatusBarController alloc] init];
+        STPushSettingsChild(self, next, @"状态栏隐藏");
+        return;
+    }
     if (path.section == 3) {
         CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_FRAME_KEY, NULL, ST_DOMAIN);
+        CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_LONG_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_CARD_BG_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_CARD_BG_ALPHA_KEY, NULL, ST_DOMAIN);
@@ -4091,6 +4110,65 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)controller {
     [self saveColor:controller.selectedColor forSection:self.colorTarget];
+}
+@end
+
+@implementation STHideStatusBarController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"状态栏隐藏";
+    self.tableView.rowHeight = 54;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table
+ numberOfRowsInSection:(NSInteger)section { return 3; }
+- (NSString *)tableView:(UITableView *)table
+ titleForHeaderInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)table
+ titleForFooterInSection:(NSInteger)section { return nil; }
+- (void)hideStatusBarSwitchChanged:(UISwitch *)toggle {
+    // 先把三类当前值全部落盘再改拨动的那类：套壳/长截图
+    // 未写键时继承旧单开关，只写一类会让另两类跟着截图
+    // 开关漂移，落盘后三开关真正独立。
+    BOOL values[3] = {
+        STHideStatusBarEnabled(STHideStatusBarKindScreenshot),
+        STHideStatusBarEnabled(STHideStatusBarKindFrame),
+        STHideStatusBarEnabled(STHideStatusBarKindLong)};
+    values[toggle.tag] = toggle.isOn;
+    for (NSInteger kind = 0; kind < 3; kind++)
+        CFPreferencesSetAppValue(
+            STHideStatusBarKeyForKind((STHideStatusBarKind)kind),
+            (__bridge CFPropertyListRef)@(values[kind]), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+- (UITableViewCell *)tableView:(UITableView *)table
+         cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    NSArray<NSString *> *titles = @[@"截图隐藏状态栏",
+        @"套壳隐藏状态栏", @"长截图隐藏状态栏"];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = titles[(NSUInteger)path.row];
+    content.image = path.row == 0
+        ? STSettingIconNamedTinted(@"camera", 26.0, UIColor.systemBlueColor)
+        : path.row == 1
+        ? STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemOrangeColor)
+        : STLongWatermarkIcon();
+    cell.contentConfiguration = content;
+    UISwitch *toggle = [UISwitch new];
+    toggle.on = STHideStatusBarEnabled((STHideStatusBarKind)path.row);
+    toggle.tag = path.row;
+    toggle.accessibilityLabel = titles[(NSUInteger)path.row];
+    [toggle addTarget:self action:@selector(hideStatusBarSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)table
+ didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
 }
 @end
 

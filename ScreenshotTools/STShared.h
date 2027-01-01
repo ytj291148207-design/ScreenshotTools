@@ -1238,22 +1238,53 @@ static inline BOOL STOCRFilterSpacesEnabled(void) {
 static inline BOOL STOCRAutoCopyEnabled(void) {
     return STFlag(ST_OCR_AUTO_COPY_KEY, NO);
 }
-// 截图隐藏状态栏（口味调节置顶开关，默认关，夕熙定）：开时所有
-// 截图成品都不带状态栏——框选动作抓屏、URL 套壳/编辑/冻结抓屏、
-// 系统原生截图（底部截图键相册去向/触发模式原生）、套壳成品
-// （源图已隐藏）、长截图（联动触发后会话期隐藏，见 Overlay.m）。
+// 状态栏隐藏（口味调节置顶入口进子页面三开关，默认关，夕熙定）：
+// 截图/套壳/长截图各一个开关，互不影响。截图开关沿用旧键，
+// 套壳/长截图新键未写过时继承旧开关值（老用户开着的不丢），
+// 子页面里拨动任一开关即写各自键、从此独立。
 // 实现口径照 ScreenshotNoStatusBar：跟踪 _UIStatusBar/STUIStatusBar
 // 视图，抓屏瞬间 hidden+alpha 0 并 flush，抓完恢复原值。
+typedef NS_ENUM(NSInteger, STHideStatusBarKind) {
+    STHideStatusBarKindScreenshot = 0, // 截图（复制/保存/原生/底部截图键）
+    STHideStatusBarKindFrame = 1,      // 套壳（动作/底部/URL 套壳源图）
+    STHideStatusBarKindLong = 2,       // 长截图（联动会话期隐藏）
+    // 框选会话源图截图与套壳共用同一张：任一开关开就藏，
+    // 保证套壳成品干净；标准模式动作时重抓按动作类别分流，
+    // 冻结/即时定格图两类同图（见 Overlay.m/STFreezeSelect.m）。
+    STHideStatusBarKindSession = 3,
+};
 #define ST_HIDE_STATUS_BAR_KEY CFSTR("STHideStatusBarInScreenshot")
-static inline BOOL STHideStatusBarInScreenshotEnabled(void) {
+#define ST_HIDE_STATUS_BAR_FRAME_KEY CFSTR("STHideStatusBarInFrame")
+#define ST_HIDE_STATUS_BAR_LONG_KEY CFSTR("STHideStatusBarInLongshot")
+static inline CFStringRef STHideStatusBarKeyForKind(STHideStatusBarKind kind) {
+    switch (kind) {
+        case STHideStatusBarKindFrame: return ST_HIDE_STATUS_BAR_FRAME_KEY;
+        case STHideStatusBarKindLong: return ST_HIDE_STATUS_BAR_LONG_KEY;
+        default: return ST_HIDE_STATUS_BAR_KEY;
+    }
+}
+static inline BOOL STHideStatusBarEnabled(STHideStatusBarKind kind) {
     // 偏好域为准、镜像兜底（同总开关口径）：镜像优先时设置里
     // 刚打开、镜像还是旧关值，动作按键截图就不隐藏状态栏。
     STSyncPreferences();
-    id value = CFBridgingRelease(
-        CFPreferencesCopyAppValue(ST_HIDE_STATUS_BAR_KEY, ST_DOMAIN));
+    if (kind == STHideStatusBarKindSession)
+        return STHideStatusBarEnabled(STHideStatusBarKindScreenshot) ||
+               STHideStatusBarEnabled(STHideStatusBarKindFrame);
+    CFStringRef key = STHideStatusBarKeyForKind(kind);
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(key, ST_DOMAIN));
     if ([value isKindOfClass:NSNumber.class])
         return [value boolValue];
-    return STFlag(ST_HIDE_STATUS_BAR_KEY, NO);
+    if (kind != STHideStatusBarKindScreenshot) {
+        // 套壳/长截图键未写过：继承旧单开关值。
+        id legacy = CFBridgingRelease(
+            CFPreferencesCopyAppValue(ST_HIDE_STATUS_BAR_KEY, ST_DOMAIN));
+        if ([legacy isKindOfClass:NSNumber.class])
+            return [legacy boolValue];
+    }
+    return STFlag(key, NO);
+}
+static inline BOOL STHideStatusBarInScreenshotEnabled(void) {
+    return STHideStatusBarEnabled(STHideStatusBarKindScreenshot);
 }
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
@@ -2246,11 +2277,12 @@ FOUNDATION_EXPORT void STHandleURLKind(NSInteger kind);
 // bypass 标记让源头拦截 hook 放行本次调用。仅 SpringBoard 有效，
 // 入口不可用返回 NO（调用方 toast 兜底）。实现见 Overlay.m。
 FOUNDATION_EXPORT BOOL STPerformSystemScreenshotWithPreview(void);
-// 截图隐藏状态栏：抓屏前 Begin、抓完 End（可嵌套计数，开关关时
-// Begin 直接返回 NO 且 End 无副作用，调用方无条件成对调用即可）。
-// 长截图会话期隐藏走 LongSessionBegin/End（联动 start 通知自动
-// 开始，复制完成/超时自动恢复）。实现见 Overlay.m，仅 SpringBoard。
-FOUNDATION_EXPORT BOOL STHideStatusBarForCaptureBegin(void);
+// 状态栏隐藏：抓屏前按类别 Begin、抓完 End（可嵌套计数，
+// 该类开关关时 Begin 直接返回 NO 且 End 无副作用，调用方
+// 无条件成对调用即可）。长截图会话期隐藏走 LongSessionBegin/End
+// （联动 start 通知自动开始，首帧落定/复制完成自动恢复）。
+// 实现见 Overlay.m，仅 SpringBoard。
+FOUNDATION_EXPORT BOOL STHideStatusBarForCaptureBegin(STHideStatusBarKind kind);
 FOUNDATION_EXPORT void STHideStatusBarForCaptureEnd(void);
 FOUNDATION_EXPORT void STHideStatusBarLongSessionEnd(void);
 FOUNDATION_EXPORT void STShowOverlayToast(NSString *text, BOOL ok);

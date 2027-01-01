@@ -2374,6 +2374,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @class STCropOverlayView;
 @protocol STCropOverlayViewDelegate <NSObject>
 - (void)cropOverlayDidChange:(STCropOverlayView *)overlay;
+// 框内单指拖动（苹果相册式：框不动、图片在框下滑动）：delta 为
+// 本视图坐标增量，代理据此平移底图，框的屏幕位置保持不变。
+- (void)cropOverlayDidPanImageBy:(CGPoint)delta;
 @end
 
 // 裁切选择框：四角/四边拖拽缩放、框内拖动平移、九宫格参考线。
@@ -2385,13 +2388,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CGRect cropRect;      // 自身 bounds 坐标
 @property(nonatomic) CGFloat aspectRatio;  // 宽/高；0 = 自由
 @property(nonatomic) CGFloat displayZoomScale; // 画布缩放倍数，线宽/把手按此反比保持固定屏幕尺寸
+@property(nonatomic) BOOL adjusting; // 拖框/捏合/移图中：九宫格只在调整时显示（苹果相册式）
 - (void)setAspectRatioPreservingCenter:(CGFloat)ratio;
 - (CGRect)normalizedCropRect;
 @end
 
 @implementation STCropOverlayView {
-    NSInteger _dragHandle;   // 0 无，1..4 四角（左上/右上/右下/左下），5..8 四边（上/右/下/左），9 拖动整框
+    NSInteger _dragHandle;   // 0 无，1..4 四角（左上/右上/右下/左下），5..8 四边（上/右/下/左），9 框内移图
     CGPoint _touchStart;
+    CGPoint _touchLast;
     CGRect _startRect;
 }
 
@@ -2406,6 +2411,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
         _displayZoomScale = 1.0;
     }
     return self;
+}
+
+- (void)setAdjusting:(BOOL)adjusting {
+    if (_adjusting == adjusting) return;
+    _adjusting = adjusting;
+    [self setNeedsDisplay];
 }
 
 - (void)setDisplayZoomScale:(CGFloat)scale {
@@ -2493,37 +2504,35 @@ static UIImage *STEditorNormalize(UIImage *image) {
     UIBezierPath *mask = [UIBezierPath bezierPathWithRect:b];
     [mask appendPath:[UIBezierPath bezierPathWithRect:c]];
     mask.usesEvenOddFillRule = YES;
-    [[UIColor colorWithWhite:0 alpha:0.58] setFill];
+    [[UIColor colorWithWhite:0 alpha:0.45] setFill];
     [mask fill];
-    // 九宫格参考线：黑白双描边，白图上靠黑线、黑图上靠白线，都看得见
-    // （原纯白线在白图上完全隐形）。
-    UIBezierPath *grid = [UIBezierPath bezierPath];
-    for (NSInteger i = 1; i < 3; i++) {
-        CGFloat x = c.origin.x + c.size.width * (CGFloat)i / 3.0;
-        [grid moveToPoint:CGPointMake(x, c.origin.y)];
-        [grid addLineToPoint:CGPointMake(x, CGRectGetMaxY(c))];
-        CGFloat y = c.origin.y + c.size.height * (CGFloat)i / 3.0;
-        [grid moveToPoint:CGPointMake(c.origin.x, y)];
-        [grid addLineToPoint:CGPointMake(CGRectGetMaxX(c), y)];
+    // 苹果相册式细线：边框 1pt 白线、九宫格 0.5pt 半透白线（只在
+    // 调整时显示）、四角 L 把手 3pt、四边小胶囊；不再黑白双粗描边。
+    // 白图上靠一层淡黑影衬边，不加粗线本身。
+    if (_adjusting || _dragHandle != 0) {
+        UIBezierPath *grid = [UIBezierPath bezierPath];
+        for (NSInteger i = 1; i < 3; i++) {
+            CGFloat x = c.origin.x + c.size.width * (CGFloat)i / 3.0;
+            [grid moveToPoint:CGPointMake(x, c.origin.y)];
+            [grid addLineToPoint:CGPointMake(x, CGRectGetMaxY(c))];
+            CGFloat y = c.origin.y + c.size.height * (CGFloat)i / 3.0;
+            [grid moveToPoint:CGPointMake(c.origin.x, y)];
+            [grid addLineToPoint:CGPointMake(CGRectGetMaxX(c), y)];
+        }
+        grid.lineWidth = 0.5 * u;
+        [[UIColor colorWithWhite:1 alpha:0.55] setStroke];
+        [grid stroke];
     }
-    grid.lineWidth = 2.4 * u;
-    [[UIColor colorWithWhite:0 alpha:0.38] setStroke];
-    [grid stroke];
-    grid.lineWidth = 1.0 * u;
-    [[UIColor colorWithWhite:1 alpha:0.65] setStroke];
-    [grid stroke];
-    // 边框：粗黑描边垫底 + 白线居中，任意底色都明显
     UIBezierPath *border = [UIBezierPath bezierPathWithRect:c];
-    border.lineWidth = 5.0 * u;
-    [[UIColor colorWithWhite:0 alpha:0.78] setStroke];
-    [border stroke];
     border.lineWidth = 2.0 * u;
+    [[UIColor colorWithWhite:0 alpha:0.28] setStroke];
+    [border stroke];
+    border.lineWidth = 1.0 * u;
     [[UIColor whiteColor] setStroke];
     [border stroke];
-    // 四角 L 形把手：同样黑垫底 + 白面
-    CGFloat len = MIN(22.0 * u, MIN(c.size.width, c.size.height) * 0.3);
+    CGFloat len = MIN(20.0 * u, MIN(c.size.width, c.size.height) * 0.3);
     UIBezierPath *corners = [UIBezierPath bezierPath];
-    corners.lineCapStyle = kCGLineCapRound;
+    corners.lineCapStyle = kCGLineCapSquare;
     CGPoint tl = CGPointMake(c.origin.x, c.origin.y);
     CGPoint tr = CGPointMake(CGRectGetMaxX(c), c.origin.y);
     CGPoint br = CGPointMake(CGRectGetMaxX(c), CGRectGetMaxY(c));
@@ -2532,16 +2541,15 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [corners moveToPoint:CGPointMake(tr.x - len, tr.y)]; [corners addLineToPoint:tr]; [corners addLineToPoint:CGPointMake(tr.x, tr.y + len)];
     [corners moveToPoint:CGPointMake(br.x, br.y - len)]; [corners addLineToPoint:br]; [corners addLineToPoint:CGPointMake(br.x - len, br.y)];
     [corners moveToPoint:CGPointMake(bl.x + len, bl.y)]; [corners addLineToPoint:bl]; [corners addLineToPoint:CGPointMake(bl.x, bl.y - len)];
-    corners.lineWidth = 8.0 * u;
-    [[UIColor colorWithWhite:0 alpha:0.82] setStroke];
+    corners.lineWidth = 4.0 * u;
+    [[UIColor colorWithWhite:0 alpha:0.28] setStroke];
     [corners stroke];
-    corners.lineWidth = 4.5 * u;
+    corners.lineWidth = 3.0 * u;
     [[UIColor whiteColor] setStroke];
     [corners stroke];
-    // 自由模式下显示四边把手：黑胶囊垫底 + 白胶囊，白图上不隐形
     if (_aspectRatio <= 0.0001) {
-        CGFloat pill = MIN(28.0 * u, MIN(c.size.width, c.size.height) * 0.22);
-        CGFloat thick = 4.0 * u;
+        CGFloat pill = MIN(24.0 * u, MIN(c.size.width, c.size.height) * 0.22);
+        CGFloat thick = 3.0 * u;
         CGFloat midX = CGRectGetMidX(c), midY = CGRectGetMidY(c);
         NSArray<NSValue *> *pills = @[
             [NSValue valueWithCGRect:CGRectMake(midX - pill / 2.0, c.origin.y - thick / 2.0, pill, thick)],
@@ -2551,10 +2559,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
         ];
         for (NSValue *value in pills) {
             CGRect r = value.CGRectValue;
-            CGRect halo = CGRectInset(r, -1.5 * u, -1.5 * u);
-            [[UIColor colorWithWhite:0 alpha:0.82] setFill];
-            [[UIBezierPath bezierPathWithRoundedRect:halo
-                                        cornerRadius:MIN(halo.size.width, halo.size.height) / 2.0] fill];
             [[UIColor whiteColor] setFill];
             [[UIBezierPath bezierPathWithRoundedRect:r
                                         cornerRadius:MIN(r.size.width, r.size.height) / 2.0] fill];
@@ -2591,8 +2595,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat W = b.size.width, H = b.size.height;
     CGFloat minS = [self minCropSide];
     if (handle == 9) {
-        CGFloat nx = MIN(MAX(r.origin.x + d.x, 0.0), MAX(0.0, W - r.size.width));
-        CGFloat ny = MIN(MAX(r.origin.y + d.y, 0.0), MAX(0.0, H - r.size.height));
+        // 框内拖动 = 图片在框下滑动（苹果相册式）：裁切区在图上
+        // 反向移动，框的屏幕位置由代理平移底图保持不变。
+        CGFloat nx = MIN(MAX(r.origin.x - d.x, 0.0), MAX(0.0, W - r.size.width));
+        CGFloat ny = MIN(MAX(r.origin.y - d.y, 0.0), MAX(0.0, H - r.size.height));
         return CGRectMake(nx, ny, r.size.width, r.size.height);
     }
     CGFloat ratio = _aspectRatio;
@@ -2636,6 +2642,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGPoint p = [touch locationInView:self];
     _dragHandle = [self handleAtPoint:p];
     _touchStart = p;
+    _touchLast = p;
+    if (_dragHandle != 0) [self setNeedsDisplay]; // 九宫格随调整出现
     _startRect = CGRectIsEmpty(_cropRect) ? self.bounds : _cropRect;
 }
 
@@ -2647,13 +2655,207 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGPoint d = CGPointMake(p.x - _touchStart.x, p.y - _touchStart.y);
     CGRect r = [self adjustedRectForHandle:_dragHandle delta:d];
     if (CGRectGetWidth(r) < 1.0 || CGRectGetHeight(r) < 1.0) return;
-    _cropRect = [self clampRectToBounds:r];
+    if (_dragHandle == 9) {
+        // 裁切区实际移动了多少，底图就反向平移多少，框在屏幕上
+        // 纹丝不动、图片跟手指走（贴边钳制时同步停）。
+        CGRect before = _cropRect;
+        _cropRect = [self clampRectToBounds:r];
+        CGPoint moved = CGPointMake(before.origin.x - _cropRect.origin.x,
+                                    before.origin.y - _cropRect.origin.y);
+        if (fabs(moved.x) > 0.001 || fabs(moved.y) > 0.001)
+            [self.delegate cropOverlayDidPanImageBy:moved];
+    } else {
+        _cropRect = [self clampRectToBounds:r];
+    }
+    _touchLast = p;
     [self setNeedsDisplay];
     [self.delegate cropOverlayDidChange:self];
 }
 
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { _dragHandle = 0; }
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { _dragHandle = 0; }
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _dragHandle = 0;
+    [self setNeedsDisplay]; // 调整结束九宫格消失（苹果相册式）
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _dragHandle = 0;
+    [self setNeedsDisplay];
+}
+@end
+
+
+// ---------------------------------------------------------------- frame picker
+// 长按编辑界面「套壳」弹出：两排文件夹入口（第一排套壳素材、第二排
+// 长截图套壳素材），点进任一排列出该类素材，点选即切换套壳素材
+// （选定同时落为当前套壳，与设置页选用同一口径）。自有素材与长截图
+// 素材不混列（夕熙定）。
+@interface STEditorFramePickerController : UITableViewController
+@property(nonatomic) NSInteger mode; // 0 两排入口 / 1 套壳素材 / 2 长截图套壳素材
+@property(nonatomic,copy) void (^onPick)(NSString *identifier);
+@property(nonatomic,strong) NSArray<NSDictionary *> *items;
+@property(nonatomic,copy) NSString *selection;
+@property(nonatomic) NSInteger ownCount;
+@property(nonatomic) NSInteger longCount;
+@end
+
+@implementation STEditorFramePickerController
+
++ (NSArray<NSDictionary *> *)ownFrameItems {
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    [items addObject:@{@"id": ST_BUILTIN_ID, @"name": @"内置极窄边框"}];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *root = STFrameFolder(nil);
+    NSArray<NSURL *> *urls = root ? [fm contentsOfDirectoryAtURL:root
+        includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+        options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] : nil;
+    NSMutableArray<NSDictionary *> *own = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        NSNumber *isDir = nil;
+        if (![url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil] ||
+            !isDir.boolValue) continue;
+        BOOL hasPNG = NO, hasCFG = NO;
+        for (NSString *name in [fm contentsOfDirectoryAtPath:url.path error:nil]) {
+            NSString *ext = name.pathExtension.lowercaseString;
+            if ([ext isEqualToString:@"png"]) hasPNG = YES;
+            else if ([ext isEqualToString:@"cfg"]) hasCFG = YES;
+        }
+        if (!hasPNG || !hasCFG) continue;
+        NSString *name = url.lastPathComponent;
+        [own addObject:@{@"id": STFrameIdentifierForFolderName(name),
+                         @"name": name}];
+    }
+    [own sortUsingDescriptors:@[[NSSortDescriptor
+        sortDescriptorWithKey:@"name" ascending:YES]]];
+    [items addObjectsFromArray:own];
+    return items;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.rowHeight = 64;
+    self.selection = STSelectedFrame();
+    if (self.mode == 0) {
+        self.title = @"切换套壳素材";
+        self.ownCount = (NSInteger)[[self class] ownFrameItems].count;
+        self.longCount = (NSInteger)STScrollshotFrameItems().count;
+        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+            initWithTitle:@"取消" style:UIBarButtonItemStylePlain
+            target:self action:@selector(cancelPressed)];
+    } else if (self.mode == 1) {
+        self.title = @"套壳素材";
+        self.items = [[self class] ownFrameItems];
+    } else {
+        self.title = @"长截图套壳素材";
+        self.items = STScrollshotFrameItems();
+    }
+}
+
+- (void)cancelPressed {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)tableView:(UITableView *)table
+ numberOfRowsInSection:(NSInteger)section {
+    if (self.mode == 0) return 2;
+    return self.items.count ? (NSInteger)self.items.count : 1;
+}
+
+- (UIImage *)thumbnailForItem:(NSDictionary *)item {
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 48;
+    });
+    NSString *uid = item[@"id"];
+    NSString *key = [NSString stringWithFormat:@"%ld|%@", (long)self.mode,
+                     uid ?: @""];
+    UIImage *cached = [cache objectForKey:key];
+    if (cached) return cached;
+    UIImage *thumb = nil;
+    if (self.mode == 2) {
+        thumb = STScrollshotFrameThumbnail(item);
+    } else if ([uid isEqualToString:ST_BUILTIN_ID]) {
+        UIImage *shell = nil;
+        STQuad quad;
+        if (STBuiltinFrameShell(&shell, &quad)) thumb = shell;
+    } else {
+        NSURL *folder = STFrameFolder(uid);
+        NSData *png = nil, *cfg = nil;
+        if (folder && STReadFrameFolder(folder, &png, &cfg))
+            thumb = STReadPNG(png, 256);
+    }
+    if (thumb) [cache setObject:thumb forKey:key];
+    return thumb;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)table
+         cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *c = cell.defaultContentConfiguration;
+    if (self.mode == 0) {
+        BOOL own = path.row == 0;
+        c.text = own ? @"套壳素材" : @"长截图套壳素材";
+        c.secondaryText = [NSString stringWithFormat:@"%ld 套",
+            (long)(own ? self.ownCount : self.longCount)];
+        c.image = [UIImage systemImageNamed:@"folder.fill"];
+        c.imageProperties.tintColor = own ? UIColor.systemIndigoColor
+                                          : UIColor.systemTealColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (!self.items.count) {
+        c.text = self.mode == 1 ? @"暂无套壳素材" : @"未找到长截图素材";
+        c.secondaryText = self.mode == 1
+            ? @"到设置「套壳素材」导入后这里可选"
+            : [NSString stringWithFormat:@"把素材包解压到 %@",
+               STScrollshotMockupFolder()];
+        c.image = [UIImage systemImageNamed:@"folder"];
+        c.imageProperties.tintColor = UIColor.tertiaryLabelColor;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        NSDictionary *item = self.items[(NSUInteger)path.row];
+        BOOL on = [self.selection isEqual:item[@"id"]];
+        c.text = item[@"name"];
+        c.secondaryText = on ? @"当前正在使用" : @"点击切换";
+        UIImage *thumb = [self thumbnailForItem:item];
+        if (thumb) {
+            c.image = thumb;
+            c.imageProperties.maximumSize = CGSizeMake(44, 44);
+            c.imageProperties.reservedLayoutSize = CGSizeMake(44, 44);
+            c.imageProperties.cornerRadius = 0; // 机壳原样，不圆角裁切
+        } else {
+            c.image = [UIImage systemImageNamed:on ? @"checkmark.circle.fill"
+                                                  : @"circle"];
+            c.imageProperties.tintColor = on ? UIColor.systemBlueColor
+                                             : UIColor.tertiaryLabelColor;
+        }
+        c.textProperties.color = on ? UIColor.systemBlueColor
+                                    : UIColor.labelColor;
+        cell.accessoryType = on ? UITableViewCellAccessoryCheckmark
+                                : UITableViewCellAccessoryNone;
+    }
+    cell.contentConfiguration = c;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)table
+    didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (self.mode == 0) {
+        STEditorFramePickerController *child =
+            [[STEditorFramePickerController alloc]
+                initWithStyle:UITableViewStyleInsetGrouped];
+        child.mode = path.row == 0 ? 1 : 2;
+        child.onPick = self.onPick;
+        [self.navigationController pushViewController:child animated:YES];
+        return;
+    }
+    if (!self.items.count) return;
+    NSString *uid = self.items[(NSUInteger)path.row][@"id"];
+    void (^pick)(NSString *) = self.onPick;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (pick) pick(uid);
+    }];
+}
 @end
 
 @interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate, STCropOverlayViewDelegate, UITextViewDelegate>
@@ -3114,6 +3316,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.saveButton addTarget:self action:@selector(savePressed) forControlEvents:UIControlEventTouchUpInside];
     self.frameButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.frameButton addTarget:self action:@selector(framePressed) forControlEvents:UIControlEventTouchUpInside];
+    // 长按套壳切换素材：两排文件夹（套壳素材/长截图套壳素材）点进
+    // 选素材；点按仍是套壳/取消套壳。长按识别后吞掉松手点按，
+    // 不会误触发取消套壳。
+    UILongPressGestureRecognizer *frameLongPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+            action:@selector(frameButtonLongPressed:)];
+    frameLongPress.minimumPressDuration = 0.45;
+    [self.frameButton addGestureRecognizer:frameLongPress];
     [self.view addSubview:self.cancelButton];
     [self.view addSubview:self.frameButton];
     [self.view addSubview:self.saveButton];
@@ -3349,6 +3559,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if ([self editorBusy]) return; // 忙碌中锁定画布：捏合改字号/缩放都不进
     if (gesture.state == UIGestureRecognizerStateBegan) {
         [self stopMoveInertia]; // 捏合接管立即停惯性
+        if (self.cropping) self.cropOverlay.adjusting = YES;
         self.pinchTextAnnotation = nil;
         // 捏合落在选中文字上 = 缩放字号（滑杆实时跟随）；否则缩放图片。
         STEditorAnnotation *selected = [self.canvas selectedAnnotation];
@@ -3379,7 +3590,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
             return;
         }
         CGFloat rawScale = self.pinchStartScale * gesture.scale;
-        CGFloat newScale = isfinite(rawScale) ? MAX(1.0 / 6.0, MIN(8.0, rawScale)) : self.zoomScale; // 原图可缩小到 fit 的 1/6 查看
+        // 裁切中捏合下限 1.0（苹果相册式：图已 fit 时再缩没有意义，
+        // 裁切区也扩不过全图）；普通编辑可缩小到 fit 的 1/6 查看。
+        CGFloat minScale = self.cropping ? 1.0 : 1.0 / 6.0;
+        CGFloat newScale = isfinite(rawScale) ? MAX(minScale, MIN(8.0, rawScale)) : self.zoomScale;
         CGFloat oldScale = MAX(0.001, self.zoomScale);
         CGPoint focal = [gesture locationInView:self.stageClip];
         CGPoint clipCenter = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
@@ -3388,12 +3602,26 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.zoomOffset = CGPointMake(fx - (fx - self.zoomOffset.x) * ratio,
                                       fy - (fy - self.zoomOffset.y) * ratio);
         self.zoomScale = newScale;
+        if (self.cropping && self.cropOverlay && fabs(ratio - 1.0) > 0.0001) {
+            // 苹果相册式裁切：放大图片就裁那么大。框的屏幕尺寸保持
+            // 不变，裁切区在图上按捏合倍率反比缩放、锚定捏合中心；
+            // 缩小则裁切区反向扩大（钳到全图为止）。
+            STCropOverlayView *overlay = self.cropOverlay;
+            CGPoint anchor = [gesture locationInView:overlay];
+            CGRect c = overlay.cropRect;
+            CGFloat nw = c.size.width / ratio, nh = c.size.height / ratio;
+            CGFloat nx = anchor.x - (anchor.x - c.origin.x) / ratio;
+            CGFloat ny = anchor.y - (anchor.y - c.origin.y) / ratio;
+            overlay.cropRect = CGRectMake(nx, ny, nw, nh); // setter 内钳边/最小边
+            [self updateCropSizeLabel];
+        }
         [self clampZoomOffset];
         [self applyZoomTransform];
     } else if (gesture.state == UIGestureRecognizerStateEnded ||
                gesture.state == UIGestureRecognizerStateCancelled ||
                gesture.state == UIGestureRecognizerStateFailed) {
         self.pinchTextAnnotation = nil;
+        if (self.cropping) self.cropOverlay.adjusting = NO;
     }
 }
 
@@ -3472,9 +3700,32 @@ static UIImage *STEditorNormalize(UIImage *image) {
     // 裁切中双指平移图片（放大后看边角）；长图缩小查看时高度仍超舞台
     // 也要能平移，故裁切中不卡 zoom>1，边缘由 clampZoomOffset 钳制。
     if ([self editorBusy] || (!self.cropping && self.zoomScale <= 1.001)) return;
+    if (gesture.state == UIGestureRecognizerStateBegan && self.cropping)
+        self.cropOverlay.adjusting = YES;
+    if ((gesture.state == UIGestureRecognizerStateEnded ||
+         gesture.state == UIGestureRecognizerStateCancelled ||
+         gesture.state == UIGestureRecognizerStateFailed) && self.cropping)
+        self.cropOverlay.adjusting = NO;
     CGPoint translation = [gesture translationInView:self.stageClip];
-    self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x, self.zoomOffset.y + translation.y);
     [gesture setTranslation:CGPointZero inView:self.stageClip];
+    if (self.cropping && self.cropOverlay) {
+        // 苹果相册式：框在屏幕上不动，图片在框下滑动。裁切区先按
+        // 屏幕位移/缩放反向移动（钳边），底图只跟实际移动量走，
+        // 贴边时图与框同步停，不出现框漂移。
+        STCropOverlayView *overlay = self.cropOverlay;
+        CGRect c = overlay.cropRect;
+        CGFloat z = MAX(0.05, self.zoomScale);
+        overlay.cropRect = CGRectMake(c.origin.x - translation.x / z,
+                                      c.origin.y - translation.y / z,
+                                      c.size.width, c.size.height);
+        CGRect applied = overlay.cropRect;
+        self.zoomOffset = CGPointMake(
+            self.zoomOffset.x + (c.origin.x - applied.origin.x) * z,
+            self.zoomOffset.y + (c.origin.y - applied.origin.y) * z);
+        [self updateCropSizeLabel];
+    } else {
+        self.zoomOffset = CGPointMake(self.zoomOffset.x + translation.x, self.zoomOffset.y + translation.y);
+    }
     [self clampZoomOffset];
     [self applyZoomTransform];
 }
@@ -4053,10 +4304,19 @@ static UIImage *STEditorNormalize(UIImage *image) {
     STToolButton *toolButton = [sender isKindOfClass:STToolButton.class] ? (STToolButton *)sender : nil;
     if ((NSInteger)self.currentTool == tag) {
         [toolButton playPressFeedback];
+        // 重点当前工具也回 1.0x（夕熙定）：放大 8x 打码后重点打码，
+        // 画面回全图；已落标注是归一化坐标，打码效果仍是 8x 时的
+        // 效果，不随画面缩放变粗变细。移动工具除外（它就是拖放大图）。
+        if (tag != STToolMove && fabs(self.zoomScale - 1.0) > 0.001)
+            [self resetZoomAnimated:YES];
         [self.canvas setNeedsDisplay];
         return;
     }
     self.currentTool = (STTool)tag;
+    // 切换工具自动回 1.0x（夕熙定），移动工具除外：切去移动是为
+    // 了拖动放大后的画面，回 1x 就没得拖了。
+    if (tag != STToolMove && fabs(self.zoomScale - 1.0) > 0.001)
+        [self resetZoomAnimated:YES];
     self.canvas.selectedIndex = -1;
     [self haptic:UIImpactFeedbackStyleLight];
     // 不叠加按压缩小反馈：refreshToolButtons 的站起/让位弹簧就是选中反馈，
@@ -4533,6 +4793,45 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     [self finishEditor];
 }
 
+- (void)frameButtonLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if ([self editorBusy] || self.finished || self.cropping) return;
+    [self haptic:UIImpactFeedbackStyleMedium];
+    STEditorFramePickerController *picker =
+        [[STEditorFramePickerController alloc]
+            initWithStyle:UITableViewStyleInsetGrouped];
+    picker.mode = 0;
+    __weak typeof(self) weakSelf = self;
+    picker.onPick = ^(NSString *identifier) {
+        [weakSelf switchFrameToIdentifier:identifier];
+    };
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:picker];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+// 长按选定素材后切换：未套壳直接套新素材；已套壳先切回套壳前原图
+// 再套新素材（不壳上套壳）；选的正是当前素材且已套壳则不动。
+- (void)switchFrameToIdentifier:(NSString *)identifier {
+    if (!identifier.length || [self editorBusy] || self.finished) return;
+    if (self.framed && [STSelectedFrame() isEqualToString:identifier])
+        return;
+    if (self.framed) {
+        self.frameJob.cancelled = YES;
+        if (self.preFrameSnapshot) {
+            [self pushUndoState];
+            STEditorSnapshot *snapshot = self.preFrameSnapshot;
+            self.preFrameSnapshot = nil;
+            [self restoreSnapshot:snapshot];
+        } else {
+            [self undoPressed];
+            if (self.framed) return; // 没能切回原图就不叠壳
+        }
+    }
+    [self applyFrameWithIdentifier:identifier];
+}
+
 - (void)framePressed {
     if ([self editorBusy] || self.finished) return;
     if (self.framed) {
@@ -4554,6 +4853,13 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             (CFAbsoluteTimeGetCurrent() - cancelStart) * 1000.0]);
         return;
     }
+    [self applyFrameWithIdentifier:nil];
+}
+
+// identifier 非空 = 长按切换选定的素材，先落为当前套壳再合成；
+// nil = 点按套壳，用当前选定素材。
+- (void)applyFrameWithIdentifier:(NSString *)identifier {
+    if ([self editorBusy] || self.finished || self.framed) return;
     // 与拉框直点套壳同一路径：选区图走区域套壳（居中 aspect-fit、
     // 不拉伸、无背景填充、透明空白），整屏图走 cfg+png 原合成。
     // 小图预览先行：显示尺寸（宽 ≤ 屏幕宽 2 倍）合成预览立即上屏
@@ -4581,6 +4887,20 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
         @autoreleasepool {
             CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
             NSError *frameError = nil;
+            if (identifier.length &&
+                !STSetSelectedFrame(identifier, &frameError)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    STEditorViewController *strong = weakSelf;
+                    if (!strong) return;
+                    strong.framingInFlight = NO;
+                    [strong refreshBusyState];
+                    if (!strong.finished)
+                        [strong showAlertTitle:@"套壳失败"
+                            message:frameError.localizedDescription
+                                ?: @"无法确认当前套壳，请重新选择。"];
+                });
+                return;
+            }
             STActiveFrame *selection = [STActiveFrame openWithError:&frameError];
             if (!selection && frameError.code == ENOENT) {
                 STSetSelectedFrame(ST_BUILTIN_ID, NULL);
@@ -4642,6 +4962,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 }
                 [strong pushUndoState];
                 [strong haptic:UIImpactFeedbackStyleMedium];
+                if (identifier.length) STPost(ST_CHANGED);
                 strong.preFrameSnapshot = before;
                 strong.fullResolutionBaseImagePath = nil; // 全图只在内存，不再后台落盘
                 strong.framedFullImage = nil;             // 全图就绪后回填
@@ -4799,6 +5120,16 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
 
 - (void)cropOverlayDidChange:(STCropOverlayView *)overlay {
     [self updateCropSizeLabel];
+}
+
+- (void)cropOverlayDidPanImageBy:(CGPoint)delta {
+    // delta 是裁切区在图上反向移动的量（overlay 坐标）；底图同向
+    // 平移 delta×缩放（屏幕 pt），框的屏幕位置保持不变。
+    CGFloat z = MAX(0.05, self.zoomScale);
+    self.zoomOffset = CGPointMake(self.zoomOffset.x + delta.x * z,
+                                  self.zoomOffset.y + delta.y * z);
+    [self clampZoomOffset];
+    [self applyZoomTransform];
 }
 
 - (void)cropRatioPressed:(UIButton *)sender {

@@ -751,7 +751,7 @@ static const char STOCRToolbarLayoutSigKey; // 标题行布局签名（滑选每
 
 // ------------------------------------------------ 工具函数
 
-static UIImage *STCaptureScreenNow(void) {
+static UIImage *STCaptureScreenNowForKind(STHideStatusBarKind kind) {
     // 与触发抓屏（Overlay STURLCreateScreenImage）用同一入口：
     // 先 _UICreateScreenUIImageWithRotation，再退 UICreateScreenUIImage。
     // 此前只用 UICreateScreenUIImage，标准模式隐藏整窗后在 SpringBoard
@@ -766,13 +766,16 @@ static UIImage *STCaptureScreenNow(void) {
         if (!sym && uikit) sym = dlsym(uikit, "UICreateScreenUIImage");
         fn = (UIImage *(*)(void))sym;
     });
-    // 截图隐藏状态栏：抓前藏、抓完恢复（动作复制/保存/套壳/
-    // 编辑/OCR/翻译/扫码源图都走这里，套壳成品源图已干净）。
-    BOOL hideStatusBar = STHideStatusBarForCaptureBegin();
+    // 状态栏隐藏按类别开关：抓前藏、抓完恢复。套壳动作走
+    // 套壳开关、其余动作走截图开关、会话源图任一开就藏。
+    BOOL hideStatusBar = STHideStatusBarForCaptureBegin(kind);
     UIImage *image = nil;
     if (fn) { @try { image = fn(); } @catch (__unused NSException *e) {} }
     if (hideStatusBar) STHideStatusBarForCaptureEnd();
     return image;
+}
+static UIImage *STCaptureScreenNow(void) {
+    return STCaptureScreenNowForKind(STHideStatusBarKindSession);
 }
 
 // 黑图检测：缩小采样算平均亮度与最大值。抓屏失败常返回整幅纯黑，
@@ -4303,7 +4306,9 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 
 // 取得选区裁剪图。标准模式隐藏整窗（含贴图）重新抓屏，避免贴图进截图；
 // 回调时窗口可能仍隐藏，调用方处理完须 refreshWindowVisibility。
-- (void)obtainCropForRect:(CGRect)rect completion:(void (^)(UIImage *))completion {
+- (void)obtainCropForRect:(CGRect)rect
+                     kind:(STHideStatusBarKind)kind
+               completion:(void (^)(UIImage *))completion {
     UIImage *sessionImage = _sessionImage;
     CGSize boundsSize = [self sessionBoundsRect].size;
     CGFloat rotation = _sessionRotation; // 重抓图同样旋回内容方向
@@ -4314,7 +4319,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         [CATransaction flush];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            UIImage *shot = STCaptureScreenNow();
+            UIImage *shot = STCaptureScreenNowForKind(kind);
             if (shot.CGImage && !STImageIsMostlyBlack(shot)) {
                 UIImage *crop = STCropScreenImage(shot, rect,
                                                   boundsSize, rotation);
@@ -4333,7 +4338,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             // 瞬间，标准模式实时变化的取舍：宁可旧一帧也不能给黑图）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                UIImage *retry = STCaptureScreenNow();
+                UIImage *retry = STCaptureScreenNowForKind(kind);
                 UIImage *crop = (retry.CGImage &&
                                  !STImageIsMostlyBlack(retry))
                     ? STCropScreenImage(retry, rect, boundsSize, rotation)
@@ -4349,7 +4354,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         // 由调用方 toast，绝不贴黑图/进黑编辑。
         UIImage *crop = STCropImage(sessionImage, rect, boundsSize);
         if (crop && !STImageIsMostlyBlack(crop)) { completion(crop); return; }
-        UIImage *shot = STCaptureScreenNow();
+        UIImage *shot = STCaptureScreenNowForKind(kind);
         UIImage *retry = shot.CGImage
             ? STCropScreenImage(shot, rect, boundsSize, rotation) : nil;
         completion((retry && !STImageIsMostlyBlack(retry)) ? retry : nil);
@@ -4440,7 +4445,8 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 // 非相册档自抓屏：可见性/抓屏排除已按选区口径
                 // 摆好（有选区框+双条入镜、无选区整窗隐藏纯净图），
                 // 与系统截屏同一画面；抓完先恢复排除再退出会话交付。
-                UIImage *shot = STCaptureScreenNow();
+                UIImage *shot = STCaptureScreenNowForKind(
+                    STHideStatusBarKindScreenshot);
                 if (!shot.CGImage) {
                     strong->_actionInFlight = NO;
                     if (withSelection && strong->_cropView)
@@ -4613,7 +4619,11 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     NSUInteger generation = _sessionGeneration;
     _actionInFlight = YES;
     __weak typeof(self) weakSelf = self;
-    [self obtainCropForRect:rect completion:^(UIImage *crop) {
+    [self obtainCropForRect:rect
+                       kind:(action == STActionFrame
+                                 ? STHideStatusBarKindFrame
+                                 : STHideStatusBarKindScreenshot)
+                 completion:^(UIImage *crop) {
         STSnapManager *strong = weakSelf;
         if (!strong) return;
         strong->_actionInFlight = NO;
@@ -9337,7 +9347,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                    dispatch_get_main_queue(), ^{
         STSnapManager *strong = weakSelf;
         if (!strong) return;
-        UIImage *shot = STNormalizedContentImage(STCaptureScreenNow(),
+        UIImage *shot = STNormalizedContentImage(STCaptureScreenNowForKind(STHideStatusBarKindScreenshot),
                                                  bounds.size, rotation);
         UIImage *crop = shot.CGImage
             ? STCropImage(shot, rect, bounds.size) : nil;
@@ -12317,8 +12327,12 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         UIPasteboard *pb = UIPasteboard.generalPasteboard;
         if (pb.changeCount != strong->_scrollshotPasteboardChangeCount) {
             strong->_scrollshotPasteboardChangeCount = pb.changeCount;
-            if (pb.hasImages)
+            if (pb.hasImages) {
                 [strong recordScrollshotCopiedImageIfTall];
+                // 复制完成即恢复状态栏：成品未必是竖图（短页/
+                // 套壳后可能横方），不能只认竖图才恢复。
+                STHideStatusBarLongSessionEnd();
+            }
         }
         if (left > 1)
             [strong pollScrollshotCopyHistoryWatch:token left:left - 1];
@@ -12408,7 +12422,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                    dispatch_get_main_queue(), ^{
         STSnapManager *strong = weakSelf;
         if (!strong) return;
-        UIImage *shot = STNormalizedContentImage(STCaptureScreenNow(),
+        UIImage *shot = STNormalizedContentImage(STCaptureScreenNowForKind(STHideStatusBarKindScreenshot),
                                                  bounds.size, rotation);
         UIImage *crop = shot.CGImage
             ? STCropImage(shot, rect, bounds.size) : nil;

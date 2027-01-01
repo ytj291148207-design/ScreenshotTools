@@ -530,6 +530,7 @@ static UIViewController *STSettingsPageForName(NSString *name) {
             @"STAISettingsController",
             @"STURLLinksSettingsController",
             @"STAppearanceSettingsController",
+            @"STHideStatusBarController",
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",
