@@ -766,8 +766,12 @@ static UIImage *STCaptureScreenNow(void) {
         if (!sym && uikit) sym = dlsym(uikit, "UICreateScreenUIImage");
         fn = (UIImage *(*)(void))sym;
     });
+    // 截图隐藏状态栏：抓前藏、抓完恢复（动作复制/保存/套壳/
+    // 编辑/OCR/翻译/扫码源图都走这里，套壳成品源图已干净）。
+    BOOL hideStatusBar = STHideStatusBarForCaptureBegin();
     UIImage *image = nil;
     if (fn) { @try { image = fn(); } @catch (__unused NSException *e) {} }
+    if (hideStatusBar) STHideStatusBarForCaptureEnd();
     return image;
 }
 
@@ -1908,8 +1912,8 @@ static const char STGlowOriginalImageKey;
 // 底部常驻功能条：截图 / 套壳 / 长截图 / OCR / 编辑 / 翻译 / AI / 取字 / 翻译 / 截图 / 关闭（后四键为键盘侠联动，呼出界面短名，设置页全名）。
 // 设置「底部按键选择」可开关与拖动排序（id 与 STShared.h 一致），
 // 关闭固定最后、不可隐藏不可排序；即时模式不显示。
-// 底部按键全部全屏作用，不受选区影响。底部 URL 键已删除，
-// 下方 titles/icons/tags 的 id 4 仅占位保索引，永不建键。
+// 底部按键全部全屏作用，不受选区影响。底部 URL 键恢复
+// （夕熙定）：id 4，与动作 URL 共用点按/长按链接。
 - (void)buildBottomBar {
     if (_instant) return;
     _bottomBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -1922,10 +1926,10 @@ static const char STGlowOriginalImageKey;
     _bottomBar.layer.shadowRadius = 16;
     _bottomBar.layer.shadowOffset = CGSizeMake(0, 4);
     _bottomBar.hidden = YES;
-    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI", @"取字", @"翻译", @"截图", @"扫码"];
-    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"", @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot", @"qrcode"];
+    NSArray<NSString *> *titles = @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI", @"取字", @"翻译", @"截图", @"扫码"];
+    NSArray<NSString *> *icons = @[@"camera", @"frame", @"longshot", @"ocr", @"link", @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot", @"qrcode"];
     NSInteger tags[13] = {STActionScreenshotFull, STActionFrame, STActionLongCapture,
-                         STActionOCR, -1, STActionCloseCrop, STActionEdit,
+                         STActionOCR, STActionURL, STActionCloseCrop, STActionEdit,
                          STActionTranslate, STActionAI, STActionAIText,
                          STActionAITranslate, STActionKbShot, STActionScan};
     NSUInteger hidden = STBottomBarHiddenMask();
@@ -1933,10 +1937,9 @@ static const char STGlowOriginalImageKey;
     for (NSNumber *num in STBottomBarOrder()) {
         NSInteger bid = num.integerValue;
         if (bid == ST_BOTTOM_BAR_CLOSE_ID) continue; // 关闭固定最后，单独追加
-        if (bid == ST_BOTTOM_BAR_URL_ID) continue; // 底部 URL 键已删
         if (!(hidden & (1u << (NSUInteger)bid))) [visible addObject:num];
     }
-    if (!visible.count) visible = [@[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11, @12] mutableCopy]; // 全关回退全显（无已删 URL）
+    if (!visible.count) visible = [@[@0, @1, @2, @3, @4, @6, @7, @8, @9, @10, @11, @12] mutableCopy]; // 全关回退全显
     [visible addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后、永远显示
     _bottomBarButtonCount = visible.count;
     CGFloat bw = 52, barH = 56;
@@ -1964,6 +1967,12 @@ static const char STGlowOriginalImageKey;
         [self layoutButtonContent:btn width:bw height:barH];
         [btn addTarget:self action:@selector(bottomBarTapped:)
       forControlEvents:UIControlEventTouchUpInside];
+        if (bid == ST_BOTTOM_BAR_URL_ID) { // URL 长按走长按链接，同动作 URL
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self action:@selector(urlButtonLongPressed:)];
+            lp.minimumPressDuration = 0.45;
+            [btn addGestureRecognizer:lp];
+        }
         [_bottomBar addSubview:btn];
     }
     // 按键间竖分隔线：按键全建完后再加，压在按键之上不被
@@ -2116,6 +2125,10 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)bottomBarTapped:(UIButton *)sender {
+    if (sender.tag == STActionURL && _urlLongPressFired) {
+        _urlLongPressFired = NO; // 长按已触发，松手点按不重复
+        return;
+    }
     if (_bottomBarYielded) return; // 让位淡出中不响应（交互已禁用，双保险）
     [self cancelPendingTap];
     // 底部按键全部全屏作用（套壳/长截图/OCR/翻译/编辑/关闭），
@@ -2544,9 +2557,12 @@ static const char STGlowOriginalImageKey;
 }
 - (void)urlButtonLongPressed:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) {
-        if (!_hasSel) return;
+        // 动作 URL 要选区；底部 URL 全屏作用、无选区照常。
+        BOOL fromBottomBar = gesture.view.superview == _bottomBar;
+        if (!_hasSel && !fromBottomBar) return;
         _urlLongPressFired = YES;
-        if (self.onAction) self.onAction(STActionURLLong, _sel);
+        if (self.onAction)
+            self.onAction(STActionURLLong, fromBottomBar ? self.bounds : _sel);
     } else if (gesture.state == UIGestureRecognizerStateEnded ||
                gesture.state == UIGestureRecognizerStateCancelled ||
                gesture.state == UIGestureRecognizerStateFailed) {
@@ -12320,6 +12336,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                      rect:CGRectMake(0, 0, image.size.width,
                                      image.size.height)
                      kind:@"copy"];
+    STHideStatusBarLongSessionEnd(); // 长截图完成，恢复状态栏
     NSLog(@"[ScreenshotTools] scrollshot copy recorded to history %zux%zu",
           w, h);
 }

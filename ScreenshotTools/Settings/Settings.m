@@ -829,7 +829,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (void)saveOrder:(NSArray<NSNumber *> *)order;
 - (NSArray<NSNumber *> *)allActionIDs; // 可调按键 id（动作条不含顶行历史/关闭，底部条不含固定关闭）
 - (NSArray<NSString *> *)actionIconNames; // 与 actionTitles 同序的 MingCute 图标名
-- (BOOL)hasActionURLKey; // 动作按键页有 URL 键可点行填写链接（底部页无）
+- (BOOL)hasActionURLKey; // URL 键可点行填写链接（动作页 id10 / 底部页 id4）
+- (NSInteger)urlButtonID; // 本页 URL 键 id
 - (BOOL)hasPinHistoryLimitRow; // 动作按键页贴图行可点设置历史保留张数（底部页无）
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
@@ -2842,6 +2843,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)buttonCount { return 15; } // 可调 15 键（不含顶行历史/关闭）
 - (BOOL)hasActionURLKey { return YES; }
+- (NSInteger)urlButtonID { return 10; }
 - (BOOL)hasPinHistoryLimitRow { return YES; }
 - (NSUInteger)hiddenMask { return STActionBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_ACTION_BAR_HIDDEN_KEY; }
@@ -2903,9 +2905,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self iconTintColorForName:iconName]);
     content.imageProperties.maximumSize = CGSizeMake(26, 26);
     content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
-    // 动作 URL 行本身可点进编辑（点按/长按链接），右侧显点按链接或「未填写」；
-    // 底部页 id10 是翻译（键盘侠），hasActionURLKey=NO 不误伤。
-    BOOL isActionURLRow = [self hasActionURLKey] && action == 10;
+    // URL 行本身可点进编辑（点按/长按链接），右侧显点按链接或「未填写」；
+    // 动作页 id10、底部页 id4（底部 id10 是翻译键盘侠，不误伤）。
+    BOOL isActionURLRow = [self hasActionURLKey] && action == [self urlButtonID];
     // 贴图行可点设置贴图历史保留张数，右侧显当前张数；
     // 点图标仍是换图标，点行身进填张数（与 URL 行同口径）。
     BOOL isPinHistoryRow = [self hasPinHistoryLimitRow] && action == 0;
@@ -3084,7 +3086,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     if (path.row < 0 || (NSUInteger)path.row >= self.order.count) return;
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     // 点动作列表里的 URL 行直接进编辑（点按/长按链接一次填）。
-    if ([self hasActionURLKey] && action == 10)
+    if ([self hasActionURLKey] && action == [self urlButtonID])
         [self editActionURLLinks];
     // 点贴图行填贴图历史保留张数。
     else if ([self hasPinHistoryLimitRow] && action == 0)
@@ -3323,27 +3325,27 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 
 @implementation STBottomBarSettingsController
-- (BOOL)hasActionURLKey { return NO; } // URL 键只在动作条
+- (BOOL)hasActionURLKey { return YES; } // 底部 URL 恢复，与动作 URL 共用链接
+- (NSInteger)urlButtonID { return ST_BOTTOM_BAR_URL_ID; }
 - (BOOL)hasPinHistoryLimitRow { return NO; } // 底部 id0 是截图，不是贴图
 - (NSString *)barTitle { return @"底部按键"; }
 - (NSArray<NSString *> *)actionTitles {
-    // 按按键 id 索引（4 URL 已删、5 关闭固定最后，均不在本页列出，4 仅占位保索引）
-    return @[@"截图", @"套壳", @"长截图", @"OCR", @"", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）", @"扫码"];
+    // 按按键 id 索引（5 关闭固定最后不在本页列出，仅占位保索引）
+    return @[@"截图", @"套壳", @"长截图", @"OCR", @"URL", @"关闭", @"编辑", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）", @"扫码"];
 }
 - (NSArray<NSString *> *)actionIconNames {
-    // 按按键 id 索引（4 URL 已删占位、5 关闭不列出），与底部条同一套图标。
-    return @[@"camera", @"frame", @"longshot", @"ocr", @"",
+    // 按按键 id 索引（5 关闭不列出），与底部条同一套图标。
+    return @[@"camera", @"frame", @"longshot", @"ocr", @"link",
              @"close", @"edit", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot", @"qrcode"];
 }
-- (NSInteger)buttonCount { return 11; } // 可调 11 键（不含固定关闭、已删 URL）
-- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @6, @7, @8, @9, @10, @11, @12]; }
+- (NSInteger)buttonCount { return 12; } // 可调 12 键（不含固定关闭）
+- (NSArray<NSNumber *> *)allActionIDs { return @[@0, @1, @2, @3, @4, @6, @7, @8, @9, @10, @11, @12]; }
 - (NSUInteger)hiddenMask { return STBottomBarHiddenMask(); }
 - (CFStringRef)hiddenKey { return ST_BOTTOM_BAR_HIDDEN_KEY; }
 - (NSArray<NSNumber *> *)savedOrder {
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     for (NSNumber *num in STBottomBarOrder())
-        if (num.integerValue != ST_BOTTOM_BAR_CLOSE_ID &&
-            num.integerValue != ST_BOTTOM_BAR_URL_ID) [order addObject:num];
+        if (num.integerValue != ST_BOTTOM_BAR_CLOSE_ID) [order addObject:num];
     for (NSNumber *num in [self allActionIDs])
         if (![order containsObject:num]) [order addObject:num];
     return order;
@@ -3351,7 +3353,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 - (void)saveOrder:(NSArray<NSNumber *> *)order {
     NSMutableArray<NSNumber *> *full = [order mutableCopy];
     [full removeObject:@(ST_BOTTOM_BAR_CLOSE_ID)];
-    [full removeObject:@(ST_BOTTOM_BAR_URL_ID)]; // 已删 URL 不回写旧顺序
     [full addObject:@(ST_BOTTOM_BAR_CLOSE_ID)]; // 关闭永远最后
     STBottomBarSaveOrder(full);
 }
@@ -3508,19 +3509,21 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.title = @"口味调节";
     self.tableView.rowHeight = 54;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 3) return (NSInteger)STNoticeCategoryKeys().count;
-    if (section == 2) return 1;
+    if (section == 0) return 1; // 截图隐藏状态栏置顶（夕熙定）
+    if (section == 4) return (NSInteger)STNoticeCategoryKeys().count;
+    if (section == 3) return 1;
     // 动作卡片组：图标颜色 + 图标大小 + 背景圆弧 + 图标炫光 + 图标模式
     // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
     // 选区框组：选区框颜色 + 选区框发光 + 选区框样式。
-    return section == 0 ? 5 : 3;
+    return section == 1 ? 5 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"动作卡片";
-    if (section == 1) return @"选区框";
-    if (section == 3) return @"提示";
+    if (section == 0) return @"截图";
+    if (section == 1) return @"动作卡片";
+    if (section == 2) return @"选区框";
+    if (section == 4) return @"提示";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -3566,6 +3569,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [self.tableView reloadData];
+}
+- (void)hideStatusBarSwitchChanged:(UISwitch *)toggle {
+    CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_KEY,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
 }
 - (void)glowSwitchChanged:(UISwitch *)toggle {
     CFPreferencesSetAppValue(ST_SELECTION_GLOW_KEY,
@@ -3623,7 +3632,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (path.section == 3) {
+    if (path.section == 4) {
         // 提示开关（最下面新卡片，夕熙定）：每类提示一个开关，
         // 默认全开；关掉后这类弹窗/胶囊不再出现。需选择的弹窗
         // （套壳去向/扫码打开等）不在此列，照常弹。
@@ -3657,7 +3666,22 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 2) {
+    if (path.section == 0) {
+        // 截图隐藏状态栏置顶：套壳/长截图成品同样不带状态栏。
+        UIListContentConfiguration *content = [cell defaultContentConfiguration];
+        content.text = @"截图隐藏状态栏";
+        content.image = STSettingIconNamedTinted(@"camera", 26.0, UIColor.systemBlueColor);
+        cell.contentConfiguration = content;
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = STHideStatusBarInScreenshotEnabled();
+        toggle.accessibilityLabel = @"截图隐藏状态栏";
+        [toggle addTarget:self action:@selector(hideStatusBarSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    if (path.section == 3) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"恢复默认";
         content.image = STSettingIconNamedTinted(@"reset", 26.0, UIColor.systemRedColor);
@@ -3665,14 +3689,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.contentConfiguration = content;
         return cell;
     }
-    if (path.section == 1 && path.row == 0) {
+    if (path.section == 2 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框颜色";
-        content.image = STAppearancePaletteIcon([self colorForSection:path.section]);
+        content.image = STAppearancePaletteIcon([self colorForSection:1]);
         cell.contentConfiguration = content;
         // 右侧色块预览 + 箭头，点按打开系统取色器。
         UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
-        swatch.backgroundColor = [self colorForSection:path.section];
+        swatch.backgroundColor = [self colorForSection:1];
         swatch.layer.cornerRadius = 17;
         swatch.layer.borderWidth = 0.5;
         swatch.layer.borderColor = UIColor.separatorColor.CGColor;
@@ -3680,10 +3704,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryView = swatch;
         return cell;
     }
-    if ((path.section == 0 && path.row == 3) ||
-        (path.section == 1 && path.row == 2)) {
+    if ((path.section == 1 && path.row == 3) ||
+        (path.section == 2 && path.row == 2)) {
         // 动作卡片组：图标炫光；选区框组：选区框样式。
-        if (path.section == 0) {
+        if (path.section == 1) {
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
             content.text = @"图标炫光";
             content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPurpleColor);
@@ -3704,7 +3728,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
-    if (path.section == 1 && path.row == 1) {
+    if (path.section == 2 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框发光";
         content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPinkColor);
@@ -3717,7 +3741,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 0) {
+    if (path.section == 1 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标颜色";
         UIColor *custom = STButtonIconCustomColor();
@@ -3736,7 +3760,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         }
         return cell;
     }
-    if (path.section == 0 && path.row == 1) {
+    if (path.section == 1 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标大小";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
@@ -3773,7 +3797,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 2) {
+    if (path.section == 1 && path.row == 2) {
         // 背景圆弧：0 方角–36 大圆弧，默认 24；样本卡片实时预览。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"背景圆弧";
@@ -3812,7 +3836,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 0 && path.row == 4) {
+    if (path.section == 1 && path.row == 4) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标模式";
         content.secondaryText = STButtonDisplayModeTitle(STButtonDisplayMode());
@@ -3830,7 +3854,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 2) {
+    if (path.section == 3) {
+        CFPreferencesSetAppValue(ST_HIDE_STATUS_BAR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_CARD_BG_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_SELECTION_COLOR_KEY, NULL, ST_DOMAIN);
         CFPreferencesSetAppValue(ST_CARD_BG_ALPHA_KEY, NULL, ST_DOMAIN);
@@ -3852,13 +3877,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self.tableView reloadData];
         return;
     }
-    if (path.section == 0 && path.row == 3) {
+    if (path.section == 1 && path.row == 3) {
         STButtonGlowTierController *next =
             [[STButtonGlowTierController alloc] init];
         [self.navigationController pushViewController:next animated:YES];
         return;
     }
-    if (path.section == 0 && path.row == 0) {
+    if (path.section == 1 && path.row == 0) {
         if (!STButtonIconCustomColor()) {
             self.colorTarget = 2;
             UIColorPickerViewController *picker = [UIColorPickerViewController new];
@@ -3896,7 +3921,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (path.section == 0 && path.row == 4) {
+    if (path.section == 1 && path.row == 4) {
         NSInteger current = STButtonDisplayMode();
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"图标模式"
@@ -3924,7 +3949,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (path.section == 1 && path.row == 2) {
+    if (path.section == 2 && path.row == 2) {
         NSInteger current = STSelectionFrameStyleValue();
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"选区框样式"
@@ -3952,10 +3977,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (!(path.section == 1 && path.row == 0)) return;
-    self.colorTarget = path.section;
+    if (!(path.section == 2 && path.row == 0)) return;
+    self.colorTarget = 1; // 选区框色（colorForSection 目标 id 不随组序变）
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
-    picker.selectedColor = [self colorForSection:path.section];
+    picker.selectedColor = [self colorForSection:1];
     picker.supportsAlpha = YES; // 透明度就在取色器里调，不再单独滑杆
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];

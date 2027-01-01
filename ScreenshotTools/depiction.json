@@ -27,7 +27,7 @@
     {
      "class": "DepictionTableTextView",
      "title": "兼容",
-     "text": "iOS 15 – 17.3.1"
+     "text": "iOS 15+"
     }
    ]
   },

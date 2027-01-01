@@ -86,6 +86,245 @@ void STIncludeInSnapshotRecursive(UIView *view) {
     for (UIView *subview in view.subviews) STIncludeInSnapshotRecursive(subview);
 }
 
+
+// ---------------------------------------------------------------- 截图隐藏状态栏
+// 口径照 ScreenshotNoStatusBar（iosdump）：跟踪 _UIStatusBar /
+// STUIStatusBar 视图（didMoveToWindow/layoutSubviews 登记弱引用），
+// 抓屏瞬间 hidden=YES+alpha=0、CATransaction flush 落定后才抓，
+// 抓完恢复原 alpha/hidden。咱们源头拦截系统截图、自己抓屏，
+// 它那套只钩 SBScreenshotManager 的路子在咱们这没效果（群里
+// 反馈），所以隐藏点落在咱们每个抓屏入口 + 原生截图放行路。
+extern void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);
+static NSHashTable *gSTStatusBars; // 弱引用，状态栏视图集合
+static NSInteger gSTHideStatusBarDepth; // 抓屏嵌套计数
+static BOOL gSTHideStatusBarLongSession; // 长截图会话期隐藏
+static NSUInteger gSTHideStatusBarLongGeneration;
+static const char STStatusBarSavedAlphaKey;
+static const char STStatusBarSavedHiddenKey;
+
+static void STRegisterStatusBarView(UIView *view) {
+    if (!view) return;
+    if (!gSTStatusBars)
+        gSTStatusBars = [NSHashTable weakObjectsHashTable];
+    [gSTStatusBars addObject:view];
+    // 长截图会话期新建/重建的状态栏也要立刻藏，免中途冒出来。
+    if ((gSTHideStatusBarDepth > 0 || gSTHideStatusBarLongSession) &&
+        !objc_getAssociatedObject(view, &STStatusBarSavedAlphaKey)) {
+        objc_setAssociatedObject(view, &STStatusBarSavedAlphaKey,
+                                 @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, &STStatusBarSavedHiddenKey,
+                                 @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view.hidden = YES;
+        view.alpha = 0;
+    }
+}
+
+static void STCollectStatusBarsInView(UIView *view, NSMutableArray *out) {
+    NSString *name = NSStringFromClass(view.class);
+    if ([name isEqualToString:@"_UIStatusBar"] ||
+        [name isEqualToString:@"STUIStatusBar"]) {
+        [out addObject:view];
+        STRegisterStatusBarView(view);
+    }
+    for (UIView *sub in view.subviews)
+        STCollectStatusBarsInView(sub, out);
+}
+
+static NSArray<UIView *> *STCurrentStatusBars(void) {
+    NSMutableArray *bars = [NSMutableArray array];
+    for (UIView *bar in gSTStatusBars.allObjects)
+        if (bar.window) [bars addObject:bar];
+    if (!bars.count) {
+        // 跟踪钩装之前就存在的状态栏：扫一遍 SpringBoard 窗口树兜底。
+        for (UIWindow *win in UIApplication.sharedApplication.windows)
+            STCollectStatusBarsInView(win, bars);
+    }
+    return bars;
+}
+
+static void STApplyStatusBarHidden(void) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *bar in STCurrentStatusBars()) {
+        if (!objc_getAssociatedObject(bar, &STStatusBarSavedAlphaKey)) {
+            objc_setAssociatedObject(bar, &STStatusBarSavedAlphaKey,
+                                     @(bar.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(bar, &STStatusBarSavedHiddenKey,
+                                     @(bar.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        bar.hidden = YES;
+        bar.alpha = 0;
+    }
+    [CATransaction commit];
+    [CATransaction flush]; // 落定后再抓，免抓到隐藏前一帧
+}
+
+static void STRestoreStatusBarsIfIdle(void) {
+    if (gSTHideStatusBarDepth > 0 || gSTHideStatusBarLongSession) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *bar in gSTStatusBars.allObjects) {
+        NSNumber *alpha = objc_getAssociatedObject(bar, &STStatusBarSavedAlphaKey);
+        NSNumber *hidden = objc_getAssociatedObject(bar, &STStatusBarSavedHiddenKey);
+        if (!alpha) continue;
+        bar.alpha = alpha.doubleValue;
+        bar.hidden = hidden.boolValue;
+        objc_setAssociatedObject(bar, &STStatusBarSavedAlphaKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, &STStatusBarSavedHiddenKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction commit];
+    [CATransaction flush];
+}
+
+BOOL STHideStatusBarForCaptureBegin(void) {
+    if (!STHideStatusBarInScreenshotEnabled()) return NO;
+    if (![NSThread isMainThread]) {
+        __block BOOL engaged = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            engaged = STHideStatusBarForCaptureBegin();
+        });
+        return engaged;
+    }
+    gSTHideStatusBarDepth++;
+    if (gSTHideStatusBarDepth == 1 && !gSTHideStatusBarLongSession)
+        STApplyStatusBarHidden();
+    return YES;
+}
+
+void STHideStatusBarForCaptureEnd(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            STHideStatusBarForCaptureEnd();
+        });
+        return;
+    }
+    if (gSTHideStatusBarDepth > 0) gSTHideStatusBarDepth--;
+    STRestoreStatusBarsIfIdle();
+}
+
+// 长截图是另一插件连续抓帧（CARenderServerSnapshot），没法逐帧
+// 隐藏：联动 start（咱们底部键/floatingView/URL 触发都发这条
+// Darwin 通知）起会话期隐藏，复制完成通知/粘贴板守望命中/超时
+// 恢复。状态栏在滚动期间屏幕上也不可见，成品首帧干净。
+static void STHideStatusBarLongSessionBegin(void) {
+    if (!STHideStatusBarInScreenshotEnabled()) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STHideStatusBarLongSessionBegin();
+        });
+        return;
+    }
+    BOOL wasActive = gSTHideStatusBarLongSession;
+    gSTHideStatusBarLongSession = YES;
+    NSUInteger generation = ++gSTHideStatusBarLongGeneration;
+    if (!wasActive && gSTHideStatusBarDepth == 0)
+        STApplyStatusBarHidden();
+    // 超时兜底恢复：取消长截图没完成通知时不让状态栏一直没。
+    // 180s 够一轮滚动采集；状态栏只在成品首帧出现，之后帧的
+    // 顶部是滚动内容，恢复晚了也不进成品。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(180 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation == gSTHideStatusBarLongGeneration)
+            STHideStatusBarLongSessionEnd();
+    });
+}
+
+void STHideStatusBarLongSessionEnd(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STHideStatusBarLongSessionEnd();
+        });
+        return;
+    }
+    if (!gSTHideStatusBarLongSession) return;
+    gSTHideStatusBarLongSession = NO;
+    gSTHideStatusBarLongGeneration++;
+    STRestoreStatusBarsIfIdle();
+}
+
+static void STHideStatusBarNotify(CFNotificationCenterRef center, void *observer,
+                                  CFStringRef name, const void *object,
+                                  CFDictionaryRef userInfo) {
+    if (CFEqual(name, ST_SCROLLSHOT_COPIED))
+        STHideStatusBarLongSessionEnd();
+    else // ST_SCROLLSHOT_START / 长截图 URL 触发
+        STHideStatusBarLongSessionBegin();
+}
+
+// 状态栏视图跟踪钩：类自己没重写的方法走 class_addMethod +
+// 父类 IMP 兜底，不能直接 MSHookMessageEx 挂继承方法。
+static NSMutableDictionary *gSTStatusBarOrigIMPs;
+static IMP STStatusBarOrigIMP(id self, SEL _cmd) {
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+                     NSStringFromClass([self class]),
+                     NSStringFromSelector(_cmd)];
+    NSValue *value = gSTStatusBarOrigIMPs[key];
+    return value ? (IMP)value.pointerValue : NULL;
+}
+static void STHookStatusBarDidMoveToWindow(id self, SEL _cmd) {
+    STRegisterStatusBarView((UIView *)self);
+    IMP orig = STStatusBarOrigIMP(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+}
+static void STHookStatusBarLayoutSubviews(id self, SEL _cmd) {
+    STRegisterStatusBarView((UIView *)self);
+    IMP orig = STStatusBarOrigIMP(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+}
+static void STInstallHideStatusBarHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    if (!gSTStatusBarOrigIMPs) gSTStatusBarOrigIMPs = [NSMutableDictionary dictionary];
+    // SystemStatusUI 可能未加载，STUIStatusBar 类找不到就先 dlopen。
+    dlopen("/System/Library/PrivateFrameworks/SystemStatusUI.framework/SystemStatusUI",
+           RTLD_LAZY);
+    struct { const char *cls; SEL sel; IMP hook; } hooks[] = {
+        {"_UIStatusBar", @selector(didMoveToWindow), (IMP)STHookStatusBarDidMoveToWindow},
+        {"_UIStatusBar", @selector(layoutSubviews), (IMP)STHookStatusBarLayoutSubviews},
+        {"STUIStatusBar", @selector(didMoveToWindow), (IMP)STHookStatusBarDidMoveToWindow},
+        {"STUIStatusBar", @selector(layoutSubviews), (IMP)STHookStatusBarLayoutSubviews},
+    };
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        Class cls = objc_getClass(hooks[i].cls);
+        if (!cls) continue;
+        SEL sel = hooks[i].sel;
+        NSString *key = [NSString stringWithFormat:@"%s|%@",
+                         hooks[i].cls, NSStringFromSelector(sel)];
+        Method own = NULL;
+        unsigned count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        for (unsigned j = 0; j < count; j++)
+            if (method_getName(methods[j]) == sel) { own = methods[j]; break; }
+        if (methods) free(methods);
+        if (own) {
+            IMP orig = NULL;
+            MSHookMessageEx(cls, sel, hooks[i].hook, &orig);
+            if (orig)
+                gSTStatusBarOrigIMPs[key] = [NSValue valueWithPointer:(void *)orig];
+        } else {
+            Class superCls = class_getSuperclass(cls);
+            IMP superIMP = superCls
+                ? class_getMethodImplementation(superCls, sel) : NULL;
+            if (superIMP)
+                gSTStatusBarOrigIMPs[key] =
+                    [NSValue valueWithPointer:(void *)superIMP];
+            const char *types = superCls
+                ? method_getTypeEncoding(class_getInstanceMethod(superCls, sel))
+                : "v@:";
+            class_addMethod(cls, sel, hooks[i].hook, types ?: "v@:");
+        }
+    }
+    // 长截图联动 start/复制完成 + 长截图自己的 URL 触发通知。
+    STListen(ST_SCROLLSHOT_START, STHideStatusBarNotify);
+    STListen(ST_SCROLLSHOT_COPIED, STHideStatusBarNotify);
+    STListen(CFSTR("com.ntonia.scrollshotcc.urlstart"), STHideStatusBarNotify);
+    NSLog(@"[ScreenshotTools] hide status bar in screenshot hooks installed");
+}
+
 @implementation STOverlayController
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -285,7 +524,8 @@ static void STWriteSharedFlagsMirror(void) {
                                   @"STNotice_fallback", @"STNotice_failure",
                                   @"STNotice_ocr", @"STNotice_translate",
                                   @"STNotice_other", @"STHistoryRetainCount",
-                                  @"STOCRAutoCopy"];
+                                  @"STOCRAutoCopy",
+                                  @"STHideStatusBarInScreenshot"];
     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
     CFPreferencesAppSynchronize(ST_DOMAIN);
     for (NSString *key in keys) {
@@ -308,7 +548,15 @@ static void STWriteSharedFlagsMirror(void) {
 // ---------------------------------------------------------------- URL 套壳 / URL 编辑
 // 由 ntoria:// 链接触发（任意 App 内的 UIApplication / LSApplicationWorkspace openURL hook 发出 Darwin 通知）。
 // 直接抓取当前屏幕画面（UICreateScreenUIImage，同冰蓝 SnapFrame 的做法）。
+static UIImage *STURLCreateScreenImageInner(void);
 static UIImage *STURLCreateScreenImage(void) {
+    // 截图隐藏状态栏：抓前藏、抓完恢复（套壳/编辑/冻结/即时源图）。
+    BOOL hideStatusBar = STHideStatusBarForCaptureBegin();
+    UIImage *result = STURLCreateScreenImageInner();
+    if (hideStatusBar) STHideStatusBarForCaptureEnd();
+    return result;
+}
+static UIImage *STURLCreateScreenImageInner(void) {
     static UIImage *(*createScreenImage)(void) = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -552,7 +800,6 @@ static void STRunURLEditAction(void) {
 // 系统截图预览/快门动画/相册保存根本不发生，自己抓屏直接进框选。
 // triggerMode=0 或插件禁用时完全走原实现，原生截图行为不变。
 // 入口找不到/签名不符时不装 hook 并 NSLog，安全降级为原生截图。
-extern void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);
 
 static void (*STOrigTakeScreenshot)(id, SEL);
 static void (*STOrigTakeScreenshotAndEdit)(id, SEL, BOOL);
@@ -1155,14 +1402,29 @@ static void STUpdateStatusBarDebugFrame(void) {
     STLayoutStatusBarDebugFrame();
 }
 
+// 原生截图放行路（触发模式原生/底部截图键相册去向）：截图隐藏
+// 状态栏开时先藏再调原实现，系统抓屏异步完成，延后恢复。
+static void STCallNativeScreenshot(void (^call)(void)) {
+    BOOL hideStatusBar = STHideStatusBarForCaptureBegin();
+    call();
+    if (hideStatusBar) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STHideStatusBarForCaptureEnd();
+        });
+    }
+}
 static void STHookTakeScreenshot(id self, SEL _cmd) {
     if (STHandleScreenshotIntercept()) return;
-    if (STOrigTakeScreenshot) STOrigTakeScreenshot(self, _cmd);
+    if (STOrigTakeScreenshot)
+        STCallNativeScreenshot(^{ STOrigTakeScreenshot(self, _cmd); });
 }
 
 static void STHookTakeScreenshotAndEdit(id self, SEL _cmd, BOOL edit) {
     if (STHandleScreenshotIntercept()) return;
-    if (STOrigTakeScreenshotAndEdit) STOrigTakeScreenshotAndEdit(self, _cmd, edit);
+    if (STOrigTakeScreenshotAndEdit)
+        STCallNativeScreenshot(^{ STOrigTakeScreenshotAndEdit(self, _cmd, edit); });
 }
 
 // 签名校验：返回类型 void；takeScreenshot 无参；
@@ -1610,9 +1872,17 @@ static void STFVResetCellScales(void) {
     }
 }
 
+static void STFVSyncAllTerraces(void);
 static void STFVTouchEvent(UITouch *touch, CGPoint point,
                             UIWindow *window) {
     switch (touch.phase) {
+        case UITouchPhaseBegan:
+            // 呼出多半只动画预建格子、不再问数据源，同步钩
+            // 没机会跑（#427 添加了呼出不显示）：按下悬浮球
+            // 这一刻主动同步所有工具弧并 reload 对齐，弧摊开
+            // 前咱们格子就在。节流在同步函数内。
+            STFVSyncAllTerraces();
+            break;
         case UITouchPhaseMoved: {
             static CFTimeInterval lastMove = 0;
             CFTimeInterval nowMove = CACurrentMediaTime();
@@ -1805,6 +2075,103 @@ static BOOL STFVSyncArcList(id terrace) {
     return YES;
 }
 
+// ---- 主动同步：不等数据源被问 ----
+// 呼出弧形时它只动画预建格子（容器 transform/alpha），
+// collectionView 不 reload 就不问 numberOfItems，terrace 帧
+// 不变也不走 layoutSubviews——三个同步钩一个都不触发，
+// arcList 里永远只有原生工具（#427 排序页已添加、呼出不
+// 显示）。改主动找 terrace 实例同步：触摸按下、它偏好
+// didChange、装钩后各扫一轮，同步后与 collectionView 缓存
+// 数量对不上就 reloadData 对齐。实例弱注册表缓存，扫过
+// 一次后只认注册表，全死光才重扫，免每次触摸遍历窗口树。
+static NSHashTable *STFVTerraceRegistry(void) {
+    static NSHashTable *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+static void STFVCollectTerraces(UIView *view, Class cls,
+                                NSMutableArray *out) {
+    if ([view isKindOfClass:cls]) [out addObject:view];
+    for (UIView *sub in view.subviews)
+        STFVCollectTerraces(sub, cls, out);
+}
+
+static void STFVSyncAllTerraces(void) {
+    static CFTimeInterval lastSync = 0;
+    CFTimeInterval nowSync = CACurrentMediaTime();
+    if (nowSync - lastSync < 0.5) return;
+    lastSync = nowSync;
+    @try {
+        Class cls = NSClassFromString(
+            @"_TtC12floatingView16FVArcTerraceItem");
+        if (!cls)
+            cls = NSClassFromString(
+                @"floatingView.FVArcTerraceItem");
+        if (!cls) return;
+        NSMutableArray *terraces = [NSMutableArray array];
+        for (id terrace in STFVTerraceRegistry().allObjects)
+            if ([terrace isKindOfClass:cls])
+                [terraces addObject:terrace];
+        if (!terraces.count) {
+            for (UIWindow *window in
+                 UIApplication.sharedApplication.windows)
+                STFVCollectTerraces(window, cls, terraces);
+            for (id terrace in terraces)
+                [STFVTerraceRegistry() addObject:terrace];
+        }
+        if (!terraces.count) return;
+        ptrdiff_t offCV = STFVIvarOffset(cls, @"collectionView");
+        ptrdiff_t offList = STFVIvarOffset(cls, @"arcList");
+        NSUInteger synced = 0;
+        for (id terrace in terraces) {
+            if (!STFVSyncArcList(terrace)) continue;
+            synced++;
+            if (offCV <= 0 || offCV > 4096 ||
+                offList <= 0 || offList > 4096)
+                continue;
+            id cv = *(id __unsafe_unretained *)
+                ((__bridge void *)terrace + offCV);
+            void *list = *(void **)
+                ((__bridge void *)terrace + offList);
+            uint64_t count = 0;
+            if (![cv isKindOfClass:UICollectionView.class] ||
+                !STFVArraySanity(list, &count))
+                continue;
+            UICollectionView *collection = cv;
+            if ([collection numberOfSections] > 0 &&
+                [collection numberOfItemsInSection:0] !=
+                    (NSInteger)count)
+                [collection reloadData];
+        }
+        static CFTimeInterval lastDiag = 0;
+        if (nowSync - lastDiag > 2) {
+            lastDiag = nowSync;
+            NSLog(@"[ScreenshotTools] floatingView arc "
+                  @"sync-all terraces=%lu synced=%lu desired=%lu",
+                  (unsigned long)terraces.count,
+                  (unsigned long)synced,
+                  (unsigned long)STFVSelectedToolIndexes().count);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void STFVPrefsChanged(CFNotificationCenterRef center,
+                             void *observer, CFStringRef name,
+                             const void *object,
+                             CFDictionaryRef info) {
+    // 它保存排序后发 didChange 并重建 arcList（只认原生）；
+    // 延后半秒等它重建完再主动同步补回咱们的。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STFVSyncAllTerraces();
+    });
+}
+
 // 类自己没重写的方法不能直接 MSHookMessageEx：ElleKit/substrate
 // 对继承方法可能挂到父类或挂不上。自己没实现就 class_addMethod
 // 只加到这个类，原实现取父类的。
@@ -1837,8 +2204,10 @@ static NSInteger STFVHookTerraceCount(id self, SEL _cmd,
                                       id collectionView,
                                       NSInteger section) {
     if (section == 0) {
-        @try { STFVSyncArcList(self); }
-        @catch (__unused NSException *e) {}
+        @try {
+            [STFVTerraceRegistry() addObject:self];
+            STFVSyncArcList(self);
+        } @catch (__unused NSException *e) {}
     }
     return STFVOrigTerraceCount(self, _cmd, collectionView, section);
 }
@@ -1938,6 +2307,17 @@ static void STInstallFloatingViewTools(void) {
     STFVHookMethod(terraceCls, @selector(layoutSubviews),
         (IMP)STFVHookTerraceLayout,
         (IMP *)&STFVOrigTerraceLayout);
+    CFNotificationCenterAddObserver(
+        CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+        STFVPrefsChanged,
+        CFSTR("com.be-huge.floating-view-prefs-didChange"),
+        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    // terrace 可能在装钩前就预建好：延后扫一轮主动同步。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        STFVSyncAllTerraces();
+    });
     NSLog(@"[ScreenshotTools] floatingView arc tools hooked");
 }
 
@@ -2439,6 +2819,7 @@ void STInstallScreenshotOverlayObservers(void) {
             STInstallFloatingViewTools();
         });
     }
+    STInstallHideStatusBarHooks(); // 截图隐藏状态栏跟踪+长截图会话
     STInstallCustomTriggers(); // 锁屏长按（默认关）
     STInstallStatusBarTrigger(); // 状态栏左右区域手势
     STRegisterHelloKbAIButtons(); // 键盘侠截图工具栏注册「贴图」（未装静默跳过）

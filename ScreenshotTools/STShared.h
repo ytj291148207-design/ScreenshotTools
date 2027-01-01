@@ -453,27 +453,22 @@ static inline void STActionBarSaveOrder(NSArray<NSNumber *> *order) {
     [full removeObject:@(ST_ACTION_BAR_CLOSE_ID)];
     STBarSaveOrder(ST_ACTION_BAR_ORDER_KEY, full);
 }
-// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）12扫码（全屏扫码）
-// （新键补末尾，旧顺序兼容）。原 4URL 已删除：id 4
-// 保留占位兼容旧顺序/隐藏位，STBottomBarOrder/HiddenMask 统一过滤，
-// 设置页与底部条都不再出现。关闭（5）固定在底部条最后：不可隐藏、
-// 不可排序，设置页不列出；其余 11 键可开关+排序。底部按键全部按
-// 全屏作用，不受选区影响（与动作卡片的选区作用区分）。
+// 底部常驻条按键：0截图 1套壳 2长截图 3OCR 4URL 5关闭 6编辑 7翻译 8AI（键盘侠） 9取字（键盘侠） 10翻译（键盘侠） 11截图（键盘侠）（8-11 键盘侠联动）12扫码（全屏扫码）
+// （新键补末尾，旧顺序兼容）。4URL 曾删除、现恢复（夕熙定）：
+// 与动作 URL 键共用点按/长按链接，旧顺序/隐藏位直接沿用。
+// 关闭（5）固定在底部条最后：不可隐藏、不可排序，设置页不列出；
+// 其余 12 键可开关+排序。底部按键全部按全屏作用，不受选区影响
+// （与动作卡片的选区作用区分）。
 #define ST_BOTTOM_BAR_HIDDEN_KEY CFSTR("STBottomBarHiddenMask")
 #define ST_BOTTOM_BAR_ORDER_KEY CFSTR("STBottomBarOrder")
 #define ST_BOTTOM_BAR_COUNT 13
 #define ST_BOTTOM_BAR_CLOSE_ID 5
-#define ST_BOTTOM_BAR_URL_ID 4 // 已删除的底部 URL 键 id（占位兼容旧偏好）
+#define ST_BOTTOM_BAR_URL_ID 4 // 底部 URL 键 id（与动作 URL 共用点按/长按链接）
 static inline NSUInteger STBottomBarHiddenMask(void) {
-    // 已删 URL 键恒隐藏，旧偏好里它显示/隐藏都不再生效。
-    return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT)
-        | (1u << ST_BOTTOM_BAR_URL_ID);
+    return STBarHiddenMask(ST_BOTTOM_BAR_HIDDEN_KEY, ST_BOTTOM_BAR_COUNT);
 }
 static inline NSArray<NSNumber *> *STBottomBarOrder(void) {
-    NSMutableArray<NSNumber *> *order =
-        [STBarOrder(ST_BOTTOM_BAR_ORDER_KEY, ST_BOTTOM_BAR_COUNT) mutableCopy];
-    [order removeObject:@(ST_BOTTOM_BAR_URL_ID)]; // 旧顺序里的 URL 剔除
-    return order;
+    return STBarOrder(ST_BOTTOM_BAR_ORDER_KEY, ST_BOTTOM_BAR_COUNT);
 }
 static inline void STBottomBarSaveOrder(NSArray<NSNumber *> *order) {
     STBarSaveOrder(ST_BOTTOM_BAR_ORDER_KEY, order);
@@ -1194,6 +1189,16 @@ static inline BOOL STOCRFilterSpacesEnabled(void) {
 // 设置页识别测试也不受影响。识别失败/回退说明照常提示。
 static inline BOOL STOCRAutoCopyEnabled(void) {
     return STFlag(ST_OCR_AUTO_COPY_KEY, NO);
+}
+// 截图隐藏状态栏（口味调节置顶开关，默认关，夕熙定）：开时所有
+// 截图成品都不带状态栏——框选动作抓屏、URL 套壳/编辑/冻结抓屏、
+// 系统原生截图（底部截图键相册去向/触发模式原生）、套壳成品
+// （源图已隐藏）、长截图（联动触发后会话期隐藏，见 Overlay.m）。
+// 实现口径照 ScreenshotNoStatusBar：跟踪 _UIStatusBar/STUIStatusBar
+// 视图，抓屏瞬间 hidden+alpha 0 并 flush，抓完恢复原值。
+#define ST_HIDE_STATUS_BAR_KEY CFSTR("STHideStatusBarInScreenshot")
+static inline BOOL STHideStatusBarInScreenshotEnabled(void) {
+    return STFlag(ST_HIDE_STATUS_BAR_KEY, NO);
 }
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
@@ -2190,6 +2195,13 @@ FOUNDATION_EXPORT void STHandleURLKind(NSInteger kind);
 // bypass 标记让源头拦截 hook 放行本次调用。仅 SpringBoard 有效，
 // 入口不可用返回 NO（调用方 toast 兜底）。实现见 Overlay.m。
 FOUNDATION_EXPORT BOOL STPerformSystemScreenshotWithPreview(void);
+// 截图隐藏状态栏：抓屏前 Begin、抓完 End（可嵌套计数，开关关时
+// Begin 直接返回 NO 且 End 无副作用，调用方无条件成对调用即可）。
+// 长截图会话期隐藏走 LongSessionBegin/End（联动 start 通知自动
+// 开始，复制完成/超时自动恢复）。实现见 Overlay.m，仅 SpringBoard。
+FOUNDATION_EXPORT BOOL STHideStatusBarForCaptureBegin(void);
+FOUNDATION_EXPORT void STHideStatusBarForCaptureEnd(void);
+FOUNDATION_EXPORT void STHideStatusBarLongSessionEnd(void);
 FOUNDATION_EXPORT void STShowOverlayToast(NSString *text, BOOL ok);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);
 FOUNDATION_EXPORT void STIncludeInSnapshotRecursive(UIView *view);
