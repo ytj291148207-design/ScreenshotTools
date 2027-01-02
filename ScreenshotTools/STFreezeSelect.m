@@ -4463,6 +4463,12 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 void (^deliverShot)(NSInteger) = ^(NSInteger choice) {
                     STSnapManager *deliverStrong = weakSelf;
                     if (!deliverStrong) return;
+                    // 历史只进成品截图一张：纯复制记 copy，相册/两者
+                    // 记 save；询问取消不进交付不记。
+                    [deliverStrong addHistoryImage:shot
+                        rect:CGRectMake(0, 0, shot.size.width,
+                                        shot.size.height)
+                        kind:choice == 1 ? @"copy" : @"save"];
                     if (choice == 1 || choice == 3) {
                         UIPasteboard.generalPasteboard.image = shot;
                         if (choice == 1) {
@@ -4634,11 +4640,13 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             [strong showToast:@"截图失败，请重试"];
             return; // 保留框选会话，不贴黑图/不进黑编辑
         }
-        // 历史记三类：贴图/复制/保存（套壳是保存的一种）。
+        // 历史只进成品图，一次操作只进一张：贴图/复制/保存记裁图
+        // 本身即成品；套壳不在此记原图，成品由 deliverFramedImage
+        // 交付时记一条（旧版两边都记，原图+套壳图进两张）。
         // 分享/编辑/OCR/扫码不记（编辑保存时由编辑器记「保存」）。
         NSString *historyKind = action == STActionPin ? @"pin" :
             action == STActionCopy ? @"copy" :
-            (action == STActionSave || action == STActionFrame) ? @"save" : nil;
+            action == STActionSave ? @"save" : nil;
         if (historyKind) [strong addHistoryImage:crop rect:rect kind:historyKind];
         switch (action) {
             case STActionPin:
@@ -4889,7 +4897,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 (image.size.width > 0 &&
                  image.size.height / image.size.width >= 3.0);
             [self removePinImmediately:pin];
-            [self addHistoryImage:image rect:rect kind:@"save"];
+            // 历史只进套壳成品（deliverFramedImage 记），贴图原图不进。
             if (isLong) [self applyFrameAndSaveLong:image];
             else [self applyFrameAndSave:image region:YES];
             break;
@@ -5846,15 +5854,27 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                     else
                         overlay = nil;
                 }
+                STScrollshotLayout ssLayout;
+                BOOL isScrollshot = overlay &&
+                    STScrollshotLayoutForIdentifier(frame.identifier,
+                        CGSizeMake(CGImageGetWidth(overlay.CGImage),
+                                   CGImageGetHeight(overlay.CGImage)),
+                        &ssLayout);
                 if (overlay && isLong) {
                     // 长图套壳 preview-first：先小图验证素材/quad
                     // （透视 quad 在此快速失败），再全尺寸后台合成；
                     // 小图失败退化区域套壳并日志，不丢成品。
                     NSTimeInterval t0 = CACurrentMediaTime();
-                    UIImage *preview = STCompositeLongPreview(
-                        current, overlay, quad, 570.0);
+                    UIImage *preview = isScrollshot
+                        ? STCompositeLongPreviewScrollshot(
+                              current, overlay, quad, 570.0, ssLayout)
+                        : STCompositeLongPreview(
+                              current, overlay, quad, 570.0);
                     if (preview) {
-                        out = STCompositeLong(current, overlay, quad);
+                        out = isScrollshot
+                            ? STCompositeLongScrollshot(current, overlay,
+                                                        quad, ssLayout)
+                            : STCompositeLong(current, overlay, quad);
                         NSLog(@"[ScreenshotTools] long frame preview %.0fms "
                               @"full %@",
                               (CACurrentMediaTime() - t0) * 1000,
@@ -5864,11 +5884,17 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                         NSLog(@"[ScreenshotTools] long frame fell back to "
                               @"region frame (preview %@)",
                               preview ? @"ok" : @"nil");
-                        out = STCompositeRegion(current, overlay, quad);
+                        out = isScrollshot
+                            ? STCompositeScrollshot(current, overlay, quad,
+                                                    YES, ssLayout)
+                            : STCompositeRegion(current, overlay, quad);
                     }
                 } else if (overlay) {
-                    out = region ? STCompositeRegion(current, overlay, quad)
-                                 : STComposite(current, overlay, quad);
+                    out = isScrollshot
+                        ? STCompositeScrollshot(current, overlay, quad,
+                                                region, ssLayout)
+                        : (region ? STCompositeRegion(current, overlay, quad)
+                                  : STComposite(current, overlay, quad));
                 }
                 if (!out) {
                     // 回退路径同样串行素材加载（内置壳静态缓存无锁）。

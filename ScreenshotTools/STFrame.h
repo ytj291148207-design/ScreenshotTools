@@ -44,6 +44,33 @@ FOUNDATION_EXPORT UIImage *STCompositeLong(UIImage *shot, UIImage *overlay, STQu
 // 快速失败信号，全尺寸合成随后后台进行。
 FOUNDATION_EXPORT UIImage *STCompositeLongPreview(UIImage *shot, UIImage *overlay,
                                                   STQuad quad, CGFloat maxWidth);
+// 长截图素材延伸布局（manifest stripY/topCut/bottomCut，壳像素坐标）：
+// 与长截图插件同口径——顶段 0..topCut、stripY 起 12px 直边带纵向
+// 拉伸、底段 bottomCut..壳底。valid=NO 表示非长截图素材/无此字段，
+// 合成走原路（普通 cfg 素材不受影响）。
+typedef struct {
+    BOOL valid;
+    CGFloat stripY;
+    CGFloat stripH;
+    CGFloat topCut;
+    CGFloat bottomCut;
+} STScrollshotLayout;
+FOUNDATION_EXPORT BOOL STScrollshotLayoutForIdentifier(NSString *identifier,
+                                                       CGSize shellSize,
+                                                       STScrollshotLayout *outLayout);
+// 长截图素材套壳：全屏时屏幕区与原图比例差大（>12%）不横向拉宽，
+// 内容原比例居中（同区域套壳 aspect-fit）；比例接近时与整屏套壳一致。
+FOUNDATION_EXPORT UIImage *STCompositeScrollshot(UIImage *shot, UIImage *overlay,
+                                                 STQuad quad, BOOL region,
+                                                 STScrollshotLayout layout);
+FOUNDATION_EXPORT UIImage *STCompositeLongScrollshot(UIImage *shot, UIImage *overlay,
+                                                     STQuad quad,
+                                                     STScrollshotLayout layout);
+FOUNDATION_EXPORT UIImage *STCompositeLongPreviewScrollshot(UIImage *shot,
+                                                            UIImage *overlay,
+                                                            STQuad quad,
+                                                            CGFloat maxWidth,
+                                                            STScrollshotLayout layout);
 FOUNDATION_EXPORT BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad);
 FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrame(UIImage *image);
 FOUNDATION_EXPORT UIImage *STApplyBuiltinDeviceFrameRegion(UIImage *image);
