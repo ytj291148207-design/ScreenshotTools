@@ -1070,10 +1070,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [aboutRows addObject:row];
     }
     // 首页分组（夕熙 2027-01-02 定）：第一组 插件开关/触发
-    // 功能/套壳功能/水印功能/编辑功能/按键功能；
-    // 服务单独一张卡片，排序 提示服务/URL服务/翻译服务/
-    // OCR服务/AI中转站服务；再下一组 口味调节/特殊功能/图标更改/素材跳转；
-    // 底部关于组。
+    // 功能/套壳功能/水印功能/编辑功能/按键功能，紧跟服务
+    // 提示服务/URL服务/翻译服务/OCR服务/AI中转站服务，
+    // 功能与服务合成一张卡片；再下一组 口味调节/特殊功能/
+    // 图标更改/素材跳转；底部关于组。
     self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
         master,
@@ -1092,8 +1092,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"按键功能" icon:@"keys"
                       tint:UIColor.systemIndigoColor
                     detail:STButtonFeaturesController.class],
-        // 服务单独卡片（与上方功能组分开）。
-        [PSSpecifier groupSpecifierWithName:nil],
+        // 服务紧跟功能同一张卡片，不再单独分组。
         // 提示服务排第一：图标集无 bell，用同套 Solar 粗体双调
         // info（橙底砖，与下方 URL服务同色系，沿用不改）。
         [self st_linkNamed:@"提示服务" icon:@"info"
@@ -1117,8 +1116,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"口味调节" icon:@"tuning"
                       tint:UIColor.systemPinkColor
                     detail:STAppearanceSettingsController.class],
-        [self st_linkNamed:@"特殊功能" icon:@"magic"
-                      tint:UIColor.systemPurpleColor
+        // 特殊功能图标（夕熙选 6 号）：Solar star-fall-
+        // minimalistic 粗体双调流星，青色底砖避开同卡片
+        // 紫/红/黄。
+        [self st_linkNamed:@"特殊功能" icon:@"starfall"
+                      tint:UIColor.systemTealColor
                     detail:STSpecialFeaturesController.class],
         [self st_linkNamed:@"图标更改" icon:@"gallery"
                       tint:UIColor.systemPurpleColor
@@ -2123,10 +2125,10 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    // 顺序（夕熙定）：套壳结果/截图结果/套壳选择/录屏套壳。
+    // 顺序（夕熙定）：截图结果/套壳结果/套壳选择/录屏套壳。
     // 导入 BGM/套壳询问BGM/启用录屏套壳/录屏套壳不保留
     // 原视频/导入 BGM 不保留原视频音频归纳进「录屏套壳」子页。
-    return @[@"result", @"screenshotResult", @"frame", @"recordFrame"];
+    return @[@"screenshotResult", @"result", @"frame", @"recordFrame"];
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     return (NSInteger)[self rowModesForSection:section].count;

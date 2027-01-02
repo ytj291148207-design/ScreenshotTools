@@ -1422,7 +1422,7 @@ static NSString *const kSTIconData[] = {
 };
 
 static NSString *const kSTExtraIconNames[] = {
-    @"mkCancel", @"mkUndo", @"mkRedo", @"mkCopy", @"mkRect", @"mkHighlight", @"mkArrow", @"mkSave", @"mkMosaic", @"mkDoodle", @"mkText", @"mkMagnifier", @"mkEditCrop", @"chevronRight", @"url", @"magic", @"ocr", @"translate", @"palette", @"glow", @"pin", @"save", @"share", @"qrcode", @"history", @"close", @"camera", @"musicLibrary", @"musicNote", @"snowflake", @"cloud", @"key", @"book", @"mkMove", @"stars"
+    @"mkCancel", @"mkUndo", @"mkRedo", @"mkCopy", @"mkRect", @"mkHighlight", @"mkArrow", @"mkSave", @"mkMosaic", @"mkDoodle", @"mkText", @"mkMagnifier", @"mkEditCrop", @"chevronRight", @"url", @"magic", @"ocr", @"translate", @"palette", @"glow", @"pin", @"save", @"share", @"qrcode", @"history", @"close", @"camera", @"musicLibrary", @"musicNote", @"snowflake", @"cloud", @"key", @"book", @"mkMove", @"stars", @"starfall"
 };
 static NSString *const kSTExtraIconData[] = {
     @"iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAIWElEQVR42u2d628WRRSHn7e0tCDFQKFYwZabiIDUTxhveI/R"
@@ -2452,6 +2452,27 @@ static NSString *const kSTExtraIconData[] = {
     @"AjcSr1qfBMxFCsy0UyoZXI054y4FpmO2rzMUmIUc4GRCxzcN6lYSHIZsD4tq0GbkZtIxlvVsBGYCW2LomgJusqxnInmG4g25HXkz"
     @"BzvWtRopxCjnIa8ngM0hIdIf2R9YaDV/Lf53E1UgF2HPRk70zKf3HuAcL5omhAHIUC37FLF/kUK/F7luPkT6IX2Zt5Grc7ILfwme"
     @"t4WnScLBBHXAKKQjtw3ZUet9U2URdAOGIbd89gB+AFb5VEhRFEVRFEVRFEVRFEVRlHLjP+fYBeftCIOpAAAAAElFTkSuQmCC",
+    @"iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAF5ElEQVR42u2dsWsjRxTGP19UqEixgRQqAtlAChUH2XRXBKJ013nT"
+    @"B07ldfZ/YP0H5zKlrktnpUsnB1K4CFgHKVwY7IMULgLewoWKgK/YJ27t02pn1zuzs2++HwzCspFW+755896bNzJACCGEEEIIIYQQ"
+    @"QoJgT8FniAEkACL5eSWDGDDo+fUnANItgogAnNK81XzW42sfAvilRMQxgAzADU2sVwDPZZQxpgiqedbja48M/iaVZYIoXQKeG/wd"
+    @"PYFSAfwnxv2cIghTAABwKQGfqQgiABc0uz0BJABeymMMYC0zzxZrAP8A+NZQBCOKwJ4AUgATucGR3OwEwLVlEfxPEXQvgESMX+Z6"
+    @"LwHcUQR6BfByR1o2kGidIlDuAXbl5RSBcgHEcjPRUxFcWL4m9QJYw6zi5qsI7iRYpQAakskNHKN6h9FHEVxTAO2I4FKM2zcR/MEl"
+    @"oB3ueiiCFYC/GQSGIYIvZWzilr9k9geLzZawEYAp8l07kyByjm43a4bIq5njwjWdQXlnkc3NIB89wS7jvwbw1aNrirXXCWzvBvZF"
+    @"BD8UZv42T6ZWBC62g5uI4F/Y3UB6zAS7K5lqReCqH6CuCBLY30UskqC6xWxUqBmowWVP4I0EeusaRnGFqVFfaPMArptC64ggcnhd"
+    @"Z4beZkgBuPcELlgD+BUB9gx21RZuIoJVByKoqkVcUADtiuC3HcZfdeQJ5iXLQQZg0fB1p/K6SxmHvgjAtBI4lig4k1nQpvuO4d/h"
+    @"zqEEfHEhSDyr+bkjADMAByW/PwXws+N0t7YARsjLo6NHs2QB9tPtEvQMwL5BILsQEXgrgNfY3unjQ+3eRw4BHNXMYL7v0uM9M3D7"
+    @"ZS5yiuo2sFCYADgH8KZB+pp0eeGDCvdftU5OPVkOUgCvCjf/vazbp7C7mxeJJ9x/onjmPgrAJDjZbKEed5TXRxJVl82io0LA9aeI"
+    @"ddXS+84eia4pX/uaBppG+0OU76TZ5sTQhU5EDOcArkSwTV1vKq9zALfVyk6CwLF84KoSqG1XW2bU5RNf4xrA7+KCVwbv98bSmr3n"
+    @"owfYeIG5gSfoIhuYtJSyHciMvpfHGT5uD8cS5ywrlhq1HqAYEE5LPMEN8jq6a5YtiaBPdnDuAYpGXmzxBJvnSSDK2wR8kRi/y/SP"
+    @"HsByGriNNfz5Esb3nL/ulgAfuab53HuAOtF1WsiTM4kV2jTaiubz0wNsUqeo8Fwkz7WZRmU0n58CSCt+l9AD6BZAZCCQpCUPQC/Q"
+    @"0yCwLRFo8AKZNgFkDkXwToEAVtoEsHDoCZgKPhFbFaikIhjcJpomMyFGvr3b9yXgC20CcCmCW/R/X76zUrDNw6E3om7TZpExmh0I"
+    @"fYHuGlLa4h062lexnQWsGsQEIQaCR5rTwDoiaOLKNdQCEnTUGOqqDlDXE4RWCwDyBtO5VgGYiqDJbNaUCr6C4wYb15XAKhEsAhcA"
+    @"kJ8xWLjKbLpKP2K0t12soRZQNll+Avc7KjlE3tGrcZwrqHFYJZLZf694XIH/+7CUuXLjb8YtRfApk0CMTxGUBH63gQlgMygCyRju"
+    @"Ax3Be4I0YOMXs4M41Kj/lgLAPZ5+MrqXnNPwD0YakvFnNPjWpYDrfuCjl3sBddf9YIMe2zbsw+HQYxq/lGu6/rDHoXYBXNHIpWOu"
+    @"3fhTGrm0EjhlwSfcWR+FENxw9j+c8XNbgfDAUwHsI2wy5C1hb5FvfGW23shXAUSBGr5odCcp3gCka06Rf12tM6MzBlC+rmthCZ0N"
+    @"nlOa1pxjRengnOZsRiwlz5Mei8Hb5o29nopigof/au5HeUw8zSC+8TXA2wvAe6Qiiu9EIK4Dr7dc9/3zHi6XEkb6HpI4EgEDP889"
+    @"AWc/00xrxj/h7Q274DThre1PpsBDG4Ez5ewnC7RX7yc9JEI7R89Y9Ol5fYBHtRgPcPYzNeTaz3igpgAS3jZ99QHT/YJj3i6dTAxE"
+    @"cAV+maP6zKBsOeBXtwUUE8zxaVcvZz4hhBBCCCGEEEIIIYQQQgghhBBCvOMDmDUsALxLSoQAAAAASUVORK5CYII=",
 };
 
 static UIImage *STIconBaseImage(NSString *name) {
@@ -2467,6 +2488,12 @@ static UIImage *STIconBaseImage(NSString *name) {
 // +[UIScreen mainScreen] 会断言 abort（2026-12-30 .ips），
 // 兜底 3.0 只影响像素密度，不影响点尺寸与缓存键。
 static CGFloat STIconRenderScale(void) {
+    // 显示服务未就绪时 mainScreen 是 abort 不是异常，@try
+    // 挡不住（2027-01-02 历史预热 .ips 同坑）：只在 App 已
+    // Active 时读，其余时候兜底 3.0。
+    if (UIApplication.sharedApplication.applicationState !=
+            UIApplicationStateActive)
+        return 3.0;
     @try {
         CGFloat scale = UIScreen.mainScreen.scale;
         return scale > 0 ? scale : 3.0;

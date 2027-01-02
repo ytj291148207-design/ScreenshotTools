@@ -733,6 +733,21 @@ static const CGFloat STMinSelection = 20.0;
 // 历史缩略图固定最大边（px）：cell 约 128pt x3 倍屏，384 够清晰；
 // 固定尺寸让内存/落盘缓存键与打开时卡片宽无关，永不因尺寸变化失效重解。
 static const CGFloat STHistoryThumbMaxPixel = 384.0;
+// 历史图还原点尺寸用的屏幕倍率。2027-01-02 22:52/23:11 两份
+// SpringBoard .ips：历史缩略图预热在 utility 定时器里直读
+// UIScreen.mainScreen.scale，桌面还没起来（显示服务未就绪）
+// 直接 abort/抛异常进安全模式。后台/启动期绝不碰 mainScreen：
+// 只在 App 已 Active 时读一次并缓存，其余时候用缓存值（默认
+// 3.0，只影响点尺寸还原，不影响像素与落盘缩略图）。
+static CGFloat gSTHistoryDisplayScale = 3.0;
+static CGFloat STHistoryDisplayScale(void) {
+    if (UIApplication.sharedApplication.applicationState ==
+            UIApplicationStateActive) {
+        CGFloat scale = UIScreen.mainScreen.scale;
+        if (scale > 0) gSTHistoryDisplayScale = scale;
+    }
+    return gSTHistoryDisplayScale;
+}
 static const char STOCRTextKey;
 static const char STHistoryThumbTokenKey; // cell 复用防错位：缩略图归属文件名
 static const char STOCRTranslatedKey;
@@ -3705,19 +3720,53 @@ static BOOL STEditorIsOpen(void) {
         if ([NSProcessInfo.processInfo.processName
                 isEqualToString:@"SpringBoard"]) {
             __weak typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(1.5 * NSEC_PER_SEC)),
-                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                    // 先按保留张数清掉超出的最早历史，再预热缩略图，
-                    // 免预热刚被删的图（设置在 SpringBoard 不在场时
-                    // 改小、或偏好被外部改过，这里兜底清一轮）。
-                    STSnapManager *strong = weakSelf;
-                    if (!strong) return;
-                    dispatch_sync(strong->_historyQueue, ^{
-                        [strong pruneHistoryToRetainLimitOnQueue];
+            // 2027-01-02 .ips：管理器在桌面起来前建好时，旧版
+            // 1.5 秒就后台预热并碰 UIScreen，SpringBoard 直接
+            // abort。跟套壳/arc 预缓存同口径：桌面起来后 15 秒
+            // 再跑；管理器在桌面起来后才建（首次触发）则 1.5 秒
+            // 照常。15 秒兜底覆盖通知错过（锁屏注入等），预热
+            // 本身已不碰 mainScreen，兜底抢跑也不会崩。
+            __block BOOL scheduled = NO;
+            void (^schedule)(NSTimeInterval) = ^(NSTimeInterval delay) {
+                if (scheduled) return;
+                scheduled = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(delay * NSEC_PER_SEC)),
+                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        // 先按保留张数清掉超出的最早历史，再预热缩略图，
+                        // 免预热刚被删的图（设置在 SpringBoard 不在场时
+                        // 改小、或偏好被外部改过，这里兜底清一轮）。
+                        STSnapManager *strong = weakSelf;
+                        if (!strong) return;
+                        dispatch_sync(strong->_historyQueue, ^{
+                            [strong pruneHistoryToRetainLimitOnQueue];
+                        });
+                        [strong prewarmHistoryThumbnails];
                     });
-                    [strong prewarmHistoryThumbnails];
+            };
+            if (UIApplication.sharedApplication.applicationState ==
+                    UIApplicationStateActive) {
+                schedule(1.5);
+            } else {
+                __block id observer = nil;
+                observer = [NSNotificationCenter.defaultCenter
+                    addObserverForName:
+                        UIApplicationDidFinishLaunchingNotification
+                                    object:nil
+                                     queue:NSOperationQueue.mainQueue
+                                usingBlock:^(__unused NSNotification *note) {
+                    [NSNotificationCenter.defaultCenter
+                        removeObserver:observer];
+                    schedule(15.0);
+                }];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(15.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [NSNotificationCenter.defaultCenter
+                        removeObserver:observer];
+                    schedule(0);
                 });
+            }
         }
     }
     return self;
@@ -6380,7 +6429,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         [dir stringByAppendingPathComponent:file]];
     if (img.CGImage) // PNG 无 scale 信息，按屏幕 scale 还原点尺寸
         img = [UIImage imageWithCGImage:img.CGImage
-                                  scale:UIScreen.mainScreen.scale
+                                  scale:STHistoryDisplayScale()
                             orientation:UIImageOrientationUp];
     return img;
 }
@@ -6404,7 +6453,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
 }
 - (void)cacheHistoryThumbnail:(UIImage *)thumb forFile:(NSString *)file {
     if (!thumb || !file.length) return;
-    CGFloat scale = UIScreen.mainScreen.scale;
+    CGFloat scale = STHistoryDisplayScale();
     NSUInteger cost = (NSUInteger)(thumb.size.width * scale) *
                       (NSUInteger)(thumb.size.height * scale) * 4;
     [_historyThumbCache setObject:thumb forKey:file cost:cost];
@@ -6426,7 +6475,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             src, 0, (__bridge CFDictionaryRef)options);
         if (cg) {
             thumb = [UIImage imageWithCGImage:cg
-                                        scale:UIScreen.mainScreen.scale
+                                        scale:STHistoryDisplayScale()
                                   orientation:UIImageOrientationUp];
             CGImageRelease(cg);
         }
@@ -6467,7 +6516,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     // 内存里放按屏幕 scale 还原点尺寸的版本，与落盘解码口径一致。
     [self cacheHistoryThumbnail:
         [UIImage imageWithCGImage:thumb.CGImage
-                            scale:UIScreen.mainScreen.scale
+                            scale:STHistoryDisplayScale()
                       orientation:UIImageOrientationUp]
                         forFile:file];
 }
