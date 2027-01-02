@@ -1254,6 +1254,12 @@ static void STStoreSelection(CGRect rect) {
 - (void)applyAppearance;
 // 历史/OCR 面板打开时隐藏底部常驻条，面板关闭后恢复。
 - (void)setBottomBarHidden:(BOOL)hidden;
+// 底部截图键抓屏前按特殊功能开关藏卡：动作卡片/底部按键
+// 物理隐藏+抓屏排除双保险，选区框（压暗/边框/手柄）照常
+// 入镜；失败留在会话时 restore 恢复原显隐。
+- (void)prepareScreenshotChromeHideAction:(BOOL)hideAction
+                                   bottom:(BOOL)hideBottom;
+- (void)restoreScreenshotChrome;
 // 后台预生成当前炫光档位各图标 24 相位图进缓存（防重复，主线程只取快照）。
 - (void)prewarmGlowPhases;
 @end
@@ -1292,6 +1298,8 @@ static void STStoreSelection(CGRect rect) {
     NSUInteger _bottomBarButtonCount; // 实际显示的底部键数（设置开关后 1..6）
     BOOL _bottomBarPanelHidden;
     BOOL _bottomBarYielded;      // 选区贴近/动作卡片压进底部区域时底部条淡出让位
+    BOOL _shotHideAction, _shotHideBottom; // 截图藏卡中（布局/让位不许把卡显回来）
+    BOOL _barHiddenBeforeShot, _bottomHiddenBeforeShot; // 藏卡前原显隐，失败恢复用
     BOOL _glowPrewarmInFlight;   // 炫光相位预生成防重复
     CADisplayLink *_buttonGlowLink;   // 按键文字炫彩发光流动动画（会话结束停）
     CGFloat _buttonGlowPhase;
@@ -2037,7 +2045,7 @@ static const char STGlowOriginalImageKey;
         _buttonIconScale == _lastBottomScale &&
         _bottomBarYielded == _lastBottomYielded &&
         _bottomBarPanelHidden == _lastBottomPanelHidden &&
-        _bottomBar.hidden == _bottomBarPanelHidden)
+        _bottomBar.hidden == (_shotHideBottom || _bottomBarPanelHidden))
         return;
     _lastBottomFootprint = footprint;
     _lastBottomScale = _buttonIconScale;
@@ -2072,7 +2080,7 @@ static const char STGlowOriginalImageKey;
         v.alpha = 1.0;
         ((UIButton *)v).enabled = !_bottomBarYielded;
     }
-    _bottomBar.hidden = _bottomBarPanelHidden;
+    _bottomBar.hidden = _shotHideBottom || _bottomBarPanelHidden;
     _bottomBar.userInteractionEnabled = !_bottomBarYielded;
     // 注意：不在此重置 _bottomBar.alpha——本方法每帧（layoutSubviews/
     // updateLayers）都会跑，重置会打断让位淡入淡出动画；alpha 只由
@@ -2087,6 +2095,10 @@ static const char STGlowOriginalImageKey;
 // 只在状态变化时动 alpha，重复 layout 调用不打断动画。
 - (void)updateBottomBarYieldAnimated:(BOOL)animated {
     if (!_bottomBar) return;
+    // 截图藏卡中冻结让位状态：动作卡片藏了会让判定以为
+    // 不再压底部条，把底部条 alpha 淡回来/改 yielded，
+    // 失败恢复时闪一下。抓完 restore 再重算。
+    if (_shotHideAction || _shotHideBottom) return;
     CGRect bb = [self bottomBarFrame];
     BOOL desired = NO;
     if (!_instant && _hasSel && !CGRectIsNull(bb)) {
@@ -2130,6 +2142,49 @@ static const char STGlowOriginalImageKey;
     if (!hidden) [self updateBottomBarYieldAnimated:YES];
 }
 
+- (void)prepareScreenshotChromeHideAction:(BOOL)hideAction
+                                   bottom:(BOOL)hideBottom {
+    if (_shotHideAction || _shotHideBottom) return; // 已在藏卡中不重记原显隐
+    _shotHideAction = hideAction;
+    _shotHideBottom = hideBottom;
+    if (hideAction) {
+        _barHiddenBeforeShot = _bar ? _bar.hidden : YES;
+        if (_bar) {
+            [_bar.layer removeAllAnimations];
+            _bar.hidden = YES;
+            // 物理隐藏之外再标抓屏排除：系统截屏/自抓屏任一
+            // 路径漏过隐藏帧，卡片也不入镜（阴影在 _bar 层上）。
+            STExcludeFromSnapshotRecursive(_bar);
+        }
+    }
+    if (hideBottom) {
+        _bottomHiddenBeforeShot = _bottomBar ? _bottomBar.hidden : YES;
+        if (_bottomBar) {
+            [_bottomBar.layer removeAllAnimations];
+            _bottomBar.hidden = YES;
+            STExcludeFromSnapshotRecursive(_bottomBar);
+        }
+    }
+}
+- (void)restoreScreenshotChrome {
+    if (!_shotHideAction && !_shotHideBottom) return;
+    BOOL wasAction = _shotHideAction, wasBottom = _shotHideBottom;
+    _shotHideAction = NO;
+    _shotHideBottom = NO;
+    // 抓屏排除标记不解除：框选层常态本就整树排除，卡片
+    // 保持排除与会话常态一致，后续保存图不带卡。
+    if (wasBottom && _bottomBar)
+        _bottomBar.hidden = _bottomHiddenBeforeShot;
+    if (wasAction && _bar)
+        _bar.hidden = _barHiddenBeforeShot;
+    [self layoutBottomBar];
+    // 藏前动作卡片本就隐藏的，恢复也不许 showBar 把它显出来。
+    if (_hasSel && !_instant &&
+        !(wasAction && _barHiddenBeforeShot)) [self showBar];
+    else [self layoutBarAnimated:NO];
+    [self updateBottomBarYieldAnimated:YES];
+}
+
 - (void)bottomBarTapped:(UIButton *)sender {
     if (sender.tag == STActionURL && _urlLongPressFired) {
         _urlLongPressFired = NO; // 长按已触发，松手点按不重复
@@ -2139,8 +2194,9 @@ static const char STGlowOriginalImageKey;
     [self cancelPendingTap];
     // 底部按键全部全屏作用（套壳/长截图/OCR/翻译/编辑/关闭），
     // 无论是否已拉框都按整屏 rect，与动作卡片的选区作用区分。
-    // 例外「截图」：已拉框带选区框+动作按键入镜，未拉框纯净原生截图，
-    // 由 handleAction 按 hasSelection 分流（rect 仍传整屏）。
+    // 例外「截图」：已拉框整屏入镜带选区框（特殊功能开关
+    // 决定动作卡片/底部按键进不进图），未拉框纯净原生截图，
+    // 由 performAction 按 hasSelection 分流（rect 仍传整屏）。
     if (self.onAction) self.onAction(sender.tag, self.bounds);
 }
 
@@ -2163,6 +2219,7 @@ static const char STGlowOriginalImageKey;
     _bg.hidden = (mode == STSnapStandard);
     _hasSel = NO; _sel = CGRectZero; _dragging = NO;
     _bottomBarYielded = NO; _bottomBarPanelHidden = NO;
+    _shotHideAction = NO; _shotHideBottom = NO; // 预建层领用不带上次截图藏卡态
     _lastBottomFootprint = CGRectNull;
     if (_bottomBar) {
         _bottomBar.alpha = 1;
@@ -2533,6 +2590,7 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)showBar {
+    if (_shotHideAction) { if (_bar) _bar.hidden = YES; return; }
     if (_instant || !_hasSel) { [self hideBar]; return; }
     if (!_bar) { [self buildBar]; [self applyAppearance]; }
     BOOL wasHidden = _bar.hidden;
@@ -3342,7 +3400,8 @@ static const char STGlowOriginalImageKey;
 - (void)stInstallSileoSailyTranslateIfNeeded;
 - (NSString *)stSileoTextAtPoint:(CGPoint)point
                         inWindow:(UIWindow *)window
-                         webView:(UIView **)outWebView;
+                         webView:(UIView **)outWebView
+                   rejectedShort:(BOOL *)outRejectedShort;
 - (void)handleDarwinEvent:(NSString *)event;
 - (void)startScrollshotLinkage;
 - (void)armScrollshotCopyHistoryWatch;
@@ -4405,10 +4464,19 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (_actionInFlight) return; // 标准模式抓屏期间防连点重复动作
     if (action == STActionScreenshotFull) {
         // 底部条「截图」例外（其余底部键全屏作用不变）：
-        // 已拉框：系统截屏带选区框+动作按键入镜，窗口保持可见直接截；
-        // 未拉框：纯净原生截图，整窗隐藏等合成器下屏后再截，
-        // 无压暗/底部条/贴图等任何工具画面，截后恢复贴图。
+        // 已拉框：整屏入镜带选区框，窗口保持可见直接截；特殊
+        // 功能两开关决定双卡进不进图——保留选区框开：只留选区
+        // 框（压暗/边框/手柄），动作卡片+底部按键不进图；只开
+        // 动作键隐藏：只藏动作卡片，底部按键照常入镜；都关：
+        // 旧口径选区框+双卡入镜。未拉框不变：纯净原生截图，
+        // 整窗隐藏等合成器下屏后再截，无压暗/底部条/贴图等
+        // 任何工具画面，截后恢复贴图。
         BOOL withSelection = _cropView.hasSelection;
+        BOOL keepFrameOnly = withSelection &&
+            STScreenshotKeepSelectionFrameEnabled();
+        BOOL hideActionCard = withSelection && (keepFrameOnly ||
+            STHideActionCardInScreenshotEnabled());
+        BOOL hideBottomBar = keepFrameOnly;
         // 截图结果去向（套壳功能「截图结果」，与套壳结果同四档）：
         // 相册走下方系统原版截屏；粘贴板/相册与粘贴板/每次询问
         // 自抓屏交付（无系统左下预览），选区入镜口径不变。
@@ -4432,8 +4500,15 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
         if (withSelection) {
             // 框选层建会话时被 STExcludeFromSnapshotRecursive 标记抓屏
             // 排除（防边框进保存图）；系统截屏同样尊重该标记，只保持
-            // 窗口可见不够——必须截图前解除排除，框/手柄/双条才入镜。
+            // 窗口可见不够——必须截图前解除整树排除，框/手柄才入镜。
             STIncludeInSnapshotRecursive([self rootView]);
+            // 藏卡必须在解除整树排除之后：prepare 物理隐藏+对卡
+            // 重标抓屏排除双保险，系统截屏/自抓屏任一路径漏过
+            // 隐藏帧被藏的卡也不入镜；0.16s 等待期布局/让位/
+            // showBar 藏卡守卫不许把卡显回来。四档去向共用此摆位。
+            if (hideActionCard || hideBottomBar)
+                [_cropView prepareScreenshotChromeHideAction:hideActionCard
+                                                       bottom:hideBottomBar];
             [CATransaction flush];
         } else {
             _window.hidden = YES;
@@ -4450,15 +4525,19 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
                 return;
             }
             if (screenshotDest != STFrameResultAlbum) {
-                // 非相册档自抓屏：可见性/抓屏排除已按选区口径
-                // 摆好（有选区框+双条入镜、无选区整窗隐藏纯净图），
-                // 与系统截屏同一画面；抓完先恢复排除再退出会话交付。
+                // 非相册档自抓屏：可见性/抓屏排除已按选区+特殊
+                // 功能口径摆好，与系统截屏同一画面；抓完先恢复
+                // 排除再退出会话交付。成功退出不 restore 藏卡，
+                // 免卡闪一下再消失（预建层领用时清藏卡态）。
                 UIImage *shot = STCaptureScreenNowForKind(
                     STHideStatusBarKindScreenshot);
                 if (!shot.CGImage) {
                     strong->_actionInFlight = NO;
-                    if (withSelection && strong->_cropView)
+                    if (withSelection && strong->_cropView) {
                         STExcludeFromSnapshotRecursive(strong->_cropView);
+                        // 失败留在会话：恢复藏卡前卡显隐+让位重算。
+                        [strong->_cropView restoreScreenshotChrome];
+                    }
                     [strong refreshWindowVisibility];
                     [strong showToast:@"截图失败，请重试"];
                     return;
@@ -4540,13 +4619,18 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             @catch (__unused NSException *e) { shotOK = NO; }
             if (!shotOK) {
                 strong->_actionInFlight = NO;
-                // 截图失败留在会话：恢复抓屏排除，免后续保存图带边框。
-                if (withSelection && strong->_cropView)
+                // 截图失败留在会话：恢复抓屏排除免后续保存图带
+                // 边框，并恢复藏卡前卡显隐+让位重算。
+                if (withSelection && strong->_cropView) {
                     STExcludeFromSnapshotRecursive(strong->_cropView);
+                    [strong->_cropView restoreScreenshotChrome];
+                }
                 [strong refreshWindowVisibility]; // 恢复窗口，留在会话
                 [strong showToast:@"截图失败，请重试"];
                 return;
             }
+            // 成功退出不 restore 藏卡：finishShot 直接取消会话，
+            // 卡不闪回（预建层领用 adoptImage 清藏卡态）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), finishShot);
         });
@@ -7024,21 +7108,28 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
        shouldReceiveTouch:(UITouch *)touch {
-    // Sileo/Saily 长按翻译：只在能取到描述长文本（或网页
-    // depiction）的位置收触摸，包列表短文本/开关关/总开关
-    // 关/已有卡片时不收，Sileo 自己的长按菜单照常。
+    // Sileo/Saily 长按翻译：不再先验取字决定收不收触摸——旧版
+    // 取字只沿 hitTest 链向上找 UILabel，标签默认不可交互被
+    // hitTest 跳过、且标签是命中视图的子/兄弟不是祖先，SwiftUI
+    // Text 又根本没有 UILabel，先验永远取不到字、手势不收触摸，
+    // 长按全程无震动无提示像功能没装。现在除开关关/总开关关/
+    // 翻译中/已有卡片/控件外都收触摸，Began 立刻震动再取字，
+    // 取不到 toast 明说；包列表短文本在 Began 静默拒绝并与
+    // Sileo 自带长按 simultaneous 并行，菜单照常出、不被抢。
     if (g == _sileoLongPress) {
         if (_sileoTranslateInFlight || _ocrHostSheetVC) return NO;
         STSyncPreferences();
         if (!STMasterEnabled() || !STSileoSailyTranslateEnabled())
             return NO;
-        UIWindow *window = _sileoWindow ?: touch.window;
+        UIWindow *window = touch.window ?: _sileoWindow;
         if (!window) return NO;
-        UIView *webView = nil;
-        NSString *text = [self stSileoTextAtPoint:
-            [touch locationInView:window] inWindow:window
-            webView:&webView];
-        return text.length > 0 || webView != nil;
+        // 控件（按钮/开关/输入框）不译也不震：沿 hitTest 链判，
+        // 控件内标签不可交互、hitTest 落到控件本身，链上有即拒。
+        CGPoint point = [touch locationInView:window];
+        for (UIView *view = [window hitTest:point withEvent:nil];
+             view && view != window; view = view.superview)
+            if ([view isKindOfClass:UIControl.class]) return NO;
+        return YES;
     }
     // OCR 逐行/逐词滑选 pan 挂在卡片上（照 HammerIt：
     // pan 挂容器、collectionView 在容器内原生滚动，两者
@@ -7090,6 +7181,11 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
         (UIGestureRecognizer *)other {
+    // Sileo 长按与网页/滚动自带长按、滚动 pan 并行：不抢
+    // Sileo 包列表菜单与网页长按，咱们 Began 取字判定照常。
+    if (g == _sileoLongPress)
+        return [other isKindOfClass:UILongPressGestureRecognizer.class] ||
+               [other isKindOfClass:UIPanGestureRecognizer.class];
     return [g.name hasPrefix:@"stTranslate"] &&
            [other.name hasPrefix:@"stTranslate"];
 }
@@ -12224,29 +12320,59 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 }
 - (void)stInstallSileoSailyTranslateIfNeeded {
     if (![self stIsSileoSailyProcess]) return;
-    // +load 时窗口还没建：等 App 活跃后再挂，之后每次回前台
-    // 复查窗口是否换了（换窗重挂，旧窗手势随窗销毁）。
-    [[NSNotificationCenter defaultCenter] addObserver:self
-        selector:@selector(stAttachSileoSailyLongPress)
-            name:UIApplicationDidBecomeActiveNotification
-          object:nil];
+    // +load 时窗口还没建：App 活跃/窗口成 key/窗口可见三路
+    // 复查挂载（任一命中即查，已挂对窗不重复挂）。旧版只等
+    // DidBecomeActive 且经 stHostTopViewController fallback
+    // latch 到非 key 窗，之后真 key 窗出现也不重挂，长按
+    // 落在没手势的窗上全程无反应。
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center =
+            NSNotificationCenter.defaultCenter;
+        for (NSNotificationName name in @[
+                 UIApplicationDidBecomeActiveNotification,
+                 UIWindowDidBecomeKeyNotification,
+                 UIWindowDidBecomeVisibleNotification])
+            [center addObserver:self
+                selector:@selector(stAttachSileoSailyLongPress)
+                    name:name object:nil];
+    });
     dispatch_async(dispatch_get_main_queue(), ^{
         [self stAttachSileoSailyLongPress];
     });
 }
+// 只认前台活跃 scene 的 key window，不 fallback 到任意窗：
+// 非 key 窗（键盘/弹窗/过渡窗）latch 住就再也挂不到主窗。
+- (UIWindow *)stSileoKeyWindow {
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.screen != UIScreen.mainScreen ||
+            windowScene.activationState !=
+                UISceneActivationStateForegroundActive)
+            continue;
+        for (UIWindow *candidate in windowScene.windows)
+            if (candidate.isKeyWindow) return candidate;
+    }
+    return nil;
+}
 - (void)stAttachSileoSailyLongPress {
     if (![self stIsSileoSailyProcess]) return;
-    UIWindow *window = [self stHostTopViewController].view.window;
-    if (!window || window == _sileoWindow) return;
+    UIWindow *window = [self stSileoKeyWindow];
+    if (!window) return; // 等 DidBecomeKey/Visible/Active 复查
+    if (_sileoLongPress && _sileoLongPress.view == window &&
+        _sileoWindow == window)
+        return; // 已挂对窗不重复挂
     if (!_sileoLongPress) {
         _sileoLongPress = [[UILongPressGestureRecognizer alloc]
             initWithTarget:self
                     action:@selector(stSileoSailyLongPress:)];
         _sileoLongPress.minimumPressDuration = 0.45;
         _sileoLongPress.name = @"stSileoTranslate";
-        // 只在能取到描述长文本的位置才收触摸（shouldReceiveTouch
-        // 先验），收到后吞掉松手，免 Sileo 自己的长按菜单与
-        // 翻译卡片叠着出；包列表短文本不收触摸、菜单照常。
+        // 收触摸不再先验取字（见 shouldReceiveTouch）；识别后
+        // 吞掉松手免误点进包，与 Sileo/网页自带长按及滚动
+        // pan simultaneous 并行，菜单照常出、不被抢。
         _sileoLongPress.cancelsTouchesInView = YES;
         _sileoLongPress.delegate = self;
     }
@@ -12254,28 +12380,121 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
     [window addGestureRecognizer:_sileoLongPress];
     _sileoWindow = window;
 }
-// 长按点下的可译文本（原生视图同步取）：沿 hitTest 链向上找
-// UILabel/UITextView 的长文本。控件（按钮/开关）不译；列表
-// 格子里的短文本（包名/简介一行）不译，免抢包列表长按菜单，
-// 描述/更新日志的长文本（≥80 字或多行）照常。网页 depiction
-// 返回 nil 并经 outWebView 交调用方异步取字。
+// 长按点下的可译文本（原生视图同步取）：递归全窗找包含触点
+// 的 UILabel/UITextView（非编辑）与无障碍 label/value。旧版
+// 只沿 hitTest 链向上找：UILabel 默认不可交互、hitTest 直接
+// 跳过它，标签是命中视图的子/兄弟不是祖先，永远找不到；
+// Sileo 新版描述是 SwiftUI Text、根本没有 UILabel，只能从
+// 无障碍 label/value 取（frame 是屏幕坐标，换算回窗，按钮
+// trait 排除）。候选取触点下最小面积者（最贴合长按位置）；
+// cell 内 <80 字单行仍拒绝（outRejectedShort 标记，调用方
+// 静默不抢包列表菜单）；控件拒绝；网页 depiction 返回 nil
+// 并经 outWebView 交调用方异步 JS 取字。
 - (NSString *)stSileoTextAtPoint:(CGPoint)point
                         inWindow:(UIWindow *)window
-                     webView:(UIView **)outWebView {
+                         webView:(UIView **)outWebView
+                   rejectedShort:(BOOL *)outRejectedShort {
     if (outWebView) *outWebView = nil;
+    if (outRejectedShort) *outRejectedShort = NO;
     UIView *hit = [window hitTest:point withEvent:nil];
     Class webClass = NSClassFromString(@"WKWebView");
-    BOOL inCell = NO;
     for (UIView *view = hit; view && view != window;
          view = view.superview) {
         if (webClass && [view isKindOfClass:webClass]) {
             if (outWebView) *outWebView = view;
             return nil;
         }
-        if ([view isKindOfClass:UITableViewCell.class] ||
-            [view isKindOfClass:UICollectionViewCell.class])
-            inCell = YES;
-        if ([view isKindOfClass:UIControl.class]) return nil;
+        if ([view isKindOfClass:UIControl.class]) {
+            if (outRejectedShort) *outRejectedShort = YES;
+            return nil; // 控件不译（shouldReceiveTouch 已先拒）
+        }
+    }
+    CGPoint screenPoint = [window convertPoint:point toWindow:nil];
+    __block NSString *best = nil;
+    __block CGFloat bestArea = CGFLOAT_MAX;
+    __block BOOL rejectedShort = NO;
+    void (^consider)(NSString *, CGRect, BOOL) =
+        ^(NSString *raw, CGRect frame, BOOL inCell) {
+        if (!raw.length || CGRectIsEmpty(frame) ||
+            !CGRectContainsPoint(frame, point))
+            return;
+        NSString *trimmed = [raw stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!trimmed.length) return;
+        if (inCell && trimmed.length < 80 &&
+            ![trimmed containsString:@"\n"]) {
+            rejectedShort = YES; // 包列表短简介：不抢长按菜单
+            return;
+        }
+        if (trimmed.length < 8) return;
+        CGFloat area = frame.size.width * frame.size.height;
+        // 触点下最小的文字块最贴合长按位置；同面积取更长。
+        if (area < bestArea ||
+            (area == bestArea && trimmed.length > best.length)) {
+            bestArea = area;
+            best = trimmed.length > 8000
+                ? [trimmed substringToIndex:8000] : trimmed;
+        }
+    };
+    // 无障碍元素（SwiftUI Text）：frame 是屏幕坐标，换算回窗。
+    void (^considerAX)(id, BOOL) = ^(id element, BOOL inCell) {
+        if (![element respondsToSelector:
+                @selector(accessibilityLabel)])
+            return;
+        CGRect axFrame = [element respondsToSelector:
+            @selector(accessibilityFrame)]
+            ? [element accessibilityFrame] : CGRectZero;
+        if (CGRectIsEmpty(axFrame) ||
+            !CGRectContainsPoint(axFrame, screenPoint))
+            return;
+        CGRect frame = [window convertRect:axFrame fromWindow:nil];
+        NSString *label = [element accessibilityLabel];
+        consider(label, frame, inCell);
+        NSString *value = [element respondsToSelector:
+            @selector(accessibilityValue)]
+            ? [element accessibilityValue] : nil;
+        if (value.length > label.length)
+            consider(value, frame, inCell);
+    };
+    __block void (^walkAX)(id, BOOL, NSInteger);
+    void (^walkAXImpl)(id, BOOL, NSInteger) =
+        ^(id element, BOOL inCell, NSInteger depth) {
+        if (!element || depth > 12) return;
+        UIAccessibilityTraits traits = [element
+            respondsToSelector:@selector(accessibilityTraits)]
+            ? [element accessibilityTraits] : 0;
+        if (traits & UIAccessibilityTraitButton)
+            return; // 按钮元素及其子文字不译
+        considerAX(element, inCell);
+        NSArray *children = [element respondsToSelector:
+            @selector(accessibilityElements)]
+            ? [element accessibilityElements] : nil;
+        for (id child in children)
+            walkAX(child, inCell, depth + 1);
+    };
+    walkAX = walkAXImpl;
+    __block void (^walk)(UIView *, BOOL, NSInteger);
+    void (^walkImpl)(UIView *, BOOL, NSInteger) =
+        ^(UIView *view, BOOL inCell, NSInteger depth) {
+        if (!view || depth > 40 || view.hidden ||
+            view.alpha < 0.01 || view == self->_toastLabel)
+            return; // 咱们自己的 toast 胶囊不算可译文字
+        CGRect frame = [view convertRect:view.bounds
+                                   toView:window];
+        BOOL contains = CGRectContainsPoint(frame, point);
+        // 控件/可编辑文本框整棵子树拒绝（按钮内标签不译）。
+        if (contains && view != window &&
+            ([view isKindOfClass:UIControl.class] ||
+             ([view isKindOfClass:UITextView.class] &&
+              ((UITextView *)view).editable)))
+            return;
+        BOOL isCell = [view isKindOfClass:UITableViewCell.class] ||
+            [view isKindOfClass:UICollectionViewCell.class];
+        BOOL cell = inCell || isCell;
+        if (webClass && [view isKindOfClass:webClass] && contains) {
+            if (outWebView && !*outWebView) *outWebView = view;
+            return;
+        }
         NSString *text = nil;
         if ([view isKindOfClass:UILabel.class]) {
             UILabel *label = (UILabel *)view;
@@ -12283,39 +12502,59 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                                      : label.attributedText.string;
         } else if ([view isKindOfClass:UITextView.class]) {
             UITextView *textView = (UITextView *)view;
-            if (textView.editable) return nil;
             text = textView.text.length
                 ? textView.text : textView.attributedText.string;
         }
-        if (!text.length) continue;
-        NSString *trimmed = [text stringByTrimmingCharactersInSet:
-            NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (trimmed.length < 8) continue;
-        if (inCell && trimmed.length < 80 &&
-            ![trimmed containsString:@"\n"])
-            return nil; // 包列表短简介：不抢 Sileo 长按菜单
-        return trimmed.length > 8000
-            ? [trimmed substringToIndex:8000] : trimmed;
+        if (text.length) consider(text, frame, cell);
+        // SwiftUI/自绘文字走无障碍；原生标签已取到就不重复，
+        // cell 本身的合并无障碍 label 不取（整行拼读会误译
+        // 包列表），cell 内子视图/子元素照常。
+        if (!text.length && !isCell) walkAX(view, cell, 0);
+        for (UIView *sub in view.subviews)
+            walk(sub, cell, depth + 1);
+    };
+    walk = walkImpl;
+    walk(window, NO, 0);
+    if (outRejectedShort) *outRejectedShort = rejectedShort;
+    if (best.length) {
+        if (outWebView) *outWebView = nil;
+        return best;
     }
     return nil;
 }
 - (void)stSileoSailyLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
+    // 翻译中/已有卡片不重复震动（shouldReceiveTouch 已先拒，
+    // 这里再守一层防手势已收触摸后状态变化）。
     if (_sileoTranslateInFlight || _ocrHostSheetVC) return;
     STSyncPreferences();
     if (!STMasterEnabled() || !STSileoSailyTranslateEnabled())
         return;
-    UIWindow *window = _sileoWindow ?: gesture.view.window;
+    UIWindow *window = _sileoWindow ?:
+        ([gesture.view isKindOfClass:UIWindow.class]
+            ? (UIWindow *)gesture.view : gesture.view.window);
     if (!window) return;
+    // Began 立刻 medium 震动给反馈，不等取字/翻译（旧版震动
+    // 在 stSileoTranslateText 里，取不到字就全程无声无息，
+    // 主人以为功能没装）。
+    [[[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     UIView *webView = nil;
+    BOOL rejectedShort = NO;
     NSString *text = [self stSileoTextAtPoint:
         [gesture locationInView:window] inWindow:window
-        webView:&webView];
+        webView:&webView rejectedShort:&rejectedShort];
     if (text.length) {
         [self stSileoTranslateText:text];
         return;
     }
-    if (!webView) return;
+    if (!webView) {
+        // 包列表短文本静默拒绝（菜单 simultaneous 照常出）；
+        // 其余取不到字明说，不无声无息。
+        if (!rejectedShort)
+            [self showToast:@"没取到可翻译的文字"];
+        return;
+    }
     // 网页 depiction：按触点元素取字，向上爬到够长的段落为止
     // （整页 innerText 太长不取）；不链 WebKit，运行时调 JS。
     CGPoint point = [gesture locationInView:webView];
@@ -12334,7 +12573,10 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         scaleX, scaleY];
     SEL sel = NSSelectorFromString(
         @"evaluateJavaScript:completionHandler:");
-    if (![webView respondsToSelector:sel]) return;
+    if (![webView respondsToSelector:sel]) {
+        [self showToast:@"没取到可翻译的文字"];
+        return;
+    }
     _sileoTranslateInFlight = YES; // 取字期间防重复长按叠单
     __weak typeof(self) weakSelf = self;
     void (^done)(id, NSError *) = ^(id result, NSError *error) {
@@ -12348,6 +12590,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 : nil;
             if (webText.length >= 8)
                 [strong stSileoTranslateText:webText];
+            else
+                [strong showToast:@"没取到可翻译的文字"];
         });
     };
     ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))
@@ -12358,8 +12602,7 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
         _ocrHostSheetVC)
         return;
     _sileoTranslateInFlight = YES;
-    [[[UIImpactFeedbackGenerator alloc]
-        initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    // 震动已在长按 Began 立刻发，此处不重复震。
     [self showProgressToast:@"翻译中…"];
     __weak typeof(self) weakSelf = self;
     // 已选服务 + 回退明说；选弹窗时卡片改走原生并明说

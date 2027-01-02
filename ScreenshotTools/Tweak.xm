@@ -518,7 +518,7 @@ static UIViewController *STSettingsPageForName(NSString *name) {
         tableNames = [NSSet setWithArray:@[
             @"STTriggerModeController",
             @"STStatusBarLeftController", @"STStatusBarRightController",
-            @"STFrameSettingsController",
+            @"STFrameSettingsController", @"STFrameChoiceController",
             @"STFrameLibraryController",
             @"STScrollshotFrameLibraryController",
             @"STWatermarkSettingsController",
@@ -531,7 +531,7 @@ static UIViewController *STSettingsPageForName(NSString *name) {
             @"STAISettingsController",
             @"STURLLinksSettingsController",
             @"STAppearanceSettingsController",
-            @"STHideStatusBarController",
+            @"STHideStatusBarController", @"STSpecialFeaturesController",
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",

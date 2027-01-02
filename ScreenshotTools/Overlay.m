@@ -65,8 +65,9 @@ void STExcludeFromSnapshotRecursive(UIView *view) {
     for (UIView *subview in view.subviews) STExcludeFromSnapshotRecursive(subview);
 }
 
-// 解除抓屏排除（清 bit 1，保留其它位）：底部「截图」键要把当前屏幕
-// 原样入镜（红框/手柄/双条），截图前对框选层调用。
+// 解除抓屏排除（清 bit 1，保留其它位）：底部「截图」键选区中
+// 整屏入镜保留选区框，截图前对框选层调用；要藏的动作卡片/
+// 底部按键随后由框选层物理隐藏+重新排除（特殊功能开关）。
 static void STIncludeLayerInSnapshotRecursive(CALayer *layer) {
     static NSString *const key = @"disableUpdateMask";
     SEL selector = NSSelectorFromString(key);
@@ -571,7 +572,7 @@ static void STEnsureOverlayWindow(void) {
 
 // SpringBoard 把开关镜像到共享 frames 目录，供读不到 CFPreferences 的进程兜底。
 static void STWriteSharedFlagsMirror(void) {
-    NSArray<NSString *> *keys = @[@"STPluginEnabled", @"STFrameNoKeepOriginal", @"STRecNoKeepOriginalVideo",
+    NSArray<NSString *> *keys = @[@"STPluginEnabled", @"STRecNoKeepOriginalVideo",
                                   @"STAskDeleteEditOriginal",
                                   @"STRecFrameEnabled", @"STRecAskBGMEnabled", @"STRecBGMMuteOriginal",
                                   @"STWatermarkEnabled", @"STWatermarkMode", @"STWatermarkBlendMode",
@@ -1572,8 +1573,11 @@ static UIColor *STFVNotIsOnColor(void) {
     static CFAbsoluteTime cachedAt;
     if (cached && CFAbsoluteTimeGetCurrent() - cachedAt < 5)
         return cached;
+    // 原生未选中格是半透明的（真机照片：原生图标淡、咱们
+    // 全不透明看着颜色加深一圈）。颜色照抄偏好，alpha 压
+    // 到 0.55 跟原生未选中态同透明度；选中态仍全不透明。
     UIColor *color = [UIColor colorWithRed:0.6 green:0.6
-                                      blue:0.6 alpha:1.0];
+                                      blue:0.6 alpha:0.55];
     NSDictionary *dict =
         [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
     id value = dict[@"arcTools_notIsOn_color"];
@@ -1588,7 +1592,7 @@ static UIColor *STFVNotIsOnColor(void) {
             color = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
                                     green:((rgb >> 8) & 0xFF) / 255.0
                                      blue:(rgb & 0xFF) / 255.0
-                                    alpha:1.0];
+                                    alpha:0.55];
     }
     cached = color;
     cachedAt = CFAbsoluteTimeGetCurrent();
@@ -1596,13 +1600,13 @@ static UIColor *STFVNotIsOnColor(void) {
 }
 
 // 选中态颜色跟原生「开启」色一致：优先读它偏好
-// arcTools_isOn_color（与 notIsOn 同口径命名），读不到用
+// arcTools_IsOn_color（与 notIsOn 同口径命名），读不到用
 // 系统蓝——真机原生开启格就是蓝色。只在选中变化时读一次
 // 文件，不进 moved 高频路径。
 static UIColor *STFVIsOnColor(void) {
     NSDictionary *dict =
         [NSDictionary dictionaryWithContentsOfFile:STFV_PREFS_PATH];
-    id value = dict[@"arcTools_isOn_color"];
+    id value = dict[@"arcTools_IsOn_color"];
     if ([value isKindOfClass:NSString.class]) {
         NSString *hex = [(NSString *)value
             stringByTrimmingCharactersInSet:
@@ -1650,7 +1654,12 @@ static UIImage *STFVLightSymbolImage(NSString *name) {
     UIImageSymbolConfiguration *config =
         [UIImageSymbolConfiguration
             configurationWithWeight:UIImageSymbolWeightLight];
-    return [UIImage systemImageNamed:name withConfiguration:config];
+    UIImage *img = [UIImage systemImageNamed:name
+                           withConfiguration:config];
+    // 强制 template：排序页原生格子 tint/透明度原样套到
+    // 咱们图标上，跟原生行同色同深浅，不自带固有色。
+    return [img imageWithRenderingMode:
+                UIImageRenderingModeAlwaysTemplate];
 }
 static UIImage *STFVSymbolImage(NSString *name) {
     @synchronized (STFVSymbolCacheLock()) {
@@ -1739,10 +1748,7 @@ static void STFVPrecacheBackground(void) {
         _toolIcon.tintColor = STFVNotIsOnColor();
         _toolIcon.contentMode = UIViewContentModeScaleAspectFit;
         _toolIcon.userInteractionEnabled = NO;
-        _toolIcon.layer.shadowColor = UIColor.blackColor.CGColor;
-        _toolIcon.layer.shadowOpacity = 0.35;
-        _toolIcon.layer.shadowRadius = 3;
-        _toolIcon.layer.shadowOffset = CGSizeMake(0, 1);
+        // 不带阴影：原生格无阴影，咱们带黑影看着颜色更深。
         [self.contentView addSubview:_toolIcon];
     }
     return self;

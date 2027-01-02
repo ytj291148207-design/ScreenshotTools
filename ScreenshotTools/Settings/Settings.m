@@ -310,7 +310,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
         tableNames = [NSSet setWithArray:@[
             @"STTriggerModeController",
             @"STStatusBarLeftController", @"STStatusBarRightController",
-            @"STFrameSettingsController",
+            @"STFrameSettingsController", @"STFrameChoiceController",
             @"STFrameLibraryController", @"STScrollshotFrameLibraryController",
             @"STWatermarkSettingsController",
             @"STWatermarkLibraryController",
@@ -322,7 +322,7 @@ static UIViewController *STSettingsNavControllerForName(NSString *name) {
             @"STAISettingsController",
             @"STURLLinksSettingsController",
             @"STAppearanceSettingsController",
-            @"STHideStatusBarController",
+            @"STHideStatusBarController", @"STSpecialFeaturesController",
             @"STCustomIconSettingsController"]];
         plainNames = [NSSet setWithArray:@[
             @"STButtonGlowTierController", @"STBaiduTutorialController",
@@ -892,8 +892,12 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 @interface STButtonGlowTierController : UIViewController
 @end
-// 状态栏隐藏子页：截图/套壳/长截图三开关（口味调节置顶入口进）。
+// 状态栏隐藏子页：截图/套壳/长截图三开关（特殊功能入口进）。
 @interface STHideStatusBarController : STSettingsTableController
+@end
+// 特殊功能页（主页口味调节下面）：状态栏隐藏入口 +
+// 动作键隐藏 + 截图保留选区框两开关。
+@interface STSpecialFeaturesController : STSettingsTableController
 @end
 // 提示服务子页：9 个提示开关（2027-01-02 主人定：原口味调节
 // 「提示」组整组搬出，主页第一组「底部按键」下面进）。
@@ -922,8 +926,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @end
 @interface STBottomBarSettingsController : STActionBarSettingsController
 @end
+@interface STFrameChoiceController : STSettingsTableController
+@end
 @interface STFrameSettingsController : STSettingsTableController <UIDocumentPickerDelegate>
-@property(nonatomic, strong) UISwitch *frameNoKeepSwitch;
 @property(nonatomic, strong) UISwitch *recNoKeepVideoSwitch;
 @property(nonatomic, strong) UISwitch *recSwitch;
 @property(nonatomic, strong) UISwitch *askBGMSwitch;
@@ -1058,7 +1063,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // 首页分组（夕熙 2027-01-02 定）：第一组 插件开关/触发
     // 模式/套壳功能/水印功能/编辑工具/动作按键/底部按键；
     // 服务单独一张卡片，排序 提示服务/URL服务/翻译服务/
-    // OCR服务/AI中转站服务；再下一组 口味调节/图标更改/素材跳转；
+    // OCR服务/AI中转站服务；再下一组 口味调节/特殊功能/图标更改/素材跳转；
     // 底部关于组。
     self.stSpecifiers = [@[
         [PSSpecifier groupSpecifierWithName:nil],
@@ -1106,6 +1111,9 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self st_linkNamed:@"口味调节" icon:@"tuning"
                       tint:UIColor.systemPinkColor
                     detail:STAppearanceSettingsController.class],
+        [self st_linkNamed:@"特殊功能" icon:@"magic"
+                      tint:UIColor.systemPurpleColor
+                    detail:STSpecialFeaturesController.class],
         [self st_linkNamed:@"图标更改" icon:@"gallery"
                       tint:UIColor.systemPurpleColor
                     detail:STCustomIconSettingsController.class],
@@ -1646,8 +1654,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 @end
 
-// 长截图素材入口在「套壳素材」页内（FrameLibrary.m 第 0 组
-// 一行功能选项），不在套壳功能页与套壳素材平级；点进去单独
+// 长截图素材入口在「套壳选择」页内（与全屏套壳/区域套壳
+// 三个入口平级）；点进去单独
 // 列滚动长截图素材（manifest 平铺素材），素材文件不与自有
 // 套壳素材混排/堆放；点选即选用为当前套壳（发布口径与自有
 // 素材一致），共享素材只读——不在这里删除/重命名/重新定位。
@@ -1946,13 +1954,98 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 @end
 
+
+// 套壳选择：三个入口——全屏套壳 / 区域套壳 / 长截图素材。
+// 全屏与区域各进自有素材列表（只显示素材列表、不嵌套其他
+// 入口，选定分开存），长截图素材进 manifest 列表、选定即
+// 全屏套壳。
+static NSString *STFrameChoiceNameForID(NSString *uid) {
+    if (!uid.length) return nil;
+    if ([uid isEqualToString:ST_BUILTIN_ID]) return @"内置极窄边框";
+    for (NSDictionary *item in STScrollshotFrameItems())
+        if ([item[@"id"] isEqual:uid]) return item[@"name"];
+    NSURL *root = STFrameFolder(nil);
+    for (NSURL *url in [NSFileManager.defaultManager
+             contentsOfDirectoryAtURL:root
+             includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+             options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+        NSNumber *isDir = nil;
+        if (![url getResourceValue:&isDir forKey:NSURLIsDirectoryKey
+                             error:nil] || !isDir.boolValue) continue;
+        if ([STFrameIdentifierForFolderName(url.lastPathComponent)
+                isEqual:uid])
+            return url.lastPathComponent;
+    }
+    return nil;
+}
+@implementation STFrameChoiceController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"套壳选择";
+    self.tableView.rowHeight = 70;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData]; // 子页选定回来副标题刷新
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table
+    numberOfRowsInSection:(NSInteger)section { return 3; }
+- (UITableViewCell *)tableView:(UITableView *)table
+    cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    if (path.row == 0) {
+        content.text = @"全屏套壳";
+        NSString *name = STFrameChoiceNameForID(STSelectedFrame());
+        content.secondaryText = [NSString stringWithFormat:
+            @"%@ · 全屏点套壳用它", name ?: @"已选择"];
+        content.image = STSettingIconNamedTinted(@"gallery", 26.0,
+                                                UIColor.systemIndigoColor);
+    } else if (path.row == 1) {
+        content.text = @"区域套壳";
+        NSString *regionID = STSelectedRegionFrame();
+        content.secondaryText = regionID.length
+            ? [NSString stringWithFormat:@"%@ · 选区框点套壳用它",
+                  STFrameChoiceNameForID(regionID) ?: @"已单独选择"]
+            : @"跟随全屏套壳 · 选区框点套壳用它";
+        content.image = STSettingIconNamedTinted(@"crop", 26.0,
+                                                UIColor.systemOrangeColor);
+    } else {
+        content.text = @"长截图素材";
+        content.secondaryText = @"滚动长截图的素材，选定即全屏套壳";
+        content.image = STSettingIconNamedTinted(@"gallery", 26.0,
+                                                UIColor.systemTealColor);
+    }
+    cell.accessoryView = STDisclosureAccessoryView();
+    cell.contentConfiguration = content;
+    return cell;
+}
+- (void)tableView:(UITableView *)table
+    didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row == 2) {
+        STScrollshotFrameLibraryController *page =
+            [[STScrollshotFrameLibraryController alloc] init];
+        page.regionMode = NO;
+        STPushSettingsChild(self, page, @"长截图素材");
+        return;
+    }
+    STFrameLibraryController *library =
+        [[STFrameLibraryController alloc] init];
+    library.regionMode = path.row == 1;
+    STPushSettingsChild(self, library,
+                        path.row == 1 ? @"区域套壳" : @"全屏套壳");
+}
+@end
+
 @implementation STFrameSettingsController
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"套壳功能";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
-    self.frameNoKeepSwitch = [self makeSwitch:@"套壳不保留原图"];
     self.recNoKeepVideoSwitch = [self makeSwitch:@"录屏套壳不保留原视频"];
     self.recSwitch = [self makeSwitch:@"启用录屏套壳"];
     self.askBGMSwitch = [self makeSwitch:@"套壳询问BGM"];
@@ -1972,7 +2065,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)refreshSwitches {
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    self.frameNoKeepSwitch.on = STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO);
     self.recNoKeepVideoSwitch.on = STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO);
     self.recSwitch.on = STRawEnabled(ST_REC_KEY);
     self.askBGMSwitch.on = STRawEnabled(ST_REC_ASK_KEY);
@@ -1980,8 +2072,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)toggleChanged:(UISwitch *)sender {
     CFStringRef key = ST_REC_BGM_MUTE_KEY;
-    if (sender == self.frameNoKeepSwitch) key = ST_FRAME_NO_KEEP_ORIGINAL_KEY;
-    else if (sender == self.recNoKeepVideoSwitch) key = ST_REC_NO_KEEP_VIDEO_KEY;
+    if (sender == self.recNoKeepVideoSwitch) key = ST_REC_NO_KEEP_VIDEO_KEY;
     else if (sender == self.askBGMSwitch) key = ST_REC_ASK_KEY;
     else if (sender == self.recSwitch) key = ST_REC_KEY;
     CFPreferencesSetAppValue(key, sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
@@ -1990,7 +2081,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
-    if (section == 0) return @[@"frame", @"result", @"screenshotResult", @"bgm", @"askBGM", @"frameNoKeep"];
+    if (section == 0) return @[@"frame", @"result", @"screenshotResult", @"bgm", @"askBGM"];
     // URL套壳/URL编辑已移入「URL服务」页，本页只剩录屏套壳三行。
     return @[@"rec", @"recNoKeep", @"mute"];
 }
@@ -2009,7 +2100,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
-        content.text = @"套壳素材";
+        content.text = @"套壳选择";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemIndigoColor);
         cell.accessoryView = STDisclosureAccessoryView();
     } else if ([mode isEqualToString:@"result"]) {
@@ -2020,11 +2111,6 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         content.text = @"截图结果";
         content.image = STSettingIconNamedTinted(@"camera", 26.0, UIColor.systemBlueColor);
         cell.accessoryView = STDisclosureAccessoryView();
-    } else if ([mode isEqualToString:@"frameNoKeep"]) {
-        content.text = @"套壳不保留原图";
-        content.image = STSettingIconNamedTinted(@"frame", 26.0, UIColor.systemIndigoColor);
-        cell.accessoryView = self.frameNoKeepSwitch;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([mode isEqualToString:@"bgm"]) {
         content.text = @"导入 BGM";
         content.image = STSettingIconNamedTinted(@"musicLibrary", 26.0, UIColor.systemGreenColor);
@@ -2057,8 +2143,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [table deselectRowAtIndexPath:path animated:YES];
     NSString *mode = [self rowModesForSection:path.section][path.row];
     if ([mode isEqualToString:@"frame"]) {
-        STFrameLibraryController *library = [[STFrameLibraryController alloc] init];
-        STPushSettingsChild(self, library, @"套壳素材");
+        STFrameChoiceController *choice = [[STFrameChoiceController alloc] init];
+        STPushSettingsChild(self, choice, @"套壳选择");
     } else if ([mode isEqualToString:@"result"] ||
                [mode isEqualToString:@"screenshotResult"]) {
         // 套壳结果/截图结果同四档去向（相册/粘贴板/相册与
@@ -4223,20 +4309,19 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self.tableView reloadData]; // 状态栏隐藏入口摘要随子页开关刷新
+    [self.tableView reloadData];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 1; // 截图隐藏状态栏置顶（夕熙定）
     // 动作卡片组：图标颜色 + 图标大小 + 背景圆弧 + 图标炫光 + 图标模式
     // （背景颜色点圆弧行样本卡片进取色器，无单独行）；
     // 选区框组：选区框颜色 + 选区框发光 + 选区框样式。
-    return section == 1 ? 5 : 3;
+    // 状态栏隐藏已搬特殊功能，口味调节不再放。
+    return section == 0 ? 5 : 3;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"截图";
-    if (section == 1) return @"动作卡片";
-    if (section == 2) return @"选区框";
+    if (section == 0) return @"动作卡片";
+    if (section == 1) return @"选区框";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -4331,31 +4416,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (path.section == 0) {
-        // 状态栏隐藏置顶入口：点进子页面，截图/套壳/长截图
-        // 三开关各自独立。右侧显已开启的类别，全关显已关闭。
-        UIListContentConfiguration *content = [cell defaultContentConfiguration];
-        content.text = @"状态栏隐藏";
-        NSMutableArray<NSString *> *on = [NSMutableArray array];
-        if (STHideStatusBarEnabled(STHideStatusBarKindScreenshot))
-            [on addObject:@"截图"];
-        if (STHideStatusBarEnabled(STHideStatusBarKindFrame))
-            [on addObject:@"套壳"];
-        if (STHideStatusBarEnabled(STHideStatusBarKindLong))
-            [on addObject:@"长截图"];
-        content.secondaryText = on.count
-            ? [on componentsJoinedByString:@"、"] : @"已关闭";
-        content.prefersSideBySideTextAndSecondaryText = YES;
-        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
-        content.secondaryTextProperties.font =
-            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        content.secondaryTextProperties.numberOfLines = 1;
-        content.image = STSettingIconNamedTinted(@"camera", 26.0, UIColor.systemBlueColor);
-        cell.contentConfiguration = content;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
-    }
-    if (path.section == 2 && path.row == 0) {
+    if (path.section == 1 && path.row == 0) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框颜色";
         content.image = STAppearancePaletteIcon([self colorForSection:1]);
@@ -4370,10 +4431,10 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryView = swatch;
         return cell;
     }
-    if ((path.section == 1 && path.row == 3) ||
-        (path.section == 2 && path.row == 2)) {
+    if ((path.section == 0 && path.row == 3) ||
+        (path.section == 1 && path.row == 2)) {
         // 动作卡片组：图标炫光；选区框组：选区框样式。
-        if (path.section == 1) {
+        if (path.section == 0) {
             UIListContentConfiguration *content = [cell defaultContentConfiguration];
             content.text = @"图标炫光";
             content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPurpleColor);
@@ -4394,7 +4455,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
-    if (path.section == 2 && path.row == 1) {
+    if (path.section == 1 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"选区框发光";
         content.image = STSettingIconNamedTinted(@"glow", 26.0, UIColor.systemPinkColor);
@@ -4407,7 +4468,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 1 && path.row == 0) {
+    if (path.section == 0 && path.row == 0) {
         // 与选区框颜色同口径：右侧色块恒显当前生效色
         // （自定义色 > 炫光档色 > 默认白），点按直达取色器。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
@@ -4427,7 +4488,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.accessoryView = swatch;
         return cell;
     }
-    if (path.section == 1 && path.row == 1) {
+    if (path.section == 0 && path.row == 1) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标大小";
         content.image = STSettingIconNamedTinted(@"gallery", 26.0, UIColor.systemTealColor);
@@ -4464,7 +4525,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 1 && path.row == 2) {
+    if (path.section == 0 && path.row == 2) {
         // 背景圆弧：0 方角–36 大圆弧，默认 24；样本卡片实时预览。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"背景圆弧";
@@ -4503,7 +4564,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (path.section == 1 && path.row == 4) {
+    if (path.section == 0 && path.row == 4) {
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标模式";
         content.secondaryText = STButtonDisplayModeTitle(STButtonDisplayMode());
@@ -4521,19 +4582,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 0) {
-        STHideStatusBarController *next =
-            [[STHideStatusBarController alloc] init];
-        STPushSettingsChild(self, next, @"状态栏隐藏");
-        return;
-    }
-    if (path.section == 1 && path.row == 3) {
+    if (path.section == 0 && path.row == 3) {
         STButtonGlowTierController *next =
             [[STButtonGlowTierController alloc] init];
         [self.navigationController pushViewController:next animated:YES];
         return;
     }
-    if (path.section == 1 && path.row == 0) {
+    if (path.section == 0 && path.row == 0) {
         // 直达取色器（夕熙定：不要自定义/跟随炫光二选一弹窗；
         // 炫光开关在图标炫光页里）。起始色=当前生效色。
         self.colorTarget = 2;
@@ -4546,7 +4601,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:picker animated:YES completion:nil];
         return;
     }
-    if (path.section == 1 && path.row == 4) {
+    if (path.section == 0 && path.row == 4) {
         NSInteger current = STButtonDisplayMode();
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"图标模式"
@@ -4574,7 +4629,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (path.section == 2 && path.row == 2) {
+    if (path.section == 1 && path.row == 2) {
         NSInteger current = STSelectionFrameStyleValue();
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:@"选区框样式"
@@ -4602,7 +4657,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (!(path.section == 2 && path.row == 0)) return;
+    if (!(path.section == 1 && path.row == 0)) return;
     self.colorTarget = 1; // 选区框色（colorForSection 目标 id 不随组序变）
     UIColorPickerViewController *picker = [UIColorPickerViewController new];
     picker.selectedColor = [self colorForSection:1];
@@ -4615,6 +4670,90 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)controller {
     [self saveColor:controller.selectedColor forSection:self.colorTarget];
+}
+@end
+
+@implementation STSpecialFeaturesController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"特殊功能";
+    self.tableView.rowHeight = 54;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData]; // 状态栏隐藏摘要随子页开关刷新
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)tableView:(UITableView *)table
+ numberOfRowsInSection:(NSInteger)section { return 3; }
+- (NSString *)tableView:(UITableView *)table
+ titleForHeaderInSection:(NSInteger)section { return nil; }
+- (NSString *)tableView:(UITableView *)table
+ titleForFooterInSection:(NSInteger)section { return nil; }
+- (void)specialSwitchChanged:(UISwitch *)toggle {
+    // tag 1=动作键隐藏，2=截图保留选区框；都默认关。
+    CFPreferencesSetAppValue(
+        toggle.tag == 1 ? ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY
+                        : ST_SCREENSHOT_KEEP_SELECTION_FRAME_KEY,
+        (__bridge CFPropertyListRef)@(toggle.isOn), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
+}
+- (UITableViewCell *)tableView:(UITableView *)table
+         cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    if (path.row == 0) {
+        // 状态栏隐藏（原口味调节置顶搬来）：点进子页面，
+        // 截图/套壳/长截图三开关各自独立。右侧显已开启的
+        // 类别，全关显已关闭。
+        content.text = @"状态栏隐藏";
+        NSMutableArray<NSString *> *on = [NSMutableArray array];
+        if (STHideStatusBarEnabled(STHideStatusBarKindScreenshot))
+            [on addObject:@"截图"];
+        if (STHideStatusBarEnabled(STHideStatusBarKindFrame))
+            [on addObject:@"套壳"];
+        if (STHideStatusBarEnabled(STHideStatusBarKindLong))
+            [on addObject:@"长截图"];
+        content.secondaryText = on.count
+            ? [on componentsJoinedByString:@"、"] : @"已关闭";
+        content.prefersSideBySideTextAndSecondaryText = YES;
+        content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+        content.secondaryTextProperties.font =
+            [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        content.secondaryTextProperties.numberOfLines = 1;
+        content.image = STSettingIconNamedTinted(@"camera", 26.0,
+            UIColor.systemBlueColor);
+        cell.contentConfiguration = content;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+    BOOL hideAction = path.row == 1;
+    content.text = hideAction ? @"动作键隐藏" : @"截图保留选区框";
+    content.image = STSettingIconNamedTinted(
+        hideAction ? @"keys" : @"crop", 26.0,
+        hideAction ? UIColor.systemIndigoColor
+                   : UIColor.systemPinkColor);
+    cell.contentConfiguration = content;
+    UISwitch *toggle = [UISwitch new];
+    toggle.on = hideAction ? STHideActionCardInScreenshotEnabled()
+                           : STScreenshotKeepSelectionFrameEnabled();
+    toggle.tag = path.row;
+    toggle.accessibilityLabel = content.text;
+    [toggle addTarget:self action:@selector(specialSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)table
+ didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row != 0) return;
+    STHideStatusBarController *next =
+        [[STHideStatusBarController alloc] init];
+    STPushSettingsChild(self, next, @"状态栏隐藏");
 }
 @end
 

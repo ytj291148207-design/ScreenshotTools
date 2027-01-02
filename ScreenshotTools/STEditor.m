@@ -1541,6 +1541,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)clampMagnifierDisplayForAnnotation:(STEditorAnnotation *)annotation;
 - (STEditorAnnotation *)selectedAnnotation;
 - (STEditorAnnotation *)activeHighlightAnnotation; // 正在拉的高亮（面纱层读）
+// 脏区失效（控制器改样式/颜色/工具时只重绘受影响标注，不整幅）
+- (CGRect)dirtyRectForAnnotation:(STEditorAnnotation *)annotation;
+- (void)invalidateRect:(CGRect)rect;
+- (void)invalidateAnnotation:(STEditorAnnotation *)annotation;
 @end
 
 @implementation STCanvasView {
@@ -1893,7 +1897,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                          5.5 / MAX(0.01, scale)) + 2.0;
     for (NSValue *value in [self handlesForAnnotation:selected]) {
         CGPoint p = value.CGPointValue;
-        [self invalidateRect:CGRectIntersection(
+        // 手柄只在画布层，失效直达 super 不转发面纱：缩放中手柄
+        // 尺寸修正不连带面纱重绘闪烁，面纱只走 transform。
+        [super setNeedsDisplayInRect:CGRectIntersection(
             CGRectMake(p.x - radius, p.y - radius,
                        radius * 2.0, radius * 2.0), self.bounds)];
     }
@@ -2138,7 +2144,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             if (hitHandle >= 0) _editMagnifierPart = hitHandle >= 4 ? 1 : 0;
             else _editMagnifierPart = [self magnifierPartAtPoint:p forAnnotation:hit];
         }
+        STEditorAnnotation *previouslySelected = [self selectedAnnotation];
         self.selectedIndex = hitIndex;
+        if (previouslySelected && previouslySelected != hit)
+            [self invalidateAnnotation:previouslySelected]; // 旧手柄消失，只脏旧标注区
         UISelectionFeedbackGenerator *feedback = [[UISelectionFeedbackGenerator alloc] init];
         [feedback selectionChanged];
         [self.delegate canvas:self didSelectAnnotation:self.annotations[(NSUInteger)hitIndex]];
@@ -2812,7 +2821,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         mask.contentsGravity = kCAGravityResize;
         self.layer.mask = mask;
     }
-    mask.frame = self.bounds;
+    if (!CGRectEqualToRect(mask.frame, self.bounds)) mask.frame = self.bounds;
     if (mask.contents != (__bridge id)self.baseImage.CGImage)
         mask.contents = (__bridge id)self.baseImage.CGImage;
 }
@@ -2921,9 +2930,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (UIImage *)shellTintImageForBoundsSize:(CGSize)size {
     UIImage *shell = self.shellImage;
     if (!shell.CGImage || size.width <= 0 || size.height <= 0) return nil;
-    CGFloat factor = self.contentScaleFactor > 0 ? self.contentScaleFactor : 1.0;
+    // 色调图尺寸只由 bounds/壳图决定，不随缩放倍率变：松手升级
+    // backing 时复用同一张蒙版缓存，不重建不闪。
     CGFloat longest = MAX(size.width, size.height);
-    if (longest * factor > 2048.0) factor = 2048.0 / longest;
+    CGFloat factor = MIN(3.0, 2048.0 / longest);
     factor = MIN(factor, MIN((CGFloat)CGImageGetWidth(shell.CGImage) / size.width,
                              (CGFloat)CGImageGetHeight(shell.CGImage) / size.height));
     if (factor <= 0) return nil;
@@ -3664,6 +3674,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CGFloat aspectRatio;  // 宽/高；0 = 自由
 @property(nonatomic) CGFloat displayZoomScale; // 画布缩放倍数，线宽/把手按此反比保持固定屏幕尺寸
 @property(nonatomic) BOOL adjusting; // 拖框/捏合/移图中：九宫格只在调整时显示（苹果相册式）
+- (void)updateDisplayZoomScale:(CGFloat)scale force:(BOOL)force; // 捏合中偏差25%内不整框重绘，松手force精确线宽
 - (void)setAspectRatioPreservingCenter:(CGFloat)ratio;
 - (CGRect)normalizedCropRect;
 @end
@@ -3691,17 +3702,30 @@ static UIImage *STEditorNormalize(UIImage *image) {
     return self;
 }
 
+- (void)invalidateCropArea {
+    // 九宫格/边框只在裁切框附近：只脏框区+把手余量，不整幅重绘灰区
+    CGRect c = CGRectIsEmpty(_cropRect) ? self.bounds : _cropRect;
+    CGFloat pad = 24.0 * [self screenUnit];
+    [self setNeedsDisplayInRect:CGRectIntersection(CGRectInset(c, -pad, -pad), self.bounds)];
+}
 - (void)setAdjusting:(BOOL)adjusting {
     if (_adjusting == adjusting) return;
     _adjusting = adjusting;
-    [self setNeedsDisplay];
+    [self invalidateCropArea];
 }
 
-- (void)setDisplayZoomScale:(CGFloat)scale {
+- (void)updateDisplayZoomScale:(CGFloat)scale force:(BOOL)force {
     CGFloat clamped = MAX(0.05, scale > 0 ? scale : 1.0);
     if (fabs(_displayZoomScale - clamped) < 0.001) return;
+    CGFloat ratio = clamped / MAX(0.05, _displayZoomScale);
     _displayZoomScale = clamped;
-    [self setNeedsDisplay];
+    // 捏合/动画中线宽偏差25%内只走transform，不每帧整框重绘；
+    // 松手/动画结束force一次恢复屏幕恒定线宽（与画布手柄同口径）
+    if (!force && ratio > 0.8 && ratio < 1.25) return;
+    [self invalidateCropArea];
+}
+- (void)setDisplayZoomScale:(CGFloat)scale {
+    [self updateDisplayZoomScale:scale force:NO];
 }
 
 // 1 屏幕 pt 在本视图坐标里多长：线宽/把手/热区乘它即屏幕恒定。
@@ -3733,8 +3757,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
 
 - (void)setCropRect:(CGRect)rect {
     if (CGRectIsEmpty(self.bounds)) { _cropRect = rect; [self setNeedsDisplay]; return; }
+    CGRect oldRect = _cropRect;
     _cropRect = [self clampRectToBounds:rect];
-    [self setNeedsDisplay];
+    if (CGRectEqualToRect(oldRect, _cropRect)) return; // 贴边钳制后没动不重绘
+    // 只脏新旧框并集+把手余量：框外灰区其余部分不变
+    CGFloat pad = 24.0 * [self screenUnit];
+    CGRect dirty = CGRectIsEmpty(oldRect) ? _cropRect : CGRectUnion(oldRect, _cropRect);
+    [self setNeedsDisplayInRect:CGRectIntersection(CGRectInset(dirty, -pad, -pad), self.bounds)];
 }
 
 - (CGRect)normalizedCropRect {
@@ -3767,7 +3796,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         cy = MIN(MAX(cy, nh / 2.0), maxH - nh / 2.0);
         _cropRect = CGRectMake(cx - nw / 2.0, cy - nh / 2.0, nw, nh);
     }
-    [self setNeedsDisplay];
+    [self setNeedsDisplay]; // 比例切换框大幅跳位，整框重绘一次（内容变化）
     [self.delegate cropOverlayDidChange:self];
 }
 
@@ -3925,7 +3954,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     _touchStart = p;
     _touchStartSuper = [touch locationInView:self.superview];
     _touchLast = p;
-    if (_dragHandle != 0) [self setNeedsDisplay]; // 九宫格随调整出现
+    if (_dragHandle != 0) [self invalidateCropArea]; // 九宫格随调整出现，只脏框区
     _startRect = CGRectIsEmpty(_cropRect) ? self.bounds : _cropRect;
 }
 
@@ -3955,17 +3984,22 @@ static UIImage *STEditorNormalize(UIImage *image) {
         _cropRect = [self clampRectToBounds:r];
     }
     _touchLast = p;
-    [self setNeedsDisplay];
+    // 只脏新旧框并集（移图时框屏幕不动但灰区随图走，仍需此区）
+    {
+        CGFloat pad = 24.0 * [self screenUnit];
+        CGRect dirty = CGRectUnion(_startRect, _cropRect);
+        [self setNeedsDisplayInRect:CGRectIntersection(CGRectInset(dirty, -pad, -pad), self.bounds)];
+    }
     [self.delegate cropOverlayDidChange:self];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     _dragHandle = 0;
-    [self setNeedsDisplay]; // 调整结束九宫格消失（苹果相册式）
+    [self invalidateCropArea]; // 调整结束九宫格消失，只脏框区
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     _dragHandle = 0;
-    [self setNeedsDisplay];
+    [self invalidateCropArea];
 }
 @end
 
@@ -4123,7 +4157,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     } else if (!self.items.count) {
         c.text = self.mode == 1 ? @"暂无套壳素材" : @"未找到长截图素材";
         c.secondaryText = self.mode == 1
-            ? @"到设置「套壳素材」导入后这里可选"
+            ? @"到设置「套壳选择」导入后这里可选"
             : [NSString stringWithFormat:@"把素材包解压到 %@",
                STScrollshotMockupFolder()];
         c.image = [UIImage systemImageNamed:@"folder"];
@@ -4346,7 +4380,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @interface STEditorViewController () <STCanvasViewDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate, STCropOverlayViewDelegate, UITextViewDelegate>
 @property(nonatomic,strong) UIImage *originalSourceImage;
 @property(nonatomic,strong) UIImage *baseImage;
-@property(nonatomic,copy) NSString *savedEditedAssetID;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *undoStack;
 @property(nonatomic,strong) NSMutableArray<STEditorSnapshot *> *redoStack;
@@ -4374,6 +4407,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) CGPoint zoomOffset;
 @property(nonatomic) CGFloat pinchStartScale;
 @property(nonatomic) BOOL pinchZoomActive; // 图片捏合进行中：backing 倍率升级延到松手，捏合中只走 transform
+@property(nonatomic) BOOL zoomAnimationActive; // 动画缩放中同理，只变换，结束才升级重绘
 @property(nonatomic,strong) STEditorAnnotation *pinchTextAnnotation;
 @property(nonatomic) CGFloat pinchStartFont;
 @property(nonatomic) CGSize lastImageSize;
@@ -4411,7 +4445,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) NSInteger cropRatioIndex;
 @property(nonatomic) CGFloat cropAspectRatio;
 @property(nonatomic) BOOL cropping;
-@property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
 @property(nonatomic) BOOL sourceIsRegion;    // 选区图进入编辑：套壳走区域套壳，与拉框直点一致
 @property(nonatomic,copy) NSString *localFrameIdentifier; // 长按选定但全局发布失败的素材：本次编辑内以它为准，点按套壳/选择页勾选都认它
 @property(nonatomic,copy) NSString *localRegionFrameIdentifier; // 同上，区域图编辑专用，与全屏本地选定分开不串
@@ -4420,7 +4453,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,copy) NSString *framedIdentifier;              // 当前套壳素材 id
 @property(nonatomic,strong) UIImage *framedShellImage;              // 底图含壳时的壳图（同画布对齐），高亮面纱只压壳内原图用；裁切后为同比例裁过的壳图
 @property(nonatomic) BOOL framingInFlight;   // 套壳后台合成中，防重入
-@property(nonatomic) BOOL savingInFlight;    // 保存/删原图询问全程，防取消/复制/套壳并发
+@property(nonatomic) BOOL savingInFlight;    // 保存全程，防取消/复制/套壳并发
 @property(nonatomic) BOOL deliveringInFlight; // 复制交付中，防连点双交付
 @property(nonatomic) BOOL watermarkBaked;    // 水印已烘进当前底图（裁切保留，再套壳跳过）
 @property(nonatomic) BOOL annotationsCarriedThroughFrame; // 当前套壳底图未烘标注（有高亮时整批活在画布），切换/取消套壳按画布全集逆映射
@@ -4954,7 +4987,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.stageView.transform = CGAffineTransformIdentity;
         self.stageView.bounds = CGRectMake(0, 0, bounds.size.width, clipH);
         self.stageView.center = CGPointMake(CGRectGetMidX(self.stageClip.bounds), CGRectGetMidY(self.stageClip.bounds));
-        self.imageView.image = self.baseImage;
+        if (self.imageView.image != self.baseImage) self.imageView.image = self.baseImage; // 布局频繁触发，同图不重设防图层失效
         // 底图/画布带 zoom transform 时绝不能写 frame：UIKit 按
         // transform 反算 bounds，8x 下 bounds 被缩成 1/8，zoomScale
         // 没变画面却瞬间回 1x（切工具 rebuildStylePanel 调
@@ -5036,21 +5069,21 @@ static UIImage *STEditorNormalize(UIImage *image) {
         }
         self.cropOverlay.center = self.imageView.center;
         self.cropOverlay.transform = self.imageView.transform;
-        self.cropOverlay.displayZoomScale = self.zoomScale;
+        [self.cropOverlay updateDisplayZoomScale:self.zoomScale force:!self.pinchZoomActive && !self.zoomAnimationActive];
     }
     // 缩放本身不重绘画布：面纱/标注内容不变，transform 缩放现成
     // backing。旧版倍率一变就整画布 setNeedsDisplay，选中高亮时
     // 面纱每帧整图重填+挖洞，就是捏合缩放卡的原因。只按需失效
     // 手柄区（捏合中偏差 25% 内不画，松手精确恢复）。
     [self.canvas updateDisplayZoomScale:self.zoomScale
-                    forceHandleRedraw:!self.pinchZoomActive];
+                    forceHandleRedraw:!self.pinchZoomActive && !self.zoomAnimationActive];
     // 标注矢量重绘清晰度：画布 backing 按屏幕倍率×缩放倍率栅格化，
     // 放大时箭头/方框/文字不被 transform 拉糊。倍率量化到 0.5 档，
     // 且捏合中不升级：跨档要重分配整块 backing 并整图重绘（含
     // 面纱），捏合中跨档就是一下卡顿；松手在 handlePinch 结束时
     // 再走一遍本方法补升级，捏合中短暂按旧倍率拉伸。backing
     // 长边封顶 6144 防内存爆。
-    if (!self.pinchZoomActive) {
+    if (!self.pinchZoomActive && !self.zoomAnimationActive) {
         CGFloat screenScale = UIScreen.mainScreen.scale;
         CGFloat quantizedZoom = ceil(self.zoomScale * 2.0) / 2.0;
         CGFloat desired = screenScale * quantizedZoom;
@@ -5058,13 +5091,14 @@ static UIImage *STEditorNormalize(UIImage *image) {
                               self.canvas.bounds.size.height);
         if (longest > 1.0) desired = MIN(desired, 6144.0 / longest);
         desired = MAX(screenScale, desired);
-        if (fabs(self.canvas.contentScaleFactor - desired) > 0.01) {
+        // 只升不降：缩小后保留高倍backing（已封顶），避免降档整幅重绘
+        if (desired > self.canvas.contentScaleFactor + 0.01) {
             self.canvas.contentScaleFactor = desired;
             [self.canvas setNeedsDisplay];
         }
         // 面纱洞边同档升级，放大后洞边不被 transform 拉糊；
         // 只在松手补升级（捏合中本块不走），且有面纱才重绘。
-        if (fabs(self.veilView.contentScaleFactor - desired) > 0.01) {
+        if (desired > self.veilView.contentScaleFactor + 0.01) {
             self.veilView.contentScaleFactor = desired;
             if (self.veilView.showingVeil)
                 [self.veilView setNeedsDisplay];
@@ -5073,32 +5107,41 @@ static UIImage *STEditorNormalize(UIImage *image) {
             self.imageView.contentScaleFactor = desired;
         // 裁切框线同理：放大时黑白双线不被 transform 拉糊/变淡。
         if (self.cropOverlay &&
-            fabs(self.cropOverlay.contentScaleFactor - desired) > 0.01) {
+            desired > self.cropOverlay.contentScaleFactor + 0.01) {
             self.cropOverlay.contentScaleFactor = desired;
             [self.cropOverlay setNeedsDisplay];
         }
     }
     BOOL zoomed = self.zoomScale > 1.02 || self.zoomScale < 0.98;
-    self.zoomBadge.hidden = !zoomed;
+    if (self.zoomBadge.hidden == zoomed) self.zoomBadge.hidden = !zoomed;
     if (zoomed) {
-        self.zoomBadge.text = self.zoomScale < 0.995
+        // 平移/惯性每帧进本方法：倍率文字没变不重测不重排
+        NSString *badgeText = self.zoomScale < 0.995
             ? [NSString stringWithFormat:@"%.2f×", self.zoomScale]
             : [NSString stringWithFormat:@"%.1f×", self.zoomScale];
-        CGSize textSize = [self.zoomBadge.text sizeWithAttributes:@{NSFontAttributeName: self.zoomBadge.font}];
-        CGFloat width = MAX(44.0, textSize.width + 16.0);
-        self.zoomBadge.frame = CGRectMake(CGRectGetMaxX(self.stageClip.bounds) - width - 10.0, 10.0, width, 22.0);
+        if (![self.zoomBadge.text isEqualToString:badgeText]) {
+            self.zoomBadge.text = badgeText;
+            CGSize textSize = [badgeText sizeWithAttributes:@{NSFontAttributeName: self.zoomBadge.font}];
+            CGFloat width = MAX(44.0, textSize.width + 16.0);
+            self.zoomBadge.frame = CGRectMake(CGRectGetMaxX(self.stageClip.bounds) - width - 10.0, 10.0, width, 22.0);
+        }
     }
 }
 
 - (void)resetZoomAnimated:(BOOL)animated {
     [self stopMoveInertia];
     if (animated) {
+        self.zoomAnimationActive = YES;
+        __weak typeof(self) weakSelf = self;
         [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4
                             options:UIViewAnimationOptionAllowUserInteraction animations:^{
             self.zoomScale = 1.0;
             self.zoomOffset = CGPointZero;
             [self applyZoomTransform];
-        } completion:nil];
+        } completion:^(BOOL finished) {
+            weakSelf.zoomAnimationActive = NO;
+            [weakSelf applyZoomTransform]; // 动画结束才升级 backing 重绘一次
+        }];
     } else {
         self.zoomScale = 1.0;
         self.zoomOffset = CGPointZero;
@@ -5139,6 +5182,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         self.pinchZoomActive = YES;
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         if (self.pinchTextAnnotation) {
+            CGRect oldTextRect = [self.canvas dirtyRectForAnnotation:self.pinchTextAnnotation];
             CGFloat minSide = MAX(1.0, MIN(self.canvas.bounds.size.width,
                                            self.canvas.bounds.size.height));
             CGFloat maxFont = STEditorBaseFontSize(STToolText) * 10.0;
@@ -5148,7 +5192,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
             self.pinchTextAnnotation.thicknessScale =
                 newFont / MAX(1.0, STEditorBaseFontSize(STToolText));
             [self canvas:self.canvas didLiveEditAnnotation:self.pinchTextAnnotation];
-            [self.canvas setNeedsDisplay];
+            [self.canvas invalidateRect:CGRectUnion(oldTextRect,
+                [self.canvas dirtyRectForAnnotation:self.pinchTextAnnotation])];
             return;
         }
         CGFloat rawScale = self.pinchStartScale * gesture.scale;
@@ -5717,6 +5762,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
         });
     }
     BOOL redraw = NO;
+    CGRect oldSelectedRect = selected ? [self.canvas dirtyRectForAnnotation:selected] : CGRectZero;
     if ([key isEqualToString:@"thickness"]) {
         // 只有带粗细滑杆的工具能写粗细槽位；面板重建后残留的旧滑杆在
         // 放大镜等工具下触发也不得污染 _thicknessValues。
@@ -5815,7 +5861,13 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self applyCanvasStyle];
     if (redraw) {
         [self noteStateChanged];
-        [self.canvas setNeedsDisplay];
+        // 高亮浓度改的是整幅面纱+打码补盖，整幅重绘一次是内容变化；
+        // 其余滑杆只脏选中标注新旧并集，拖滑杆不整画布重绘
+        if ([key isEqualToString:@"hlDepth"])
+            [self.canvas setNeedsDisplay];
+        else if (selected)
+            [self.canvas invalidateRect:CGRectUnion(oldSelectedRect,
+                [self.canvas dirtyRectForAnnotation:selected])];
     }
 }
 
@@ -5857,7 +5909,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (annotation) {
         annotation.color = color;
         [self noteStateChanged];
-        [self.canvas setNeedsDisplay];
+        [self.canvas invalidateAnnotation:annotation]; // 只脏该标注，取色连续回调不整幅
     }
 }
 
@@ -5892,12 +5944,12 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if ((NSInteger)self.currentTool == tag) {
         [toolButton playPressFeedback];
         // 重点当前工具保持当前缩放（夕熙定）：放大后重点/切工具
-        // 都不回 1.0x，画面停在放大处继续编辑。
-        [self.canvas setNeedsDisplay];
+        // 都不回 1.0x。内容没变，不重绘画布。
         return;
     }
     self.currentTool = (STTool)tag;
     // 切换工具保持当前缩放不回 1.0x（夕熙定）。
+    STEditorAnnotation *deselectedByTool = [self.canvas selectedAnnotation];
     self.canvas.selectedIndex = -1;
     [self haptic:UIImpactFeedbackStyleLight];
     // 不叠加按压缩小反馈：refreshToolButtons 的站起/让位弹簧就是选中反馈，
@@ -5906,7 +5958,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self rebuildStylePanel]; // 移动工具无样式面板，rebuild 内自动隐藏
     [self refreshToolButtons];
     [self refreshBusyState]; // 同步画布触摸与单指移动手势开关
-    [self.canvas setNeedsDisplay];
+    // 切工具画布内容不变，只有旧选中手柄消失：只脏旧标注区
+    if (deselectedByTool) [self.canvas invalidateAnnotation:deselectedByTool];
 }
 
 #pragma mark state & undo
@@ -6156,7 +6209,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [self applyCanvasStyle];
         [self refreshStylePanelSelection];
     }
-    [canvas setNeedsDisplay];
+    // 选中手柄/旧手柄消失已由画布 touchesBegan 脏区失效，
+    // 这里只同步样式面板，不整幅重绘
 }
 
 // 撤销/重做步数上限 200：标注类快照只复制标注数组、底图是同一
@@ -7377,8 +7431,9 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     [self refreshBusyState]; // 裁切中禁用移动手势，裁切框拖动不被抢
     self.cropRatioIndex = 0;
     self.cropAspectRatio = 0.0;
+    STEditorAnnotation *deselectedByCrop = [self.canvas selectedAnnotation];
     self.canvas.selectedIndex = -1;
-    [self.canvas setNeedsDisplay];
+    if (deselectedByCrop) [self.canvas invalidateAnnotation:deselectedByCrop]; // 只清手柄
     // 框挂舞台内（stageClip 子树）：捏合/双指平移手势在 stageClip 上，
     // 框若挂 self.view 盖住舞台，手指落在框上舞台收不到捏合（原 bug：
     // 裁切中不能放大缩小）。入框前已 resetZoom，canvas.frame 即图片矩形。
@@ -7591,9 +7646,8 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
 
 - (void)savePressed {
     if ([self editorBusy] || self.finished) return;
-    // 保存全程（含删原图询问/删除）busy 锁定：期间不能取消/复制/套壳/改标注，
-    // 询问不会丢、原图不会被并发操作误删。成功路径由 promptDeleteOriginal
-    // 收尾 finishEditor，失败路径在此解锁。
+    // 保存全程 busy 锁定：期间不能取消/复制/套壳/改标注。
+    // 成功路径收尾 finishEditor，失败路径在此解锁。
     self.savingInFlight = YES;
     [self refreshBusyState];
     NSUInteger version = self.stateVersion;
@@ -7663,13 +7717,10 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
                     }
                     [strong storeRenderedCacheImage:img png:png version:version];
                     NSURL *fileURL = [NSURL fileURLWithPath:path];
-                    __block PHObjectPlaceholder *placeholder = nil;
                     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-                        PHAssetChangeRequest *request = [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
-                        placeholder = request.placeholderForCreatedAsset;
+                        [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
                     } completionHandler:^(BOOL success, NSError *error) {
                         [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
-                        NSString *createdIdentifier = placeholder.localIdentifier;
                         dispatch_async(dispatch_get_main_queue(), ^{
                             STEditorViewController *editor = weakSelf;
                             if (!editor) return;
@@ -7678,12 +7729,11 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
                                 unlockWithAlert(@"保存失败", @"写入相册失败，请重试。");
                                 return;
                             }
-                            editor.savedEditedAssetID = createdIdentifier;
                             // 编辑保存记入历史「保存」类（套壳后保存同样走这里）。
                             [STFreezeSelectController recordHistoryImage:img kind:@"save"];
                             [STFreezeSelectController
                                 showSuccessToast:@"已保存到相册"];
-                            [editor promptDeleteOriginal]; // 保持锁定直至 finishEditor
+                            [editor finishEditor];
                         });
                     }];
                 });
@@ -7716,54 +7766,6 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
-    });
-}
-
-- (void)promptDeleteOriginal {
-    if (self.finished) return;
-    if (self.capturedScreen) { [self finishEditor]; return; }   // URL/控制中心抓屏：不是相册截图，不询问也不删除
-    __weak typeof(self) weakSelf = self;
-    // "套壳后不保留原图" also applies to the editor's top 套壳 button.
-    // Delete silently after a framed editor result; only show an error if the
-    // exact source could not be removed.
-    if (self.framed && STFlag(ST_FRAME_NO_KEEP_ORIGINAL_KEY, NO)) {
-        [self deleteOriginalScreenshotWithCompletion:^(BOOL ok, NSString *message) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!ok && !STNoticeEnabled(@"failure")) {
-                    [weakSelf finishEditor];
-                } else if (!ok) {
-                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"无法删除原图" message:message preferredStyle:UIAlertControllerStyleAlert];
-                    [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf finishEditor]; }]];
-                    [weakSelf presentViewController:fail animated:YES completion:nil];
-                } else {
-                    [weakSelf finishEditor];
-                }
-            });
-        }];
-        return;
-    }
-    [self finishEditor];
-}
-- (void)deleteOriginalScreenshotWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
-    // Do not depend on the cross-process exchange file here. The editor keeps
-    // the exact original screenshot pixels, so calculate a fresh fingerprint
-    // from that image and match that one asset only.
-    // 排除刚保存的编辑结果本身（否则指纹相同/相近时会把编辑后的图片删掉）。
-    NSArray<NSString *> *excluded = self.savedEditedAssetID.length ? @[self.savedEditedAssetID] : nil;
-    UIImage *deleteSource = STEditorLoadFullImage(self.originalSourceImagePath, self.originalSourceImage ?: self.baseImage);
-    NSData *fingerprint = STSourceFingerprint(deleteSource);
-    if (!fingerprint) {
-        STDeleteNewestScreenshotWithinExcluding(180.0, excluded, completion);
-        return;
-    }
-    STDeleteSourceFingerprintsExcluding(@[fingerprint], excluded, ^(BOOL ok, NSString *message) {
-        if (ok) {
-            if (completion) completion(YES, @"");
-            return;
-        }
-        // Photos may not have returned the final rendition yet; use the same
-        // short recent-screenshot fallback after exact matching fails.
-        STDeleteNewestScreenshotWithinExcluding(180.0, excluded, completion);
     });
 }
 
@@ -7872,7 +7874,7 @@ static UIWindowScene *STEditorScene(void) {
     return active ?: other;
 }
 
-static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capturedScreen, BOOL region) {
+static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL region) {
     if (!image) return;
     // 重入保护：编辑器已打开时忽略新的打开请求，避免重复创建编辑器窗口叠加全尺寸图片。
     if (gEditorWindow && !gEditorWindow.hidden && gEditorVC) return;
@@ -7893,7 +7895,6 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
             STPost(ST_EDIT_CLOSED);
         }];
     }];
-    if (capturedScreen) gEditorVC.capturedScreen = YES;
     gEditorVC.sourceIsRegion = region;
     // 只有整屏图才冻结铺满；选区裁图必须完整显示在顶栏与工具条之间，
     // 否则会被工具条遮挡/放大，与复制/保存看到的图不一致。
@@ -7915,17 +7916,17 @@ static void STShowEditorInternal(UIImage *image, UIWindowScene *scene, BOOL capt
 }
 
 void STShowEditorInWindowWithScene(UIImage *image, UIWindowScene *scene) {
-    STShowEditorInternal(image, scene, NO, NO);
+    STShowEditorInternal(image, scene, NO);
 }
 
 void STShowEditorInWindow(UIImage *image) {
-    STShowEditorInternal(image, nil, NO, NO);
+    STShowEditorInternal(image, nil, NO);
 }
 
 void STShowEditorInWindowCaptured(UIImage *image) {
-    STShowEditorInternal(image, nil, YES, NO);
+    STShowEditorInternal(image, nil, NO);
 }
 
 void STShowEditorInWindowCapturedRegion(UIImage *image, BOOL region) {
-    STShowEditorInternal(image, nil, YES, region);
+    STShowEditorInternal(image, nil, region);
 }

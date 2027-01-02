@@ -426,23 +426,6 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         ? (STSelectedRegionFrame() ?: STSelectedFrame())
         : STSelectedFrame();
 }
-// 区域套壳入口行副标题：已单独选过显示素材名，没选过明说
-// 跟随全屏，不让主人以为两套已经分开。
-- (NSString *)st_regionEntrySubtitle {
-    NSString *regionID = STSelectedRegionFrame();
-    if (!regionID.length)
-        return @"跟随全屏套壳素材 · 选区框点套壳用它";
-    NSString *name = nil;
-    if ([regionID isEqualToString:ST_BUILTIN_ID]) name = @"内置极窄边框";
-    if (!name)
-        for (NSDictionary *item in self.items)
-            if ([item[@"id"] isEqual:regionID]) { name = item[@"name"]; break; }
-    if (!name)
-        for (NSDictionary *item in STScrollshotFrameItems())
-            if ([item[@"id"] isEqual:regionID]) { name = item[@"name"]; break; }
-    return [NSString stringWithFormat:@"%@ · 选区框点套壳用它",
-            name ?: @"已单独选择"];
-}
 // PSListController 真机无 tableView、只有 table（.ips 实证），
 // 本页按 UITableViewController 写 self.tableView，补转发。
 - (UITableView *)tableView {
@@ -460,7 +443,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     // 同子页基类：显式清空父类 specifier 数组，不重写
     // getter 返回 @[]（父类 ivar 与 getter 不一致会闪退）。
     [self setSpecifiers:[NSMutableArray array]];
-    self.title=self.regionMode?@"区域套壳":@"套壳素材";
+    self.title=self.regionMode?@"区域套壳":@"全屏套壳";
     STMigrateLegacyAssetFoldersIfNeeded();
     self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
@@ -601,21 +584,19 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
     return table.rowHeight;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    // 第 0 组功能入口：全屏页「长截图素材」+「区域套壳」两行
-    // （区域素材单独选、与全屏分开，夕熙定），区域页只剩
-    // 「长截图素材」一行（区域素材也可从长截图素材里选）；
-    // 第 1 组导入三行（区域页导入即选为区域素材）；第 2 组
-    // 内置 + 自有素材。
-    return section==0 ? (self.regionMode?1:2)
-                      : (section==1 ? 3 : self.items.count+1);
+    // 全屏/区域页只显示素材列表，不嵌套其他入口（长截图
+    // 素材入口在套壳选择页与全屏/区域平级，夕熙定）：第 0
+    // 组导入三行（区域页导入即选为区域素材），第 1 组内置
+    // + 自有素材。
+    return section==0 ? 3 : self.items.count+1;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 // 本页不走子页基类，同款堵 PSListController 按 specifier
 // 组数组取 section 的代理实现：specifiers 为空、自定义
-// 数据源报 3 组，super viewDidLoad 的 reloadData 查
+// 数据源报 2 组，super viewDidLoad 的 reloadData 查
 // header 高度即 groups[section] 越界闪退（2027-01-01
 // 04:37 .ips）。无组标题，组头 18pt/组脚 8pt 间距，view 走
 // 默认；编辑样式按 canEdit 给删除（第 2 组素材行滑动
@@ -727,21 +708,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;
-    if (!path.section && path.row==1 && !self.regionMode) {
-        c.text=@"区域套壳";
-        c.secondaryText=[self st_regionEntrySubtitle];
-        c.image=STSettingIconNamed(@"crop", 26.0);
-        c.imageProperties.tintColor=UIColor.systemOrangeColor;
-        cell.accessoryView=STDisclosureAccessoryView();
-    } else if (!path.section) {
-        c.text=@"长截图素材";
-        c.secondaryText=self.regionMode
-            ? @"滚动长截图的素材，选定即区域套壳"
-            : @"滚动长截图的素材，选定即当前套壳";
-        c.image=STSettingIconNamed(@"gallery", 26.0);
-        c.imageProperties.tintColor=UIColor.systemTealColor;
-        cell.accessoryView=STDisclosureAccessoryView();
-    } else if (path.section==1) {
+    if (!path.section) {
         NSArray<NSString *> *titles=@[@"只选 PNG，生成 CFG",@"导入 PNG + CFG",@"导入 ZIP 素材包"];
         NSArray<NSString *> *subtitles=@[@"从相册或文件选图，手动拖动四角定位",@"同时选择同名或配对的 PNG 和 CFG",@"直接选 ZIP，自动列出里面所有套壳"];
         NSArray<UIColor *> *tints=@[UIColor.systemBlueColor,UIColor.systemIndigoColor,UIColor.systemTealColor];
@@ -840,7 +807,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         NSIndexPath *path = [self.tableView
             indexPathForRowAtPoint:
                 [gesture locationInView:self.tableView]];
-        if (!path || path.section != 2) return;
+        if (!path || path.section != 1) return;
         NSDictionary *item = path.row
             ? (path.row - 1 < (NSInteger)self.items.count
                    ? self.items[path.row - 1] : nil)
@@ -884,26 +851,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         self.previewSuppressSelection = NO;
         return;
     }
-    if (!path.section) {
-        if (path.row==1 && !self.regionMode) {
-            STFrameLibraryController *regionPage=
-                [STFrameLibraryController new];
-            regionPage.regionMode=YES;
-            STPushSettingsChild(self, regionPage, @"区域套壳");
-            return;
-        }
-        // 长截图素材页在 Settings.m 里，按类名建免跨文件头文件耦合；
-        // 区域页点进时把 regionMode 带过去，选定只写区域那套。
-        Class cls=NSClassFromString(@"STScrollshotFrameLibraryController");
-        if (cls) {
-            id page=[[cls alloc] init];
-            if ([page respondsToSelector:@selector(setRegionMode:)])
-                [page setValue:@(self.regionMode) forKey:@"regionMode"];
-            STPushSettingsChild(self, page, @"长截图素材");
-        }
-        return;
-    }
-    if (path.section==2) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
+    if (path.section==1) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
     if (path.row == 0) {
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"只选 PNG，生成 CFG" message:@"选择图片来源" preferredStyle:UIAlertControllerStyleActionSheet];
         [sheet addAction:[UIAlertAction actionWithTitle:@"从系统相册选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self pickPNGFromAlbum]; }]];
@@ -1183,7 +1131,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     [self presentViewController:a animated:YES completion:nil];
 }
 - (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)path {
-    if (path.section!=2 || !path.row) return;
+    if (path.section!=1 || !path.row) return;
     NSDictionary *item=self.items[path.row-1];
     UIAlertController *sheet=[UIAlertController alertControllerWithTitle:item[@"name"]?:@"套壳素材" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf=self;
@@ -1328,10 +1276,10 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     [self choose:newID completion:nil];
 }
 - (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)path {
-    return path.section==2 && path.row>0;
+    return path.section==1 && path.row>0;
 }
 - (void)tableView:(UITableView *)table commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
-    if (style!=UITableViewCellEditingStyleDelete || path.section!=2 || !path.row) return;
+    if (style!=UITableViewCellEditingStyleDelete || path.section!=1 || !path.row) return;
     [self confirmDeleteFrameItem:self.items[path.row-1]];
 }
 @end

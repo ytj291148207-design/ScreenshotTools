@@ -411,6 +411,8 @@ static inline void STMigrateAssetRootRenameIfNeeded(void) {
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
 #define ST_SILEO_SAILY_TRANSLATE_KEY CFSTR("STSileoSailyTranslate")
+#define ST_SCREENSHOT_KEEP_SELECTION_FRAME_KEY CFSTR("STScreenshotKeepSelectionFrame")
+#define ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY CFSTR("STHideActionCardInScreenshot")
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
@@ -1394,7 +1396,7 @@ static inline BOOL STOCRFilterSpacesEnabled(void) {
 static inline BOOL STOCRAutoCopyEnabled(void) {
     return STFlag(ST_OCR_AUTO_COPY_KEY, NO);
 }
-// 状态栏隐藏（口味调节置顶入口进子页面三开关，默认关，夕熙定）：
+// 状态栏隐藏（特殊功能入口进子页面三开关，默认关，夕熙定）：
 // 截图/套壳/长截图各一个开关，互不影响。截图开关沿用旧键，
 // 套壳/长截图新键未写过时继承旧开关值（老用户开着的不丢），
 // 子页面里拨动任一开关即写各自键、从此独立。
@@ -1455,6 +1457,28 @@ static inline BOOL STSileoSailyTranslateEnabled(void) {
     if ([value isKindOfClass:NSNumber.class])
         return [value boolValue];
     return YES;
+}
+// 特殊功能两开关（默认关，夕熙定）：截图保留选区框开时，
+// 选区中点底部截图键整屏入镜只留选区框（压暗/边框/手柄），
+// 动作卡片与底部按键不进图；动作键隐藏开时，选区截图只藏
+// 动作卡片、底部按键照常入镜。两开关都关保持旧口径（选区
+// 框+双卡入镜）。触发前现读偏好域，设置里拨完立即生效；
+// 偏好域无值退镜像、再退默认关。
+static inline BOOL STScreenshotKeepSelectionFrameEnabled(void) {
+    STSyncPreferences();
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_SCREENSHOT_KEEP_SELECTION_FRAME_KEY, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class])
+        return [value boolValue];
+    return STFlag(ST_SCREENSHOT_KEEP_SELECTION_FRAME_KEY, NO);
+}
+static inline BOOL STHideActionCardInScreenshotEnabled(void) {
+    STSyncPreferences();
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class])
+        return [value boolValue];
+    return STFlag(ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY, NO);
 }
 static inline BOOL STMasterEnabled(void) {
     // 总开关以偏好域为准，不走 STPreferenceBool 的共享镜像优先：
@@ -2083,9 +2107,7 @@ static inline NSURL *STBGMFileURL(void) {
     return STBGMURLs().firstObject;
 }
 
-// Keep original screenshot after a single-screenshot 套壳.
-// Default OFF = keep original; ON = delete the exact source screenshot silently.
-#define ST_FRAME_NO_KEEP_ORIGINAL_KEY CFSTR("STFrameNoKeepOriginal")
+// 录屏套壳不保留原视频（套壳不保留原图已删，有套壳结果管去向）。
 #define ST_REC_NO_KEEP_VIDEO_KEY CFSTR("STRecNoKeepOriginalVideo")
 
 // 轻量跨进程诊断日志：放在 active.stf 同一共享目录（App/SpringBoard/ScreenshotServicesService 均可读写），
