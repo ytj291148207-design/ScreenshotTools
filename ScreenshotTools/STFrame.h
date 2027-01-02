@@ -13,6 +13,13 @@ extern "C" {
 // nil = no readable selection, never shorthand for the built-in shell.
 FOUNDATION_EXPORT NSString *STSelectedFrame(void);
 FOUNDATION_EXPORT BOOL STSetSelectedFrame(NSString *identifier, NSError **error);
+// 区域套壳素材与全屏套壳素材分开选（夕熙定）：选区框/贴图/区域图
+// 编辑点套壳用区域那套，全屏/底部/URL/录屏套壳用全屏那套，改
+// 一边不动另一边。区域从未选过（active-region.stf 不存在）时
+// STSelectedRegionFrame 返回 nil、打开区域素材回退全屏选定，
+// 老用户行为不变；一旦在设置里选过区域素材即独立。
+FOUNDATION_EXPORT NSString *STSelectedRegionFrame(void);
+FOUNDATION_EXPORT BOOL STSetSelectedRegionFrame(NSString *identifier, NSError **error);
 FOUNDATION_EXPORT NSURL *STFrameFolder(NSString *identifier);
 // 套壳素材目录：文件夹名就是素材名（不再用随机 UUID 文件夹）。
 // active.stf 里仍存 UUID：由文件夹名 MD5 派生（若文件夹名本身就是 UUID（旧版素材），直接沿用该 UUID）。
@@ -121,6 +128,8 @@ FOUNDATION_EXPORT UIImage *STScrollshotFrameThumbnail(NSDictionary *item);
 @property(nonatomic,readonly) STFrameKind kind;
 @property(nonatomic,readonly) NSString *identifier;
 + (instancetype)openWithError:(NSError **)error;
+// 区域套壳选定素材；从未选过区域素材时回退全屏选定（同上）。
++ (instancetype)openRegionWithError:(NSError **)error;
 - (UIImage *)applyOnce:(UIImage *)image;
 // region=YES 走区域套壳（居中无背景）；NO 为整屏截图套壳（cfg+png 原合成）。
 - (UIImage *)applyOnce:(UIImage *)image region:(BOOL)region;

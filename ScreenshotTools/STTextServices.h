@@ -28,6 +28,15 @@ typedef void (^STTranslateCompletion)(NSString * _Nullable translated,
 FOUNDATION_EXPORT void STTranslateText(NSString *text,
                                        STTranslateCompletion completion);
 
+// 卡片显示专用（Sileo/Saily 长按翻译）：译文必须回传进 OCR
+// 同款卡片。走已选服务、回退链与明说口径同 STTranslateText；
+// 唯一差别是选「Apple Translate（弹窗）」时弹窗不回传译文、
+// 卡片拿不到字，改走「Apple Translate（原生）」拿译文、原生
+// 失败再进兜底链，且 errorMessage 明说已改用，不冒充弹窗
+// 返回的译文、不改设置里的服务选择。
+FOUNDATION_EXPORT void STTranslateTextForCard(
+    NSString *text, STTranslateCompletion completion);
+
 // 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选
 // 服务并报错；普通翻译用 STTranslateText 保留缓存。
 FOUNDATION_EXPORT void STTranslateTextForTest(

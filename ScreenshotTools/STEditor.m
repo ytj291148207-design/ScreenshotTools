@@ -420,6 +420,14 @@ void STEditorPrewarm(void) {
                 UIImage *shell = nil;
                 STQuad quad;
                 (void)STEditorCachedShell(selection, &shell, &quad);
+                // 区域套壳素材单独选时一并预热，区域图编辑点
+                // 套壳不现解码（未单独选时打开的是全屏那套，
+                // 重复调用命中缓存）。
+                STActiveFrame *regionSelection =
+                    [STActiveFrame openRegionWithError:NULL];
+                if (regionSelection)
+                    (void)STEditorCachedShell(regionSelection,
+                                              &shell, &quad);
             } else {
                 // 无已选素材时套壳会回退内置壳，预热它即可；不改动选择文件。
                 UIImage *shell = nil;
@@ -4406,6 +4414,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic) BOOL capturedScreen;   // 抓屏进入编辑器：没有相册“原图”可删
 @property(nonatomic) BOOL sourceIsRegion;    // 选区图进入编辑：套壳走区域套壳，与拉框直点一致
 @property(nonatomic,copy) NSString *localFrameIdentifier; // 长按选定但全局发布失败的素材：本次编辑内以它为准，点按套壳/选择页勾选都认它
+@property(nonatomic,copy) NSString *localRegionFrameIdentifier; // 同上，区域图编辑专用，与全屏本地选定分开不串
 @property(nonatomic,copy) NSArray<NSNumber *> *frameQuadNormalized; // 当前套壳屏幕区四角（输出图归一化）
 @property(nonatomic) CGRect frameContentRect;                      // 原图内容在 aspect-fit 画布中的归一化矩形
 @property(nonatomic,copy) NSString *framedIdentifier;              // 当前套壳素材 id
@@ -6606,7 +6615,12 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             initWithStyle:UITableViewStyleInsetGrouped];
     picker.mode = 0;
     picker.selectionOverride = (self.framed && self.framedIdentifier.length)
-        ? self.framedIdentifier : self.localFrameIdentifier;
+        ? self.framedIdentifier
+        : (self.sourceIsRegion
+            ? (self.localRegionFrameIdentifier.length
+                ? self.localRegionFrameIdentifier
+                : (STSelectedRegionFrame() ?: STSelectedFrame()))
+            : self.localFrameIdentifier);
     __weak typeof(self) weakSelf = self;
     picker.onPick = ^(NSString *identifier) {
         [weakSelf switchFrameToIdentifier:identifier];
@@ -6639,8 +6653,12 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     if (!identifier.length || [self editorBusy] || self.finished) return;
     NSString *effective = (self.framed && self.framedIdentifier.length)
         ? self.framedIdentifier
-        : (self.localFrameIdentifier.length
-            ? self.localFrameIdentifier : STSelectedFrame());
+        : (self.sourceIsRegion
+            ? (self.localRegionFrameIdentifier.length
+                ? self.localRegionFrameIdentifier
+                : (STSelectedRegionFrame() ?: STSelectedFrame()))
+            : (self.localFrameIdentifier.length
+                ? self.localFrameIdentifier : STSelectedFrame()));
     if (self.framed && [effective isEqualToString:identifier]) return;
     if (!self.framed) {
         [self applyFrameWithIdentifier:identifier switchSource:nil];
@@ -6778,9 +6796,13 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     // 解锁，每个壳素材切换都走此路；全分辨率合成后台补（只算图、
     // 不编码），保存/复制时等全图不降质、交付时才快速编码。
     // 预览期间 busy 锁定防标注被清，画面本身不换、不清标注。
-    NSString *effectiveIdentifier = identifier.length
-        ? identifier : self.localFrameIdentifier;
     BOOL region = switching ? switchSource.sourceIsRegion : self.sourceIsRegion;
+    // 区域图编辑认区域套壳素材、全屏图认全屏素材，两套分开
+    // （夕熙定）；本地选定也分开记，裁切变区域图不串全屏那套。
+    NSString *effectiveIdentifier = identifier.length
+        ? identifier
+        : (region ? self.localRegionFrameIdentifier
+                  : self.localFrameIdentifier);
     BOOL alreadyBaked = switching ? switchSource.watermarkBaked
                                   : self.watermarkBaked;
     BOOL watermarkWanted = !alreadyBaked && STWatermarkShotEnabled() &&
@@ -6897,10 +6919,15 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 // 已是全局选定就不重复发布。发布在预览成功后做，
                 // 失败只记日志，本地选定兜底，本次及本次编辑内
                 // 后续套壳照常。
-                publishAfterPreview =
-                    ![STSelectedFrame() isEqualToString:effectiveIdentifier];
+                publishAfterPreview = region
+                    ? ![STSelectedRegionFrame()
+                        isEqualToString:effectiveIdentifier]
+                    : ![STSelectedFrame()
+                        isEqualToString:effectiveIdentifier];
             } else {
-                selection = [STActiveFrame openWithError:&frameError];
+                selection = region
+                    ? [STActiveFrame openRegionWithError:&frameError]
+                    : [STActiveFrame openWithError:&frameError];
                 if (!selection && frameError.code == ENOENT) {
                     // 无全局选定：先本地直接用内置壳合成，落内置为
                     // 全局延到预览成功后，合成失败不改全局选择。
@@ -7017,7 +7044,11 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             }
             if (preview && !carryMapFailed) {
                 if (publishAfterPreview && resolvedIdentifier.length &&
-                    !STSetSelectedFrame(resolvedIdentifier, &frameError)) {
+                    !(region
+                        ? STSetSelectedRegionFrame(resolvedIdentifier,
+                                                   &frameError)
+                        : STSetSelectedFrame(resolvedIdentifier,
+                                             &frameError))) {
                     publishFailed = YES;
                     STDiagLog([NSString stringWithFormat:
                         @"editor frame publish failed id=%@ err=%ld %@; "
@@ -7060,12 +7091,20 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                     // 发布成功：全局已是这套，本地记录清掉；失败：
                     // 本次编辑内认本地选定，静默不提示同步失败
                     // （主人定版：套壳不要同步提示）。
-                    strong.localFrameIdentifier = publishFailed
-                        ? effectiveIdentifier : nil;
+                    if (region)
+                        strong.localRegionFrameIdentifier = publishFailed
+                            ? effectiveIdentifier : nil;
+                    else
+                        strong.localFrameIdentifier = publishFailed
+                            ? effectiveIdentifier : nil;
                     if (!publishFailed)
                         STPost(ST_CHANGED);
                 } else if (publishFailed && resolvedIdentifier.length) {
-                    strong.localFrameIdentifier = resolvedIdentifier;
+                    if (region)
+                        strong.localRegionFrameIdentifier =
+                            resolvedIdentifier;
+                    else
+                        strong.localFrameIdentifier = resolvedIdentifier;
                 }
                 strong.frameJob.cancelled = YES; // 旧壳全图任务作废
                 if (switching) {

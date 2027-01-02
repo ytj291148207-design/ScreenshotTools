@@ -1652,6 +1652,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 // 套壳素材混排/堆放；点选即选用为当前套壳（发布口径与自有
 // 素材一致），共享素材只读——不在这里删除/重命名/重新定位。
 @interface STScrollshotFrameLibraryController : STSettingsTableController
+@property(nonatomic) BOOL regionMode; // YES=从区域套壳页点进，选定只写区域那套
 @property(nonatomic, strong) NSArray<NSDictionary *> *items;
 @property(nonatomic, copy) NSString *selection;
 @property(nonatomic, strong) UILongPressGestureRecognizer *previewLongPress;
@@ -1659,6 +1660,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 @property(nonatomic) NSInteger previewGeneration;
 @end
 @implementation STScrollshotFrameLibraryController
+- (NSString *)st_currentSelection {
+    return self.regionMode
+        ? (STSelectedRegionFrame() ?: STSelectedFrame())
+        : STSelectedFrame();
+}
 // 长截图素材按名称长短排（短→长、同长按名称），与套壳
 // 素材文件夹列表同口径；STScrollshotFrameItems 原序不动
 // （编辑器等别处共用），只在本页展示时排序。
@@ -1675,7 +1681,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     self.tableView.rowHeight = 70;
     STMigrateLegacyAssetFoldersIfNeeded();
     STEnsureAssetFolders();
-    self.selection = STSelectedFrame();
+    self.selection = [self st_currentSelection];
     self.items = [self st_sortedScrollshotItems];
     // 切去 Filza 删/解压素材再切回设置：本页还停在导航栈顶，
     // 系统不会再走 viewWillAppear，items 还是切走前的旧列表。
@@ -1730,7 +1736,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)refreshScrollshotLibraryFromDisk {
     if (!self.isViewLoaded) return;
-    self.selection = STSelectedFrame();
+    self.selection = [self st_currentSelection];
     self.items = [self st_sortedScrollshotItems];
     [self.tableView reloadData];
     // reload 后全是新格子（reuseIdentifier=nil）：逐格靠
@@ -1914,11 +1920,13 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSError *error = nil;
-            BOOL ok = STSetSelectedFrame(uid, &error);
+            BOOL ok = self.regionMode
+                ? STSetSelectedRegionFrame(uid, &error)
+                : STSetSelectedFrame(uid, &error);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.navigationItem.rightBarButtonItem = nil;
                 self.tableView.userInteractionEnabled = YES;
-                self.selection = STSelectedFrame();
+                self.selection = [self st_currentSelection];
                 if (ok && [self.selection isEqual:uid]) STPost(ST_CHANGED);
                 else {
                     UIAlertController *alert = [UIAlertController
@@ -5858,7 +5866,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 6; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         // 服务列表删「关闭」（枚举 0）与腾讯（占位 6），共七行，
@@ -5868,6 +5876,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 2: return 1; // 目标语言只一行显示当前语言，点按弹窗选
         case 3: return 4; // 百度翻译：APP ID/密钥/获取API/注册教程
         case 4: return 3; // 有道翻译：appKey/appSecret/获取API
+        case 5: return 1; // SILEO/SAILY 长按描述翻译开关
         default: return 2;
     }
 }
@@ -5878,6 +5887,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
         case 2: return @"目标语言";
         case 3: return @"百度翻译密钥";
         case 4: return @"有道翻译密钥";
+        case 5: return @"SILEO/SAILY";
         default: return @"有道翻译密钥";
     }
 }
@@ -5934,12 +5944,42 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
                 ? STServiceSecretCell(@"APP ID", ST_TRANSLATE_BAIDU_APP_ID_KEY)
                 : STServiceSecretCell(@"密钥", ST_TRANSLATE_BAIDU_SECRET_KEY);
         }
+        case 5: {
+            // Sileo/Saily 长按描述翻译（夕熙 2027-01-02 恢复）：
+            // 长按插件描述/更新日志，译文用 OCR 同款卡片显示，
+            // 走上方已选翻译服务、回退明说。默认开，关掉立即
+            // 失效（宿主触发前现读偏好域），总开关关也不触发。
+            UITableViewCell *cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleDefault
+              reuseIdentifier:nil];
+            UIListContentConfiguration *content =
+                [cell defaultContentConfiguration];
+            content.text = @"长按描述翻译";
+            content.image = STSettingIconNamedTinted(
+                @"translate", 26.0, UIColor.systemTealColor);
+            cell.contentConfiguration = content;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            UISwitch *toggle = [UISwitch new];
+            toggle.on = STSileoSailyTranslateEnabled();
+            toggle.accessibilityLabel = @"长按描述翻译";
+            [toggle addTarget:self
+                       action:@selector(sileoSailySwitchChanged:)
+             forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            return cell;
+        }
         default:
             if (path.row == 2) return STGetAPICell();
             return path.row == 0
                 ? STServiceSecretCell(@"appKey", ST_TRANSLATE_YOUDAO_APP_KEY)
                 : STServiceSecretCell(@"appSecret", ST_TRANSLATE_YOUDAO_APP_SECRET_KEY);
     }
+}
+- (void)sileoSailySwitchChanged:(UISwitch *)sender {
+    CFPreferencesSetAppValue(ST_SILEO_SAILY_TRANSLATE_KEY,
+        sender.on ? kCFBooleanTrue : kCFBooleanFalse, ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+    STPost(ST_CHANGED);
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];

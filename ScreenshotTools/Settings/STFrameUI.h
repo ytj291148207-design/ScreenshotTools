@@ -68,6 +68,9 @@ FOUNDATION_EXPORT void STStripSettingsTableLongPressCompetitors(
     UITableView *table, UIGestureRecognizer *keepGesture);
 
 @interface STFrameLibraryController : PSListController
+// YES = 区域套壳素材选择页（套壳素材页「区域套壳」入口点进）：
+// 列表/导入/长按预览同全屏页，选定只写区域那套，不动全屏。
+@property(nonatomic) BOOL regionMode;
 @end
 
 @interface STFrameEditor : UIViewController

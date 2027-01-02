@@ -3339,6 +3339,10 @@ static const char STGlowOriginalImageKey;
 - (void)saveFramedPNGDataToAlbum:(NSData *)pngData
                       completion:(void (^)(BOOL success))completion;
 - (void)registerDarwinNotifications;
+- (void)stInstallSileoSailyTranslateIfNeeded;
+- (NSString *)stSileoTextAtPoint:(CGPoint)point
+                        inWindow:(UIWindow *)window
+                         webView:(UIView **)outWebView;
 - (void)handleDarwinEvent:(NSString *)event;
 - (void)startScrollshotLinkage;
 - (void)armScrollshotCopyHistoryWatch;
@@ -3603,6 +3607,9 @@ static BOOL STEditorIsOpen(void) {
     BOOL _scrollshotDirect; // 直达长截图（无框选会话）
     NSUInteger _scrollshotPingToken;
     BOOL _scrollshotAlertUp; // 未装弹窗在场，防连点重复弹窗
+    BOOL _sileoTranslateInFlight; // Sileo/Saily 长按翻译进行中，防叠卡/重复翻译
+    UILongPressGestureRecognizer *_sileoLongPress; // 只装 Sileo/Saily 进程窗口
+    __weak UIWindow *_sileoWindow;
     // 长截图复制进历史守望：发 start 前记粘贴板 changeCount，
     // 之后粘贴板出现新的竖图（长截图成品复制）即记 copy。
     // token 防旧守望与新一轮叠加；10 分钟到点自停。
@@ -5820,10 +5827,18 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             // 更不能覆盖用户已选素材（旧逻辑会把 active.stf 抹成内置，
             // 全屏图大更易合成失败，于是只有全屏看起来没用 cfg）。
             NSError *frameError = nil;
-            STActiveFrame *frame = [STActiveFrame openWithError:&frameError];
+            // 选区框/贴图套壳用区域套壳素材，全屏与长图套壳用
+            // 全屏素材，两套选择分开（夕熙定）；区域从未选过
+            // 时 openRegion 回退全屏选定，行为不变。
+            BOOL useRegionFrame = region && !isLong;
+            STActiveFrame *frame = useRegionFrame
+                ? [STActiveFrame openRegionWithError:&frameError]
+                : [STActiveFrame openWithError:&frameError];
             if (!frame && frameError.code == ENOENT) {
                 STSetSelectedFrame(ST_BUILTIN_ID, NULL);
-                frame = [STActiveFrame openWithError:&frameError];
+                frame = useRegionFrame
+                    ? [STActiveFrame openRegionWithError:&frameError]
+                    : [STActiveFrame openWithError:&frameError];
             }
             // 与编辑套壳/URL 套壳一致的水印互动：截图水印+套壳水印
             // 开关都开且素材就绪才叠加；壳内模式先给源图加水印再套壳，
@@ -7009,6 +7024,22 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
        shouldReceiveTouch:(UITouch *)touch {
+    // Sileo/Saily 长按翻译：只在能取到描述长文本（或网页
+    // depiction）的位置收触摸，包列表短文本/开关关/总开关
+    // 关/已有卡片时不收，Sileo 自己的长按菜单照常。
+    if (g == _sileoLongPress) {
+        if (_sileoTranslateInFlight || _ocrHostSheetVC) return NO;
+        STSyncPreferences();
+        if (!STMasterEnabled() || !STSileoSailyTranslateEnabled())
+            return NO;
+        UIWindow *window = _sileoWindow ?: touch.window;
+        if (!window) return NO;
+        UIView *webView = nil;
+        NSString *text = [self stSileoTextAtPoint:
+            [touch locationInView:window] inWindow:window
+            webView:&webView];
+        return text.length > 0 || webView != nil;
+    }
     // OCR 逐行/逐词滑选 pan 挂在卡片上（照 HammerIt：
     // pan 挂容器、collectionView 在容器内原生滚动，两者
     // 靠系统手势仲裁分工）。卡片还装预览/标题行，只收
@@ -12172,6 +12203,187 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
 
 // ---------- Darwin 通知入口（CC 模块等价物） ----------
 
+
+// ------------------------------------------------ Sileo/Saily 长按翻译
+// 夕熙 2027-01-02 恢复（2026-12-31 曾删）：在 Sileo/Saily 里
+// 长按插件描述/更新日志，译文用 OCR 同款卡片显示（真 sheet
+// 50%/90% 两档、看原文/看译文、整段/逐行/逐词、复制所见、
+// 字号滑杆全复用 stOCRPresentHostSheet），翻译走已选服务、
+// 回退明说（STTranslateTextForCard）。开关在翻译服务页
+// 「SILEO/SAILY」组默认开，关掉立即失效，总开关关不触发；
+// 其它 App 不装手势、不受影响。
+- (BOOL)stIsSileoSailyProcess {
+    NSString *bundle = NSBundle.mainBundle.bundleIdentifier
+        .lowercaseString ?: @"";
+    NSString *process = NSProcessInfo.processInfo.processName
+        .lowercaseString ?: @"";
+    return [bundle containsString:@"sileo"] ||
+           [bundle containsString:@"saily"] ||
+           [process containsString:@"sileo"] ||
+           [process containsString:@"saily"];
+}
+- (void)stInstallSileoSailyTranslateIfNeeded {
+    if (![self stIsSileoSailyProcess]) return;
+    // +load 时窗口还没建：等 App 活跃后再挂，之后每次回前台
+    // 复查窗口是否换了（换窗重挂，旧窗手势随窗销毁）。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(stAttachSileoSailyLongPress)
+            name:UIApplicationDidBecomeActiveNotification
+          object:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self stAttachSileoSailyLongPress];
+    });
+}
+- (void)stAttachSileoSailyLongPress {
+    if (![self stIsSileoSailyProcess]) return;
+    UIWindow *window = [self stHostTopViewController].view.window;
+    if (!window || window == _sileoWindow) return;
+    if (!_sileoLongPress) {
+        _sileoLongPress = [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(stSileoSailyLongPress:)];
+        _sileoLongPress.minimumPressDuration = 0.45;
+        _sileoLongPress.name = @"stSileoTranslate";
+        // 只在能取到描述长文本的位置才收触摸（shouldReceiveTouch
+        // 先验），收到后吞掉松手，免 Sileo 自己的长按菜单与
+        // 翻译卡片叠着出；包列表短文本不收触摸、菜单照常。
+        _sileoLongPress.cancelsTouchesInView = YES;
+        _sileoLongPress.delegate = self;
+    }
+    [_sileoLongPress.view removeGestureRecognizer:_sileoLongPress];
+    [window addGestureRecognizer:_sileoLongPress];
+    _sileoWindow = window;
+}
+// 长按点下的可译文本（原生视图同步取）：沿 hitTest 链向上找
+// UILabel/UITextView 的长文本。控件（按钮/开关）不译；列表
+// 格子里的短文本（包名/简介一行）不译，免抢包列表长按菜单，
+// 描述/更新日志的长文本（≥80 字或多行）照常。网页 depiction
+// 返回 nil 并经 outWebView 交调用方异步取字。
+- (NSString *)stSileoTextAtPoint:(CGPoint)point
+                        inWindow:(UIWindow *)window
+                     webView:(UIView **)outWebView {
+    if (outWebView) *outWebView = nil;
+    UIView *hit = [window hitTest:point withEvent:nil];
+    Class webClass = NSClassFromString(@"WKWebView");
+    BOOL inCell = NO;
+    for (UIView *view = hit; view && view != window;
+         view = view.superview) {
+        if (webClass && [view isKindOfClass:webClass]) {
+            if (outWebView) *outWebView = view;
+            return nil;
+        }
+        if ([view isKindOfClass:UITableViewCell.class] ||
+            [view isKindOfClass:UICollectionViewCell.class])
+            inCell = YES;
+        if ([view isKindOfClass:UIControl.class]) return nil;
+        NSString *text = nil;
+        if ([view isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)view;
+            text = label.text.length ? label.text
+                                     : label.attributedText.string;
+        } else if ([view isKindOfClass:UITextView.class]) {
+            UITextView *textView = (UITextView *)view;
+            if (textView.editable) return nil;
+            text = textView.text.length
+                ? textView.text : textView.attributedText.string;
+        }
+        if (!text.length) continue;
+        NSString *trimmed = [text stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length < 8) continue;
+        if (inCell && trimmed.length < 80 &&
+            ![trimmed containsString:@"\n"])
+            return nil; // 包列表短简介：不抢 Sileo 长按菜单
+        return trimmed.length > 8000
+            ? [trimmed substringToIndex:8000] : trimmed;
+    }
+    return nil;
+}
+- (void)stSileoSailyLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (_sileoTranslateInFlight || _ocrHostSheetVC) return;
+    STSyncPreferences();
+    if (!STMasterEnabled() || !STSileoSailyTranslateEnabled())
+        return;
+    UIWindow *window = _sileoWindow ?: gesture.view.window;
+    if (!window) return;
+    UIView *webView = nil;
+    NSString *text = [self stSileoTextAtPoint:
+        [gesture locationInView:window] inWindow:window
+        webView:&webView];
+    if (text.length) {
+        [self stSileoTranslateText:text];
+        return;
+    }
+    if (!webView) return;
+    // 网页 depiction：按触点元素取字，向上爬到够长的段落为止
+    // （整页 innerText 太长不取）；不链 WebKit，运行时调 JS。
+    CGPoint point = [gesture locationInView:webView];
+    CGFloat scaleX = webView.bounds.size.width > 0
+        ? point.x / webView.bounds.size.width : 0;
+    CGFloat scaleY = webView.bounds.size.height > 0
+        ? point.y / webView.bounds.size.height : 0;
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){var x=%f*window.innerWidth,"
+        @"y=%f*window.innerHeight;"
+        @"var el=document.elementFromPoint(x,y);"
+        @"for(var i=0;el&&i<7;i++){"
+        @"var t=(el.innerText||'').trim();"
+        @"if(t.length>=40)return t.slice(0,8000);"
+        @"el=el.parentElement;}return '';})()",
+        scaleX, scaleY];
+    SEL sel = NSSelectorFromString(
+        @"evaluateJavaScript:completionHandler:");
+    if (![webView respondsToSelector:sel]) return;
+    _sileoTranslateInFlight = YES; // 取字期间防重复长按叠单
+    __weak typeof(self) weakSelf = self;
+    void (^done)(id, NSError *) = ^(id result, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            strong->_sileoTranslateInFlight = NO;
+            NSString *webText = [result isKindOfClass:NSString.class]
+                ? [result stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                : nil;
+            if (webText.length >= 8)
+                [strong stSileoTranslateText:webText];
+        });
+    };
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))
+        objc_msgSend)(webView, sel, js, done);
+}
+- (void)stSileoTranslateText:(NSString *)text {
+    if (!text.length || _sileoTranslateInFlight ||
+        _ocrHostSheetVC)
+        return;
+    _sileoTranslateInFlight = YES;
+    [[[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [self showProgressToast:@"翻译中…"];
+    __weak typeof(self) weakSelf = self;
+    // 已选服务 + 回退明说；选弹窗时卡片改走原生并明说
+    // （STTranslateTextForCard），译文进 OCR 同款卡片。
+    STTranslateTextForCard(text,
+        ^(NSString *translated, NSString *errorMessage) {
+        STSnapManager *strong = weakSelf;
+        if (!strong) return;
+        strong->_sileoTranslateInFlight = NO;
+        if (translated.length) {
+            BOOL presented = [strong
+                stOCRPresentHostSheetWithText:text
+                                   translated:translated
+                                       notice:errorMessage];
+            if (!presented)
+                [strong showToast:@"翻译卡片打开失败"];
+        } else {
+            // 全失败明说原因，不把原文当译文开卡冒充成功。
+            [strong showToast:errorMessage.length
+                ? errorMessage : @"翻译失败"];
+        }
+    });
+}
+
 - (void)registerDarwinNotifications {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -12195,6 +12407,8 @@ static UIView *STTranslateEraseView(CGRect frame, UIColor *bg) {
                 CFSTR("com.netskao.screenshottools.systranslatepopup"),
                 NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
+            // Sileo/Saily 长按描述翻译（仅这两个进程装手势）。
+            [self stInstallSileoSailyTranslateIfNeeded];
             return;
         }
         NSArray<NSString *> *names = @[

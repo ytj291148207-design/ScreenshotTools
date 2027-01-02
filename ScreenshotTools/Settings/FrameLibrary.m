@@ -68,6 +68,8 @@ static void STMigrateLegacyFrameFolders(void) {
             [fm removeItemAtURL:url error:nil];
             if ([[STSelectedFrame() uppercaseString] isEqualToString:oldID])
                 STSetSelectedFrame(STFrameIdentifierForFolderName(display), NULL);
+            if ([[STSelectedRegionFrame() uppercaseString] isEqualToString:oldID])
+                STSetSelectedRegionFrame(STFrameIdentifierForFolderName(display), NULL);
             continue;
         }
         NSString *candidate = display;
@@ -80,6 +82,8 @@ static void STMigrateLegacyFrameFolders(void) {
         [fm removeItemAtURL:[target URLByAppendingPathComponent:@"name.txt"] error:nil];
         if ([[STSelectedFrame() uppercaseString] isEqualToString:oldID])
             STSetSelectedFrame(STFrameIdentifierForFolderName(candidate), NULL);
+        if ([[STSelectedRegionFrame() uppercaseString] isEqualToString:oldID])
+            STSetSelectedRegionFrame(STFrameIdentifierForFolderName(candidate), NULL);
     }
 }
 
@@ -415,6 +419,30 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 @end
 
 @implementation STFrameLibraryController
+// 本页认的那套选定：区域页认区域素材（从未选过时显示回退的
+// 全屏素材为当前，点选任意一套即独立），全屏页认全屏素材。
+- (NSString *)st_currentSelection {
+    return self.regionMode
+        ? (STSelectedRegionFrame() ?: STSelectedFrame())
+        : STSelectedFrame();
+}
+// 区域套壳入口行副标题：已单独选过显示素材名，没选过明说
+// 跟随全屏，不让主人以为两套已经分开。
+- (NSString *)st_regionEntrySubtitle {
+    NSString *regionID = STSelectedRegionFrame();
+    if (!regionID.length)
+        return @"跟随全屏套壳素材 · 选区框点套壳用它";
+    NSString *name = nil;
+    if ([regionID isEqualToString:ST_BUILTIN_ID]) name = @"内置极窄边框";
+    if (!name)
+        for (NSDictionary *item in self.items)
+            if ([item[@"id"] isEqual:regionID]) { name = item[@"name"]; break; }
+    if (!name)
+        for (NSDictionary *item in STScrollshotFrameItems())
+            if ([item[@"id"] isEqual:regionID]) { name = item[@"name"]; break; }
+    return [NSString stringWithFormat:@"%@ · 选区框点套壳用它",
+            name ?: @"已单独选择"];
+}
 // PSListController 真机无 tableView、只有 table（.ips 实证），
 // 本页按 UITableViewController 写 self.tableView，补转发。
 - (UITableView *)tableView {
@@ -432,15 +460,15 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     // 同子页基类：显式清空父类 specifier 数组，不重写
     // getter 返回 @[]（父类 ivar 与 getter 不一致会闪退）。
     [self setSpecifiers:[NSMutableArray array]];
-    self.title=@"套壳素材";
+    self.title=self.regionMode?@"区域套壳":@"套壳素材";
     STMigrateLegacyAssetFoldersIfNeeded();
     self.tableView.rowHeight=70;
     self.items=[NSMutableArray array];
     self.scopedInputURLs=[NSMutableArray array];
     STMigrateLegacyFrameFolders();
     STPrewarmAllFrameDecodedCaches(); // 没解码缓存的素材后台补齐
-    self.selection=STSelectedFrame();
-    if(!self.selection){ STSetSelectedFrame(ST_BUILTIN_ID,NULL); self.selection=STSelectedFrame(); }
+    self.selection=[self st_currentSelection];
+    if(!self.selection){ STSetSelectedFrame(ST_BUILTIN_ID,NULL); self.selection=[self st_currentSelection]; }
     [self reloadItems];
     // 切去 Filza 删/加素材再切回设置：本页还停在导航栈顶，
     // 系统不会再走 viewWillAppear，items 还是切走前的旧列表
@@ -502,7 +530,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 // 刚删的素材又补复制回来。
 - (void)refreshFrameLibraryFromDisk {
     if (!self.isViewLoaded) return;
-    self.selection=STSelectedFrame();
+    self.selection=[self st_currentSelection];
     [self reloadItems];
     [self.tableView reloadData];
     // reload 后全是新格子（reuseIdentifier=nil）：逐格靠
@@ -575,10 +603,13 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    // 第 0 组只有「长截图素材」功能入口一行（素材文件不与自有
-    // 素材混列，点进去单独列滚动长截图素材）；第 1 组导入三行；
-    // 第 2 组内置 + 自有素材。
-    return section==0 ? 1 : (section==1 ? 3 : self.items.count+1);
+    // 第 0 组功能入口：全屏页「长截图素材」+「区域套壳」两行
+    // （区域素材单独选、与全屏分开，夕熙定），区域页只剩
+    // 「长截图素材」一行（区域素材也可从长截图素材里选）；
+    // 第 1 组导入三行（区域页导入即选为区域素材）；第 2 组
+    // 内置 + 自有素材。
+    return section==0 ? (self.regionMode?1:2)
+                      : (section==1 ? 3 : self.items.count+1);
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -696,9 +727,17 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;
-    if (!path.section) {
+    if (!path.section && path.row==1 && !self.regionMode) {
+        c.text=@"区域套壳";
+        c.secondaryText=[self st_regionEntrySubtitle];
+        c.image=STSettingIconNamed(@"crop", 26.0);
+        c.imageProperties.tintColor=UIColor.systemOrangeColor;
+        cell.accessoryView=STDisclosureAccessoryView();
+    } else if (!path.section) {
         c.text=@"长截图素材";
-        c.secondaryText=@"滚动长截图的素材，选定即当前套壳";
+        c.secondaryText=self.regionMode
+            ? @"滚动长截图的素材，选定即区域套壳"
+            : @"滚动长截图的素材，选定即当前套壳";
         c.image=STSettingIconNamed(@"gallery", 26.0);
         c.imageProperties.tintColor=UIColor.systemTealColor;
         cell.accessoryView=STDisclosureAccessoryView();
@@ -744,11 +783,13 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             NSError *error=nil;
-            BOOL ok=STSetSelectedFrame(uid,&error);
+            BOOL ok=self.regionMode
+                ? STSetSelectedRegionFrame(uid,&error)
+                : STSetSelectedFrame(uid,&error);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setReading:NO];
                 self.navigationItem.hidesBackButton=NO;
-                self.selection=STSelectedFrame();
+                self.selection=[self st_currentSelection];
                 if (ok && [self.selection isEqual:uid]) {
                     if (completion) completion();
                     STPost(ST_CHANGED);
@@ -844,10 +885,22 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         return;
     }
     if (!path.section) {
-        // 长截图素材页在 Settings.m 里，按类名建免跨文件头文件耦合。
+        if (path.row==1 && !self.regionMode) {
+            STFrameLibraryController *regionPage=
+                [STFrameLibraryController new];
+            regionPage.regionMode=YES;
+            STPushSettingsChild(self, regionPage, @"区域套壳");
+            return;
+        }
+        // 长截图素材页在 Settings.m 里，按类名建免跨文件头文件耦合；
+        // 区域页点进时把 regionMode 带过去，选定只写区域那套。
         Class cls=NSClassFromString(@"STScrollshotFrameLibraryController");
-        if (cls) STPushSettingsChild(self, [[cls alloc] init],
-            @"长截图素材");
+        if (cls) {
+            id page=[[cls alloc] init];
+            if ([page respondsToSelector:@selector(setRegionMode:)])
+                [page setValue:@(self.regionMode) forKey:@"regionMode"];
+            STPushSettingsChild(self, page, @"长截图素材");
+        }
         return;
     }
     if (path.section==2) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
@@ -1102,7 +1155,9 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 }
 - (void)confirmDeleteFrameItem:(NSDictionary *)item {
     NSString *uid=item[@"id"];
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"删除这套素材？" message:[self.selection isEqual:uid]?@"将删除插件内的副本并切换至内置壳，原文件不受影响。":@"只删除插件内的副本，原始文件不受影响。" preferredStyle:UIAlertControllerStyleAlert];
+    BOOL fullSelected=[STSelectedFrame() isEqual:uid];
+    BOOL regionSelected=[STSelectedRegionFrame() isEqual:uid];
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"删除这套素材？" message:(fullSelected||regionSelected)?@"将删除插件内的副本并切换至内置壳，原文件不受影响。":@"只删除插件内的副本，原始文件不受影响。" preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){
         dispatch_block_t remove=^{
@@ -1110,8 +1165,20 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
                 [self.items removeObject:item]; [self.tableView reloadData];
             } else STAlert(self,@"无法删除本地副本。");
         };
-        if ([self.selection isEqual:uid]) [self choose:ST_BUILTIN_ID completion:remove];
-        else remove();
+        if (!fullSelected && !regionSelected) { remove(); return; }
+        // 全屏/区域哪套正用这套素材就把哪套切回内置，两套都
+        // 用就都切，删完不留指向已删素材的选定。
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            @autoreleasepool {
+                if (fullSelected) STSetSelectedFrame(ST_BUILTIN_ID,NULL);
+                if (regionSelected) STSetSelectedRegionFrame(ST_BUILTIN_ID,NULL);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.selection=[self st_currentSelection];
+                    STPost(ST_CHANGED);
+                    remove();
+                });
+            }
+        });
     }]];
     [self presentViewController:a animated:YES completion:nil];
 }
@@ -1191,11 +1258,13 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         STAlert(self,[NSString stringWithFormat:@"重命名失败：%@", error.localizedDescription ?: @"无法移动文件夹"]);
         return;
     }
-    BOOL wasSelected=[self.selection isEqualToString:uid];
-    if (wasSelected) STSetSelectedFrame(STFrameIdentifierForFolderName(newName),NULL);
+    if ([STSelectedFrame() isEqualToString:uid])
+        STSetSelectedFrame(STFrameIdentifierForFolderName(newName),NULL);
+    if ([STSelectedRegionFrame() isEqualToString:uid])
+        STSetSelectedRegionFrame(STFrameIdentifierForFolderName(newName),NULL);
     // 改名换了 id：新 id 自己后台预缓存，不等下次全扫。
     STPrewarmFrameDecodedCacheForIdentifier(STFrameIdentifierForFolderName(newName));
-    self.selection=STSelectedFrame();
+    self.selection=[self st_currentSelection];
     [self reloadItems];
     [self.tableView reloadData];
     STPost(ST_CHANGED);

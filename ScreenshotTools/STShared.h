@@ -410,6 +410,7 @@ static inline void STMigrateAssetRootRenameIfNeeded(void) {
 }
 #define ST_CHANGED CFSTR("com.netskao.screenshottools.settingschanged")
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
+#define ST_SILEO_SAILY_TRANSLATE_KEY CFSTR("STSileoSailyTranslate")
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
@@ -1444,6 +1445,17 @@ static inline BOOL STHideStatusBarInScreenshotEnabled(void) {
 // 让当前进程 applicationState 临时报告 Active（SpringBoard 编辑器弹键盘需要），
 // 实现在 Tweak.xm 的 UIApplication hook；默认 NO，不改变正常状态。
 FOUNDATION_EXPORT void STSetForcedActiveState(BOOL forced);
+// Sileo/Saily 长按描述翻译开关（翻译服务页「SILEO/SAILY」组，
+// 默认开）：宿主进程触发前现读偏好域，设置里关掉立即失效、
+// 不等镜像刷新；偏好域无值（从未写过）默认开。
+static inline BOOL STSileoSailyTranslateEnabled(void) {
+    STSyncPreferences();
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_SILEO_SAILY_TRANSLATE_KEY, ST_DOMAIN));
+    if ([value isKindOfClass:NSNumber.class])
+        return [value boolValue];
+    return YES;
+}
 static inline BOOL STMasterEnabled(void) {
     // 总开关以偏好域为准，不走 STPreferenceBool 的共享镜像优先：
     // 镜像只在 ST_CHANGED/装监听时刷新，通知漏掉时旧镜像（关）

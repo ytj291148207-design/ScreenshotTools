@@ -57,6 +57,12 @@ static NSString *STActivePath(void) {
 NSString *STSharedSupportFolder(void) {
     return STActivePath().stringByDeletingLastPathComponent;
 }
+// 区域套壳选定素材发布文件：与全屏 active.stf 同目录同格式，
+// 只是换文件名，两套选择互不覆盖。
+static NSString *STActiveRegionPath(void) {
+    return [STActivePath().stringByDeletingLastPathComponent
+        stringByAppendingPathComponent:@"active-region.stf"];
+}
 
 // ------------------------------------------------ 自定义素材缓存
 // 多条 LRU（最多 4 套）：壳图预解码后常驻，来回切换素材直接命中，
@@ -306,6 +312,7 @@ static UIImage *STLoadDecodedCache(NSString *uuid, NSData *png) {
 }
 
 @interface STActiveFrame ()
++ (instancetype)openAtPath:(NSString *)path error:(NSError **)error;
 - (BOOL)loadShell:(UIImage **)outShell quad:(STQuad *)outQuad
            reason:(NSString **)outReason;
 @end
@@ -315,14 +322,16 @@ static UIImage *STLoadDecodedCache(NSString *uuid, NSData *png) {
     STFrameHeader _header;
     STFrameCacheKey _key;
     BOOL _keyValid;
+    NSString *_path; // 本实例打开的是哪份发布文件（全屏/区域），缓存键与重读都认它
 }
 - (instancetype)init {
     if ((self=[super init])) _fd=-1;
     return self;
 }
-+ (instancetype)openWithError:(NSError **)error {
++ (instancetype)openAtPath:(NSString *)path error:(NSError **)error {
     STActiveFrame *selection=[self new];
-    selection->_fd=STOpenFrame(STActivePath().fileSystemRepresentation,&selection->_header);
+    selection->_path=[path copy];
+    selection->_fd=STOpenFrame(path.fileSystemRepresentation,&selection->_header);
     if (selection->_fd<0) {
         int code=errno;
         if (error) *error=[NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
@@ -332,6 +341,21 @@ static UIImage *STLoadDecodedCache(NSString *uuid, NSData *png) {
     if (!fstat(selection->_fd,&st))
         selection->_keyValid=STFrameKeyFromStat(&st,&selection->_header,&selection->_key);
     return selection;
+}
++ (instancetype)openWithError:(NSError **)error {
+    return [self openAtPath:STActivePath() error:error];
+}
++ (instancetype)openRegionWithError:(NSError **)error {
+    NSError *regionError=nil;
+    STActiveFrame *selection=[self openAtPath:STActiveRegionPath()
+                                        error:&regionError];
+    if (selection) return selection;
+    // 区域素材从未选过（文件不存在）：回退全屏选定，老用户
+    // 选区套壳行为不变；文件在但损坏不回退，错误照报不掩盖。
+    if (regionError.code==ENOENT)
+        return [self openWithError:error];
+    if (error) *error=regionError;
+    return nil;
 }
 - (void)dealloc { if (_fd>=0) close(_fd); }
 - (STFrameKind)kind { return (STFrameKind)_header.kind; }
@@ -347,7 +371,7 @@ static UIImage *STLoadDecodedCache(NSString *uuid, NSData *png) {
 - (BOOL)loadShell:(UIImage **)outShell quad:(STQuad *)outQuad
            reason:(NSString **)outReason {
     if (_fd<0 || self.kind!=STFrameCustom) return NO;
-    NSString *path=STActivePath();
+    NSString *path=_path.length?_path:STActivePath();
     NSLock *lock=STFrameCacheLock();
     [lock lock];
     UIImage *shell=nil;
@@ -423,7 +447,7 @@ static UIImage *STLoadDecodedCache(NSString *uuid, NSData *png) {
 - (BOOL)readOverlayImage:(UIImage **)outImage quad:(STQuad *)outQuad {
     if (self.kind==STFrameBuiltin) return STBuiltinFrameShell(outImage,outQuad);
     if (self.kind!=STFrameCustom) return NO;
-    STActiveFrame *fresh=[STActiveFrame openWithError:NULL];
+    STActiveFrame *fresh=[STActiveFrame openAtPath:(_path.length?_path:STActivePath()) error:NULL];
     if (!fresh || fresh.kind!=STFrameCustom) return NO;
     return [fresh loadShell:outImage quad:outQuad reason:NULL];
 }
@@ -692,11 +716,17 @@ BOOL STScrollshotLayoutForIdentifier(NSString *identifier, CGSize shellSize,
 NSString *STSelectedFrame(void) {
     return [STActiveFrame openWithError:NULL].identifier;
 }
+// 区域选定只读区域发布文件本身：从未选过返回 nil（设置页据此
+// 显示「跟随全屏套壳素材」），不拿回退后的全屏素材冒充已选。
+NSString *STSelectedRegionFrame(void) {
+    return [STActiveFrame openAtPath:STActiveRegionPath()
+                                error:NULL].identifier;
+}
 static BOOL STSelectError(NSError **error, NSInteger code, NSString *text) {
     if (error) *error=[NSError errorWithDomain:@"ScreenshotTools.Frame" code:code userInfo:@{NSLocalizedDescriptionKey:text}];
     return NO;
 }
-BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
+static BOOL STSetSelectedFrameAtPath(NSString *identifier, NSString *path, NSError **error) {
     BOOL builtin=[identifier isEqualToString:ST_BUILTIN_ID];
     NSData *png=nil, *cfg=nil;
     NSString *uuid=nil;
@@ -715,13 +745,13 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
         if (!shell || !STDecodeConfig(cfg,shell.size.width,shell.size.height,&quad,NULL,NULL))
             return STSelectError(error,2,@"这套 PNG 或 CFG 不完整或不匹配，未切换。请重新导入。");
     }
-    if (STPublishFrame(STActivePath().fileSystemRepresentation,uuid.UTF8String,png.bytes,png.length,cfg.bytes,cfg.length)) {
+    if (STPublishFrame(path.fileSystemRepresentation,uuid.UTF8String,png.bytes,png.length,cfg.bytes,cfg.length)) {
         int code=errno;
         NSString *msg=code==ENOSPC?@"剩余空间不足，未切换套壳。":
             [NSString stringWithFormat:@"无法写入套壳共享目录（%d），未切换。请确认已安装对应版本并重载桌面。",code];
         return STSelectError(error,code,msg);
     }
-    if (![STSelectedFrame() isEqualToString:identifier])
+    if (![[STActiveFrame openAtPath:path error:NULL].identifier isEqualToString:identifier])
         return STSelectError(error,3,@"无法确认已选素材，请重新点选。");
     // 校验时已解码好的壳图直接进缓存（入缓存预解码），选完第一次
     // 套壳即命中；切回内置不清自定义缓存，切回来仍命中不重解码。
@@ -733,10 +763,10 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
         header.cfgLength=(uint32_t)cfg.length;
         strncpy(header.uuid,uuid.UTF8String,sizeof(header.uuid)-1);
         STFrameCacheKey key;
-        if (!stat(STActivePath().fileSystemRepresentation,&st) &&
+        if (!stat(path.fileSystemRepresentation,&st) &&
             STFrameKeyFromStat(&st,&header,&key)) {
             [STFrameCacheLock() lock];
-            STFrameCacheStore(STActivePath(),&key,shell,quad);
+            STFrameCacheStore(path,&key,shell,quad);
             [STFrameCacheLock() unlock];
         }
         // 导入/选定即解码落盘：SpringBoard 套壳时 mmap 命中，
@@ -744,6 +774,13 @@ BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
         STWriteDecodedCache(uuid,png,shell);
     }
     return YES;
+}
+
+BOOL STSetSelectedFrame(NSString *identifier, NSError **error) {
+    return STSetSelectedFrameAtPath(identifier, STActivePath(), error);
+}
+BOOL STSetSelectedRegionFrame(NSString *identifier, NSError **error) {
+    return STSetSelectedFrameAtPath(identifier, STActiveRegionPath(), error);
 }
 
 NSURL *STFrameFolder(NSString *identifier) {
@@ -1801,16 +1838,21 @@ BOOL STBuiltinFrameShell(UIImage **outImage, STQuad *outQuad) {
 void STPrewarmActiveFrame(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            STActiveFrame *frame = [STActiveFrame openWithError:NULL];
-            if (!frame) return;
-            if (frame.kind == STFrameBuiltin) {
-                STBuiltinFrameShell(NULL, NULL);
-            } else if (frame.kind == STFrameCustom) {
-                UIImage *shell = nil;
-                STQuad quad;
-                // 连透明通道蒙版一起预热，点套壳不等待连通域填充。
-                if ([frame loadShell:&shell quad:&quad reason:NULL] && shell)
-                    STFrameEraseMask(shell, quad);
+            // 全屏与区域两套选定一起预热（区域未选过时打开的
+            // 就是全屏那套，重复 loadShell 命中缓存无额外解码）。
+            for (STActiveFrame *frame in @[
+                     [STActiveFrame openWithError:NULL] ?: NSNull.null,
+                     [STActiveFrame openRegionWithError:NULL] ?: NSNull.null]) {
+                if (![frame isKindOfClass:STActiveFrame.class]) continue;
+                if (frame.kind == STFrameBuiltin) {
+                    STBuiltinFrameShell(NULL, NULL);
+                } else if (frame.kind == STFrameCustom) {
+                    UIImage *shell = nil;
+                    STQuad quad;
+                    // 连透明通道蒙版一起预热，点套壳不等待连通域填充。
+                    if ([frame loadShell:&shell quad:&quad reason:NULL] && shell)
+                        STFrameEraseMask(shell, quad);
+                }
             }
         }
     });
@@ -1999,6 +2041,10 @@ void STPrewarmAllFrameDecodedCaches(void) {
             if (active.length &&
                 ![active isEqualToString:ST_BUILTIN_ID])
                 [valid addObject:active];
+            NSString *activeRegion = STSelectedRegionFrame();
+            if (activeRegion.length &&
+                ![activeRegion isEqualToString:ST_BUILTIN_ID])
+                [valid addObject:activeRegion];
             NSMutableDictionary *index = STDecodedCacheIndex();
             NSSet<NSString *> *cached = STCachedFrameUUIDs();
             NSUInteger filled = 0;

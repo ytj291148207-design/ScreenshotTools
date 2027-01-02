@@ -2879,6 +2879,31 @@ void STTranslateText(NSString *text, STTranslateCompletion completion) {
     STTranslateTextInternal(text, NO, NO, NO, completion);
 }
 
+void STTranslateTextForCard(NSString *text,
+                            STTranslateCompletion completion) {
+    // forceNonSystem=YES：选弹窗时内部改走原生拿回译文（见
+    // STTranslateTextSingle）；autoPerLine=NO 保持卡片整段/
+    // 切块口径，不走全屏整页贴回。弹窗改原生这一步必须明说，
+    // 随译文/失败原因一起报，不静默换服务。
+    BOOL popupSelected =
+        STTranslateServiceValue() == STTranslateServiceSystem;
+    STTranslateTextInternal(text, YES, NO, NO,
+        ^(NSString *translated, NSString *errorMessage) {
+            if (!completion) return;
+            if (!popupSelected) {
+                completion(translated, errorMessage);
+                return;
+            }
+            NSString *notice =
+                @"Apple Translate（弹窗）不回传译文，"
+                @"卡片已改用 Apple Translate（原生）";
+            if (errorMessage.length)
+                notice = [NSString stringWithFormat:@"%@；%@",
+                          notice, errorMessage];
+            completion(translated, notice);
+        });
+}
+
 // 设置页翻译测试专用：不吃 120 秒失败缓存，每次真试所选
 // 服务、失败原因每次都随兜底译文报出；普通翻译走上面
 // STTranslateText 保留缓存（全屏逐段不重复干等）。
