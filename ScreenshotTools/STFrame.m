@@ -1085,15 +1085,20 @@ static CGImageRef STCreateEraseMask(CGImageRef frame, int x0, int y0,
         uint8_t a = buf[i * 4 + 3];
         int erase;
         if (visited[i] && openingOK)
-            erase = MAX(0, (int)a - ac);
+            // 开口内（含边缘抗锯齿过渡）原图保持满 alpha：旧版
+            // 擦 a-ac，边缘列原图半透明、壳边也半透明，叠起来
+            // 不满格，编辑器白底透出白边（Duo 接缝最明显）。
+            erase = 0;
         else if (exterior[i])
-            erase = 255 - a;
+            // 壳外原图全擦，只剩壳自身 alpha 轮廓；旧版擦 255-a
+            // 留下 alpha=a 的原图与壳叠加，圆角外漏色边。
+            erase = 255;
         else if (openingOK && a < openThreshold &&
                  (long)(i % W) >= x0 && (long)(i % W) < x1 &&
                  (long)(i / W) >= y0 && (long)(i / W) < y1)
-            // quad 内开口外透明袋（圆角外）：壳盖不住，擦掉原图。
+            // quad 内开口外透明袋（圆角外）：壳盖不住，全擦原图。
             // 开口判不出时不走此路，防把玻璃开口内容整片挖掉。
-            erase = 255 - a;
+            erase = 255;
         else
             erase = 0;
         buf[i * 4] = 0; buf[i * 4 + 1] = 0; buf[i * 4 + 2] = 0;
@@ -1311,8 +1316,22 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q,
     CIFilter *warp=[CIFilter filterWithName:@"CIPerspectiveTransform"];
     [warp setValue:image forKey:kCIInputImageKey];
     NSArray *keys=@[@"inputTopLeft",@"inputTopRight",@"inputBottomRight",@"inputBottomLeft"];
+    // 内容四角沿质心方向外扩 2 输出像素到边框底下：quad 边缘
+    // 分数像素覆盖不满 + 壳内缘半透明会透白边；外扩部分被壳
+    // 边框盖住、开口外被蒙版全擦，几何口径仍按原 quad。
+    double cx=0, cy=0;
+    for (int i=0;i<4;i++) { cx+=q.p[i].x/4.0; cy+=q.p[i].y/4.0; }
+    double bleed=2.0/MAX(scale,0.01);
     // CFG is top-left based; Core Image has a bottom-left origin.
-    for (int i=0; i<4; i++) [warp setValue:[CIVector vectorWithX:q.p[i].x*scale Y:(h-q.p[i].y)*scale] forKey:keys[i]];
+    for (int i=0; i<4; i++) {
+        double dx=q.p[i].x-cx, dy=q.p[i].y-cy;
+        double len=sqrt(dx*dx+dy*dy);
+        double bx=len>0.01 ? dx/len*bleed : 0;
+        double by=len>0.01 ? dy/len*bleed : 0;
+        [warp setValue:[CIVector vectorWithX:(q.p[i].x+bx)*scale
+                                           Y:(h-q.p[i].y-by)*scale]
+                forKey:keys[i]];
+    }
     CIImage *background=warp.outputImage;
     if (!background) return nil;
     CGFloat outW=ceil(w*scale), outH=ceil(h*scale);
@@ -1558,13 +1577,13 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
     fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
         initWithSize:CGSizeMake(outW, outH) format:fmt];
-    // 内容四边外扩 2 输出像素到壳边框底下：屏幕区落点是分数像素
-    // （如 Duo 自适应 k<1、左缘 70.5px），内容正好贴满时边缘列
-    // 只有半格覆盖、alpha 不满，壳内缘抗锯齿又是半透明，两层叠
-    // 起来不满格，编辑器白底透出左右白细线。外扩后边缘列是内容
-    // 内侧满 alpha，蒙版在边框区不擦、壳段盖住外扩部分，壳外/
-    // 圆角外仍被蒙版擦净；内容仅拉伸 4px 不可察，壳不变形。
-    const CGFloat bleed = 2.0;
+    // 内容四边外扩 4 输出像素到壳边框底下：屏幕区落点是分数像素
+    // （如 Duo 自适应接缝），内容正好贴满时边缘列只有半格覆盖、
+    // alpha 不满，壳内缘抗锯齿又是半透明，两层叠起来不满格，
+    // 编辑器白底透出白细线。外扩后边缘列是内容内侧满 alpha，
+    // 开口内蒙版不擦、壳段盖住外扩部分，壳外/圆角外仍被蒙版
+    // 全擦；内容仅拉伸 8px 不可察，壳不变形。
+    const CGFloat bleed = 4.0;
     CGRect contentRect = CGRectInset(
         CGRectMake(screen.origin.x * k, contentTop,
                    screen.size.width * k, contentH),

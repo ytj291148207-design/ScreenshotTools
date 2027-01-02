@@ -932,11 +932,13 @@ static void STDrawHighlightVeilOverImageRect(CGContextRef ctx, CGRect rect,
 // S + (1-壳alpha)(1-面纱浓度)·原图 = (1-浓度)·C + 浓度·S。
 // 普通黑面纱只能得到 (1-浓度)·C，壳跟着灰；按壳 alpha 调浓度
 // （浓度·(1-壳alpha)）半透明壳 over 暗原图仍灰，都不 exact。
-// 改画「壳色调图」：RGB 取壳预乘色 S、alpha 恒满，以面纱浓度
-// 用 SourceAtop 绘制：RGB 正好 (1-浓度)·C+浓度·S（不透明壳处
-// 全恢复、透明开口处 S=0 即普通黑面纱、半透明壳面只压其下原图
-// 那份），且 atop 保留底图 alpha——壳外/区域空白等透明区仍
-// 透明，不再被普通叠加留下一层半透明黑变灰。呈现层是独立
+// 改画「壳色调图」：RGB 取壳预乘色 S、开口内 alpha 恒满，以面纱浓度
+// 用 SourceAtop 绘制：RGB 正好 (1-浓度)·C+浓度·S（透明开口处
+// S=0 即普通黑面纱、半透明壳面只压其下原图那份），且 atop 保留
+// 底图 alpha。quad 只是屏幕区四边形，圆角外/斜边外仍在 quad
+// 内的壳身与背景必须靠壳 alpha 排除：不透明像素 alpha 清零，
+// 面纱绝不落到壳身/背景上（旧版恒满 alpha，色调一旦与底图
+// 差半像素就把背景角压出矩形灰块）。呈现层是独立
 // 图层、atop 不到下面的底图，故呈现时面纱层自己画底图再 atop
 // （见 STHighlightVeilView），与保存渲染同一公式。
 // canvasSize 是底图画布尺寸（壳图拉满整幅，与 STComposite 把壳
@@ -957,11 +959,10 @@ static UIImage *STHighlightShellTintImage(UIImage *shell, CGSize canvasSize,
     CGColorSpaceRelease(space);
     if (!ctx) return nil;
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    // 裸 bitmap context 原点在左下、未经 UIKit 翻转：直接
-    // drawInRect: 的上下方向取决于 UIKit 对 CTM 的猜测，真机上
-    // 色调图与底图壳本体对不齐时壳处取到的是透明开口的 S=0，
-    // 等效黑面纱、壳照样灰。照采样器同款显式翻转 CTM 后用
-    // CGContextDrawImage，数据行序恒为自上而下、band 切片精确。
+    // 裸 bitmap context 用 CGContextDrawImage 整幅绘制本就与原图
+    // 同向（与 STCreateEraseMask 同口径）；旧版多翻一次 CTM，
+    // 色调图上下颠倒：上边框取到下边框/透明角的 S=0，面纱把
+    // 壳身与背景角压灰，Duo 左半壳身也被上下错位的色调盖住。
     // 壳图方向非 Up 时先烘正（PNG 解码/旋转/裁切产物恒 Up，
     // 这里只兜底，不走常路）。
     UIImage *upShell = shell;
@@ -979,12 +980,9 @@ static UIImage *STHighlightShellTintImage(UIImage *shell, CGSize canvasSize,
                                              shell.size.height)];
             }] ?: shell;
     }
-    CGContextTranslateCTM(ctx, 0, (CGFloat)h);
-    CGContextScaleCTM(ctx, 1, -1);
-    // 翻转后 user y 向上：整图顶边须高出窗口顶 band.origin.y，
-    // 故 rect origin.y = band高 + band.origin.y - 画布高（整幅
-    // band 时为 0，与采样器同式）；写 -band.origin.y 会切到
-    // 上一带，保存时壳色调与底图错位、壳照样灰。
+    // Quartz 原点左下：band 顶边距画布顶 band.origin.y，整图顶边
+    // 须高出窗口顶 band.origin.y，故 rect origin.y =
+    // band高 + band.origin.y - 画布高（整幅 band 时为 0）。
     CGContextDrawImage(ctx, CGRectMake(-band.origin.x,
                                        band.size.height + band.origin.y -
                                            canvasSize.height,
@@ -992,8 +990,17 @@ static UIImage *STHighlightShellTintImage(UIImage *shell, CGSize canvasSize,
                        upShell.CGImage);
     uint8_t *px = CGBitmapContextGetData(ctx);
     if (!px) { CGContextRelease(ctx); return nil; }
-    // 只改 alpha 恒满，预乘 RGB（壳色 S）原样保留。
-    for (size_t i = 0; i < w * h; i++) px[i * 4 + 3] = 255;
+    // 开口/半透明壳面（alpha<250）alpha 恒满、预乘 RGB（壳色 S）
+    // 原样保留，公式 exact；不透明壳身/背景/岛/边框整像素清零，
+    // quad 角探出屏幕区也压不到壳与背景。边缘抗锯齿 alpha<250
+    // 仍走公式，与底图边缘同过渡，不留白/灰细线。
+    for (size_t i = 0; i < w * h; i++) {
+        if (px[i * 4 + 3] >= 250) {
+            px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = px[i * 4 + 3] = 0;
+        } else {
+            px[i * 4 + 3] = 255;
+        }
+    }
     CGImageRef cg = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     if (!cg) return nil;
@@ -2736,6 +2743,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     UIImage *_tintImage;      // 壳色调图缓存（浓度绘制时乘，不随浓度重建）
     UIImage *_tintShell;      // 缓存对应的壳图（指针比对，换壳重建）
     CGSize _tintPixelSize;    // 缓存对应的像素尺寸（bounds/倍率变重建）
+    CGSize _lastBoundsSize;   // bounds 变化时旧 backing 被拉伸，须整层重绘
 }
 - (BOOL)showingVeil { return _showingVeil; }
 // 换壳/换底图整层失效：清色调缓存+阴影形状+整幅重绘。旧版只在
@@ -2835,8 +2843,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _tintPixelSize = CGSizeZero;
     self.layer.shadowPath = nil;
     [self syncBaseVisibility];
+    // 无旧 quad = 高亮先于套壳、旧面纱铺满整幅原图，定向区外
+    // （如 Duo 左半壳身）会残留旧面纱；无新 quad 同理。整层兜底。
     if (_baseTakeover || !_showingVeil || !hadOldShell ||
-        !newHoles.count ||
+        !newHoles.count || oldQuad.count < 8 || newQuad.count < 8 ||
         !self.shellImage.CGImage || CGRectIsEmpty(self.bounds)) {
         [self setNeedsDisplay];
         return;
@@ -2945,6 +2955,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (self.layer.mask) self.layer.mask.frame = self.bounds;
+    // bounds 尺寸/比例变了（换壳、旋转）：ScaleToFill 会把旧
+    // backing 拉伸到新画布，定向失效区外残留旧面纱（Duo 左半
+    // 壳身灰块即此）。有面纱时整层重绘，只在尺寸真变时付一次。
+    if (!CGSizeEqualToSize(_lastBoundsSize, self.bounds.size)) {
+        BOOL hadSize = _lastBoundsSize.width > 0 && _lastBoundsSize.height > 0;
+        _lastBoundsSize = self.bounds.size;
+        if (hadSize && _showingVeil) [self setNeedsDisplay];
+    }
 }
 // 洞外裁剪（逐洞 EOClip 排除，多洞重叠取并集），调用方已
 // SaveGState 并先 ClipToRect 脏区。裁剪 AA 即洞边过渡。
