@@ -117,6 +117,7 @@ static inline NSString *STCustomIconGuideText(void) {
         @"aitext.png       取字（键盘侠）\n"
         @"aitranslate.png  翻译（键盘侠）\n"
         @"kbshot.png       截图（键盘侠）\n"
+        @"record.png       录屏\n"
         @"\n"
         @"【底部条】\n"
         @"camera.png       截图\n"
@@ -560,14 +561,14 @@ static inline void STBarSaveOrder(CFStringRef key, NSArray<NSNumber *> *order) {
     CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)order, ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
 }
-// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动）16AI（AI服务中转站）。
+// 动作条按键：0贴图 1复制 2保存 3分享 4编辑 5套壳 6OCR 7扫码 8历史 9关闭 10URL 11翻译 12AI（键盘侠） 13取字（键盘侠） 14翻译（键盘侠） 15截图（键盘侠）（12-15 键盘侠联动）16AI（AI服务中转站） 17录屏（区域录屏，长按套已选套壳）。
 // 历史（8）/关闭（9）固定在动作卡片顶行（尺寸右侧）：不可隐藏、
 // 不可排序，动作按键设置页不列出（与底部条关闭同口径）；id 保留
 // 占位兼容旧顺序/隐藏位，STActionBarOrder/HiddenMask 统一过滤，
-// 旧偏好里关掉的历史/关闭也恢复顶行显示。其余 15 键可开关+排序。
+// 旧偏好里关掉的历史/关闭也恢复顶行显示。其余 16 键可开关+排序。
 #define ST_ACTION_BAR_HIDDEN_KEY CFSTR("STActionBarHiddenMask")
 #define ST_ACTION_BAR_ORDER_KEY CFSTR("STActionBarOrder")
-#define ST_ACTION_BAR_COUNT 17
+#define ST_ACTION_BAR_COUNT 18
 #define ST_ACTION_BAR_HISTORY_ID 8 // 卡片顶行历史（固定，不在动作按键页列出）
 #define ST_ACTION_BAR_CLOSE_ID 9 // 卡片顶行关闭（固定，不在动作按键页列出）
 #define ST_ACTION_BAR_URL_ID 10 // 动作 URL 键 id（点按/长按链接独立于首页 URL链接）
@@ -763,8 +764,10 @@ static inline NSInteger STButtonGlowTier(void) {
 static inline BOOL STButtonGlowEnabled(void) {
     return STButtonGlowTier() > 0;
 }
-// 动作/底部图标自定义颜色：未设置返回 nil = 跟随炫光档位；
-// 设置后图标主体染该色（双调次层半透明保留），流光带照常扫过。
+// 动作/底部图标自定义颜色：未设置返回 nil。优先级
+// 炫光档位 > 自定义色 > 默认前景：炫光开启覆盖自定义色
+// （自定义值保留，关炫光恢复），炫光关时图标主体染该色
+// （双调次层半透明保留），流光带照常扫过。
 static inline UIColor *STButtonIconCustomColor(void) {
     return STHexColorValue(ST_BUTTON_ICON_COLOR_KEY, nil);
 }
@@ -1697,6 +1700,7 @@ static inline NSArray<NSString *> *STCustomIconChineseNames(NSString *key) {
         return @[@"翻译（键盘侠）", @"翻译键盘侠"];
     if ([key isEqualToString:@"kbshot"])
         return @[@"截图（键盘侠）", @"截图键盘侠"];
+    if ([key isEqualToString:@"record"]) return @[@"录屏", @"区域录屏"];
     if ([key isEqualToString:@"camera"]) return @[@"截图"];
     if ([key isEqualToString:@"longshot"]) return @[@"长截图"];
     if ([key isEqualToString:@"shadow"]) return @[@"阴影"];

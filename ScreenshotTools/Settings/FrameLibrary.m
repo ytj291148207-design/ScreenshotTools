@@ -309,6 +309,12 @@ void STShowSettingsFrameMaterialPreview(
 static void STStripLongPressCompetitorsInView(
     UIView *view, UIGestureRecognizer *keepGesture) {
     if (!view) return;
+    // 文本输入子树整棵跳过：长按粘贴/选字是系统文本交互，
+    // 摘掉密钥/地址就没法长按粘贴。第三方长按挂在 cell/
+    // contentView 等祖先上照样在上面几层被摘，不受影响。
+    if ([view isKindOfClass:UITextField.class] ||
+        [view isKindOfClass:UITextView.class])
+        return;
     for (id<UIInteraction> interaction in [view.interactions copy]) {
         if ([interaction isKindOfClass:UIContextMenuInteraction.class] ||
             [interaction isKindOfClass:UIDragInteraction.class] ||
@@ -318,6 +324,10 @@ static void STStripLongPressCompetitorsInView(
     for (UIGestureRecognizer *recognizer in
              [view.gestureRecognizers copy]) {
         if (recognizer == keepGesture) continue;
+        // 本页自有长按（素材预览/长按改名/≡ 排序）统一打
+        // stKeep: 名标记保留：基类整表递归摘时逐格新建的
+        // 改名/排序手势没法靠单个 keepGesture 指针认。
+        if ([recognizer.name hasPrefix:@"stKeep:"]) continue;
         if ([recognizer isKindOfClass:
                 UILongPressGestureRecognizer.class]) {
             recognizer.enabled = NO;
@@ -380,6 +390,30 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     [super viewDidLoad]; self.title=@"选择套壳";
     self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
     self.tableView.rowHeight=56;
+}
+// 普通 UITableViewCell 无 specifier，长按同设置子页口径摘
+// 第三方/系统长按竞争者，免落到按 specifier 查行闪退。
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    STStripSettingsTableLongPressCompetitors(self.tableView, nil);
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    STStripSettingsTableLongPressCompetitors(self.tableView, nil);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, nil);
+    });
+}
+- (void)tableView:(UITableView *)table
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    STStripSettingsViewLongPressCompetitors(cell, nil);
+    __weak UITableViewCell *weakCell = cell;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STStripSettingsViewLongPressCompetitors(weakCell, nil);
+    });
 }
 - (void)cancel {
     [self dismissViewControllerAnimated:YES completion:^{ if (self.cancelHandler) self.cancelHandler(); }];
@@ -482,6 +516,7 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
                         action:@selector(framePreviewLongPress:)];
         longPress.minimumPressDuration = 0.45;
         longPress.cancelsTouchesInView = YES;
+        longPress.name = @"stKeep:preview";
         self.previewLongPress = longPress;
     }
     UITableView *table = self.tableView;

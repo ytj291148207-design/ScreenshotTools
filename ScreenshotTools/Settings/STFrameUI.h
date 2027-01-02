@@ -62,6 +62,11 @@ FOUNDATION_EXPORT CGRect STSettingsFramePreviewSourceRect(
 // 表格版另关 dragInteractionEnabled。每次出现
 // （viewWillAppear/viewDidAppear）+ 延迟一拍都要重摘，
 // 父类/第三方可能在自己的出现、layout 流程里重新挂回。
+// 2027-01-03 口味调节页长按闪退后扩到全部设置界面：
+// STSettingsTableController 基类统一整表+逐格摘，首页、
+// 图标炫光页、选择套壳弹窗另行摘；本页自有长按打
+// stKeep: 名标记保留（素材预览/改名/≡ 排序），文本框
+// 子树整棵跳过保长按粘贴。
 FOUNDATION_EXPORT void STStripSettingsViewLongPressCompetitors(
     UIView *view, UIGestureRecognizer *keepGesture);
 FOUNDATION_EXPORT void STStripSettingsTableLongPressCompetitors(

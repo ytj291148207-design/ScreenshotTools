@@ -275,9 +275,9 @@ static NSString *STDaemonRequestSync(NSString *type, NSString *arg,
         return nil;
     }
     NSString *version = STDaemonHeartbeatVersion();
-    if (![version isEqualToString:@"1.0.4-source5"]) {
+    if (![version isEqualToString:@"1.0.5-source5"]) {
         STDiagLog([NSString stringWithFormat:
-            @"daemon %@ wrong build %@ require 1.0.4-source5",
+            @"daemon %@ wrong build %@ require 1.0.5-source5",
             type, version ?: @"(no version)"]);
         if (errorMessage)
             *errorMessage = [NSString stringWithFormat:

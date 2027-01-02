@@ -453,6 +453,28 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [self st_applySemanticColors];
     [self.tableView reloadData];
 }
+// 全设置子页统一摘长按竞争者（2027-01-03 口味调节页长按
+// 闪退：此前只有素材/水印/改名页摘，口味等普通子页没摘，
+// 第三方 QuickPrefs 长按挂在 cell 子树上、handler 按
+// specifier 路子发消息，本页 specifiers 为空必崩）。
+// 基类每次出现整表递归摘 + 下一 runloop/0.35 秒延迟补摘
+// （对方可能 layout/didMoveToWindow 后才挂），willDisplay
+// 逐格同步+异步摘兜新出生格子。本页自有长按靠 stKeep:
+// 名标记保留（素材预览/改名/≡ 排序），文本框子树跳过
+// 保长按粘贴，见 FrameLibrary 摘除实现。
+- (void)st_stripLongPressCompetitors {
+    STStripSettingsTableLongPressCompetitors(self.tableView, nil);
+}
+- (void)st_stripLongPressCompetitorsSoon {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf st_stripLongPressCompetitors];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf st_stripLongPressCompetitors];
+    });
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     // 系统拖放长按必须关死且每次出现重关：PSListController
@@ -463,6 +485,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     // itemsForBeginningDragSession 按 indexPath 查空
     // specifiers 越界）。子页排序全走自绘 ≡，不用系统拖放。
     self.tableView.dragInteractionEnabled = NO;
+    [self st_stripLongPressCompetitors];
+    [self st_stripLongPressCompetitorsSoon];
     [self st_refreshForInterfaceStyleIfNeeded];
     // 导航路径自存：本页成为栈顶（含手动返回到本层）存
     // 当前链，返回越浅存得越短。本页还在栈顶说明不是
@@ -476,6 +500,8 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    [self st_stripLongPressCompetitors];
+    [self st_stripLongPressCompetitorsSoon];
     // willAppear 时栈顶判定若因转场没赶上，出现完再存一次。
     if (self.navigationController.topViewController == self)
         STSettingsNavSaveFrom(self);
@@ -838,6 +864,14 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     willDisplayCell:(UITableViewCell *)cell
     forRowAtIndexPath:(NSIndexPath *)indexPath {
     STApplySettingsCellHighlight(cell);
+    // 逐格摘：滚动/reload 后才出生的格子整表摘不到。
+    // 同步一遍 + 下一 runloop 补摘，兜对方 layout 后挂的；
+    // stKeep: 自有长按与文本框子树在摘除实现里保留。
+    STStripSettingsViewLongPressCompetitors(cell, nil);
+    __weak UITableViewCell *weakCell = cell;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STStripSettingsViewLongPressCompetitors(weakCell, nil);
+    });
 }
 @end
 
@@ -1326,7 +1360,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     [meta addArrangedSubview:subtitle];
 
     STPaddedLabel *badge = [[STPaddedLabel alloc] init];
-    badge.text = @"v1.0.4";
+    badge.text = @"v1.0.5";
     badge.contentInsets = UIEdgeInsetsMake(2.5, 7, 2.5, 7);
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
     badge.textColor = UIColor.systemBlueColor;
@@ -1352,8 +1386,24 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
         self.tableView.tableHeaderView = header;
     }
 }
+- (void)st_stripLongPressCompetitorsSoon {
+    // 首页无自有长按；关于组是普通 cell 无 specifier，
+    // 长按同子页口径摘第三方竞争者免闪退。
+    STStripSettingsTableLongPressCompetitors(self.tableView, nil);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, nil);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        STStripSettingsTableLongPressCompetitors(
+            weakSelf.tableView, nil);
+    });
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self st_stripLongPressCompetitorsSoon];
     // 开关状态可能被别处改过，回首页重读一遍 specifier 值。
     // 不能用 reloadSpecifiers：它会按 Root.plist 重载（本包
     // 没有），把代码构建的数组清成空白。ensure+reloadData。
@@ -1365,6 +1415,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    [self st_stripLongPressCompetitorsSoon];
     STSettingsNavMaybeRestore(self);
 }
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1659,6 +1710,11 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
     forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 首页整行高亮（含插件开关行），与子页同口径。
     STApplySettingsCellHighlight(cell);
+    STStripSettingsViewLongPressCompetitors(cell, nil);
+    __weak UITableViewCell *weakCell = cell;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STStripSettingsViewLongPressCompetitors(weakCell, nil);
+    });
 }
 @end
 
@@ -1733,6 +1789,7 @@ static void STSettingsNavMaybeRestore(UIViewController *root) {
                         action:@selector(framePreviewLongPress:)];
         longPress.minimumPressDuration = 0.45;
         longPress.cancelsTouchesInView = YES;
+        longPress.name = @"stKeep:preview";
         self.previewLongPress = longPress;
     }
     UITableView *table = self.tableView;
@@ -2016,9 +2073,24 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     self.title = @"按键功能";
     self.tableView.rowHeight = 54;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+// 两组：动作按键 / 底部按键入口下各加一键恢复图标、
+// 一键恢复名称（2027-01-03 主人定）。图标 key 与动作/
+// 底部页 actionIconNames 同步（含固定历史/关闭）；同名
+// 功能各界面共用一张自定义图，恢复一处共用处同步恢复，
+// 确认弹窗明说。名称动作/底部各存一份，只清本组那份。
+- (NSArray<NSString *> *)iconKeysForSection:(NSInteger)section {
+    return section == 0
+        ? @[@"pin", @"copy", @"save", @"share", @"edit",
+            @"frame", @"ocr", @"qrcode", @"history", @"close",
+            @"link", @"translate", @"ai", @"aitext",
+            @"aitranslate", @"kbshot", @"record"]
+        : @[@"camera", @"frame", @"longshot", @"ocr", @"link",
+            @"close", @"edit", @"translate", @"ai", @"aitext",
+            @"aitranslate", @"kbshot", @"qrcode"];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table
- numberOfRowsInSection:(NSInteger)section { return 2; }
+ numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)table
  titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table
@@ -2028,22 +2100,86 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = path.row == 0 ? @"动作按键" : @"底部按键";
-    content.image = STSettingIconNamedTinted(@"keys", 26.0,
-        path.row == 0 ? UIColor.systemIndigoColor
-                      : UIColor.systemTealColor);
+    if (path.row == 0) {
+        content.text = path.section == 0 ? @"动作按键" : @"底部按键";
+        content.image = STSettingIconNamedTinted(@"keys", 26.0,
+            path.section == 0 ? UIColor.systemIndigoColor
+                              : UIColor.systemTealColor);
+        cell.accessoryView = STDisclosureAccessoryView();
+    } else {
+        content.text = path.row == 1 ? @"一键恢复图标"
+                                     : @"一键恢复名称";
+        content.image = STSettingIconNamedTinted(@"reset", 26.0,
+            UIColor.systemRedColor);
+        content.textProperties.color = UIColor.systemRedColor;
+        cell.accessoryView = nil;
+    }
+    content.imageProperties.maximumSize = CGSizeMake(26, 26);
+    content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
     cell.contentConfiguration = content;
-    cell.accessoryView = STDisclosureAccessoryView();
     return cell;
+}
+- (void)confirmRestoreIconsForSection:(NSInteger)section {
+    NSString *bar = section == 0 ? @"动作按键" : @"底部按键";
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"一键恢复图标"
+        message:[NSString stringWithFormat:
+            @"将删除%@全部自定义图标。同名功能在各界面共用"
+             "一张图，共用处会同步恢复。", bar]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+        style:UIAlertActionStyleDestructive
+      handler:^(__unused UIAlertAction *a) {
+        for (NSString *key in
+                 [weakSelf iconKeysForSection:section])
+            STRemoveCustomButtonIcon(key);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)confirmRestoreNamesForSection:(NSInteger)section {
+    NSString *bar = section == 0 ? @"动作按键" : @"底部按键";
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"一键恢复名称"
+        message:[NSString stringWithFormat:
+            @"将恢复%@全部默认名称。", bar]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+        style:UIAlertActionStyleDestructive
+      handler:^(__unused UIAlertAction *a) {
+        CFPreferencesSetAppValue(
+            section == 0 ? ST_ACTION_BAR_CUSTOM_NAMES_KEY
+                         : ST_BOTTOM_BAR_CUSTOM_NAMES_KEY,
+            NULL, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)tableView:(UITableView *)table
  didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    UIViewController *next = path.row == 0
+    if (path.row == 1) {
+        [self confirmRestoreIconsForSection:path.section];
+        return;
+    }
+    if (path.row == 2) {
+        [self confirmRestoreNamesForSection:path.section];
+        return;
+    }
+    UIViewController *next = path.section == 0
         ? [[STActionBarSettingsController alloc] init]
         : [[STBottomBarSettingsController alloc] init];
     STPushSettingsChild(self, next,
-                        path.row == 0 ? @"动作按键" : @"底部按键");
+                        path.section == 0 ? @"动作按键" : @"底部按键");
 }
 @end
 
@@ -2776,6 +2912,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
                         action:@selector(watermarkPreviewLongPress:)];
         longPress.minimumPressDuration = 0.45;
         longPress.cancelsTouchesInView = YES;
+        longPress.name = @"stKeep:preview";
         self.previewLongPress = longPress;
     }
     UITableView *table = self.tableView;
@@ -3339,6 +3476,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
         rename.minimumPressDuration = 0.45;
         rename.cancelsTouchesInView = YES;
         rename.delegate = self;
+        rename.name = @"stKeep:rename";
         [cell addGestureRecognizer:rename];
         UILabel *grabber = [[UILabel alloc]
             initWithFrame:CGRectMake(0, 0, 40, 44)];
@@ -3352,6 +3490,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
         UILongPressGestureRecognizer *drag = [[UILongPressGestureRecognizer alloc]
             initWithTarget:self action:@selector(grabberDragged:)];
         drag.minimumPressDuration = 0.18;
+        drag.name = @"stKeep:grabber";
         [grabber addGestureRecognizer:drag];
         cell.accessoryView = grabber;
         return cell;
@@ -3621,9 +3760,9 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
 - (NSArray<NSString *> *)actionTitles {
     // 按按键 id 索引（8 历史/9 关闭固定卡片顶行，不在本页列出，仅占位保索引）
     return @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
-             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）", @"AI"];
+             @"套壳", @"OCR", @"扫码", @"历史", @"关闭", @"URL", @"翻译", @"AI（键盘侠）", @"取字（键盘侠）", @"翻译（键盘侠）", @"截图（键盘侠）", @"AI", @"录屏"];
 }
-- (NSInteger)buttonCount { return 15; } // 可调 15 键（不含顶行历史/关闭）
+- (NSInteger)buttonCount { return 16; } // 可调 16 键（不含顶行历史/关闭）
 - (BOOL)hasActionURLKey { return YES; }
 - (NSInteger)urlButtonID { return 10; }
 - (BOOL)hasPinHistoryLimitRow { return YES; }
@@ -3651,11 +3790,11 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     return @[@"pin", @"copy", @"save", @"share", @"edit",
              @"frame", @"ocr", @"qrcode", @"history", @"close",
              @"link", @"translate", @"ai", @"aitext", @"aitranslate", @"kbshot",
-             @"ai"]; // AI（AI服务）与 AI（键盘侠）共用 ai 图标/自定义图
+             @"ai", @"record"]; // AI（AI服务）与 AI（键盘侠）共用 ai 图标/自定义图
 }
 - (NSArray<NSNumber *> *)allActionIDs {
     return @[@0, @1, @2, @3, @4, @5, @6, @7,
-             @10, @11, @12, @13, @14, @15, @16]; // 不含顶行历史 8/关闭 9
+             @10, @11, @12, @13, @14, @15, @16, @17]; // 不含顶行历史 8/关闭 9
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -3805,6 +3944,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     UILongPressGestureRecognizer *drag = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self action:@selector(grabberDragged:)];
     drag.minimumPressDuration = 0.18;
+    drag.name = @"stKeep:grabber";
     [grabber addGestureRecognizer:drag];
     CGFloat switchW = 51, switchH = 31, grabberW = 40, gap = 6, height = 44;
     UIView *accessory = [[UIView alloc] initWithFrame:
@@ -3829,6 +3969,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     rename.minimumPressDuration = 0.45;
     rename.cancelsTouchesInView = YES; // 认长按后取消行点按，免 URL/贴图行误进编辑叠弹
     rename.delegate = self; // shouldReceiveTouch 先滤掉图标/开关/排序区
+    rename.name = @"stKeep:rename";
     [cell addGestureRecognizer:rename];
     return cell;
 }
@@ -3936,7 +4077,8 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
                   @"ai": UIColor.systemPinkColor,
                   @"aitext": UIColor.systemTealColor,
                   @"aitranslate": UIColor.systemGreenColor,
-                  @"kbshot": UIColor.systemPinkColor};
+                  @"kbshot": UIColor.systemPinkColor,
+                  @"record": UIColor.systemRedColor};
     });
     return tints[name] ?: UIColor.labelColor;
 }
@@ -4431,6 +4573,12 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // 本页无自有长按，摘第三方长按竞争者同设置子页口径。
+    STStripSettingsViewLongPressCompetitors(self.view, nil);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        STStripSettingsViewLongPressCompetitors(weakSelf.view, nil);
+    });
     if (!_glowLink) {
         _glowLink = [CADisplayLink displayLinkWithTarget:self
                                                 selector:@selector(glowTick:)];
@@ -4718,13 +4866,15 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     }
     if (path.section == 0 && path.row == 0) {
         // 与选区框颜色同口径：右侧色块恒显当前生效色
-        // （自定义色 > 炫光档色 > 默认白），点按直达取色器。
+        // （炫光档色 > 自定义色 > 默认白，炫光开覆盖自定义），
+        // 点按直达取色器。
         UIListContentConfiguration *content = [cell defaultContentConfiguration];
         content.text = @"图标颜色";
         UIColor *custom = STButtonIconCustomColor();
         NSInteger tier = STButtonGlowTier();
-        UIColor *effective = custom ?: (tier > 0
-            ? STButtonGlowTierColor(tier, 0) : UIColor.whiteColor);
+        UIColor *effective = tier > 0
+            ? STButtonGlowTierColor(tier, 0)
+            : (custom ?: UIColor.whiteColor);
         content.image = STAppearancePaletteIcon(effective);
         cell.contentConfiguration = content;
         UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
@@ -4842,8 +4992,11 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
         self.colorTarget = 2;
         UIColorPickerViewController *picker = [UIColorPickerViewController new];
         NSInteger tier = STButtonGlowTier();
-        picker.selectedColor = STButtonIconCustomColor() ?: (tier > 0
-            ? STButtonGlowTierColor(tier, 0) : UIColor.whiteColor);
+        // 起始色=当前生效色（炫光开显炫光色，选定存为自定义色，
+        // 关炫光后生效）。
+        picker.selectedColor = tier > 0
+            ? STButtonGlowTierColor(tier, 0)
+            : (STButtonIconCustomColor() ?: UIColor.whiteColor);
         picker.supportsAlpha = YES;
         picker.delegate = self;
         [self presentViewController:picker animated:YES completion:nil];
@@ -6833,7 +6986,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
           @[@"关闭", @"close"], @[@"URL", @"link"], @[@"翻译", @"translate"],
           @[@"AI（键盘侠）", @"ai"], @[@"取字（键盘侠）", @"aitext"],
           @[@"翻译（键盘侠）", @"aitranslate"], @[@"截图（键盘侠）", @"kbshot"],
-          @[@"AI", @"ai"]],
+          @[@"AI", @"ai"], @[@"录屏", @"record"]],
         @[@[@"截图", @"camera"], @[@"套壳", @"frame"], @[@"长截图", @"longshot"],
           @[@"OCR", @"ocr"], @[@"关闭", @"close"],
           @[@"编辑", @"edit"], @[@"翻译", @"translate"],

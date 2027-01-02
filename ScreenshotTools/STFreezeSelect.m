@@ -28,6 +28,8 @@
 #import <ImageIO/ImageIO.h>
 #import <LinkPresentation/LinkPresentation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreVideo/CoreVideo.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -568,11 +570,13 @@ typedef NS_ENUM(NSInteger, STSnapAction) {
     STActionCloseCrop, STActionURL = 10, STActionTranslate, STActionAI,
     STActionAIText, STActionAITranslate, STActionKbShot,
     STActionRelayAI = 16, // AI（AI服务中转站，选区图发中转站流式回卡片）
+    STActionRecord = 17, // 录屏（区域录屏）
     STActionToggleShadow = 100, STActionClosePin, STActionCloseAllPins,
     STActionSaveAndClosePin,
     // 底部常驻条专用（不纳入设置按键选择，tag 不与 0-9 的 mask 位冲突）
     STActionLongCapture = 200, STActionScreenshotFull,
-    STActionURLLong = 300 // 动作 URL 键长按（点按走 STActionURL）
+    STActionURLLong = 300, // 动作 URL 键长按（点按走 STActionURL）
+    STActionRecordFramed = 301 // 录屏键长按（强制套已选套壳）
 };
 typedef NS_ENUM(NSUInteger, STDragEdge) {
     STDragNone = 0, STDragMove, STDragNew,
@@ -1085,6 +1089,311 @@ static UIImage *STCropScreenImage(UIImage *shot, CGRect rect,
     return STCropImage(use, rect, boundsSize);
 }
 
+static NSLock *STAssetLoadLock(void);
+// ------------------------------------------------ 区域录屏
+// 拉选区后点动作「录屏」：退出框选，自抓帧只裁选区逐帧写
+// H.264（30fps 目标、真实时间戳，抓帧跟不上自动降帧不加速），
+// 全屏原图不落盘。点按跟随「启用录屏套壳」开关：开则套区域
+// 已选套壳（未选区域回退全屏选定，同区域套壳口径）；长按录屏
+// 键强制套壳。套壳逐帧 STCompositeRegion/长截图素材区域合成，
+// 壳图+quad 开录前读一次缓存，透明角落视频黑底。无音频
+// （自抓帧无系统音轨；要原声走系统录屏+录屏套壳）。停止钮
+// 悬浮胶囊可拖、抓屏排除不进画面，点按停止保存到「截屏工具」
+// 相簿 qylp-n.mp4。锁屏/切后台自动停止保存已录部分。
+@interface STRegionRecorder : NSObject
++ (instancetype)shared;
+@property(nonatomic, readonly) BOOL recording;
+- (BOOL)startWithRect:(CGRect)rect boundsSize:(CGSize)boundsSize
+             rotation:(CGFloat)rotation framed:(BOOL)framed
+           completion:(void (^)(BOOL success, NSString *message))completion;
+@end
+@implementation STRegionRecorder {
+    CGRect _rect;
+    CGSize _boundsSize;
+    CGFloat _rotation;
+    BOOL _framed;
+    UIImage *_overlay;
+    STQuad _quad;
+    NSString *_frameID;
+    AVAssetWriter *_writer;
+    AVAssetWriterInput *_input;
+    AVAssetWriterInputPixelBufferAdaptor *_adaptor;
+    NSURL *_outputURL;
+    NSTimer *_timer;
+    NSDate *_startDate;
+    NSUInteger _frames;
+    BOOL _stopping;
+    UIWindow *_pillWindow;
+    UIButton *_pillButton;
+    void (^_completion)(BOOL, NSString *);
+}
++ (instancetype)shared {
+    static STRegionRecorder *recorder;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ recorder = [STRegionRecorder new]; });
+    return recorder;
+}
+- (BOOL)recording { return _writer != nil; }
+- (UIImage *)captureRegionImage {
+    UIImage *shot = STCaptureScreenNow();
+    if (!shot.CGImage) return nil;
+    UIImage *crop = STCropScreenImage(shot, _rect, _boundsSize, _rotation);
+    if (!crop.CGImage || !_framed) return crop;
+    STScrollshotLayout layout;
+    BOOL isScrollshot = _overlay &&
+        STScrollshotLayoutForIdentifier(_frameID,
+            CGSizeMake(CGImageGetWidth(_overlay.CGImage),
+                       CGImageGetHeight(_overlay.CGImage)), &layout);
+    UIImage *out = isScrollshot
+        ? STCompositeScrollshot(crop, _overlay, _quad, YES, layout)
+        : STCompositeRegion(crop, _overlay, _quad);
+    return out.CGImage ? out : nil;
+}
+- (BOOL)startWithRect:(CGRect)rect boundsSize:(CGSize)boundsSize
+             rotation:(CGFloat)rotation framed:(BOOL)framed
+           completion:(void (^)(BOOL, NSString *))completion {
+    if (_writer) return NO;
+    _rect = rect; _boundsSize = boundsSize; _rotation = rotation;
+    _framed = framed; _completion = [completion copy];
+    _overlay = nil; _frameID = nil; _frames = 0; _stopping = NO;
+    if (_framed) {
+        NSError *error = nil;
+        STActiveFrame *frame = [STActiveFrame openRegionWithError:&error];
+        if (!frame && error.code == ENOENT) {
+            STSetSelectedFrame(ST_BUILTIN_ID, NULL);
+            frame = [STActiveFrame openRegionWithError:&error];
+        }
+        UIImage *overlay = nil;
+        STQuad quad;
+        BOOL read = NO;
+        if (frame) {
+            [STAssetLoadLock() lock];
+            read = [frame readOverlayImage:&overlay quad:&quad];
+            [STAssetLoadLock() unlock];
+        }
+        if (!read || !overlay.CGImage) {
+            if (_completion) _completion(NO, @"套壳失败：素材不可用");
+            _completion = nil;
+            return NO;
+        }
+        _overlay = overlay; _quad = quad; _frameID = frame.identifier;
+    }
+    UIImage *first = [self captureRegionImage];
+    if (!first.CGImage) {
+        if (_completion) _completion(NO, @"区域录屏启动失败，请重试");
+        _completion = nil;
+        return NO;
+    }
+    // H.264 宽高须偶数：奇数边裁 1px。
+    size_t width = CGImageGetWidth(first.CGImage) & ~(size_t)1;
+    size_t height = CGImageGetHeight(first.CGImage) & ~(size_t)1;
+    if (width < 16 || height < 16) {
+        if (_completion) _completion(NO, @"选区太小，无法录屏");
+        _completion = nil;
+        return NO;
+    }
+    NSString *name = [NSString stringWithFormat:@"st-region-%@.mp4",
+        NSUUID.UUID.UUIDString];
+    _outputURL = [NSURL fileURLWithPath:
+        [NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    NSError *error = nil;
+    _writer = [AVAssetWriter assetWriterWithURL:_outputURL
+                                       fileType:AVFileTypeMPEG4 error:&error];
+    if (!_writer) {
+        if (_completion) _completion(NO, @"区域录屏启动失败，请重试");
+        _completion = nil; _outputURL = nil;
+        return NO;
+    }
+    CGFloat pixels = (CGFloat)width * (CGFloat)height;
+    NSInteger bitrate = (NSInteger)MAX(2000000.0,
+        MIN(20000000.0, pixels * 30.0 * 0.12));
+    NSDictionary *settings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(width),
+        AVVideoHeightKey: @(height),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(bitrate),
+            AVVideoExpectedSourceFrameRateKey: @30,
+            AVVideoMaxKeyFrameIntervalKey: @60,
+        },
+    };
+    _input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                outputSettings:settings];
+    _input.expectsMediaDataInRealTime = YES;
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferWidthKey: @(width),
+        (id)kCVPixelBufferHeightKey: @(height),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    _adaptor = [AVAssetWriterInputPixelBufferAdaptor
+        assetWriterInputPixelBufferAdaptorWithAssetWriterInput:_input
+                                   sourcePixelBufferAttributes:attrs];
+    if (![_writer canAddInput:_input]) {
+        if (_completion) _completion(NO, @"区域录屏启动失败，请重试");
+        _completion = nil; _writer = nil; _input = nil; _adaptor = nil;
+        _outputURL = nil;
+        return NO;
+    }
+    [_writer addInput:_input];
+    if (![_writer startWriting]) {
+        if (_completion) _completion(NO, @"区域录屏启动失败，请重试");
+        _completion = nil; _writer = nil; _input = nil; _adaptor = nil;
+        _outputURL = nil;
+        return NO;
+    }
+    [_writer startSessionAtSourceTime:kCMTimeZero];
+    _startDate = [NSDate date];
+    [self appendImage:first];
+    [self showPill];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
+                                              target:self
+                                            selector:@selector(tick)
+                                            userInfo:nil repeats:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(stopAndSave)
+            name:UIApplicationWillResignActiveNotification object:nil];
+    return YES;
+}
+- (void)appendImage:(UIImage *)image {
+    if (!_writer || _writer.status != AVAssetWriterStatusWriting ||
+        !_input.readyForMoreMediaData || !image.CGImage) return;
+    CVPixelBufferRef buffer = NULL;
+    CVPixelBufferPoolRef pool = _adaptor.pixelBufferPool;
+    if (!pool ||
+        CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &buffer) != kCVReturnSuccess ||
+        !buffer) return;
+    size_t width = CVPixelBufferGetWidth(buffer);
+    size_t height = CVPixelBufferGetHeight(buffer);
+    CVPixelBufferLockBaseAddress(buffer, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        CVPixelBufferGetBaseAddress(buffer), width, height, 8,
+        CVPixelBufferGetBytesPerRow(buffer), cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    if (ctx) {
+        CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
+        CGContextTranslateCTM(ctx, 0, height);
+        CGContextScaleCTM(ctx, 1, -1);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height),
+                           image.CGImage);
+        CGContextRelease(ctx);
+    }
+    CGColorSpaceRelease(cs);
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    NSTimeInterval elapsed = -[_startDate timeIntervalSinceNow];
+    CMTime pts = CMTimeMakeWithSeconds(MAX(0, elapsed), 600);
+    if ([_adaptor appendPixelBuffer:buffer withPresentationTime:pts])
+        _frames++;
+    CVPixelBufferRelease(buffer);
+}
+- (void)tick {
+    if (_stopping || !_writer) return;
+    NSTimeInterval elapsed = -[_startDate timeIntervalSinceNow];
+    NSInteger total = (NSInteger)elapsed;
+    [_pillButton setTitle:[NSString stringWithFormat:@"■ 停止 %02ld:%02ld",
+        (long)(total / 60), (long)(total % 60)]
+                 forState:UIControlStateNormal];
+    UIImage *image = [self captureRegionImage];
+    if (image) [self appendImage:image];
+    if (_writer.status == AVAssetWriterStatusFailed) [self stopAndSave];
+}
+- (void)showPill {
+    UIWindowScene *scene = nil;
+    for (UIScene *candidate in
+             UIApplication.sharedApplication.connectedScenes) {
+        if ([candidate isKindOfClass:UIWindowScene.class] &&
+            candidate.activationState ==
+                UISceneActivationStateForegroundActive) {
+            scene = (UIWindowScene *)candidate;
+            break;
+        }
+    }
+    CGRect screen = UIScreen.mainScreen.bounds;
+    _pillWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene]
+                        : [[UIWindow alloc] initWithFrame:screen];
+    _pillWindow.frame = screen;
+    _pillWindow.windowLevel = UIWindowLevelAlert + 21000;
+    _pillWindow.backgroundColor = UIColor.clearColor;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    root.view.frame = screen;
+    _pillWindow.rootViewController = root;
+    _pillButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _pillButton.frame = CGRectMake((screen.size.width - 128) / 2,
+                                   screen.size.height - 120, 128, 44);
+    _pillButton.backgroundColor =
+        [UIColor.systemRedColor colorWithAlphaComponent:0.92];
+    _pillButton.layer.cornerRadius = 22;
+    _pillButton.titleLabel.font =
+        [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [_pillButton setTitle:@"■ 停止 00:00" forState:UIControlStateNormal];
+    [_pillButton setTitleColor:UIColor.whiteColor
+                      forState:UIControlStateNormal];
+    [_pillButton addTarget:self action:@selector(stopAndSave)
+          forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(pillDragged:)];
+    [_pillButton addGestureRecognizer:pan];
+    [root.view addSubview:_pillButton];
+    // 停止钮抓屏排除：选区盖住它也不进视频。
+    STExcludeFromSnapshotRecursive(_pillWindow);
+    _pillWindow.hidden = NO;
+}
+- (void)pillDragged:(UIPanGestureRecognizer *)gesture {
+    CGPoint delta = [gesture translationInView:_pillWindow];
+    CGPoint center = _pillButton.center;
+    center.x += delta.x; center.y += delta.y;
+    CGRect screen = _pillWindow.bounds;
+    center.x = MAX(64, MIN(screen.size.width - 64, center.x));
+    center.y = MAX(40, MIN(screen.size.height - 40, center.y));
+    _pillButton.center = center;
+    [gesture setTranslation:CGPointZero inView:_pillWindow];
+}
+- (void)stopAndSave {
+    if (!_writer || _stopping) return;
+    _stopping = YES;
+    [_timer invalidate]; _timer = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _pillWindow.hidden = YES;
+    _pillWindow = nil; _pillButton = nil;
+    AVAssetWriter *writer = _writer;
+    AVAssetWriterInput *input = _input;
+    NSURL *url = _outputURL;
+    NSUInteger frames = _frames;
+    void (^completion)(BOOL, NSString *) = _completion;
+    _writer = nil; _input = nil; _adaptor = nil; _outputURL = nil;
+    _completion = nil; _overlay = nil;
+    if (frames < 2 || writer.status != AVAssetWriterStatusWriting) {
+        [writer cancelWriting];
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        if (completion) completion(NO, @"录制太短，未保存");
+        return;
+    }
+    [input markAsFinished];
+    [writer finishWritingWithCompletionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (writer.status != AVAssetWriterStatusCompleted) {
+                [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+                if (completion) completion(NO, @"区域录屏保存失败，请重试");
+                return;
+            }
+            STSaveVideoToAlbum(url, @"qylp", ^(BOOL success, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSFileManager defaultManager] removeItemAtURL:url
+                                                              error:nil];
+                    if (completion)
+                        completion(success, success
+                            ? @"区域录屏已保存到照片"
+                            : @"区域录屏保存失败，请重试");
+                });
+            });
+        });
+    }];
+}
+@end
+
 static void STStoreSelection(CGRect rect) {
     if (rect.size.width < STMinSelection || rect.size.height < STMinSelection) return;
     [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGRect(rect)
@@ -1319,7 +1628,7 @@ static void STStoreSelection(CGRect rect) {
     CGFloat _buttonGlowPhase;
     BOOL _buttonGlowOn;
     NSInteger _buttonGlowTier; // 九档炫光（0 关，见 STShared）
-    UIColor *_buttonIconCustomColor; // 自定义图标色（nil 跟随炫光）
+    UIColor *_buttonIconCustomColor; // 自定义图标色（炫光开时被覆盖，关后恢复）
     BOOL _urlLongPressFired; // URL 长按已触发，吞掉随后松手的点按
     NSInteger _selectionStyle; // 选区框样式（applyAppearance 刷新，见 STShared）
     CGFloat _buttonIconScale;  // 图标缩放缓存（applyAppearance 刷新，布局不读偏好）
@@ -1582,11 +1891,11 @@ static CGFloat STClampedBarCornerRadius(CGFloat radius, CGSize size) {
     NSArray<NSString *> *titles = @[@"贴图", @"复制", @"保存", @"分享", @"编辑",
                                     @"套壳", @"OCR", @"扫码", @"历史", @"关闭",
                                     @"URL", @"翻译", @"AI", @"取字", @"翻译",
-                                    @"截图", @"AI"];
+                                    @"截图", @"AI", @"录屏"];
     NSArray<NSString *> *icons = @[@"pin", @"copy", @"save", @"share", @"edit",
                                    @"frame", @"ocr", @"qrcode", @"history", @"close",
                                    @"link", @"translate", @"ai", @"aitext",
-                                   @"aitranslate", @"kbshot", @"ai"];
+                                   @"aitranslate", @"kbshot", @"ai", @"record"];
     // 设置页「动作条按键选择」：按保存的顺序建键，隐藏的按键不建；
     // 历史/关闭已在顶行，工具行跳过（全关时 mask 回退全显）。
     NSUInteger slot = 0;
@@ -1617,6 +1926,12 @@ static CGFloat STClampedBarCornerRadius(CGFloat radius, CGSize size) {
         [self layoutButtonContent:btn width:STCardButtonW height:STCardToolsH];
         [btn addTarget:self action:@selector(actionTapped:)
       forControlEvents:UIControlEventTouchUpInside];
+        if (i == STActionRecord) { // 录屏键长按强制套已选套壳
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self action:@selector(recordButtonLongPressed:)];
+            lp.minimumPressDuration = 0.45;
+            [btn addGestureRecognizer:lp];
+        }
         if (i == STActionURL) { // URL 键长按走长按链接，与点按分开
             UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
                 initWithTarget:self action:@selector(urlButtonLongPressed:)];
@@ -1664,7 +1979,10 @@ static const char STGlowOriginalImageKey;
     static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
-    UIColor *custom = _buttonIconCustomColor;
+    // 炫光开启覆盖自定义色（2027-01-03 主人定）：档位>0
+    // 只走炫光，自定义色保留、关炫光后恢复；此前自定义
+    // 无条件优先，设过自定义色后开炫光不生效。
+    UIColor *custom = tier > 0 ? nil : _buttonIconCustomColor;
     NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld-%@",
                      (void *)original.CGImage, (long)tier, (long)step,
                      custom ? custom.description : @"-"];
@@ -1718,7 +2036,8 @@ static const char STGlowOriginalImageKey;
                 // 纯文字模式文字即主体：跟随图标颜色/炫光色。
                 if (self->_buttonDisplayMode == 1)
                     ((UILabel *)sub).textColor =
-                        self->_buttonIconCustomColor ?: solid;
+                        self->_buttonGlowTier > 0 ? solid
+                        : (self->_buttonIconCustomColor ?: solid);
             }
         }
         targets[i].layer.shadowOpacity = 0;
@@ -2191,7 +2510,8 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)bottomBarTapped:(UIButton *)sender {
-    if (sender.tag == STActionURL && _urlLongPressFired) {
+    if ((sender.tag == STActionURL || sender.tag == STActionRecord) &&
+        _urlLongPressFired) {
         _urlLongPressFired = NO; // 长按已触发，松手点按不重复
         return;
     }
@@ -2623,6 +2943,22 @@ static const char STGlowOriginalImageKey;
     if (!_hasSel && sender.tag != STActionCloseCrop &&
         sender.tag != STActionHistory) return;
     if (self.onAction) self.onAction(sender.tag, _sel);
+}
+- (void)recordButtonLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        if (!_hasSel) return;
+        _urlLongPressFired = YES; // 松手点按不重复走点按录屏
+        if (self.onAction) self.onAction(STActionRecordFramed, _sel);
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STCropView *strong = weakSelf;
+            if (strong) strong->_urlLongPressFired = NO;
+        });
+    }
 }
 - (void)urlButtonLongPressed:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) {
@@ -4667,6 +5003,42 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             // 卡不闪回（预建层领用 adoptImage 清藏卡态）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), finishShot);
+        });
+        return;
+    }
+    if (action == STActionRecord || action == STActionRecordFramed) {
+        // 区域录屏：点按跟随「启用录屏套壳」开关决定套不套壳，
+        // 长按强制套区域已选套壳。先退出框选等 chrome 下屏，
+        // 再开录，框选层/动作卡片不进视频。
+        if ([STRegionRecorder shared].recording) {
+            [self showToast:@"正在录屏"];
+            return;
+        }
+        BOOL framed = action == STActionRecordFramed ||
+            STEnabled(ST_REC_KEY);
+        CGRect recordRect = rect;
+        CGSize boundsSize = [self sessionBoundsRect].size;
+        CGFloat rotation = _sessionRotation;
+        [self cancelCropNotifying:YES];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STSnapManager *strong = weakSelf;
+            if (!strong) return;
+            BOOL started = [[STRegionRecorder shared]
+                startWithRect:recordRect boundsSize:boundsSize
+                     rotation:rotation framed:framed
+                   completion:^(BOOL success, NSString *message) {
+                STSnapManager *done = weakSelf;
+                if (!done) return;
+                if (success) [done showSuccessToast:message];
+                else [done showToast:message];
+            }];
+            if (started)
+                [strong showSuccessToast:framed
+                    ? @"区域录屏中（套壳），点红色按钮停止"
+                    : @"区域录屏中，点红色按钮停止"];
         });
         return;
     }

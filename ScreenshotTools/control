@@ -1,6 +1,6 @@
 Package: com.ntonia.screenshottools
 Name: ScreenshotTools
-Version: 1.0.4
+Version: 1.0.5
 Architecture: iphoneos-arm64
 Description: 截图工具测试版
 Maintainer: Ntonia
