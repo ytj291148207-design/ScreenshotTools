@@ -1634,12 +1634,30 @@ static NSObject *STFVSymbolCacheLock(void) {
     dispatch_once(&once, ^{ lock = [NSObject new]; });
     return lock;
 }
+// 原生配置查实（floatingView 1.6.0 主 dylib 与 prefs
+// bundle 两二进制）：只有裸 systemImageNamed:，无
+// systemImageNamed:withConfiguration:、无
+// configurationWithPointSize/Weight/Scale、无
+// preferredSymbolConfiguration——原生不设 pointSize/
+// weight/scale，全走系统默认（regular/medium/默认字号）。
+// 咱们八个符号（rectangle.stack/pencil.tip.crop.circle
+// 等）同默认下笔画本身比原生 airplane 等粗一圈，完全
+// 照抄裸图就是真机照片里的粗样。为跟原生一样细，只把
+// weight 降到 Light，pointSize/scale 不设保持默认，
+// 图标固有尺寸与格子框都不变。排序页与呼出弧共用这一
+// 路，免两处粗细不一致。
+static UIImage *STFVLightSymbolImage(NSString *name) {
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithWeight:UIImageSymbolWeightLight];
+    return [UIImage systemImageNamed:name withConfiguration:config];
+}
 static UIImage *STFVSymbolImage(NSString *name) {
     @synchronized (STFVSymbolCacheLock()) {
         UIImage *img = gSTFVSymbolCache[name];
         if (img) return img;
     }
-    UIImage *img = [UIImage systemImageNamed:name];
+    UIImage *img = STFVLightSymbolImage(name);
     if (!img) return nil;
     img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     @synchronized (STFVSymbolCacheLock()) {
@@ -1774,15 +1792,17 @@ static void STFVPrecacheBackground(void) {
     CGRect b = self.contentView.bounds;
     if (b.size.width < 1 || b.size.height < 1) b = self.bounds;
     if (b.size.width < 1 || b.size.height < 1) return;
-    // 与原生 FVArcItem 完全同口径（1.6.0 反编译实证）：它的
+    // 与原生 FVArcItem 同口径（1.6.0 反编译实证）：它的
     // imageView 四边 top/bottom/leading/trailing 以
     // constraintEqualToAnchor:（无 constant）贴满 contentView，
     // contentMode=1（ScaleAspectFit），图是裸
-    // systemImageNamed:（二进制无 UIImageSymbolConfiguration
-    // 相关 selector，不设 pointSize/weight）。咱们同格子
-    // （同一 collectionView/layout itemSize）、同裸图、同
-    // aspectFit，图标框就必须满格，glyph 占格比例才与原生
-    // 一致；此前缩到格子 72% 线性小了 28%，真机看明显小一圈。
+    // systemImageNamed:（两二进制无 UIImageSymbolConfiguration
+    // 相关 selector，不设 pointSize/weight/scale）。咱们同
+    // 格子（同一 collectionView/layout itemSize）、同
+    // aspectFit、pointSize/scale 同默认，只 weight 降 Light
+    // 抵符号本身笔画粗（见 STFVLightSymbolImage），图标框
+    // 必须满格，glyph 占格比例才与原生一致；此前缩到格子
+    // 72% 线性小了 28%，真机看明显小一圈。
     // aspectFit 保证不溢出格子，各符号自带内边距与原生同机制。
     self.toolIcon.frame = b;
 }
@@ -2640,8 +2660,8 @@ static BOOL STFVAppendTools(void **arrayPtr, void *metadata,
         if (i < 0 || i >= (NSInteger)ids.count) continue;
         uint8_t *elem =
             (uint8_t *)fresh + 0x20 + (count + k) * 56;
-        UIImage *icon = [UIImage systemImageNamed:symbols[i]];
-        if (!icon) icon = [UIImage systemImageNamed:@"qrcode.viewfinder"];
+        UIImage *icon = STFVLightSymbolImage(symbols[i]);
+        if (!icon) icon = STFVLightSymbolImage(@"qrcode.viewfinder");
         *(void **)(elem + 0) =
             icon ? (__bridge_retained void *)icon : NULL;
         *(STSwiftStringWords *)(elem + 8) = STFVSmallString(ids[i]);
@@ -2662,10 +2682,10 @@ static BOOL STFVRepairToolElement(uint8_t *elem, NSUInteger idx,
                                   STBridgeStringFn bridgeString) {
     BOOL repaired = NO;
     if (!*(void **)elem) {
-        UIImage *icon = [UIImage systemImageNamed:
-            STFVToolSymbolNames()[idx]];
+        UIImage *icon = STFVLightSymbolImage(
+            STFVToolSymbolNames()[idx]);
         if (!icon)
-            icon = [UIImage systemImageNamed:@"qrcode.viewfinder"];
+            icon = STFVLightSymbolImage(@"qrcode.viewfinder");
         if (icon) {
             *(void **)elem = (__bridge_retained void *)icon;
             repaired = YES;
