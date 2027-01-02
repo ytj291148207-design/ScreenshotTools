@@ -1147,6 +1147,50 @@ UIImage *STFrameEraseMask(UIImage *overlay, STQuad q) {
 
 static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q,
                                     BOOL region, STScrollshotLayout layout);
+static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
+                                        STQuad q, CGFloat maxWidth,
+                                        STScrollshotLayout layout);
+// 长截图素材壳自适应判定（合成/编辑器几何/面纱壳图共用同一口径，
+// 防三处阈值漂移）：全屏、屏幕区近矩形、延伸布局有效、横竖方向
+// 一致（不一致走旋转壳旧路，延伸带坐标是原方向的不能套用）、
+// 屏幕区与原图比例差 >12%。比例接近不自适应，原壳精确贴合不
+// 动（普通手机壳套普通截图恒走原路）。
+static BOOL STScrollshotShouldAdapt(CGFloat shotW, CGFloat shotH,
+                                    CGFloat shellW, CGFloat shellH,
+                                    STQuad q, STScrollshotLayout layout,
+                                    CGRect *outScreen) {
+    if (!layout.valid || shotW < 8 || shotH < 8 ||
+        shellW < 16 || shellH < 16 || !STValidQuad(q, shellW, shellH))
+        return NO;
+    CGFloat tolX = MAX(4.0, shellW * 0.01), tolY = MAX(4.0, shellH * 0.01);
+    if (fabs(q.p[0].x - q.p[3].x) > tolX ||
+        fabs(q.p[1].x - q.p[2].x) > tolX ||
+        fabs(q.p[0].y - q.p[1].y) > tolY ||
+        fabs(q.p[3].y - q.p[2].y) > tolY)
+        return NO; // 透视 quad 无延伸段可拉，退旧路
+    CGRect screen = CGRectMake(MIN(q.p[0].x, q.p[3].x),
+                               MIN(q.p[0].y, q.p[1].y),
+                               fabs(q.p[1].x - q.p[0].x),
+                               fabs(q.p[3].y - q.p[0].y));
+    if (screen.size.width < shellW * 0.3 ||
+        screen.size.height < shellH * 0.3)
+        return NO;
+    if (layout.topCut < screen.origin.y ||
+        layout.bottomCut < layout.topCut ||
+        layout.bottomCut > screen.origin.y + screen.size.height ||
+        layout.stripY < layout.topCut ||
+        layout.stripY + layout.stripH > layout.bottomCut + 1)
+        return NO;
+    double quadAspect = screen.size.width / screen.size.height;
+    double shotAspect = shotW / shotH;
+    if ((shotAspect > 1.15 && quadAspect < 0.87) ||
+        (shotAspect < 0.87 && quadAspect > 1.15))
+        return NO; // 横竖不一致：旋转壳旧路
+    if (fabs(shotAspect - quadAspect) / quadAspect <= 0.12)
+        return NO;
+    if (outScreen) *outScreen = screen;
+    return YES;
+}
 // 整屏截图套壳：cfg+png 原合成，整屏图精确贴合屏幕区，不做填充改造。
 UIImage *STComposite(UIImage *shot, UIImage *overlay, STQuad q) {
     return STCompositeInternal(shot, overlay, q, NO, (STScrollshotLayout){0});
@@ -1157,6 +1201,39 @@ UIImage *STCompositeRegion(UIImage *shot, UIImage *overlay, STQuad q) {
 }
 UIImage *STCompositeScrollshot(UIImage *shot, UIImage *overlay, STQuad q,
                                BOOL region, STScrollshotLayout layout) {
+    // 壳自适应原图（同长截图插件）：比例差大时不把内容 aspect-fit
+    // 塞进宽屏幕区留大边、也不横向拉宽，而是顶/底段原样、直边带
+    // 纵向拉伸/收缩让壳身比例跟原图走，内容按屏幕区宽贴满、高度
+    // 完整，边框/侧键在顶底段不复制不变形。合成直接复用长图套壳
+    // 同一实现（延伸带/蒙版三块/输出缩放口径全一致）；自适应合成
+    // 失败（极端内存等）才退回旧 aspect-fit，不丢成品。
+    if (!region && shot.CGImage && overlay.CGImage) {
+        CGFloat shotW = CGImageGetWidth(shot.CGImage);
+        CGFloat shotH = CGImageGetHeight(shot.CGImage);
+        if (shot.imageOrientation == UIImageOrientationLeft ||
+            shot.imageOrientation == UIImageOrientationRight ||
+            shot.imageOrientation == UIImageOrientationLeftMirrored ||
+            shot.imageOrientation == UIImageOrientationRightMirrored) {
+            CGFloat t = shotW; shotW = shotH; shotH = t;
+        }
+        CGRect screen;
+        if (STScrollshotShouldAdapt(shotW, shotH,
+                CGImageGetWidth(overlay.CGImage),
+                CGImageGetHeight(overlay.CGImage), q, layout, &screen)) {
+            UIImage *adapted = STCompositeLongInternal(shot, overlay, q,
+                                                       0, layout);
+            if (adapted) {
+                NSLog(@"[ScreenshotTools] scrollshot frame adapted "
+                      @"shot=%.0fx%.0f screen=%.0fx%.0f out=%.0fx%.0f",
+                      shotW, shotH, screen.size.width, screen.size.height,
+                      (CGFloat)CGImageGetWidth(adapted.CGImage),
+                      (CGFloat)CGImageGetHeight(adapted.CGImage));
+                return adapted;
+            }
+            NSLog(@"[ScreenshotTools] scrollshot frame adapt failed, "
+                  @"fall back to aspect-fit");
+        }
+    }
     return STCompositeInternal(shot, overlay, q, region, layout);
 }
 static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q,
@@ -1191,11 +1268,10 @@ static UIImage *STCompositeInternal(UIImage *shot, UIImage *overlay, STQuad q,
     const int orientations[] = {1,3,8,6,2,4,5,7};
     CIImage *image=[CIImage imageWithCGImage:shot.CGImage];
     if ((NSUInteger)shot.imageOrientation<8) image=[image imageByApplyingOrientation:orientations[shot.imageOrientation]];
-    // 长截图素材全屏套壳：屏幕区与原图比例差大时（如 iPhone Duo
-    // 内屏宽高比 0.70 vs 普通截图 0.46）不横向拉宽，改走区域套壳
-    // 同一 aspect-fit 居中口径，内容原比例、两侧透明；比例接近
-    // （普通手机壳）仍整屏精确贴合。普通 cfg 素材 layout 无效，
-    // 行为不变。
+    // 长截图素材全屏比例差大时正常走壳自适应（STCompositeScrollshot
+    // 先行拦截）；走到这里只剩自适应合成失败/横竖旋转/透视 quad 的
+    // 兜底：aspect-fit 居中不拉宽、两侧透明。比例接近仍整屏精确
+    // 贴合。普通 cfg 素材 layout 无效，行为不变。
     if (layout.valid && !region && qw>0 && qh>0 && shotW>0 && shotH>0) {
         double quadAspect=qw/qh, shotAspect=shotW/shotH;
         if (fabs(shotAspect-quadAspect)/quadAspect>0.12) {
@@ -1605,6 +1681,61 @@ UIImage *STCompositeLongPreviewScrollshot(UIImage *shot, UIImage *overlay,
                                           STScrollshotLayout layout) {
     return STCompositeLongInternal(shot, overlay, q,
                                    maxWidth > 0 ? maxWidth : 570.0, layout);
+}
+
+// 壳自适应几何：与 STCompositeLongInternal 同公式（输出宽=壳宽·k、
+// 内容高=屏幕区宽·k·原图高/宽、输出高=上下边框·k+内容高），k 与
+// 像素上限降采样都是等比缩放，归一化后消掉，只剩壳像素口径。
+BOOL STScrollshotAdaptedQuadNormalized(CGSize shotSize, CGSize shellSize,
+                                       STQuad q, STScrollshotLayout layout,
+                                       NSArray<NSNumber *> **outQuadNormalized) {
+    CGRect screen;
+    if (!STScrollshotShouldAdapt(shotSize.width, shotSize.height,
+                                 shellSize.width, shellSize.height,
+                                 q, layout, &screen))
+        return NO;
+    CGFloat contentH = screen.size.width *
+                       shotSize.height / shotSize.width;
+    CGFloat outH = (shellSize.height - screen.size.height) + contentH;
+    if (outH <= 0) return NO;
+    CGFloat x0 = screen.origin.x / shellSize.width;
+    CGFloat x1 = (screen.origin.x + screen.size.width) / shellSize.width;
+    CGFloat y0 = screen.origin.y / outH;
+    CGFloat y1 = (screen.origin.y + contentH) / outH;
+    if (outQuadNormalized)
+        *outQuadNormalized = @[@(x0), @(y0), @(x1), @(y0),
+                               @(x1), @(y1), @(x0), @(y1)];
+    return YES;
+}
+
+// 壳自适应后的壳图本体：拿同比例透明图走同一长图合成，内容区
+// 透明、只剩顶/延伸带/底三段壳身，与成品同画布比例。限宽 1024
+// 只供高亮面纱色调图（alpha 形状），不占全分辨率内存。
+UIImage *STScrollshotAdaptedShellImage(CGSize shotSize, UIImage *overlay,
+                                       STQuad q, STScrollshotLayout layout) {
+    if (!overlay.CGImage) return nil;
+    CGRect screen;
+    if (!STScrollshotShouldAdapt(shotSize.width, shotSize.height,
+            CGImageGetWidth(overlay.CGImage),
+            CGImageGetHeight(overlay.CGImage), q, layout, &screen))
+        return nil;
+    CGFloat aspect = shotSize.width / shotSize.height;
+    CGFloat w, h;
+    if (aspect >= 1.0) { w = 1600.0; h = w / aspect; }
+    else { h = 2400.0; w = h * aspect; }
+    if (w < 16.0) { w = 16.0; h = MIN(12000.0, w / aspect); }
+    if (h < 16.0) { h = 16.0; w = MIN(12000.0, h * aspect); }
+    UIGraphicsImageRendererFormat *fmt =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1; fmt.opaque = NO;
+    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(floor(w), floor(h)) format:fmt];
+    UIImage *transparent = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) { (void)ctx; }];
+    if (!transparent.CGImage) return nil;
+    return STCompositeLongPreviewScrollshot(transparent, overlay, q,
+                                            1024.0, layout);
 }
 
 static UIImage *gSTBuiltinShell = nil;

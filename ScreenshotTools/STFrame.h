@@ -58,11 +58,24 @@ typedef struct {
 FOUNDATION_EXPORT BOOL STScrollshotLayoutForIdentifier(NSString *identifier,
                                                        CGSize shellSize,
                                                        STScrollshotLayout *outLayout);
-// 长截图素材套壳：全屏时屏幕区与原图比例差大（>12%）不横向拉宽，
-// 内容原比例居中（同区域套壳 aspect-fit）；比例接近时与整屏套壳一致。
+// 长截图素材套壳：全屏时屏幕区与原图比例差大（>12%，如 Duo 宽壳
+// 套普通截图）壳自适应原图——同长截图插件口径，顶/底段原样、
+// stripY 直边带纵向拉伸/收缩，内容贴满屏幕区不拉宽不留边，边框/
+// 侧键不复制不变形；比例接近时与整屏套壳一致（原壳精确贴合）。
+// 区域套壳仍 aspect-fit 居中；横竖方向不一致仍旋转壳走旧路。
 FOUNDATION_EXPORT UIImage *STCompositeScrollshot(UIImage *shot, UIImage *overlay,
                                                  STQuad quad, BOOL region,
                                                  STScrollshotLayout layout);
+// 壳自适应时的屏幕区四角（输出图归一化 TL/TR/BR/BL）：编辑器标注
+// 映射用，内容矩形恒为单位方（贴满）。不自适应返回 NO。
+FOUNDATION_EXPORT BOOL STScrollshotAdaptedQuadNormalized(
+    CGSize shotSize, CGSize shellSize, STQuad quad,
+    STScrollshotLayout layout, NSArray<NSNumber *> **outQuadNormalized);
+// 壳自适应后的壳图本体（与成品同画布比例，限宽 1024）：编辑器高亮
+// 面纱色调图用，壳本体不灰。不自适应返回 nil。
+FOUNDATION_EXPORT UIImage *STScrollshotAdaptedShellImage(
+    CGSize shotSize, UIImage *overlay, STQuad quad,
+    STScrollshotLayout layout);
 FOUNDATION_EXPORT UIImage *STCompositeLongScrollshot(UIImage *shot, UIImage *overlay,
                                                      STQuad quad,
                                                      STScrollshotLayout layout);

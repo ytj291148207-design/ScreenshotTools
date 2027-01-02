@@ -346,11 +346,6 @@ static UIImage *STEditorApplyFramePreview(STActiveFrame *selection,
         minX = MIN(minX, quad.p[i].x); maxX = MAX(maxX, quad.p[i].x);
         minY = MIN(minY, quad.p[i].y); maxY = MAX(maxY, quad.p[i].y);
     }
-    // 截图缩到 quad 框内：STComposite 的 scale=max(shotW/qw,shotH/qh)
-    // 下限 1，截图大于 quad 会把输出再放大回全尺寸。
-    UIImage *smallShot = STEditorDownscaleImage(
-        image, MAX(1.0, (maxX - minX) * actual),
-        MAX(1.0, (maxY - minY) * actual));
     // 长截图素材预览与全图同口径：layout 按小壳实际缩小比缩放。
     STScrollshotLayout layout;
     BOOL isScrollshot = STScrollshotLayoutForIdentifier(identifier,
@@ -359,6 +354,20 @@ static UIImage *STEditorApplyFramePreview(STActiveFrame *selection,
         layout.stripY *= actual; layout.stripH *= actual;
         layout.topCut *= actual; layout.bottomCut *= actual;
     }
+    // 壳自适应预览：内容贴满屏幕区宽、壳身延伸，截图只按屏幕区宽
+    // 缩（高随比例走），输出宽正好 maxWidth；按 quad 框高封顶会把
+    // 截图再缩一截、预览输出比目标宽小一圈上屏发糊。
+    BOOL adapted = isScrollshot && !region &&
+        STScrollshotAdaptedQuadNormalized(
+            image.size,
+            CGSizeMake(CGImageGetWidth(smallShell.CGImage),
+                       CGImageGetHeight(smallShell.CGImage)),
+            smallQuad, layout, NULL);
+    // 截图缩到 quad 框内：STComposite 的 scale=max(shotW/qw,shotH/qh)
+    // 下限 1，截图大于 quad 会把输出再放大回全尺寸。
+    UIImage *smallShot = STEditorDownscaleImage(
+        image, MAX(1.0, (maxX - minX) * actual),
+        adapted ? 0 : MAX(1.0, (maxY - minY) * actual));
     UIImage *output = isScrollshot
         ? STCompositeScrollshot(smallShot, smallShell, smallQuad,
                                 region, layout)
@@ -658,6 +667,13 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
 
 // ---------------------------------------------------------------- annotation model
 @interface STEditorAnnotation : NSObject <NSCopying>
+// 稳定身份：复制/映射/快照全程不变。套壳前快照与画布里同一标注
+// 各有一份时，切换合并靠它认出是同一条并去重——旧逻辑只靠
+// annotationsCarriedThroughFrame 标记判断整批是否重复，标记与
+// 实际标注来源一旦不一致（高亮烘过/恢复快照/取消再套），同一
+// 高亮会被合并两份：新壳上一个洞跟随内容、一个洞残留在旧位置，
+// 看着像旧高亮区域没清掉。重绘面纱治不了，身份去重才治本。
+@property(nonatomic,copy) NSString *identifier;
 @property(nonatomic) STAnnotationKind kind;
 @property(nonatomic) STShapeKind shapeKind;
 @property(nonatomic,strong) UIColor *color;
@@ -687,6 +703,7 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
 @implementation STEditorAnnotation
 - (instancetype)init {
     if ((self = [super init])) {
+        _identifier = NSUUID.UUID.UUIDString;
         _color = UIColor.systemBlueColor;
         _points = [NSMutableArray array];
     }
@@ -694,6 +711,7 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
 }
 - (id)copyWithZone:(NSZone *)zone {
     STEditorAnnotation *copy = [[[self class] allocWithZone:zone] init];
+    copy.identifier = self.identifier; // 身份随复制走，合并去重认它
     copy.kind = self.kind;
     copy.shapeKind = self.shapeKind;
     copy.color = self.color;
@@ -725,6 +743,31 @@ static NSArray<STEditorAnnotation *> *STCopyAnnotations(NSArray<STEditorAnnotati
     NSMutableArray *copy = [NSMutableArray arrayWithCapacity:annotations.count];
     for (STEditorAnnotation *annotation in annotations) [copy addObject:[annotation copy]];
     return [copy copy];
+}
+
+// 按稳定身份去重：同一标注在套壳前快照与画布各一份、切换合并时
+// 只留一份。保留首次出现的位置（层级不变），内容取最后一份
+// （画布上改过的位置/样式是最新）。无身份的旧标注不去重。
+static NSArray<STEditorAnnotation *> *STEditorDedupeAnnotations(
+        NSArray<STEditorAnnotation *> *annotations) {
+    if (annotations.count < 2) return annotations ?: @[];
+    NSMutableArray<STEditorAnnotation *> *result =
+        [NSMutableArray arrayWithCapacity:annotations.count];
+    NSMutableDictionary<NSString *, NSNumber *> *indexByID =
+        [NSMutableDictionary dictionary];
+    for (STEditorAnnotation *annotation in annotations) {
+        NSString *identifier = annotation.identifier;
+        NSNumber *existing = identifier.length
+            ? indexByID[identifier] : nil;
+        if (existing) {
+            result[existing.unsignedIntegerValue] = annotation;
+        } else {
+            if (identifier.length)
+                indexByID[identifier] = @(result.count);
+            [result addObject:annotation];
+        }
+    }
+    return [result copy];
 }
 
 // 绘制里写死的绝对下限（线宽 1、箭头头 4、字号 10、马赛克格 2、
@@ -1338,24 +1381,36 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 // 裁切后为同比例裁过的壳图）。非空时面纱改画壳色调图，壳本体
 // 不压暗、只压壳内原图；nil（没套壳）走普通黑面纱，行为不变。
 @property(nonatomic,strong) UIImage *shellImage;
-// 当前底图（与画布 baseImage 同步）。底图带 alpha（套壳/区域
-// 透明空白）或含壳时，面纱层自己画底图再 SourceAtop 压面纱、
-// 同时藏起下面的 imageView：独立图层普通叠加保不住底图 alpha
-// （透明区留半透明黑变灰、壳色调图公式只在 atop 下成立），
-// 合成进同一 backing 才与保存渲染逐像素同口径。不透明无壳
-// 底图仍走旧的纯面纱叠加，不多画一遍底图。
+// 当前底图（与画布 baseImage 同步）。含壳时面纱只画壳色调图
+// 叠加层（洞外、浓度 alpha），底图 alpha 由 layer mask 按底图
+// alpha 裁剪：截图不透明处与 SourceAtop 公式逐像素一致，壳外
+// 透明区 mask 为 0 不留半透明黑，半透明壳面下是原图时底图
+// alpha 恒满亦一致。backing 里不再存底图，换壳时 imageView
+// 立即显示新底图，面纱只需按旧洞/新洞/新壳屏幕区失效，不必
+// 整层重绘、旧洞也不会留在 backing 里。无壳且底图带 alpha
+// 时仍接管底图 atop（半透明原图逐像素保真），藏起 imageView。
 @property(nonatomic,strong) UIImage *baseImage;
 @property(nonatomic,weak) UIView *imageViewToHide; // 面纱接管底图时藏起，防半透明区双重合成
 @property(nonatomic) CGFloat baseShadowOpacity;    // 接管底图时同步 imageView 阴影（冻结为 0）
 // 标注增删/底图/壳图变化后同步接管状态；接管开关翻转时整层
 // 重绘（脏区条带只够增量，接管首帧必须整幅画底图）。
 - (void)syncBaseVisibility;
-- (void)invalidateVeilFully; // 换壳/换底图整层失效，旧形状不残留
+- (void)invalidateVeilFully; // 模式翻转/裁切/撤销整层失效
+// 换壳定向失效：旧洞（旧归一化坐标）+ 新洞（已随标注映射到
+// 新壳）+ 新旧壳屏幕区包围盒，只重绘这些区域；旧洞区域被新
+// 面纱覆盖，不残留。接管模式/此前无面纱/旧壳为空时 backing
+// 内容不可增量复用，自动整层失效兜底。
+- (void)invalidateVeilFromOldHoleRects:(NSArray<NSValue *> *)oldHoles
+                          toNewHoleRects:(NSArray<NSValue *> *)newHoles
+                         oldQuadNormalized:(NSArray<NSNumber *> *)oldQuad
+                         newQuadNormalized:(NSArray<NSNumber *> *)newQuad
+                               hadOldShell:(BOOL)hadOldShell;
 @end
 
 @interface STCanvasView : UIView
 @property(nonatomic,weak) id<STCanvasViewDelegate> delegate;
 @property(nonatomic,weak) STHighlightVeilView *veilView;
+@property(nonatomic) BOOL suppressNextVeilForward; // 换壳定向失效时吞掉一次整层转发
 @property(nonatomic,strong) NSMutableArray<STEditorAnnotation *> *annotations;
 @property(nonatomic) STTool tool;
 @property(nonatomic,strong) UIColor *strokeColor;
@@ -1459,8 +1514,14 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     [super setNeedsDisplay];
     // 接管状态先同步（高亮增删可能翻转面纱是否自己画底图），
     // 再转发脏区；删光高亮且面纱 backing 本就透明时也要同步，
-    // 否则 imageView 被藏着回不来、底图消失。
+    // 否则 imageView 被藏着回不来、底图消失。换壳提交时面纱已
+    // 按旧洞/新洞/新壳定向失效，吞掉这一次整层转发，免定向
+    // 失效被整层重绘覆盖（旧洞残留靠定向覆盖，不靠整层）。
     [self.veilView syncBaseVisibility];
+    if (self.suppressNextVeilForward) {
+        self.suppressNextVeilForward = NO;
+        return;
+    }
     if ([self veilNeedsForward]) [self.veilView setNeedsDisplay];
 }
 - (void)setNeedsDisplayInRect:(CGRect)rect {
@@ -2598,17 +2659,22 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     self.layer.shadowPath = nil;
     [self setNeedsDisplay];
 }
+// 壳/底图 setter 只清色调缓存+同步模式/mask，不整层失效：
+// 失效范围由调用方决定（换壳定向旧洞/新洞/新壳，撤销/裁切
+// 整层）。旧版 setter 各整层失效一次，定向失效无从落地。
 - (void)setShellImage:(UIImage *)shellImage {
     if (_shellImage == shellImage) return;
     _shellImage = shellImage;
+    _tintImage = nil;
+    _tintShell = nil;
+    _tintPixelSize = CGSizeZero;
+    self.layer.shadowPath = nil;
     [self syncBaseVisibility];
-    [self invalidateVeilFully];
 }
 - (void)setBaseImage:(UIImage *)baseImage {
     if (_baseImage == baseImage) return;
     _baseImage = baseImage;
     [self syncBaseVisibility];
-    [self invalidateVeilFully];
 }
 - (BOOL)hasHighlight {
     if ([self.canvas activeHighlightAnnotation]) return YES;
@@ -2616,12 +2682,32 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         if (annotation.kind == STAnnotationKindHighlight) return YES;
     return NO;
 }
-// 接管条件：有高亮，且底图带 alpha 或含壳（普通叠加保不住
-// alpha/壳色调公式）。不透明无壳底图不接管，旧纯面纱叠加足够。
+// 接管条件：有高亮、无壳、底图带 alpha（半透明原图 atop 才
+// 逐像素保真）。含壳时走色调叠加+底图 alpha mask：截图不透明
+// 处与 atop 公式一致，壳外透明区 mask 0 不留灰，backing 不存
+// 底图，换壳定向失效才成立。不透明无壳走黑面纱叠加。
 - (BOOL)needsBaseTakeover {
     if (![self hasHighlight] || !self.baseImage.CGImage) return NO;
-    return self.shellImage.CGImage != nil ||
+    return !self.shellImage.CGImage &&
            STEditorImageHasAlpha(self.baseImage);
+}
+// 含壳叠加时 mask = 底图 alpha：面纱只落在底图有像素处。
+- (void)syncAlphaMask {
+    BOOL masked = [self hasHighlight] && self.shellImage.CGImage &&
+        self.baseImage.CGImage && !_baseTakeover;
+    if (!masked) {
+        if (self.layer.mask) self.layer.mask = nil;
+        return;
+    }
+    CALayer *mask = self.layer.mask;
+    if (!mask) {
+        mask = [CALayer layer];
+        mask.contentsGravity = kCAGravityResize;
+        self.layer.mask = mask;
+    }
+    mask.frame = self.bounds;
+    if (mask.contents != (__bridge id)self.baseImage.CGImage)
+        mask.contents = (__bridge id)self.baseImage.CGImage;
 }
 - (void)syncBaseVisibility {
     BOOL takeover = [self needsBaseTakeover];
@@ -2630,6 +2716,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 重建/恢复快照后 imageViewToHide 可能刚接上）。
         if (self.imageViewToHide.hidden != takeover)
             self.imageViewToHide.hidden = takeover;
+        [self syncAlphaMask];
         return;
     }
     _baseTakeover = takeover;
@@ -2638,9 +2725,86 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     // 面纱透明无阴影，阴影归 imageView。clipsToBounds 必须关，
     // 否则阴影被 bounds 裁掉；drawRect 本就只画 bounds 内。
     self.layer.shadowOpacity = takeover ? self.baseShadowOpacity : 0.0f;
+    [self syncAlphaMask];
     // 翻转首帧整幅重绘：接管要整幅画底图+面纱，退出要整幅清
     // 掉 backing 里的底图残留，脏区条带都不够。
     [self setNeedsDisplay];
+}
+// 换壳定向失效：只重绘旧洞+新洞+新旧屏幕区包围盒（外扩壳边
+// 余量）。旧洞区域被新面纱覆盖清掉，新洞透亮，其余 backing
+// 色调与新壳同口径（壳外透明/同背景时不变）。接管模式、此前
+// 无面纱、旧壳为空（黑面纱转色调）时增量不可复用，整层兜底。
+- (void)invalidateVeilFromOldHoleRects:(NSArray<NSValue *> *)oldHoles
+                          toNewHoleRects:(NSArray<NSValue *> *)newHoles
+                         oldQuadNormalized:(NSArray<NSNumber *> *)oldQuad
+                         newQuadNormalized:(NSArray<NSNumber *> *)newQuad
+                               hadOldShell:(BOOL)hadOldShell {
+    _tintImage = nil;
+    _tintShell = nil;
+    _tintPixelSize = CGSizeZero;
+    self.layer.shadowPath = nil;
+    [self syncBaseVisibility];
+    if (_baseTakeover || !_showingVeil || !hadOldShell ||
+        !newHoles.count ||
+        !self.shellImage.CGImage || CGRectIsEmpty(self.bounds)) {
+        [self setNeedsDisplay];
+        return;
+    }
+    // 壳背景不透明（素材自带背景图）时色调铺满整幅，换素材
+    // 背景色调处处可能变，定向区域外会留旧背景色调——整层
+    // 兜底。壳外透明的素材色调只在壳身/屏幕区，定向成立。
+    STEditorImageSampler *shellSampler =
+        [[STEditorImageSampler alloc] initWithImage:self.shellImage];
+    CGRect corners[4] = {CGRectMake(0, 0, 0.08, 0.08),
+                         CGRectMake(0.92, 0, 0.08, 0.08),
+                         CGRectMake(0, 0.92, 0.08, 0.08),
+                         CGRectMake(0.92, 0.92, 0.08, 0.08)};
+    for (int i = 0; i < 4; i++) {
+        UIColor *corner =
+            [shellSampler averageColorInNormalizedRect:corners[i]];
+        CGFloat alpha = 0;
+        [corner getRed:NULL green:NULL blue:NULL alpha:&alpha];
+        if (alpha > 0.05) {
+            [self setNeedsDisplay];
+            return;
+        }
+    }
+    CGSize size = self.bounds.size;
+    CGFloat pad = MAX(24.0, MIN(size.width, size.height) * 0.06);
+    NSMutableArray<NSValue *> *rects = [NSMutableArray array];
+    for (NSArray<NSValue *> *holes in @[oldHoles ?: @[], newHoles ?: @[]])
+        for (NSValue *value in holes) {
+            CGRect hole = STRectToCanvas(
+                CGRectStandardize(value.CGRectValue), size);
+            if (!CGRectIsEmpty(hole))
+                [rects addObject:[NSValue valueWithCGRect:
+                    CGRectInset(hole, -pad, -pad)]];
+        }
+    for (NSArray<NSNumber *> *quad in @[oldQuad ?: @[], newQuad ?: @[]]) {
+        if (quad.count < 8) continue;
+        CGFloat minX = 1, maxX = 0, minY = 1, maxY = 0;
+        for (int i = 0; i < 4; i++) {
+            minX = MIN(minX, quad[2 * i].doubleValue);
+            maxX = MAX(maxX, quad[2 * i].doubleValue);
+            minY = MIN(minY, quad[2 * i + 1].doubleValue);
+            maxY = MAX(maxY, quad[2 * i + 1].doubleValue);
+        }
+        CGRect screen = CGRectMake(minX * size.width, minY * size.height,
+                                   (maxX - minX) * size.width,
+                                   (maxY - minY) * size.height);
+        // 外扩屏幕区 18% 覆盖壳边/侧键色调变化带。
+        [rects addObject:[NSValue valueWithCGRect:CGRectInset(
+            screen, -screen.size.width * 0.18 - pad,
+            -screen.size.height * 0.18 - pad)]];
+    }
+    if (!rects.count) {
+        [self setNeedsDisplay];
+        return;
+    }
+    for (NSValue *value in rects) {
+        CGRect rect = CGRectIntersection(value.CGRectValue, self.bounds);
+        if (!CGRectIsEmpty(rect)) [self setNeedsDisplayInRect:rect];
+    }
 }
 // 壳色调图按 backing 像素尺寸缓存一张：长边封顶 2048、且不超
 // 壳图本身像素（底图预览本就限宽，色调图再大只是白占内存；
@@ -2679,9 +2843,17 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         self.layer.shadowOpacity = 0.0f;
         self.layer.shadowRadius = 18;
         self.layer.shadowOffset = CGSizeMake(0, 7);
-        self.contentMode = UIViewContentModeRedraw;
+        // ScaleToFill：换壳 bounds 尺寸变化时 backing 按归一化
+        // 坐标拉伸（洞位置随之对齐新 bounds），定向失效只重绘
+        // 旧洞/新洞/屏幕区；Redraw 会在 bounds 变化时整层重绘，
+        // 定向失效被覆盖。旋转等大尺寸变化画布整层转发兜底。
+        self.contentMode = UIViewContentModeScaleToFill;
     }
     return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.layer.mask) self.layer.mask.frame = self.bounds;
 }
 // 洞外裁剪（逐洞 EOClip 排除，多洞重叠取并集），调用方已
 // SaveGState 并先 ClipToRect 脏区。裁剪 AA 即洞边过渡。
@@ -2749,6 +2921,19 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                 [UIColor colorWithWhite:0 alpha:veil].CGColor);
             CGContextFillRect(ctx, self.bounds);
         }
+        CGContextRestoreGState(ctx);
+        return;
+    }
+    // 含壳叠加：脏区已 Clear，只画洞外壳色调图（alpha=浓度），
+    // 底图在 imageView、alpha 由 mask 裁剪，与 atop 公式一致
+    // （见 needsBaseTakeover）。色调图生成失败退黑面纱叠加。
+    UIImage *overlayTint = [self shellTintImageForBoundsSize:size];
+    if (overlayTint) {
+        CGContextSaveGState(ctx);
+        CGContextClipToRect(ctx, rect);
+        [self clipOutsideHoles:highlights size:size];
+        [overlayTint drawInRect:self.bounds
+                      blendMode:kCGBlendModeNormal alpha:veil];
         CGContextRestoreGState(ctx);
         return;
     }
@@ -2977,10 +3162,8 @@ static BOOL STEditorFrameGeometry(UIImage *shell, STQuad quad,
     }
     CGRect content = CGRectMake(0, 0, 1, 1);
     double qw = maxX - minX, qh = maxY - minY;
-    // 长截图素材全屏比例差大时合成走 aspect-fit 居中（见
-    // STCompositeScrollshot），内容矩形按区域套壳同口径记录，
-    // 标注映射才跟得上；调用方以 identifier 判长截图素材时
-    // 传 region=YES 进来（见套壳入口 effectiveRegion）。
+    // 长截图素材全屏壳自适应不走这里（套壳入口先按自适应几何
+    // 记录）；这里只剩区域套壳 aspect-fit 内容矩形与整屏原壳。
     if (region && qw > 0 && qh > 0) {
         // 与 STCompositeRegion 同口径：比例差 >1% 才 aspect-fit 居中，
         // 否则原图直接贴合 quad（内容占满）。
@@ -4470,6 +4653,7 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.veilView.imageViewToHide = self.imageView;
     self.veilView.baseImage = self.baseImage;
     self.veilView.shellImage = self.framedShellImage; // 恢复快照先于建视图时也不丢
+    [self.veilView setNeedsDisplay]; // 首帧面纱（setter 不再整层失效）
     [self.stageView addSubview:self.canvas];
     self.zoomBadge = [[UILabel alloc] init];
     self.zoomBadge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
@@ -5784,7 +5968,8 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.sampler = snapshot.sampler ?: [[STEditorImageSampler alloc] initWithImage:self.baseImage];
     self.canvas.sampler = self.sampler;
     self.canvas.baseImage = self.baseImage;
-    [self.canvas.annotations setArray:STCopyAnnotations(snapshot.annotations)];
+    [self.canvas.annotations setArray:
+        STEditorDedupeAnnotations(STCopyAnnotations(snapshot.annotations))];
     self.canvas.selectedIndex = -1;
     self.imageView.image = self.baseImage;
     self.veilView.baseImage = self.baseImage; // 标注已换，同步接管状态
@@ -5913,6 +6098,8 @@ static const NSInteger kSTEditorUndoHeavyImageLimit = 6;
     for (NSUInteger i = 0; i < a.annotations.count; i++) {
         STEditorAnnotation *x = a.annotations[i], *y = b.annotations[i];
         if (x.kind != y.kind || x.shapeKind != y.shapeKind ||
+            !((x.identifier == y.identifier) ||
+              [x.identifier isEqualToString:y.identifier ?: @""]) ||
             x.sequenceNumber != y.sequenceNumber ||
             !CGPointEqualToPoint(x.start, y.start) ||
             !CGPointEqualToPoint(x.end, y.end) ||
@@ -6441,10 +6628,13 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             // 底图整批活在画布时（有高亮套壳），画布逆映射即全集
             // （含套壳后增删改），再合并套壳前标注会重复/复活已删。
             STEditorSnapshot *merged = [self copyOfSnapshot:snapshot];
-            merged.annotations = self.annotationsCarriedThroughFrame
+            // 身份去重兜底：标记判断与标注来源不一致时，同一高亮
+            // 在快照与画布各一份也不会合并出两个洞。
+            merged.annotations = STEditorDedupeAnnotations(
+                self.annotationsCarriedThroughFrame
                 ? mapped
                 : [STCopyAnnotations(snapshot.annotations)
-                    arrayByAddingObjectsFromArray:mapped];
+                    arrayByAddingObjectsFromArray:mapped]);
             merged.annotationsCarriedThroughFrame = NO;
             snapshot = merged;
         }
@@ -6505,6 +6695,14 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     NSArray<STEditorAnnotation *> *sourceAnnotations = switching
         ? STCopyAnnotations(switchSource.annotations) : nil;
     NSArray<NSNumber *> *oldQuad = switching ? self.frameQuadNormalized : nil;
+    // 旧高亮洞（当前画布归一化坐标）：提交后定向失效旧洞区域，
+    // 新面纱覆盖清掉，不整层重绘也不残留旧洞白块。
+    NSMutableArray<NSValue *> *oldHoleRects = [NSMutableArray array];
+    for (STEditorAnnotation *annotation in currentAnnotations)
+        if (annotation.kind == STAnnotationKindHighlight)
+            [oldHoleRects addObject:
+                [NSValue valueWithCGRect:annotation.rect]];
+    BOOL hadOldShell = self.framedShellImage.CGImage != nil;
     CGRect oldContentRect = switching ? self.frameContentRect
                                       : CGRectMake(0, 0, 1, 1);
     CGSize framedSize = self.baseImage.size;
@@ -6556,6 +6754,9 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 annotations = carriedBefore ? mapped
                     : [sourceAnnotations arrayByAddingObjectsFromArray:mapped];
             }
+            // 身份去重：同一标注快照/画布各一份只留最新一份，
+            // 高亮洞随标注映射到新壳只有一个，不残留旧洞。
+            annotations = STEditorDedupeAnnotations(annotations);
             NSError *frameError = nil;
             STActiveFrame *selection = nil;
             UIImage *shell = nil;
@@ -6624,45 +6825,41 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             CGRect newContentRect = CGRectMake(0, 0, 1, 1);
             UIImage *veilShell = nil; // 高亮面纱用壳图（与合成图同方向对齐）
             if (haveShell) {
-                // 长截图素材全屏比例差大时合成 aspect-fit 居中，
-                // 几何内容矩形须同口径（region 语义），标注映射
-                // 才不按拉满口径错位；阈值与 STCompositeScrollshot
-                // 的 12% 一致。
-                BOOL effectiveRegion = region;
+                // 长截图素材全屏比例差大时壳自适应原图（延伸段
+                // 拉伸、内容贴满屏幕区）：几何按自适应输出口径记
+                // （内容矩形单位方），面纱壳图也换自适应后的壳身，
+                // 标注映射/高亮色调才与成品对齐，不按旧壳比例错位。
+                BOOL adapted = NO;
                 if (!region && resolvedIdentifier.length) {
                     STScrollshotLayout ssLayout;
+                    CGSize shellPixelSize = CGSizeMake(
+                        CGImageGetWidth(shell.CGImage),
+                        CGImageGetHeight(shell.CGImage));
                     if (STScrollshotLayoutForIdentifier(resolvedIdentifier,
-                            CGSizeMake(CGImageGetWidth(shell.CGImage),
-                                       CGImageGetHeight(shell.CGImage)),
-                            &ssLayout)) {
-                        double qMinX = quad.p[0].x, qMaxX = quad.p[0].x;
-                        double qMinY = quad.p[0].y, qMaxY = quad.p[0].y;
-                        for (int i = 1; i < 4; i++) {
-                            qMinX = MIN(qMinX, quad.p[i].x);
-                            qMaxX = MAX(qMaxX, quad.p[i].x);
-                            qMinY = MIN(qMinY, quad.p[i].y);
-                            qMaxY = MAX(qMaxY, quad.p[i].y);
-                        }
-                        double quadAspect = (qMaxX - qMinX) /
-                                            MAX(1.0, qMaxY - qMinY);
-                        double shotAspect = sourceSize.width /
-                                            MAX(1.0, sourceSize.height);
-                        if (fabs(shotAspect - quadAspect) / quadAspect > 0.12)
-                            effectiveRegion = YES;
+                            shellPixelSize, &ssLayout) &&
+                        STScrollshotAdaptedQuadNormalized(
+                            sourceSize, shellPixelSize, quad, ssLayout,
+                            &newQuad)) {
+                        adapted = YES;
+                        newContentRect = CGRectMake(0, 0, 1, 1);
+                        veilShell = STScrollshotAdaptedShellImage(
+                            sourceSize, shell, quad, ssLayout) ?: shell;
                     }
                 }
-                STEditorFrameGeometry(shell, quad, sourceSize,
-                                      effectiveRegion,
-                                      &newQuad, &newContentRect);
-                // 合成层横竖不一致时会把壳转横，面纱壳图按同一
-                // 判定/方向转，色调图才与底图壳本体对齐。
-                veilShell = shell;
-                STQuad veilQuad = quad;
-                STRotateShellForAspect(
-                    sourceSize.width / MAX(1.0, sourceSize.height),
-                    &veilShell, &veilQuad,
-                    UIDevice.currentDevice.orientation ==
-                        UIDeviceOrientationLandscapeRight);
+                if (!adapted) {
+                    STEditorFrameGeometry(shell, quad, sourceSize,
+                                          region,
+                                          &newQuad, &newContentRect);
+                    // 合成层横竖不一致时会把壳转横，面纱壳图按同一
+                    // 判定/方向转，色调图才与底图壳本体对齐。
+                    veilShell = shell;
+                    STQuad veilQuad = quad;
+                    STRotateShellForAspect(
+                        sourceSize.width / MAX(1.0, sourceSize.height),
+                        &veilShell, &veilQuad,
+                        UIDevice.currentDevice.orientation ==
+                            UIDeviceOrientationLandscapeRight);
+                }
             }
             BOOL carryAnnotations = hasHighlight && newQuad.count >= 8;
             NSArray<STEditorAnnotation *> *bakeAnnotations =
@@ -6846,10 +7043,26 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 strong.frameJob = job;
                 [strong.view setNeedsLayout];
                 [strong.view layoutIfNeeded];
-                // 布局定版后整层失效面纱：bounds/壳图/底图全是新壳
-                // 口径，色调图按新壳重算，旧壳形状不残留。
-                [strong.veilView invalidateVeilFully];
+                // 布局定版后定向失效面纱：新洞已随标注映射到新壳，
+                // 只重绘旧洞+新洞+新旧屏幕区，旧洞被新面纱覆盖
+                // 不残留，不整层重绘。画布整层失效的转发吞掉一次，
+                // 免定向失效被覆盖。无高亮时面纱本透明，定向方法
+                // 内部整层兜底清残影。
+                NSMutableArray<NSValue *> *newHoleRects =
+                    [NSMutableArray array];
+                for (STEditorAnnotation *annotation in
+                         carriedAnnotations ?: @[])
+                    if (annotation.kind == STAnnotationKindHighlight)
+                        [newHoleRects addObject:
+                            [NSValue valueWithCGRect:annotation.rect]];
+                strong.canvas.suppressNextVeilForward = YES;
                 [strong.canvas setNeedsDisplay];
+                [strong.veilView
+                    invalidateVeilFromOldHoleRects:oldHoleRects
+                                      toNewHoleRects:newHoleRects
+                                     oldQuadNormalized:oldQuad
+                                     newQuadNormalized:newQuad
+                                           hadOldShell:hadOldShell];
                 [strong refreshBusyState];
                 [strong runFrameFullJob:job version:framedVersion];
             });
