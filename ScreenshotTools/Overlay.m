@@ -1894,11 +1894,11 @@ static void STFVRegisterCV(UICollectionView *cv) {
     if (!cv) return;
     if (!gSTFVCVs) gSTFVCVs = [NSHashTable weakObjectsHashTable];
     [gSTFVCVs addObject:cv];
-    // 原生上色只在展开瞬间对当时 visibleCells 做一遍；reload
-    // 后重建的原生格 tint 没人设，模板图继承 window 蓝色，
-    // 没开启也全蓝。CV tint 兜底成未开启色：重建格默认灰，
-    // 开启格展开遍仍被原生显式刷成开启色，不受影响。
-    cv.tintColor = STFVNotIsOnColor();
+    // 不再给 CV 刷未开启灰 tint：2027-01-03 群友 14PM
+    // iOS 16.5 反馈 arc 图标全变灰——原生格模板图继承
+    // CV tint，咱们无条件刷灰把原生彩色/开启色全压灰。
+    // reload 后原生格偶发全蓝是旧问题，宁可留它也不能
+    // 把人家整个 arc 刷灰；咱们格子自带 tint 不受影响。
     if (!objc_getAssociatedObject(cv, &STFVRegisteredKey)) {
         objc_setAssociatedObject(cv, &STFVRegisteredKey, @YES,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1987,9 +1987,15 @@ static NSDictionary *STFVParseArcList(id dataSource,
         if (idx == NSNotFound) idx = [names indexOfObject:iconName];
         if (idx != NSNotFound) ours[@(i)] = @(idx);
     }
-    // 大半元素解不出名 = 步长/偏移假设不对，整包放弃走旧判定，
-    // 绝不拿错位数据换格子。
+    // 大半元素解不出名 = 步长/偏移假设不对，整包放弃，
+    // 绝不拿错位数据换格子。分类字节出现 0/1 以外的值
+    // 同样是布局对不上（别的 iOS/floatingView 版本步长
+    // 不同），整包放弃走透传，不污染原生弧。
     if (count > 0 && decoded * 2 < (NSInteger)count) return nil;
+    for (uint64_t i = 0; i < count; i++) {
+        uint8_t *elem = (uint8_t *)buffer + 0x20 + i * 56;
+        if (elem[48] > 1) return nil;
+    }
     // 工具弧判定不只认 +48 分类字节：咱们格子已在弧里、或
     // 弧里有主人保存名单里的名字（原生把 st_* 过滤掉时弧里
     // 只剩原生已选工具），都必然是工具弧。旧版只认分类字节，
@@ -2057,6 +2063,12 @@ static NSInteger STFVCountHook(id self, SEL _cmd,
     NSInteger original = gSTFVOrigCount
         ? gSTFVOrigCount(self, _cmd, cv, section) : 0;
     if (section != 0 || !cv) return original;
+    // 没选咱们任何工具时纯透传：不注册 CV、不解析
+    // arcList、不加格。群友 16.5 反馈「arc 不添加你的
+    // 工具也呼不出来」——钩子无条件介入本身就是嫌疑，
+    // 没选就必须跟没装咱们一样。已选名单走 0.25s TTL
+    // 缓存，高频调用不读文件。
+    if (STFVSelectedToolIndexes().count == 0) return original;
     STFVRegisterCV(cv);
     objc_setAssociatedObject(cv, &STFVNativeKey, @(original),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2089,9 +2101,12 @@ static NSInteger STFVCountHook(id self, SEL _cmd,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (toolArc && ours.count == 0 && STMasterEnabled())
             extras = (NSInteger)STFVSelectedToolIndexes().count;
-    } else if (mode == 1 && STMasterEnabled()) {
-        extras = (NSInteger)STFVSelectedToolIndexes().count;
     }
+    // 解析失败绝不靠旧 mode 残留加格：同一 CV 先开工具弧
+    // 再开应用弧，mode=1 残留会给应用弧尾部加空格子
+    // （视频里一排灰圈），原生 cellForItem 越界只能给
+    // 空白灰格。解析不过就原样返回，宁可咱们工具不显示
+    // 也不污染原生弧。
     NSString *sig = [NSString stringWithFormat:
         @"count %ld mode %ld extras %ld info %@",
         (long)original, (long)mode, (long)extras,
@@ -2164,8 +2179,9 @@ static UICollectionViewCell *STFVCellHook(id self, SEL _cmd,
         if (toolBox && indexPath.item < native)
             return STFVDequeueToolCell(cv, indexPath,
                                        toolBox.integerValue, native);
-        if (STFVMode(cv) == 1 && indexPath.item >= native &&
-            !(info && [info[@"ours"] count] > 0)) {
+        if (info && [info[@"toolArc"] boolValue] &&
+            indexPath.item >= native &&
+            [info[@"ours"] count] == 0) {
             NSArray<NSNumber *> *selected = STFVSelectedToolIndexes();
             NSInteger slot = indexPath.item - native;
             if (slot < (NSInteger)selected.count)
@@ -2179,6 +2195,7 @@ static UICollectionViewCell *STFVCellHook(id self, SEL _cmd,
     // arcList 解析失败才走旧的图标判定，且每次都判（不缓存
     // 一次定终身）：判成工具弧后补格，判成应用弧就撤补格。
     if (indexPath.section == 0 && cell &&
+        STFVSelectedToolIndexes().count > 0 &&
         !objc_getAssociatedObject(cv, &STFVArcInfoKey)) {
         NSInteger judged = STFVClassifyCell(cell);
         if (judged != 0 && judged != STFVMode(cv)) {

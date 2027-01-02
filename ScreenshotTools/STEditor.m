@@ -1398,43 +1398,47 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             ? annotation.color : STEditorAccentColor();
 
         CGFloat fs = STAnnotationFloorScale(annotation, size);
-        // 引线：A 四角连到 B 对应四角。边框/引线宽是图像 pt，
-        // 与标注同口径，放大看跟着变粗。
-        CGContextSaveGState(ctx);
-        CGContextSetStrokeColorWithColor(ctx, [accent colorWithAlphaComponent:0.85].CGColor);
-        CGContextSetLineWidth(ctx, 1.2 * fs);
-        // 圆形样式引线连正圆对角切点，方形连四角。A/B 都不要边框，只留引线（夕熙定）。
         BOOL circle = annotation.magnifierCircle;
-        CGFloat diag = 0.70710678;
-        CGPoint aCorners[4], bCorners[4];
+        // 方形恢复以前样子：A/B 边框 + 四角引线（边框在 B 图后画）。
+        // 圆形只要一条红色引线连到 B 圆上一点，不要红色圆圈/边框。
+        CGContextSaveGState(ctx);
         if (circle) {
             CGPoint ac = CGPointMake(CGRectGetMidX(aRect), CGRectGetMidY(aRect));
             CGPoint bc = CGPointMake(CGRectGetMidX(bRect), CGRectGetMidY(bRect));
-            CGFloat arx = aRect.size.width / 2.0, ary = aRect.size.height / 2.0;
-            CGFloat brx = bRect.size.width / 2.0, bry = bRect.size.height / 2.0;
-            aCorners[0] = CGPointMake(ac.x - arx * diag, ac.y - ary * diag);
-            aCorners[1] = CGPointMake(ac.x + arx * diag, ac.y - ary * diag);
-            aCorners[2] = CGPointMake(ac.x + arx * diag, ac.y + ary * diag);
-            aCorners[3] = CGPointMake(ac.x - arx * diag, ac.y + ary * diag);
-            bCorners[0] = CGPointMake(bc.x - brx * diag, bc.y - bry * diag);
-            bCorners[1] = CGPointMake(bc.x + brx * diag, bc.y - bry * diag);
-            bCorners[2] = CGPointMake(bc.x + brx * diag, bc.y + bry * diag);
-            bCorners[3] = CGPointMake(bc.x - brx * diag, bc.y + bry * diag);
+            CGFloat dx = bc.x - ac.x, dy = bc.y - ac.y;
+            CGFloat dist = hypot(dx, dy);
+            CGFloat ux = dist > 0.001 ? dx / dist : 0;
+            CGFloat uy = dist > 0.001 ? dy / dist : -1;
+            CGFloat ar = MIN(aRect.size.width, aRect.size.height) / 2.0;
+            CGFloat br = MIN(bRect.size.width, bRect.size.height) / 2.0;
+            CGPoint from = CGPointMake(ac.x + ux * ar, ac.y + uy * ar);
+            CGPoint to = CGPointMake(bc.x - ux * br, bc.y - uy * br);
+            CGContextSetStrokeColorWithColor(ctx, UIColor.systemRedColor.CGColor);
+            CGContextSetLineWidth(ctx, 1.2 * fs);
+            CGContextMoveToPoint(ctx, from.x, from.y);
+            CGContextAddLineToPoint(ctx, to.x, to.y);
+            CGContextStrokePath(ctx);
         } else {
-            aCorners[0] = CGPointMake(CGRectGetMinX(aRect), CGRectGetMinY(aRect));
-            aCorners[1] = CGPointMake(CGRectGetMaxX(aRect), CGRectGetMinY(aRect));
-            aCorners[2] = CGPointMake(CGRectGetMaxX(aRect), CGRectGetMaxY(aRect));
-            aCorners[3] = CGPointMake(CGRectGetMinX(aRect), CGRectGetMaxY(aRect));
-            bCorners[0] = CGPointMake(CGRectGetMinX(bRect), CGRectGetMinY(bRect));
-            bCorners[1] = CGPointMake(CGRectGetMaxX(bRect), CGRectGetMinY(bRect));
-            bCorners[2] = CGPointMake(CGRectGetMaxX(bRect), CGRectGetMaxY(bRect));
-            bCorners[3] = CGPointMake(CGRectGetMinX(bRect), CGRectGetMaxY(bRect));
+            CGContextSetStrokeColorWithColor(ctx, [accent colorWithAlphaComponent:0.85].CGColor);
+            CGContextSetLineWidth(ctx, 1.2 * fs);
+            CGPoint aCorners[4] = {
+                CGPointMake(CGRectGetMinX(aRect), CGRectGetMinY(aRect)),
+                CGPointMake(CGRectGetMaxX(aRect), CGRectGetMinY(aRect)),
+                CGPointMake(CGRectGetMaxX(aRect), CGRectGetMaxY(aRect)),
+                CGPointMake(CGRectGetMinX(aRect), CGRectGetMaxY(aRect))
+            };
+            CGPoint bCorners[4] = {
+                CGPointMake(CGRectGetMinX(bRect), CGRectGetMinY(bRect)),
+                CGPointMake(CGRectGetMaxX(bRect), CGRectGetMinY(bRect)),
+                CGPointMake(CGRectGetMaxX(bRect), CGRectGetMaxY(bRect)),
+                CGPointMake(CGRectGetMinX(bRect), CGRectGetMaxY(bRect))
+            };
+            for (NSInteger i = 0; i < 4; i++) {
+                CGContextMoveToPoint(ctx, aCorners[i].x, aCorners[i].y);
+                CGContextAddLineToPoint(ctx, bCorners[i].x, bCorners[i].y);
+            }
+            CGContextStrokePath(ctx);
         }
-        for (NSInteger i = 0; i < 4; i++) {
-            CGContextMoveToPoint(ctx, aCorners[i].x, aCorners[i].y);
-            CGContextAddLineToPoint(ctx, bCorners[i].x, bCorners[i].y);
-        }
-        CGContextStrokePath(ctx);
         CGContextRestoreGState(ctx);
 
         // B 区：A 区内容放大显示（阴影 + 裁剪 + 边框）。
@@ -1472,7 +1476,17 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 放大镜不受高亮影响：B 区放大图保持亮，不补盖面纱
         // （边框/引线本来就在面纱之上）。打码仍补盖，见上。
 
-        // A/B 无边框（圆形方形都不要红线框），只留上面的引线。
+        if (!circle) {
+            // 方形恢复以前样子：B 框 1.6、A 框 1.4，accent 色。
+            CGContextSaveGState(ctx);
+            CGContextSetStrokeColorWithColor(ctx, accent.CGColor);
+            CGContextSetLineWidth(ctx, 1.6 * fs);
+            CGContextStrokeRect(ctx, CGRectInset(bRect, 0.8 * fs, 0.8 * fs));
+            CGContextSetLineWidth(ctx, 1.4 * fs);
+            CGContextStrokeRect(ctx, CGRectInset(aRect, 0.7 * fs, 0.7 * fs));
+            CGContextRestoreGState(ctx);
+        }
+        // 圆形无边框/无红圈，只留上面一条红色引线。
 
         CGContextRestoreGState(ctx);
         return;

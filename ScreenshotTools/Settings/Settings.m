@@ -3364,7 +3364,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     if (section == 1)
         return @"涂鸦时按住停顿满设定时间，近似直线/方框/椭圆的笔画自动修正成标准图形，修正后继续移动可调终点；直接松手保留原笔迹。0秒按最短停顿0.1秒。";
     if (section == 2)
-        return @"圆形：A点选区域、B点放大缩小内容，A/B固定正圆不可拉椭圆，大小在编辑界面调。编辑界面长按放大镜工具键也可切换，与这里同步。放大镜不要边框，只留引线。";
+        return @"编辑界面长按放大镜工具可切换形状";
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -4621,8 +4621,12 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     CGRect b = self.view.bounds;
     CGFloat top = self.view.safeAreaInsets.top + 12;
     CGFloat margin = 16, gap = 12;
-    _enableLabel.frame = CGRectMake(margin, top, 160, 32);
-    _enableSwitch.frame = CGRectMake(b.size.width - margin - 52, top, 52, 32);
+    // 启用炫光文字与开关成组居中（夕熙定），不贴左右边。
+    CGFloat enableLabelW = ceil([_enableLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, 32)].width);
+    CGFloat enableGroupW = enableLabelW + 12 + 52;
+    CGFloat enableX = (b.size.width - enableGroupW) / 2.0;
+    _enableLabel.frame = CGRectMake(enableX, top, enableLabelW, 32);
+    _enableSwitch.frame = CGRectMake(enableX + enableLabelW + 12, top, 52, 32);
     top += 48;
     CGFloat cellW = (b.size.width - margin * 2 - gap * 2) / 3.0;
     CGFloat cellH = cellW * 0.92;
@@ -4802,13 +4806,14 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     CFPreferencesSetAppValue(ST_CARD_CORNER_RADIUS_KEY,
         (__bridge CFPropertyListRef)@(radius), ST_DOMAIN);
     CFPreferencesAppSynchronize(ST_DOMAIN);
-    // 实时预览：pt 数与样本卡片圆弧同步（样本高 34 按卡片高 106 等比缩）。
+    // 实时预览：pt 数与样本卡片圆弧同步（样本高按卡片高 106 等比缩）。
     UILabel *valueLabel = (UILabel *)[slider.superview viewWithTag:903];
     if (valueLabel)
         valueLabel.text = [NSString stringWithFormat:@"%dpt", (int)radius];
     UIView *preview = [slider.superview viewWithTag:902];
     if (preview)
-        preview.layer.cornerRadius = radius * 34.0 / 106.0;
+        preview.layer.cornerRadius =
+            radius * CGRectGetHeight(preview.bounds) / 106.0;
     STPost(ST_CHANGED);
 }
 - (void)cardBackgroundPreviewTapped:(id)sender {
@@ -4941,27 +4946,34 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
         cell.contentConfiguration = content;
         CGFloat radius = STActionCardCornerRadius();
         UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 188, 38)];
-        // 样本卡片可点：进背景颜色取色器（原背景颜色行已删）。
-        UIButton *preview = [UIButton buttonWithType:UIButtonTypeCustom];
-        preview.frame = CGRectMake(0, 2, 52, 34);
+        // 样本与上一行图标大小的预览图标同尺寸（26pt × 当前图标缩放），
+        // 在同样的 38pt 槽位里居中；外层按钮保留整槽点按进背景颜色取色器。
+        UIButton *previewButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        previewButton.frame = CGRectMake(0, 0, 38, 38);
+        previewButton.accessibilityLabel = @"背景颜色";
+        [previewButton addTarget:self action:@selector(cardBackgroundPreviewTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
+        CGFloat previewSize = 26.0 * STButtonIconScale();
+        UIView *preview = [[UIView alloc] initWithFrame:CGRectMake(
+            (38.0 - previewSize) / 2.0, (38.0 - previewSize) / 2.0,
+            previewSize, previewSize)];
         preview.tag = 902;
+        preview.userInteractionEnabled = NO;
         preview.backgroundColor = STActionCardBackgroundColor();
-        preview.layer.cornerRadius = radius * 34.0 / 106.0;
+        preview.layer.cornerRadius = radius * previewSize / 106.0;
         preview.layer.cornerCurve = kCACornerCurveContinuous;
         preview.layer.borderWidth = 0.5;
         preview.layer.borderColor = UIColor.separatorColor.CGColor;
-        preview.accessibilityLabel = @"背景颜色";
-        [preview addTarget:self action:@selector(cardBackgroundPreviewTapped:)
-          forControlEvents:UIControlEventTouchUpInside];
-        [box addSubview:preview];
-        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(56, 3, 86, 32)];
+        [previewButton addSubview:preview];
+        [box addSubview:previewButton];
+        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(40, 3, 98, 32)];
         slider.minimumValue = 0;
         slider.maximumValue = 36;
         slider.value = (float)radius;
         [slider addTarget:self action:@selector(cardCornerRadiusSliderChanged:)
          forControlEvents:UIControlEventValueChanged];
         [box addSubview:slider];
-        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(144, 3, 44, 32)];
+        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(142, 3, 46, 32)];
         value.tag = 903;
         value.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
         value.textColor = UIColor.secondaryLabelColor;
