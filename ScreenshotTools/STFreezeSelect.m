@@ -1254,11 +1254,10 @@ static void STStoreSelection(CGRect rect) {
 - (void)applyAppearance;
 // 历史/OCR 面板打开时隐藏底部常驻条，面板关闭后恢复。
 - (void)setBottomBarHidden:(BOOL)hidden;
-// 底部截图键抓屏前按特殊功能开关藏卡：动作卡片/底部按键
-// 物理隐藏+抓屏排除双保险，选区框（压暗/边框/手柄）照常
-// 入镜；失败留在会话时 restore 恢复原显隐。
-- (void)prepareScreenshotChromeHideAction:(BOOL)hideAction
-                                   bottom:(BOOL)hideBottom;
+// 底部截图键抓屏前按「截图仅保留选区框」藏卡：动作卡片/
+// 底部按键物理隐藏+抓屏排除双保险，选区框（压暗/边框/
+// 手柄）照常入镜；失败留在会话时 restore 恢复原显隐。
+- (void)prepareScreenshotKeepFrameOnly;
 - (void)restoreScreenshotChrome;
 // 后台预生成当前炫光档位各图标 24 相位图进缓存（防重复，主线程只取快照）。
 - (void)prewarmGlowPhases;
@@ -1298,7 +1297,7 @@ static void STStoreSelection(CGRect rect) {
     NSUInteger _bottomBarButtonCount; // 实际显示的底部键数（设置开关后 1..6）
     BOOL _bottomBarPanelHidden;
     BOOL _bottomBarYielded;      // 选区贴近/动作卡片压进底部区域时底部条淡出让位
-    BOOL _shotHideAction, _shotHideBottom; // 截图藏卡中（布局/让位不许把卡显回来）
+    BOOL _shotKeepFrameOnly; // 截图仅保留选区框藏卡中（布局/让位不许把卡显回来）
     BOOL _barHiddenBeforeShot, _bottomHiddenBeforeShot; // 藏卡前原显隐，失败恢复用
     BOOL _glowPrewarmInFlight;   // 炫光相位预生成防重复
     CADisplayLink *_buttonGlowLink;   // 按键文字炫彩发光流动动画（会话结束停）
@@ -2045,7 +2044,7 @@ static const char STGlowOriginalImageKey;
         _buttonIconScale == _lastBottomScale &&
         _bottomBarYielded == _lastBottomYielded &&
         _bottomBarPanelHidden == _lastBottomPanelHidden &&
-        _bottomBar.hidden == (_shotHideBottom || _bottomBarPanelHidden))
+        _bottomBar.hidden == (_shotKeepFrameOnly || _bottomBarPanelHidden))
         return;
     _lastBottomFootprint = footprint;
     _lastBottomScale = _buttonIconScale;
@@ -2080,7 +2079,7 @@ static const char STGlowOriginalImageKey;
         v.alpha = 1.0;
         ((UIButton *)v).enabled = !_bottomBarYielded;
     }
-    _bottomBar.hidden = _shotHideBottom || _bottomBarPanelHidden;
+    _bottomBar.hidden = _shotKeepFrameOnly || _bottomBarPanelHidden;
     _bottomBar.userInteractionEnabled = !_bottomBarYielded;
     // 注意：不在此重置 _bottomBar.alpha——本方法每帧（layoutSubviews/
     // updateLayers）都会跑，重置会打断让位淡入淡出动画；alpha 只由
@@ -2098,7 +2097,7 @@ static const char STGlowOriginalImageKey;
     // 截图藏卡中冻结让位状态：动作卡片藏了会让判定以为
     // 不再压底部条，把底部条 alpha 淡回来/改 yielded，
     // 失败恢复时闪一下。抓完 restore 再重算。
-    if (_shotHideAction || _shotHideBottom) return;
+    if (_shotKeepFrameOnly) return;
     CGRect bb = [self bottomBarFrame];
     BOOL desired = NO;
     if (!_instant && _hasSel && !CGRectIsNull(bb)) {
@@ -2142,45 +2141,36 @@ static const char STGlowOriginalImageKey;
     if (!hidden) [self updateBottomBarYieldAnimated:YES];
 }
 
-- (void)prepareScreenshotChromeHideAction:(BOOL)hideAction
-                                   bottom:(BOOL)hideBottom {
-    if (_shotHideAction || _shotHideBottom) return; // 已在藏卡中不重记原显隐
-    _shotHideAction = hideAction;
-    _shotHideBottom = hideBottom;
-    if (hideAction) {
-        _barHiddenBeforeShot = _bar ? _bar.hidden : YES;
-        if (_bar) {
-            [_bar.layer removeAllAnimations];
-            _bar.hidden = YES;
-            // 物理隐藏之外再标抓屏排除：系统截屏/自抓屏任一
-            // 路径漏过隐藏帧，卡片也不入镜（阴影在 _bar 层上）。
-            STExcludeFromSnapshotRecursive(_bar);
-        }
+- (void)prepareScreenshotKeepFrameOnly {
+    if (_shotKeepFrameOnly) return; // 已在藏卡中不重记原显隐
+    _shotKeepFrameOnly = YES;
+    _barHiddenBeforeShot = _bar ? _bar.hidden : YES;
+    if (_bar) {
+        [_bar.layer removeAllAnimations];
+        _bar.hidden = YES;
+        // 物理隐藏之外再标抓屏排除：系统截屏/自抓屏任一
+        // 路径漏过隐藏帧，卡片也不入镜（阴影在 _bar 层上）。
+        STExcludeFromSnapshotRecursive(_bar);
     }
-    if (hideBottom) {
-        _bottomHiddenBeforeShot = _bottomBar ? _bottomBar.hidden : YES;
-        if (_bottomBar) {
-            [_bottomBar.layer removeAllAnimations];
-            _bottomBar.hidden = YES;
-            STExcludeFromSnapshotRecursive(_bottomBar);
-        }
+    _bottomHiddenBeforeShot = _bottomBar ? _bottomBar.hidden : YES;
+    if (_bottomBar) {
+        [_bottomBar.layer removeAllAnimations];
+        _bottomBar.hidden = YES;
+        STExcludeFromSnapshotRecursive(_bottomBar);
     }
 }
 - (void)restoreScreenshotChrome {
-    if (!_shotHideAction && !_shotHideBottom) return;
-    BOOL wasAction = _shotHideAction, wasBottom = _shotHideBottom;
-    _shotHideAction = NO;
-    _shotHideBottom = NO;
+    if (!_shotKeepFrameOnly) return;
+    _shotKeepFrameOnly = NO;
     // 抓屏排除标记不解除：框选层常态本就整树排除，卡片
     // 保持排除与会话常态一致，后续保存图不带卡。
-    if (wasBottom && _bottomBar)
+    if (_bottomBar)
         _bottomBar.hidden = _bottomHiddenBeforeShot;
-    if (wasAction && _bar)
+    if (_bar)
         _bar.hidden = _barHiddenBeforeShot;
     [self layoutBottomBar];
     // 藏前动作卡片本就隐藏的，恢复也不许 showBar 把它显出来。
-    if (_hasSel && !_instant &&
-        !(wasAction && _barHiddenBeforeShot)) [self showBar];
+    if (_hasSel && !_instant && !_barHiddenBeforeShot) [self showBar];
     else [self layoutBarAnimated:NO];
     [self updateBottomBarYieldAnimated:YES];
 }
@@ -2219,7 +2209,7 @@ static const char STGlowOriginalImageKey;
     _bg.hidden = (mode == STSnapStandard);
     _hasSel = NO; _sel = CGRectZero; _dragging = NO;
     _bottomBarYielded = NO; _bottomBarPanelHidden = NO;
-    _shotHideAction = NO; _shotHideBottom = NO; // 预建层领用不带上次截图藏卡态
+    _shotKeepFrameOnly = NO; // 预建层领用不带上次截图藏卡态
     _lastBottomFootprint = CGRectNull;
     if (_bottomBar) {
         _bottomBar.alpha = 1;
@@ -2590,7 +2580,7 @@ static const char STGlowOriginalImageKey;
 }
 
 - (void)showBar {
-    if (_shotHideAction) { if (_bar) _bar.hidden = YES; return; }
+    if (_shotKeepFrameOnly) { if (_bar) _bar.hidden = YES; return; }
     if (_instant || !_hasSel) { [self hideBar]; return; }
     if (!_bar) { [self buildBar]; [self applyAppearance]; }
     BOOL wasHidden = _bar.hidden;
@@ -4465,18 +4455,14 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (action == STActionScreenshotFull) {
         // 底部条「截图」例外（其余底部键全屏作用不变）：
         // 已拉框：整屏入镜带选区框，窗口保持可见直接截；特殊
-        // 功能两开关决定双卡进不进图——保留选区框开：只留选区
-        // 框（压暗/边框/手柄），动作卡片+底部按键不进图；只开
-        // 动作键隐藏：只藏动作卡片，底部按键照常入镜；都关：
-        // 旧口径选区框+双卡入镜。未拉框不变：纯净原生截图，
+        // 功能「截图仅保留选区框」开：只留选区框（压暗/边框/
+        // 手柄），动作卡片+底部按键不进图；关：旧口径选区框+
+        // 双卡入镜。未拉框不变：纯净原生截图，
         // 整窗隐藏等合成器下屏后再截，无压暗/底部条/贴图等
         // 任何工具画面，截后恢复贴图。
         BOOL withSelection = _cropView.hasSelection;
         BOOL keepFrameOnly = withSelection &&
             STScreenshotKeepSelectionFrameEnabled();
-        BOOL hideActionCard = withSelection && (keepFrameOnly ||
-            STHideActionCardInScreenshotEnabled());
-        BOOL hideBottomBar = keepFrameOnly;
         // 截图结果去向（套壳功能「截图结果」，与套壳结果同四档）：
         // 相册走下方系统原版截屏；粘贴板/相册与粘贴板/每次询问
         // 自抓屏交付（无系统左下预览），选区入镜口径不变。
@@ -4506,9 +4492,8 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             // 重标抓屏排除双保险，系统截屏/自抓屏任一路径漏过
             // 隐藏帧被藏的卡也不入镜；0.16s 等待期布局/让位/
             // showBar 藏卡守卫不许把卡显回来。四档去向共用此摆位。
-            if (hideActionCard || hideBottomBar)
-                [_cropView prepareScreenshotChromeHideAction:hideActionCard
-                                                       bottom:hideBottomBar];
+            if (keepFrameOnly)
+                [_cropView prepareScreenshotKeepFrameOnly];
             [CATransaction flush];
         } else {
             _window.hidden = YES;

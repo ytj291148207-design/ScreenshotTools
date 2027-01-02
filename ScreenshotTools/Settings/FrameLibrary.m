@@ -443,6 +443,16 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     // 同子页基类：显式清空父类 specifier 数组，不重写
     // getter 返回 @[]（父类 ivar 与 getter 不一致会闪退）。
     [self setSpecifiers:[NSMutableArray array]];
+    if (!self.regionModeConfigured) {
+        // 导航恢复裸 init：读上次出现时落盘的模式，区域页
+        // 不恢复成全屏页（选定/文件夹选长截图素材都认它）。
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        id saved = CFBridgingRelease(CFPreferencesCopyAppValue(
+            CFSTR("STFrameLibraryRegionMode"), ST_DOMAIN));
+        self.regionMode = [saved respondsToSelector:@selector(boolValue)]
+            && [saved boolValue];
+        self.regionModeConfigured = YES;
+    }
     self.title=self.regionMode?@"区域套壳":@"全屏套壳";
     STMigrateLegacyAssetFoldersIfNeeded();
     self.tableView.rowHeight=70;
@@ -523,6 +533,10 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // 落盘本页模式给导航恢复兜底（见 viewDidLoad）。
+    CFPreferencesSetAppValue(CFSTR("STFrameLibraryRegionMode"),
+        (__bridge CFPropertyListRef)@(self.regionMode), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
     // 系统长按竞争者摘死且每次出现重摘（同改名页口径）：
     // 父类可能在自己的 viewWillAppear 里把上下文菜单/拖放
     // 交互重新挂回，系统长按落父类按 indexPath 查空
@@ -586,11 +600,11 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    // 全屏/区域页只显示素材列表，不嵌套其他入口（长截图
-    // 素材入口在套壳选择页与全屏/区域平级，夕熙定）：第 0
-    // 组导入三行（区域页导入即选为区域素材），第 1 组内置
-    // + 自有素材。
-    return section==0 ? 3 : self.items.count+1;
+    // 第 0 组导入三行（区域页导入即选为区域素材）+ 长截图
+    // 素材文件夹一行（点进去选长截图素材，选定只写本页那
+    // 套）；第 1 组内置 + 自有素材。套壳选择页平级的长截图
+    // 素材入口只看不选，选择统一走这里的文件夹。
+    return section==0 ? 4 : self.items.count+1;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
@@ -709,12 +723,13 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
     UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *c=cell.defaultContentConfiguration;
     if (!path.section) {
-        NSArray<NSString *> *titles=@[@"只选 PNG，生成 CFG",@"导入 PNG + CFG",@"导入 ZIP 素材包"];
-        NSArray<NSString *> *subtitles=@[@"从相册或文件选图，手动拖动四角定位",@"同时选择同名或配对的 PNG 和 CFG",@"直接选 ZIP，自动列出里面所有套壳"];
-        NSArray<UIColor *> *tints=@[UIColor.systemBlueColor,UIColor.systemIndigoColor,UIColor.systemTealColor];
+        NSArray<NSString *> *titles=@[@"只选 PNG，生成 CFG",@"导入 PNG + CFG",@"导入 ZIP 素材包",@"长截图素材"];
+        NSArray<NSString *> *subtitles=@[@"从相册或文件选图，手动拖动四角定位",@"同时选择同名或配对的 PNG 和 CFG",@"直接选 ZIP，自动列出里面所有套壳",
+            self.regionMode?@"点进去选择，选定为区域套壳":@"点进去选择，选定为全屏套壳"];
+        NSArray<UIColor *> *tints=@[UIColor.systemBlueColor,UIColor.systemIndigoColor,UIColor.systemTealColor,UIColor.systemTealColor];
         c.text=titles[path.row];
         c.secondaryText=subtitles[path.row];
-        NSArray<NSString *> *importIcons=@[@"crop",@"folder",@"filezip"]; c.image=STSettingIconNamed(importIcons[path.row], 26.0);
+        NSArray<NSString *> *importIcons=@[@"crop",@"folder",@"filezip",@"folder"]; c.image=STSettingIconNamed(importIcons[path.row], 26.0);
         c.imageProperties.tintColor=tints[path.row];
         cell.accessoryView=STDisclosureAccessoryView();
     } else {
@@ -852,6 +867,17 @@ CGRect STSettingsFramePreviewSourceRect(UITableViewCell *cell,
         return;
     }
     if (path.section==1) { [self choose:path.row?self.items[path.row-1][@"id"]:ST_BUILTIN_ID completion:nil]; return; }
+    if (path.row == 3) {
+        // 长截图素材文件夹：进去可选，选定只写本页那套
+        // （全屏页写全屏、区域页写区域），与自有素材同口径。
+        STScrollshotFrameLibraryController *page =
+            [[STScrollshotFrameLibraryController alloc] init];
+        page.regionMode = self.regionMode;
+        page.browseOnly = NO;
+        page.modeConfigured = YES;
+        STPushSettingsChild(self, page, @"长截图素材");
+        return;
+    }
     if (path.row == 0) {
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"只选 PNG，生成 CFG" message:@"选择图片来源" preferredStyle:UIAlertControllerStyleActionSheet];
         [sheet addAction:[UIAlertAction actionWithTitle:@"从系统相册选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self pickPNGFromAlbum]; }]];

@@ -59,7 +59,7 @@
     },
     {
      "class": "DepictionMarkdownView",
-     "markdown": "- 联动fv分屏arc工具测试"
+     "markdown": "- 新增区域套壳单独素材\n- 新增可长按素材放大预览\n- 新增状态栏隐藏三场景开关\n- 新增截图仅保留选区框开关\n- 新增Sileo/Saily长按翻译卡片\n- 新增8项功能联动FV分屏的arc工具\n\n———————————————\n\n- 优化历史只进成品图\n- 优化编辑界面高亮逻辑\n- 优化编辑界面重绘画面思路\n- 优化长截图素材自适应原图\n- 优化编辑界面裁切逻辑方式\n- 优化插件设置项布局调整界面"
     },
     {
      "class": "DepictionSeparatorView"

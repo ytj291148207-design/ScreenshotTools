@@ -412,7 +412,6 @@ static inline void STMigrateAssetRootRenameIfNeeded(void) {
 #define ST_MASTER_KEY CFSTR("STPluginEnabled")
 #define ST_SILEO_SAILY_TRANSLATE_KEY CFSTR("STSileoSailyTranslate")
 #define ST_SCREENSHOT_KEEP_SELECTION_FRAME_KEY CFSTR("STScreenshotKeepSelectionFrame")
-#define ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY CFSTR("STHideActionCardInScreenshot")
 #define ST_REC_KEY CFSTR("STRecFrameEnabled")
 #define ST_REC_ASK_KEY CFSTR("STRecAskBGMEnabled")
 #define ST_REC_BGM_MUTE_KEY CFSTR("STRecBGMMuteOriginal")
@@ -1458,12 +1457,11 @@ static inline BOOL STSileoSailyTranslateEnabled(void) {
         return [value boolValue];
     return YES;
 }
-// 特殊功能两开关（默认关，夕熙定）：截图保留选区框开时，
+// 特殊功能开关（默认关，夕熙定）：截图仅保留选区框开时，
 // 选区中点底部截图键整屏入镜只留选区框（压暗/边框/手柄），
-// 动作卡片与底部按键不进图；动作键隐藏开时，选区截图只藏
-// 动作卡片、底部按键照常入镜。两开关都关保持旧口径（选区
-// 框+双卡入镜）。触发前现读偏好域，设置里拨完立即生效；
-// 偏好域无值退镜像、再退默认关。
+// 动作卡片与底部按键不进图；关时保持旧口径（选区框+双卡
+// 入镜）。触发前现读偏好域，设置里拨完立即生效；偏好域
+// 无值退镜像、再退默认关。
 static inline BOOL STScreenshotKeepSelectionFrameEnabled(void) {
     STSyncPreferences();
     id value = CFBridgingRelease(CFPreferencesCopyAppValue(
@@ -1471,14 +1469,6 @@ static inline BOOL STScreenshotKeepSelectionFrameEnabled(void) {
     if ([value isKindOfClass:NSNumber.class])
         return [value boolValue];
     return STFlag(ST_SCREENSHOT_KEEP_SELECTION_FRAME_KEY, NO);
-}
-static inline BOOL STHideActionCardInScreenshotEnabled(void) {
-    STSyncPreferences();
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
-        ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY, ST_DOMAIN));
-    if ([value isKindOfClass:NSNumber.class])
-        return [value boolValue];
-    return STFlag(ST_HIDE_ACTION_CARD_IN_SCREENSHOT_KEY, NO);
 }
 static inline BOOL STMasterEnabled(void) {
     // 总开关以偏好域为准，不走 STPreferenceBool 的共享镜像优先：

@@ -67,10 +67,33 @@ FOUNDATION_EXPORT void STStripSettingsViewLongPressCompetitors(
 FOUNDATION_EXPORT void STStripSettingsTableLongPressCompetitors(
     UITableView *table, UIGestureRecognizer *keepGesture);
 
+// 设置子页基类（实现与语义色/高亮在 Settings.m）：长截图
+// 素材页要从 FrameLibrary.m 推送，声明放这里共用。
+@interface STSettingsTableController : PSListController
+@end
+
 @interface STFrameLibraryController : PSListController
 // YES = 区域套壳素材选择页（套壳选择页「区域套壳」入口点进）：
 // 列表/导入/长按预览同全屏页，选定只写区域那套，不动全屏。
+// 列表内另有「长截图素材」文件夹行，点进去选长截图素材
+// 同样只写本页那套（全屏页写全屏、区域页写区域）。
 @property(nonatomic) BOOL regionMode;
+// 推送方是否已明确设定 regionMode。导航恢复按类名裸 init
+// 重建本页时为 NO，viewDidLoad 读上次落盘的模式兜底，
+// 免区域页恢复成全屏页、选定写错那套。
+@property(nonatomic) BOOL regionModeConfigured;
+@end
+
+@interface STScrollshotFrameLibraryController : STSettingsTableController
+// YES=从区域套壳列表的长截图素材文件夹点进，选定只写
+// 区域那套；NO=从全屏套壳列表的文件夹点进，写全屏那套。
+@property(nonatomic) BOOL regionMode;
+// YES=套壳选择页「长截图素材」入口点进：只能查看列表、
+// 长按放大预览，短按不选用、不写任何一套选定。
+@property(nonatomic) BOOL browseOnly;
+// 同上：推送方已明确设定模式；导航恢复裸 init 时读落盘
+// 模式兜底，无落盘时按只看处理，绝不误变可选择。
+@property(nonatomic) BOOL modeConfigured;
 @end
 
 @interface STFrameEditor : UIViewController
