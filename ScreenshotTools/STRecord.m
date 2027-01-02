@@ -593,7 +593,9 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 
 - (void)clearRegionState {
     [self hideRegionOverlay];
-    gSTRegionRecordModule = nil;
+    // gSTRegionRecordModule 不清：它是 hook 缓存/遍历找到的真
+    // 实例（或验过能触发的自建实例），留着下次区域录屏直接
+    // 拨，不用每次重新找；模块保活也防录屏被系统收掉。
     self.regionPending = NO;
     self.regionActive = NO;
     self.regionFramed = NO;
@@ -2735,7 +2737,7 @@ static id STCallObjectArg(id target, SEL sel, id arg) {
 // 对一个候选对象拨开关到指定态：已是目标态（倒计时中开/已停
 // 关）也算已触发。暂停/继续/结束都走这条，跟控制中心点录屏
 // 同一开关。
-static BOOL STSetRecordCandidate(id candidate, BOOL selected) {
+static BOOL STSetRecordCandidate(id candidate, BOOL selected, BOOL verify) {
     if (!candidate) return NO;
     SEL setSel = NSSelectorFromString(@"setSelected:");
     if (![candidate respondsToSelector:setSel])
@@ -2747,6 +2749,14 @@ static BOOL STSetRecordCandidate(id candidate, BOOL selected) {
             ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isSel) == selected)
             return YES;
         ((void (*)(id, SEL, BOOL))objc_msgSend)(candidate, setSel, selected);
+        // 自建实例必须验状态真翻过去：旧版 plain init 建的模块
+        // 内部管理器是空的，setSelected: 响应了却什么都不发生，
+        // 还报成功，最后 12 秒超时「自动开始失败」。验不过就
+        // 换下一个候选/类，不假装触发了。真实例（控制中心已有/
+        // hook 缓存）不验，免倒计时状态口径不同误判再拨回去。
+        if (verify && hasState &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isSel) != selected)
+            return NO;
         return YES;
     }
     for (NSString *name in @[@"toggleSelected", @"toggle"]) {
@@ -2756,13 +2766,16 @@ static BOOL STSetRecordCandidate(id candidate, BOOL selected) {
                 ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isSel) == selected)
                 return YES;
             ((void (*)(id, SEL))objc_msgSend)(candidate, sel);
+            if (verify && hasState &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isSel) != selected)
+                return NO;
             return YES;
         }
     }
     return NO;
 }
 // 实例 -> 候选链：内容模块优先，视图控制器垫底（它可能只改 UI）。
-static BOOL STSetRecordInstance(id instance, BOOL selected) {
+static BOOL STSetRecordInstanceVerify(id instance, BOOL selected, BOOL verify) {
     if (!instance) return NO;
     NSMutableArray *candidates = [NSMutableArray array];
     for (NSString *name in @[@"contentModule", @"module",
@@ -2776,70 +2789,235 @@ static BOOL STSetRecordInstance(id instance, BOOL selected) {
     // 非 VC 的先拨：模块本体 setSelected: 才是真触发录屏的那下。
     for (id candidate in candidates) {
         if ([candidate isKindOfClass:UIViewController.class]) continue;
-        if (STSetRecordCandidate(candidate, selected)) return YES;
+        if (STSetRecordCandidate(candidate, selected, verify)) return YES;
     }
     for (id candidate in candidates) {
         if (![candidate isKindOfClass:UIViewController.class]) continue;
-        if (STSetRecordCandidate(candidate, selected)) return YES;
+        if (STSetRecordCandidate(candidate, selected, verify)) return YES;
     }
     return NO;
+}
+static BOOL STSetRecordInstance(id instance, BOOL selected) {
+    return STSetRecordInstanceVerify(instance, selected, NO);
+}
+static BOOL STClassNameIsRecordModule(Class cls) {
+    NSString *name = NSStringFromClass(cls);
+    return [name containsString:@"ReplayKit"] ||
+           [name containsString:@"RecordScreen"] ||
+           [name containsString:@"ScreenCapture"] ||
+           [name containsString:@"ScreenRecording"];
+}
+static BOOL STObjectIsRecordModule(id obj) {
+    if (!obj) return NO;
+    NSString *identifier =
+        @"com.apple.replaykit.controlcenter.screencapture";
+    for (NSString *name in @[@"moduleIdentifier", @"identifier"]) {
+        id value = STCallObject(obj, NSSelectorFromString(name));
+        if ([value isKindOfClass:NSString.class] &&
+            [value isEqualToString:identifier])
+            return YES;
+    }
+    return STClassNameIsRecordModule([obj class]) &&
+        [obj respondsToSelector:NSSelectorFromString(@"setSelected:")];
+}
+// 运行时遍历找真实例：instanceForModuleIdentifier: 是 CCSupport
+// 给 CCUIModuleInstanceManager 加的分类方法，系统本身没有——
+// 旧版靠它取实例，没装 CCSupport 永远取不到，只能 plain init
+// 自建空模块假触发。改从 SBControlCenterController 出发遍历
+// ivar 图（跳过 UIView/CALayer 子树防爆炸，visited 防环），
+// 按 identifier / 类名认录屏模块实例。
+static id STFindRecordModule(id root, NSMutableSet *visited,
+                             NSInteger depth) {
+    if (!root || depth < 0 || visited.count > 4000) return nil;
+    NSValue *key = [NSValue valueWithPointer:(__bridge void *)root];
+    if ([visited containsObject:key]) return nil;
+    [visited addObject:key];
+    if (STObjectIsRecordModule(root)) return root;
+    if ([root isKindOfClass:NSDictionary.class]) {
+        id byID = root[@"com.apple.replaykit.controlcenter.screencapture"];
+        if (byID) return byID;
+        for (id value in [root allValues]) {
+            id found = STFindRecordModule(value, visited, depth - 1);
+            if (found) return found;
+        }
+        return nil;
+    }
+    if ([root isKindOfClass:NSArray.class] ||
+        [root isKindOfClass:NSSet.class]) {
+        for (id value in root) {
+            id found = STFindRecordModule(value, visited, depth - 1);
+            if (found) return found;
+        }
+        return nil;
+    }
+    if ([root isKindOfClass:NSString.class] ||
+        [root isKindOfClass:NSNumber.class] ||
+        [root isKindOfClass:NSData.class] ||
+        [root isKindOfClass:NSDate.class] ||
+        [root isKindOfClass:UIView.class] ||
+        [root isKindOfClass:CALayer.class])
+        return nil;
+    for (Class cls = [root class]; cls && cls != NSObject.class;
+         cls = class_getSuperclass(cls)) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;
+            const char *ivarName = ivar_getName(ivars[i]);
+            if (ivarName && (strstr(ivarName, "view") ||
+                             strstr(ivarName, "View") ||
+                             strstr(ivarName, "layer") ||
+                             strstr(ivarName, "Layer")))
+                continue;
+            id value = nil;
+            @try { value = object_getIvar(root, ivars[i]); }
+            @catch (__unused NSException *e) {}
+            if (!value) continue;
+            id found = STFindRecordModule(value, visited, depth - 1);
+            if (found) { free(ivars); return found; }
+        }
+        free(ivars);
+    }
+    return nil;
 }
 static id STExistingRecordModuleInstance(void) {
     NSString *identifier =
         @"com.apple.replaykit.controlcenter.screencapture";
-    NSMutableArray *managers = [NSMutableArray array];
+    NSMutableArray *roots = [NSMutableArray array];
+    Class ccCls = NSClassFromString(@"SBControlCenterController");
+    id controller = STCallObject(ccCls, @selector(sharedInstance));
+    if (controller) [roots addObject:controller];
     Class managerCls = NSClassFromString(@"CCUIModuleInstanceManager");
     for (NSString *name in @[@"sharedInstance", @"sharedManager",
                              @"defaultManager"]) {
         id manager = STCallObject(managerCls,
                                   NSSelectorFromString(name));
-        if (manager && ![managers containsObject:manager])
-            [managers addObject:manager];
+        if (manager && ![roots containsObject:manager])
+            [roots addObject:manager];
     }
-    Class ccCls = NSClassFromString(@"SBControlCenterController");
-    id controller = STCallObject(ccCls, @selector(sharedInstance));
-    for (NSString *name in @[@"moduleInstanceManager",
-                             @"_moduleInstanceManager"]) {
-        id manager = STCallObject(controller,
-                                  NSSelectorFromString(name));
-        if (!manager) {
-            @try { manager = [controller valueForKey:name]; }
-            @catch (__unused NSException *e) {}
-        }
-        if (manager && ![managers containsObject:manager])
-            [managers addObject:manager];
-    }
-    for (id manager in managers) {
+    Class uiCls = NSClassFromString(@"SBUIController");
+    id ui = STCallObject(uiCls, @selector(sharedInstance));
+    if (ui && ![roots containsObject:ui]) [roots addObject:ui];
+    // 装了 CCSupport 时分类方法直接可用，先试（便宜）。
+    for (id root in roots) {
         for (NSString *name in @[@"instanceForModuleIdentifier:",
                                  @"moduleInstanceForModuleIdentifier:",
                                  @"instanceForIdentifier:"]) {
-            id instance = STCallObjectArg(manager,
+            id instance = STCallObjectArg(root,
                                           NSSelectorFromString(name),
                                           identifier);
             if (instance) return instance;
         }
     }
+    NSMutableSet *visited = [NSMutableSet set];
+    for (id root in roots) {
+        id found = STFindRecordModule(root, visited, 6);
+        if (found) return found;
+    }
     return nil;
+}
+// hook 缓存真实例：用户手动在控制中心点过一次录屏，模块的
+// setSelected: 就被我们记下实例，之后自动开始直接拨它，
+// 不再靠遍历猜。只 swizzle 录屏模块类自己实现的那份
+// setSelected:（继承自 CCUIToggleModule 的不碰，免污染
+// 所有开关模块）。
+static IMP gSTRecordSetSelectedOrig;
+static void STRecordSetSelectedHook(id self, SEL _cmd, BOOL selected) {
+    if (STClassNameIsRecordModule([self class]))
+        gSTRegionRecordModule = self;
+    if (gSTRecordSetSelectedOrig)
+        ((void (*)(id, SEL, BOOL))gSTRecordSetSelectedOrig)(
+            self, _cmd, selected);
+}
+static void STInstallRecordModuleHook(void) {
+    static BOOL installed;
+    if (installed) return;
+    @try {
+        NSBundle *bundle = [NSBundle bundleWithPath:
+            @"/System/Library/ControlCenter/Bundles/ReplayKitModule.bundle"];
+        if (bundle) [bundle load];
+        NSMutableArray *classes = [NSMutableArray array];
+        if (bundle.principalClass) [classes addObject:bundle.principalClass];
+        for (NSString *name in @[@"RPControlCenterContentModule",
+                                 @"RPControlCenterModule",
+                                 @"ReplayKitControlCenterModule",
+                                 @"CCUIRecordScreenModule",
+                                 @"RPRecordScreenModule"]) {
+            Class cls = NSClassFromString(name);
+            if (cls && ![classes containsObject:cls])
+                [classes addObject:cls];
+        }
+        for (Class cls in classes) {
+            if (!STClassNameIsRecordModule(cls)) continue;
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            for (unsigned int i = 0; i < count; i++) {
+                if (method_getName(methods[i]) !=
+                    NSSelectorFromString(@"setSelected:"))
+                    continue;
+                gSTRecordSetSelectedOrig =
+                    method_getImplementation(methods[i]);
+                method_setImplementation(methods[i],
+                    (IMP)STRecordSetSelectedHook);
+                installed = YES;
+                break;
+            }
+            free(methods);
+            if (installed) break;
+        }
+    } @catch (__unused NSException *e) {}
 }
 static BOOL STSetSystemScreenRecording(BOOL selected) {
     @try {
-        // 自建模块优先：暂停/继续/结束拨的必须是启动那一个。
+        STInstallRecordModuleHook();
+        // 已缓存/自建模块优先：暂停/继续/结束拨的必须是启动那一个。
         if (gSTRegionRecordModule &&
             STSetRecordInstance(gSTRegionRecordModule, selected))
             return YES;
-        if (STSetRecordInstance(STExistingRecordModuleInstance(), selected))
+        id existing = STExistingRecordModuleInstance();
+        if (existing && STSetRecordInstance(existing, selected)) {
+            gSTRegionRecordModule = existing;
             return YES;
+        }
         if (!selected) return NO;
-        // 没加进控制中心：现建模块实例并保活（clearRegionState 释放）。
+        // 没加进控制中心：现建模块实例并保活（clearRegionState
+        // 释放）。带 identifier 的初始化优先，plain init 垫底；
+        // 建一个验一个，状态没真翻过去就换下一个类，不假成功。
         NSBundle *bundle = [NSBundle bundleWithPath:
             @"/System/Library/ControlCenter/Bundles/ReplayKitModule.bundle"];
         if (!bundle || ![bundle load]) return NO;
-        Class cls = bundle.principalClass;
-        if (!cls) return NO;
-        id module = [[cls alloc] init];
-        if (!module) return NO;
-        gSTRegionRecordModule = module;
-        if (STSetRecordInstance(module, selected)) return YES;
+        NSMutableArray *classes = [NSMutableArray array];
+        if (bundle.principalClass) [classes addObject:bundle.principalClass];
+        for (NSString *name in @[@"RPControlCenterContentModule",
+                                 @"RPControlCenterModule",
+                                 @"ReplayKitControlCenterModule",
+                                 @"CCUIRecordScreenModule",
+                                 @"RPRecordScreenModule"]) {
+            Class cls = NSClassFromString(name);
+            if (cls && ![classes containsObject:cls])
+                [classes addObject:cls];
+        }
+        NSString *identifier =
+            @"com.apple.replaykit.controlcenter.screencapture";
+        for (Class cls in classes) {
+            for (NSString *initName in @[@"initWithModuleIdentifier:",
+                                         @"initWithIdentifier:",
+                                         @"init"]) {
+                SEL initSel = NSSelectorFromString(initName);
+                if (![cls instancesRespondToSelector:initSel]) continue;
+                id module = [cls alloc];
+                module = [initName isEqualToString:@"init"]
+                    ? [module init]
+                    : ((id (*)(id, SEL, id))objc_msgSend)(
+                          module, initSel, identifier);
+                if (!module) continue;
+                if (STSetRecordInstanceVerify(module, selected, YES)) {
+                    gSTRegionRecordModule = module;
+                    return YES;
+                }
+            }
+        }
         gSTRegionRecordModule = nil;
         return NO;
     } @catch (__unused NSException *e) {
@@ -2930,5 +3108,13 @@ void STStartRecordingFrameMonitor(void) {
     }];
     dispatch_async(dispatch_get_main_queue(), ^{
         [STRecordManager.shared captureChanged];
+        // 提前 hook 录屏模块 setSelected: 缓存真实例。延迟几秒
+        // 等桌面起来再加载模块 bundle，不在构造/启动期抢跑；
+        // 区域录屏触发时也会再装一次兜底。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(5.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            STInstallRecordModuleHook();
+        });
     });
 }

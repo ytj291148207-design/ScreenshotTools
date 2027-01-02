@@ -695,6 +695,7 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
 @property(nonatomic,copy) NSString *text;
 @property(nonatomic) CGFloat strength; // highlight darkness alpha / magnifier zoom (B 相对 A 的放大倍数)
 @property(nonatomic) BOOL magnifierCircle; // magnifier 圆形样式（A/B 固定正圆不可拉椭圆），默认方形
+@property(nonatomic) CGFloat magnifierHandleAngle; // 圆形 B 区单点在圆边上的角度（编辑态，拖动跟手指绕圈；不进保存图）
 @property(nonatomic) CGFloat radius; // magnifier: A 区宽度 pt（创建时）；rect=A 区，end=B 区中心（均归一化）
 @property(nonatomic) CGFloat cornerRadius; // highlight corner radius, normalized
 @property(nonatomic) CGFloat creationZoom; // 旧字段（#435 屏幕恒定口径）：新标注恒 1，尺寸不再随落笔缩放折算
@@ -715,6 +716,7 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
         _identifier = NSUUID.UUID.UUIDString;
         _color = UIColor.systemBlueColor;
         _points = [NSMutableArray array];
+        _magnifierHandleAngle = M_PI_4; // 圆形 B 点默认右下 45°
     }
     return self;
 }
@@ -735,6 +737,7 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
     copy.strength = self.strength;
     copy.radius = self.radius;
     copy.magnifierCircle = self.magnifierCircle;
+    copy.magnifierHandleAngle = self.magnifierHandleAngle;
     copy.cornerRadius = self.cornerRadius;
     copy.creationZoom = self.creationZoom;
     copy.creationMinSide = self.creationMinSide;
@@ -1900,16 +1903,19 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (annotation.kind == STAnnotationKindMagnifier) {
         // 方形：0-3 = A 区四角（TL/TR/BR/BL，拖动调 A 大小），
         // 4-7 = B 区四角（同序，拖动调倍数放大缩小 B 内容）。
-        // 圆形只要一个点：B 区正圆右下 45° 对角点，拖动调倍数；
-        // A 区直径走 A 区滑杆，A/B 主体照常拖动移位，不再围四个点。
-        // 单点在数组里是第 0 个，handleAtPoint 映射回 B 区把手号 4。
+        // 圆形只要一个点：贴在 B 区正圆边上，默认右下 45°，拖动时
+        // 角度跟手指绕 B 中心走（点始终在手指方向的圆边上），
+        // 径向距离调倍数；A 区直径走 A 区滑杆，A/B 主体照常拖动
+        // 移位，不再围四个点。单点在数组里是第 0 个，
+        // handleAtPoint 映射回 B 区把手号 4。
         CGRect a = STRectToCanvas(CGRectStandardize(annotation.rect), size);
         CGRect b = STMagnifierBRect(annotation, size);
         if (annotation.magnifierCircle) {
-            CGFloat d = 0.70710678;
             CGPoint bc = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
-            CGFloat br = b.size.width / 2.0 * d;
-            return @[[NSValue valueWithCGPoint:CGPointMake(bc.x + br, bc.y + br)]];
+            CGFloat br = b.size.width / 2.0;
+            CGFloat angle = annotation.magnifierHandleAngle;
+            return @[[NSValue valueWithCGPoint:CGPointMake(
+                bc.x + br * cos(angle), bc.y + br * sin(angle))]];
         }
         return @[[NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(a), CGRectGetMinY(a))],
                  [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(a), CGRectGetMinY(a))],
@@ -1943,7 +1949,17 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     _handleDrawnZoomScale = scale;
     CGFloat radius = MAX(5.5 / MAX(0.01, drawn),
                          5.5 / MAX(0.01, scale)) + 2.0;
-    for (NSValue *value in [self handlesForAnnotation:selected]) {
+    NSMutableArray<NSValue *> *points =
+        [[self handlesForAnnotation:selected] mutableCopy];
+    if (selected.kind == STAnnotationKindMagnifier &&
+        selected.magnifierCircle) {
+        // A 区中心圆点标识与手柄同为屏幕恒定尺寸，缩放修正一并失效。
+        CGRect a = STRectToCanvas(CGRectStandardize(selected.rect),
+                                  self.bounds.size);
+        [points addObject:[NSValue valueWithCGPoint:
+            CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a))]];
+    }
+    for (NSValue *value in points) {
         CGPoint p = value.CGPointValue;
         // 手柄只在画布层，失效直达 super 不转发面纱：缩放中手柄
         // 尺寸修正不连带面纱重绘闪烁，面纱只走 transform。
@@ -1961,7 +1977,10 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 拖 A 主体老被角吞掉。主体核心区优先：落在 A/B 核心内且不在角的
         // 极近处，一律按主体拖动；多角接近时取最近的角，不取列表顺序。
         CGFloat zoom = MAX(0.01, self.displayZoomScale); // 缩小到 1/6 时热区仍按屏幕 pt 恒定
-        CGFloat handleRadius = 11.0 / zoom;
+        // 圆形只有一个点：热区放大到屏幕 18pt，手指压在点边上
+        // 也能抓住调倍数（旧 11pt 太小，稍偏就变成拖 B 主体，
+        // 表现为放大缩小不跟手）；方形四角保持 11pt 防吞主体。
+        CGFloat handleRadius = (annotation.magnifierCircle ? 18.0 : 11.0) / zoom;
         CGFloat exactRadius = 6.0 / zoom;
         CGFloat coreInset = 9.0 / zoom;
         NSInteger nearest = -1;
@@ -1975,7 +1994,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             }
         }
         if (nearest < 0 || nearestDistance > handleRadius) return -1;
-        if (nearestDistance > exactRadius) {
+        // 圆形单点在圆边上，手指落在点内侧（B 核心区）也算抓点，
+        // 不走主体优先，否则贴边抓点老被 B 主体拖动吞掉。
+        if (!annotation.magnifierCircle && nearestDistance > exactRadius) {
             CGSize size = self.bounds.size;
             CGRect a = STRectToCanvas(CGRectStandardize(annotation.rect), size);
             CGRect b = STMagnifierBRect(annotation, size);
@@ -2416,7 +2437,24 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                                           _gestureStartCanvas.y - bCenter.y);
             CGFloat currentDistance = hypot(p.x - bCenter.x, p.y - bCenter.y);
             CGFloat baseZoom = _editOriginalStrength > 0 ? _editOriginalStrength : annotation.strength;
-            if (startDistance > 1.0 && baseZoom > 0) {
+            if (annotation.magnifierCircle) {
+                // 圆形单点跟手：角度跟手指绕 B 中心走，点贴在手指
+                // 方向的圆边上；倍数按手指到 B 中心的径向距离直算
+                // （扣掉抓取时手指与圆边的径向偏移，点不跳），
+                // 不再按比例缩放——旧比例法抓偏一点偏移就跟着放大，
+                // 手指绕圈点还钉死右下，看着就不跟手。
+                if (currentDistance > 1.0)
+                    annotation.magnifierHandleAngle =
+                        atan2(p.y - bCenter.y, p.x - bCenter.x);
+                CGFloat originalRadius = MAX(1.0, originalBSize.width / 2.0);
+                CGFloat grabOffset = startDistance - originalRadius;
+                CGFloat targetRadius = MAX(1.0, currentDistance - grabOffset);
+                // 以手势起点实际半径为基准换算倍数：B 被画布封顶/
+                // 托底时起点不跳，未封顶时圆边径向位置与手指等距。
+                if (baseZoom > 0)
+                    annotation.strength = MAX(1.2, MIN(4.0,
+                        baseZoom * targetRadius / originalRadius));
+            } else if (startDistance > 1.0 && baseZoom > 0) {
                 annotation.strength = MAX(1.2, MIN(4.0, baseZoom * currentDistance / startDistance));
             }
             [self clampMagnifierDisplayForAnnotation:annotation];
@@ -2862,12 +2900,33 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
     }
 
+    // 圆形放大镜 A 区无边框，编辑态在 A 区中心画圆点标识，
+    // 不然看不出 A 拉到哪里、中心在哪。只画在画布层（选中/
+    // 正在拉的），保存渲染走 STDrawAnnotation 不带标识。
+    CGFloat handleRadius = 5.5 / MAX(0.01, self.displayZoomScale); // 缩小状态手柄屏幕尺寸不变
+    STEditorAnnotation *circleMag = nil;
+    if (_hasActive && _active.kind == STAnnotationKindMagnifier &&
+        _active.magnifierCircle) {
+        circleMag = _active;
+    } else if (self.selectedIndex >= 0 &&
+               self.selectedIndex < (NSInteger)annotations.count) {
+        STEditorAnnotation *selected = annotations[(NSUInteger)self.selectedIndex];
+        if (selected.kind == STAnnotationKindMagnifier &&
+            selected.magnifierCircle) circleMag = selected;
+    }
+    if (circleMag) {
+        CGRect a = STRectToCanvas(CGRectStandardize(circleMag.rect), size);
+        if (a.size.width > 1.0 && a.size.height > 1.0)
+            [self drawHandleAtPoint:CGPointMake(CGRectGetMidX(a),
+                                                CGRectGetMidY(a))
+                             radius:handleRadius];
+    }
+
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)annotations.count && !_hasActive) {
         STEditorAnnotation *selected = annotations[(NSUInteger)self.selectedIndex];
         NSArray<NSValue *> *handles = [self handlesForAnnotation:selected];
         // 手柄固定屏幕尺寸（直径约 11pt），不随图片缩放放大；
         // 画布被 transform 缩放，半径按倍数反比。热区 20pt 不变。
-        CGFloat handleRadius = 5.5 / MAX(0.01, self.displayZoomScale); // 缩小状态手柄屏幕尺寸不变
         for (NSValue *value in handles) [self drawHandleAtPoint:value.CGPointValue radius:handleRadius];
     }
 }
