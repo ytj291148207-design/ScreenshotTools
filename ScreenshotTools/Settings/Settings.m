@@ -2123,9 +2123,10 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSArray<NSString *> *)rowModesForSection:(NSInteger)section {
+    // 顺序（夕熙定）：套壳结果/截图结果/套壳选择/录屏套壳。
     // 导入 BGM/套壳询问BGM/启用录屏套壳/录屏套壳不保留
     // 原视频/导入 BGM 不保留原视频音频归纳进「录屏套壳」子页。
-    return @[@"frame", @"result", @"screenshotResult", @"recordFrame"];
+    return @[@"result", @"screenshotResult", @"frame", @"recordFrame"];
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     return (NSInteger)[self rowModesForSection:section].count;
