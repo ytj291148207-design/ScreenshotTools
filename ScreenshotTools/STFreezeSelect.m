@@ -3462,6 +3462,10 @@ static const char STGlowOriginalImageKey;
 - (void)applyViewerRotationAnimated:(BOOL)animated;
 - (void)refreshViewerRotationFromContentIfIdle;
 - (void)relayoutPanelForViewerRotation;
+- (void)stAILayoutCard:(UIView *)card;
+- (void)stAIApplyCardFrame:(UIView *)card
+                  animated:(BOOL)animated
+                  duration:(NSTimeInterval)duration;
 - (void)layoutTranslateChrome;
 - (void)handleLockScreen;
 - (void)showToast:(NSString *)text;
@@ -3728,6 +3732,7 @@ static BOOL STEditorIsOpen(void) {
     NSMutableString *_aiLastAnswer;
     NSURLSessionDataTask *_aiTask;
     NSUInteger _aiGeneration;
+    CGFloat _aiKeyboardOverlap; // 键盘在窗口坐标的重叠高，AI 卡避让用
 }
 
 + (instancetype)shared {
@@ -7145,8 +7150,11 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
             grabber.frame = CGRectMake((cardW - 36) / 2, 6, 36, 5);
         if ([card viewWithTag:9109])
             [self stOCRLayoutToolbarInCard:card];
-        if ([card viewWithTag:9301])
+        if ([card viewWithTag:9301]) {
             [self stAILayoutCard:card];
+            // AI 卡不居中：旋转后仍贴灵动岛/刘海下方、避键盘。
+            [self stAIApplyCardFrame:card animated:NO duration:0];
+        }
         if (_historyGrid) {
             UICollectionViewFlowLayout *layout =
                 (UICollectionViewFlowLayout *)
@@ -7309,6 +7317,7 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     _aiImage = nil;
     _aiMessages = nil;
     _aiLastAnswer = nil;
+    _aiKeyboardOverlap = 0;
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:UIKeyboardWillChangeFrameNotification object:nil];
     [self stOCRStopPanelOwnerTracking];
@@ -7839,20 +7848,78 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     CGFloat w = card.bounds.size.width;
     CGFloat h = card.bounds.size.height;
     if (w < 1 || h < 1) return;
+    // 矮卡（横屏+键盘）收起缩略图/模型/预设，只留标题+回答+
+    // 输入+发送，发送键永远在卡底可见、不被键盘挡；卡高恢复
+    // 后自动展开。正常高布局与旧版逐像素一致。
+    BOOL compact = h < 320;
+    [card viewWithTag:9305].hidden = compact;
+    [card viewWithTag:9306].hidden = compact;
+    for (NSInteger i = 0; i < 4; i++)
+        [card viewWithTag:9310 + i].hidden = compact;
     [[card viewWithTag:9305] setFrame:CGRectMake(16, 52, 64, 64)];
     [[card viewWithTag:9306] setFrame:CGRectMake(90, 52, w - 106, 64)];
     CGFloat presetW = (w - 32 - 24) / 4.0;
     for (NSInteger i = 0; i < 4; i++)
         [[card viewWithTag:9310 + i] setFrame:
             CGRectMake(16 + i * (presetW + 8), 126, presetW, 34)];
+    CGFloat answerY = compact ? 52 : 170;
     [[card viewWithTag:9301] setFrame:
-        CGRectMake(16, 170, w - 32, MAX(60, h - 170 - 64))];
+        CGRectMake(16, answerY, w - 32,
+                   MAX(24, h - answerY - 64))];
     [[card viewWithTag:9302] setFrame:
         CGRectMake(16, h - 52, w - 32 - 76, 40)];
     [[card viewWithTag:9303] setFrame:
         CGRectMake(w - 16 - 68, h - 52, 68, 40)];
     [[card viewWithTag:9304] setFrame:
         CGRectMake(w - 116, 10, 56, 36)];
+}
+
+// AI 卡锚点：顶边贴灵动岛/刘海下方（安全区顶 + 8），不再
+// 居中；卡高取 72% 与「顶锚点到键盘顶/底安全区」可用高
+// 的较小值，键盘升起只缩回答区，输入框+发送键恒在键盘
+// 上方。横置观看（viewer 旋转）时岛在侧边、顶边无岛，
+// 顶锚 8，键盘重叠按比例近似（发送键仍优先保可见）。
+- (void)stAIApplyCardFrame:(UIView *)card
+                  animated:(BOOL)animated
+                  duration:(NSTimeInterval)duration {
+    if (!card || !_panelView) return;
+    CGSize viewer = _panelView.bounds.size;
+    if (viewer.width < 1 || viewer.height < 1)
+        viewer = [self viewerBoundsSize];
+    BOOL rotated = fabs(_viewerRotation) > 0.01;
+    CGFloat topInset = rotated ? 0 : _window.safeAreaInsets.top;
+    CGFloat bottomInset = rotated ? 8 : _window.safeAreaInsets.bottom;
+    // 安全区读不到时的兜底：长屏（刘海/灵动岛机型）顶按
+    // 灵动岛高、底按 Home 指示条，免卡片钻到岛下面。
+    if (!rotated && viewer.height > viewer.width * 2.0) {
+        if (topInset < 44) topInset = 59;
+        if (bottomInset < 20) bottomInset = 34;
+    }
+    CGFloat topY = topInset + 8;
+    CGFloat overlap = rotated
+        ? MIN(_aiKeyboardOverlap, viewer.height * 0.4)
+        : _aiKeyboardOverlap;
+    CGFloat bottomLimit = viewer.height -
+        (overlap > 0 ? overlap + 8 : bottomInset + 8);
+    CGFloat cardW = card.bounds.size.width > 1
+        ? card.bounds.size.width
+        : MIN(viewer.width - 32, 430);
+    CGFloat cardH = MIN(viewer.height * 0.72,
+                        MAX(120, bottomLimit - topY));
+    CGRect frame = CGRectMake((viewer.width - cardW) / 2,
+                              topY, cardW, cardH);
+    void (^apply)(void) = ^{
+        card.frame = frame;
+        [self stAILayoutCard:card];
+    };
+    if (animated && duration > 0) {
+        [UIView animateWithDuration:duration delay:0
+            options:UIViewAnimationOptionBeginFromCurrentState |
+                    UIViewAnimationOptionAllowUserInteraction
+            animations:apply completion:nil];
+    } else {
+        apply();
+    }
 }
 
 - (void)runAI:(UIImage *)image {
@@ -7866,7 +7933,11 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     _aiImage = image;
     _aiMessages = [NSMutableArray array];
     _aiLastAnswer = [NSMutableString string];
+    _aiKeyboardOverlap = 0;
     NSUInteger generation = ++_aiGeneration;
+    // 开卡即预热连接：握手与用户输入/选预设并行，首轮
+    // 发送复用长连接，不再现连等 DNS+TCP+TLS。
+    STAIPrewarmConnection();
 
     UIImageView *thumb = [[UIImageView alloc] initWithImage:image];
     thumb.tag = 9305;
@@ -7952,8 +8023,61 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     [card addSubview:send];
 
     [self stAILayoutCard:card];
-    // 键盘升起把卡片上移避让，收起恢复居中（竖屏口径；
-    // 横屏观看旋转时按窗口坐标近似，不精确也不挡输入框）。
+    // 从灵动岛/刘海区域展开：起始是贴顶居中的黑色胶囊
+    // （灵动岛约 126×37、刘海贴顶同宽高、无刘海机型同
+    // 胶囊），弹簧展开成顶锚安全区下方的完整卡片，内容
+    // 随展开淡入；落位帧与键盘避让口径不变。横置观看时
+    // 岛在侧边，胶囊仍从顶边居中展开。
+    [self stAIApplyCardFrame:card animated:NO duration:0];
+    CGRect settled = card.frame;
+    BOOL rotated = fabs(_viewerRotation) > 0.01;
+    CGFloat topInset = rotated ? 0 : _window.safeAreaInsets.top;
+    CGSize viewer = _panelView.bounds.size;
+    if (!rotated && viewer.height > viewer.width * 2.0 &&
+        topInset < 44)
+        topInset = 59;
+    CGFloat pillW, pillH, pillY;
+    if (!rotated && topInset >= 55) {          // 灵动岛
+        pillW = 126; pillH = 37; pillY = 11;
+    } else if (!rotated && topInset >= 40) {   // 刘海
+        pillW = MIN(210, viewer.width * 0.55);
+        pillH = topInset; pillY = 0;
+    } else {                                   // 无刘海/横置
+        pillW = 120; pillH = 36; pillY = 8;
+    }
+    // presentPanel 的缩放淡入与展开同拍会把胶囊拉变形，
+    // 先归位 transform，压暗层淡入照旧。
+    card.transform = CGAffineTransformIdentity;
+    card.frame = CGRectMake((viewer.width - pillW) / 2, pillY,
+                            pillW, pillH);
+    card.backgroundColor = UIColor.blackColor;
+    card.layer.cornerRadius = pillH / 2;
+    for (UIView *sub in card.subviews) sub.alpha = 0;
+    CABasicAnimation *radius =
+        [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+    radius.fromValue = @(pillH / 2);
+    radius.toValue = @22;
+    radius.duration = 0.55;
+    radius.timingFunction =
+        [CAMediaTimingFunction functionWithName:
+            kCAMediaTimingFunctionEaseOut];
+    [card.layer addAnimation:radius forKey:@"stAIExpandRadius"];
+    card.layer.cornerRadius = 22;
+    [UIView animateWithDuration:0.55 delay:0
+        usingSpringWithDamping:0.82 initialSpringVelocity:0.4
+        options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            card.frame = settled;
+            card.backgroundColor = UIColor.systemBackgroundColor;
+        } completion:nil];
+    [UIView animateWithDuration:0.3 delay:0.18
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            for (UIView *sub in card.subviews) sub.alpha = 1;
+        } completion:nil];
+    // 键盘升起缩卡避让（顶锚不动、发送键恒在键盘上方），
+    // 收起恢复 72% 高。
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(aiKeyboardFrameChanged:)
             name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -7968,17 +8092,13 @@ static UILabel *STOCRCaptionLabel(NSString *text, CGRect frame,
     CGFloat overlap = MAX(0, CGRectGetMaxY(_window.bounds) -
                              keyboard.origin.y);
     if (keyboard.origin.y >= CGRectGetMaxY(_window.bounds)) overlap = 0;
+    _aiKeyboardOverlap = overlap;
     NSTimeInterval duration =
         [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
-    CGFloat dimH = _panelView.bounds.size.height;
-    CGFloat targetY = (dimH - card.bounds.size.height) / 2 - overlap / 2;
-    targetY = MAX(8, targetY);
-    [UIView animateWithDuration:duration > 0 ? duration : 0.25
-                     animations:^{
-        CGRect frame = card.frame;
-        frame.origin.y = targetY;
-        card.frame = frame;
-    }];
+    // 顶锚灵动岛/刘海下方不动，卡高缩到键盘顶上方：旧版
+    // 居中卡只上移半个重叠，发送键仍被键盘挡住。
+    [self stAIApplyCardFrame:card animated:YES
+                    duration:duration > 0 ? duration : 0.25];
 }
 
 - (UITextView *)aiAnswerView {

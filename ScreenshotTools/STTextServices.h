@@ -92,6 +92,13 @@ typedef void (^STAIModelsCompletion)(
     NSString * _Nullable errorMessage);
 FOUNDATION_EXPORT void STAIFetchModels(STAIModelsCompletion completion);
 
+// 连接预热：AI 卡片打开时后台发一次 GET /v1/models，把
+// DNS+TCP+TLS 握手提前到用户输入/选预设的时间里做完，
+// 首轮发送直接复用共享 session 的长连接，不再现连。
+// 配置缺失或 45 秒内刚用过连接时静默跳过；预热失败不
+// 报错（真发送时照常明说），不拿它冒充请求成功。
+FOUNDATION_EXPORT void STAIPrewarmConnection(void);
+
 // 流式问答：POST {地址}/v1/chat/completions（stream=true）。
 // messages 为 OpenAI 格式消息数组（调用方组装，含图片
 // image_url data URI 时模型须支持看图）。onDelta 在主线程

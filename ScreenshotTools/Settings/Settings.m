@@ -6658,6 +6658,7 @@ static NSInteger STTranslateServiceForRow(NSInteger row) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"AI中转站服务";
+    STAIPrewarmConnection(); // 进页预热，获取模型/运行测试免现连
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
 }

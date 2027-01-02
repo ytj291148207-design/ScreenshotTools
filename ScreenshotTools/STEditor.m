@@ -1403,7 +1403,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGFloat fs = STAnnotationFloorScale(annotation, size);
         BOOL circle = annotation.magnifierCircle;
         // 方形恢复以前样子：A/B 边框 + 四角引线（边框在 B 图后画）。
-        // 圆形只要一条红色引线连到 B 圆上一点，不要红色圆圈/边框。
+        // 圆形只要一条红色引线：A 点中心连到 B 圆上一点，不要
+        // 红色圆圈/边框（旧版从 A 圆边起笔，引线与中心点断一截）。
         CGContextSaveGState(ctx);
         if (circle) {
             CGPoint ac = CGPointMake(CGRectGetMidX(aRect), CGRectGetMidY(aRect));
@@ -1412,9 +1413,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGFloat dist = hypot(dx, dy);
             CGFloat ux = dist > 0.001 ? dx / dist : 0;
             CGFloat uy = dist > 0.001 ? dy / dist : -1;
-            CGFloat ar = MIN(aRect.size.width, aRect.size.height) / 2.0;
             CGFloat br = MIN(bRect.size.width, bRect.size.height) / 2.0;
-            CGPoint from = CGPointMake(ac.x + ux * ar, ac.y + uy * ar);
+            CGPoint from = ac; // 引线连到 A 点中心，不停在 A 圆边
             CGPoint to = CGPointMake(bc.x - ux * br, bc.y - uy * br);
             CGContextSetStrokeColorWithColor(ctx, UIColor.systemRedColor.CGColor);
             CGContextSetLineWidth(ctx, 1.2 * fs);
@@ -2025,22 +2025,25 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (annotation.kind != STAnnotationKindMagnifier || size.width <= 0 || size.height <= 0) return;
     CGRect a = CGRectStandardize(annotation.rect);
     if (annotation.magnifierCircle) {
-        // 圆形 A 区固定正圆：任何路径（拖角/滑杆/切换/旧椭圆）
-        // 进来都钳成正方形，中心不变、超界平移回画布。
+        // 圆形 A 区固定正圆：任何路径（滑杆/切换/旧椭圆）进来
+        // 都钳成正方形。只钳中心在画布内，整圆可探出画布——
+        // 旧版整圆钳回画布，A 点拉到顶边还差一个半径上不去。
         CGRect ac = STRectToCanvas(a, size);
         CGFloat side = MIN(MAX(ac.size.width, ac.size.height),
                            MIN(size.width, size.height));
-        CGPoint c = CGPointMake(CGRectGetMidX(ac), CGRectGetMidY(ac));
-        ac = CGRectMake(MIN(MAX(0.0, c.x - side / 2.0),
-                            MAX(0.0, size.width - side)),
-                        MIN(MAX(0.0, c.y - side / 2.0),
-                            MAX(0.0, size.height - side)),
+        CGPoint c = CGPointMake(
+            MIN(MAX(0.0, CGRectGetMidX(ac)), size.width),
+            MIN(MAX(0.0, CGRectGetMidY(ac)), size.height));
+        ac = CGRectMake(c.x - side / 2.0, c.y - side / 2.0,
                         side, side);
         a = STRectToNormalized(ac, size);
         annotation.radius = side;
+    } else {
+        a.origin.x = MIN(MAX(0.0, a.origin.x),
+                         MAX(0.0, 1.0 - a.size.width));
+        a.origin.y = MIN(MAX(0.0, a.origin.y),
+                         MAX(0.0, 1.0 - a.size.height));
     }
-    a.origin.x = MIN(MAX(0.0, a.origin.x), MAX(0.0, 1.0 - a.size.width));
-    a.origin.y = MIN(MAX(0.0, a.origin.y), MAX(0.0, 1.0 - a.size.height));
     annotation.rect = a;
     CGRect bRect = STMagnifierBRect(annotation, size);
     CGPoint center = CGPointMake(CGRectGetMidX(bRect), CGRectGetMidY(bRect));
@@ -2365,10 +2368,13 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             side = MIN(side, MIN(size.width, size.height));
             CGFloat x0 = p.x >= startC.x ? startC.x : startC.x - side;
             CGFloat y0 = p.y >= startC.y ? startC.y : startC.y - side;
-            x0 = MIN(MAX(0.0, x0), MAX(0.0, size.width - side));
-            y0 = MIN(MAX(0.0, y0), MAX(0.0, size.height - side));
+            // 只钳中心在画布内，整圆可探出（与拖 A 点同口径，
+            // 往上拉创建 A 点也能到顶边，不被整圆钳回）。
+            CGFloat cx = MIN(MAX(0.0, x0 + side / 2.0), size.width);
+            CGFloat cy = MIN(MAX(0.0, y0 + side / 2.0), size.height);
             annotation.rect = STRectToNormalized(
-                CGRectMake(x0, y0, side, side), size);
+                CGRectMake(cx - side / 2.0, cy - side / 2.0,
+                           side, side), size);
         } else {
             annotation.rect = CGRectStandardize(CGRectMake(
                 MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
@@ -2521,9 +2527,20 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             annotation.end = center;
             [self clampMagnifierDisplayForAnnotation:annotation];
         } else {
-            // 拖 A 主体：A 移位（钳在画布内），B 不动、内容实时更新
-            dx = MIN(MAX(dx, -original.origin.x), 1.0 - CGRectGetMaxX(original));
-            dy = MIN(MAX(dy, -original.origin.y), 1.0 - CGRectGetMaxY(original));
+            // 拖 A 主体：A 移位，B 不动、内容实时更新。圆形只钳
+            // 中心在画布内（整圆可探出，A 点能拉到顶边/边角）；
+            // 方形 A 框整框钳在画布内不变。
+            if (annotation.magnifierCircle) {
+                CGFloat cx = CGRectGetMidX(original);
+                CGFloat cy = CGRectGetMidY(original);
+                dx = MIN(MAX(dx, -cx), 1.0 - cx);
+                dy = MIN(MAX(dy, -cy), 1.0 - cy);
+            } else {
+                dx = MIN(MAX(dx, -original.origin.x),
+                         1.0 - CGRectGetMaxX(original));
+                dy = MIN(MAX(dy, -original.origin.y),
+                         1.0 - CGRectGetMaxY(original));
+            }
             annotation.rect = CGRectOffset(original, dx, dy);
         }
         return;
@@ -2690,9 +2707,15 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                 aw = MIN(aw, MIN(size.width, size.height) * 0.8);
             CGFloat ah = annotation.magnifierCircle ? aw : aw * 0.72;
             CGPoint c = STPointToCanvas(annotation.start, size);
-            CGRect r = CGRectMake(MIN(MAX(0.0, c.x - aw / 2.0), MAX(0.0, size.width - aw)),
-                                  MIN(MAX(0.0, c.y - ah / 2.0), MAX(0.0, size.height - ah)),
-                                  aw, ah);
+            // 圆形默认 A 中心就是落点（可贴顶边，整圆探出画布）；
+            // 方形整框钳回画布不变。
+            CGRect r = annotation.magnifierCircle
+                ? CGRectMake(c.x - aw / 2.0, c.y - ah / 2.0, aw, ah)
+                : CGRectMake(MIN(MAX(0.0, c.x - aw / 2.0),
+                                 MAX(0.0, size.width - aw)),
+                             MIN(MAX(0.0, c.y - ah / 2.0),
+                                 MAX(0.0, size.height - ah)),
+                             aw, ah);
             annotation.rect = STRectToNormalized(r, size);
             aCanvas = r;
         }
@@ -6035,12 +6058,23 @@ static UIImage *STEditorNormalize(UIImage *image) {
                     ? CGSizeMake(targetWidth, targetWidth)
                     : CGSizeMake(targetWidth, a.size.height * ratio);
                 CGPoint c = CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a));
-                CGRect nr = CGRectMake(MIN(MAX(0.0, c.x - ns.width / 2.0),
-                                           MAX(0.0, canvasSize.width - ns.width)),
-                                       MIN(MAX(0.0, c.y - ns.height / 2.0),
-                                           MAX(0.0, canvasSize.height - ns.height)),
-                                       MIN(ns.width, canvasSize.width),
-                                       MIN(ns.height, canvasSize.height));
+                // 圆形围绕中心缩放、中心不动（贴顶边调大小不被
+                // 整圆钳回画布顶下去）；方形整框钳回不变。
+                CGRect nr;
+                if (selected.magnifierCircle) {
+                    CGFloat side = MIN(ns.width,
+                        MIN(canvasSize.width, canvasSize.height));
+                    nr = CGRectMake(c.x - side / 2.0,
+                                    c.y - side / 2.0, side, side);
+                } else {
+                    nr = CGRectMake(
+                        MIN(MAX(0.0, c.x - ns.width / 2.0),
+                            MAX(0.0, canvasSize.width - ns.width)),
+                        MIN(MAX(0.0, c.y - ns.height / 2.0),
+                            MAX(0.0, canvasSize.height - ns.height)),
+                        MIN(ns.width, canvasSize.width),
+                        MIN(ns.height, canvasSize.height));
+                }
                 selected.rect = STRectToNormalized(nr, canvasSize);
                 selected.radius = nr.size.width;
                 [self.canvas clampMagnifierDisplayForAnnotation:selected];

@@ -2996,14 +2996,31 @@ static NSString *STAIErrorMessage(NSData *data, NSInteger status) {
             (long)status];
 }
 
+// 共享长连接 session（实现见下方流式代理处）：拉模型、
+// 预热、流式问答共用一个 session，连接池常驻复用。
+// 旧版每轮新建 ephemeral session 且结束 invalidate，
+// 连接池随之销毁，首轮（及每轮）都要现做 DNS+TCP+TLS，
+// 这是首字慢的主因之一；后续轮次快只是系统级 DNS/TLS
+// 会话缓存还在。session 本体永不 invalidate（进程级单例）。
+static NSURLSession *STAISharedSession(void);
+static void STAIMarkActivity(void);
+
 void STAIFetchModels(STAIModelsCompletion completion) {
     NSString *missing = STAIMissingConfigMessage(NO);
     if (missing) { completion(nil, missing); return; }
     NSMutableURLRequest *request = STAIRequest(@"/models");
     if (!request) { completion(nil, @"AI 服务地址无效"); return; }
     request.HTTPMethod = @"GET";
-    STHTTPPerform(request, ^(NSData *data, NSInteger status,
-                             NSString *errorMessage) {
+    request.timeoutInterval = STTextServiceTimeout;
+    NSURLSessionDataTask *task = [STAISharedSession()
+        dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response,
+                            NSError *error) {
+        STAIMarkActivity();
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSString *errorMessage = error
+            ? (error.localizedDescription ?: @"网络请求失败") : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (errorMessage.length) { completion(nil, errorMessage); return; }
             if (status != 200) {
@@ -3031,7 +3048,8 @@ void STAIFetchModels(STAIModelsCompletion completion) {
             [models sortUsingSelector:@selector(localizedStandardCompare:)];
             completion(models, nil);
         });
-    });
+        }];
+    [task resume];
 }
 
 NSDictionary *STAIUserMessage(NSString *text, UIImage *image) {
@@ -3070,23 +3088,107 @@ NSDictionary *STAIUserMessage(NSString *text, UIImage *image) {
     ]};
 }
 
-// 流式代理：SSE 逐行解析 choices[0].delta.content 增量。
-// 非 200 时整包收错误体，结束时取原因明说，不把错误 JSON
-// 当回答流出去。取消（关卡片）不回调。
-@interface STAIStreamDelegate : NSObject <NSURLSessionDataDelegate>
+// 流式状态（每请求一份）：SSE 逐行解析
+// choices[0].delta.content 增量。非 200 时整包收错误体，
+// 结束时取原因明说，不把错误 JSON 当回答流出去。
+// 取消（关卡片）不回调。共享 session 的代理按 task 分发
+// 到各自状态，session 本体常驻不 invalidate，连接复用。
+@interface STAIStreamDelegate : NSObject
 @property(nonatomic, copy) STAIStreamDelta onDelta;
 @property(nonatomic, copy) STAIStreamDone onDone;
 @property(nonatomic, strong) NSMutableData *buffer;
 @property(nonatomic, strong) NSMutableData *errorData;
 @property(nonatomic) NSInteger status;
 @property(nonatomic) BOOL finished;
+- (void)processBuffer:(BOOL)flush;
+- (void)finishWithError:(NSError *)error;
 @end
 
-static NSMutableSet<STAIStreamDelegate *> *STAIActiveStreams(void) {
-    static NSMutableSet *streams;
+@interface STAISessionDelegate : NSObject <NSURLSessionDataDelegate>
+@property(nonatomic, strong)
+    NSMutableDictionary<NSNumber *, STAIStreamDelegate *> *states;
+@end
+
+static STAISessionDelegate *STAISharedDelegate(void) {
+    static STAISessionDelegate *delegate;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ streams = [NSMutableSet set]; });
-    return streams;
+    dispatch_once(&once, ^{
+        delegate = [STAISessionDelegate new];
+        delegate.states = [NSMutableDictionary dictionary];
+    });
+    return delegate;
+}
+
+static NSURLSession *STAISharedSession(void) {
+    static NSURLSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *config =
+            [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.timeoutIntervalForRequest = 120;
+        config.timeoutIntervalForResource = 600;
+        config.requestCachePolicy =
+            NSURLRequestReloadIgnoringLocalCacheData;
+        config.URLCache = nil;
+        // 预热与真请求可并行（HTTP/1.1 时不互相堵），
+        // HTTP/2 时自动多路复用同一条连接。
+        config.HTTPMaximumConnectionsPerHost = 4;
+        NSOperationQueue *queue = [NSOperationQueue new];
+        queue.maxConcurrentOperationCount = 1;
+        queue.name = @"com.ntonia.screenshottools.ai";
+        session = [NSURLSession sessionWithConfiguration:config
+            delegate:STAISharedDelegate() delegateQueue:queue];
+    });
+    return session;
+}
+
+// 最近一次 AI 网络活动（拉模型/预热/问答完成）与预热
+// 状态：45 秒内刚用过就不再预热，免每次开卡都打一发
+// /models；地址换了（base 不同）则重新预热。
+static NSDate *STAILastActivity;
+static NSString *STAILastWarmBase;
+static BOOL STAIWarmInFlight;
+
+static void STAIMarkActivity(void) {
+    @synchronized (STAISharedDelegate()) {
+        STAILastActivity = [NSDate date];
+    }
+}
+
+void STAIPrewarmConnection(void) {
+    if (STAIMissingConfigMessage(NO)) return; // 缺配置静默跳过
+    NSString *base = STAINormalizedBaseURL();
+    if (!base) return;
+    @synchronized (STAISharedDelegate()) {
+        if (STAIWarmInFlight) return;
+        if ([base isEqualToString:STAILastWarmBase] &&
+            STAILastActivity &&
+            -STAILastActivity.timeIntervalSinceNow < 45)
+            return;
+        STAIWarmInFlight = YES;
+        STAILastWarmBase = [base copy];
+    }
+    NSMutableURLRequest *request = STAIRequest(@"/models");
+    if (!request) {
+        @synchronized (STAISharedDelegate()) { STAIWarmInFlight = NO; }
+        return;
+    }
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = 10;
+    request.networkServiceType = NSURLNetworkServiceTypeResponsiveData;
+    // 只为把 DNS+TCP+TLS 握手提前做完、连接留池复用；
+    // 结果不看、失败不报，真发送时照常明说。
+    NSURLSessionDataTask *task = [STAISharedSession()
+        dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response,
+                            NSError *error) {
+            (void)data; (void)response; (void)error;
+            @synchronized (STAISharedDelegate()) {
+                STAIWarmInFlight = NO;
+                if (!error) STAILastActivity = [NSDate date];
+            }
+        }];
+    [task resume];
 }
 
 @implementation STAIStreamDelegate
@@ -3141,27 +3243,10 @@ static NSMutableSet<STAIStreamDelegate *> *STAIActiveStreams(void) {
         if (line) [self processLine:line];
     }
 }
-- (void)URLSession:(NSURLSession *)session
-          dataTask:(NSURLSessionDataTask *)dataTask
-didReceiveResponse:(NSURLResponse *)response
- completionHandler:(void (^)(NSURLSessionResponseDisposition))handler {
-    self.status = [response isKindOfClass:NSHTTPURLResponse.class]
-        ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    handler(NSURLSessionResponseAllow);
-}
-- (void)URLSession:(NSURLSession *)session
-          dataTask:(NSURLSessionDataTask *)dataTask
-    didReceiveData:(NSData *)data {
-    if (self.status != 200) { [self.errorData appendData:data]; return; }
-    [self.buffer appendData:data];
-    [self processBuffer:NO];
-}
-- (void)URLSession:(NSURLSession *)session
-              task:(NSURLSessionTask *)task
-didCompleteWithError:(NSError *)error {
+- (void)finishWithError:(NSError *)error {
     if (self.finished) return;
     self.finished = YES;
-    [session finishTasksAndInvalidate];
+    STAIMarkActivity();
     BOOL cancelled = error.code == NSURLErrorCancelled;
     NSString *message = nil;
     if (!cancelled) {
@@ -3175,10 +3260,49 @@ didCompleteWithError:(NSError *)error {
     STAIStreamDone onDone = self.onDone;
     self.onDelta = nil;
     self.onDone = nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [STAIActiveStreams() removeObject:self];
-        if (!cancelled && onDone) onDone(message);
-    });
+    if (!cancelled && onDone)
+        dispatch_async(dispatch_get_main_queue(), ^{ onDone(message); });
+}
+@end
+
+// 共享 session 代理：按 taskIdentifier 分发到各请求状态。
+// 拉模型/预热走 completionHandler，不登记状态，这里查不到
+// 就放行（didComplete 对它们也会回调）。session 永不
+// invalidate，连接留在池里给下一轮/下次开卡复用。
+@implementation STAISessionDelegate
+- (STAIStreamDelegate *)stateForTask:(NSURLSessionTask *)task {
+    @synchronized (self) {
+        return self.states[@(task.taskIdentifier)];
+    }
+}
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))handler {
+    STAIStreamDelegate *state = [self stateForTask:dataTask];
+    if (state)
+        state.status = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? ((NSHTTPURLResponse *)response).statusCode : 0;
+    handler(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    STAIStreamDelegate *state = [self stateForTask:dataTask];
+    if (!state) return;
+    if (state.status != 200) { [state.errorData appendData:data]; return; }
+    [state.buffer appendData:data];
+    [state processBuffer:NO];
+}
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    STAIStreamDelegate *state = nil;
+    @synchronized (self) {
+        state = self.states[@(task.taskIdentifier)];
+        [self.states removeObjectForKey:@(task.taskIdentifier)];
+    }
+    [state finishWithError:error];
 }
 @end
 
@@ -3194,6 +3318,8 @@ NSURLSessionDataTask *STAIChatStream(NSArray<NSDictionary *> *messages,
     }
     request.HTTPMethod = @"POST";
     request.timeoutInterval = 120;
+    request.networkServiceType = NSURLNetworkServiceTypeResponsiveData;
+    [request setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
     NSDictionary *body = @{
         @"model": STAIModel(),
         @"messages": messages ?: @[],
@@ -3205,19 +3331,19 @@ NSURLSessionDataTask *STAIChatStream(NSArray<NSDictionary *> *messages,
         if (onDone) onDone(@"AI 请求组装失败");
         return nil;
     }
-    STAIStreamDelegate *delegate = [STAIStreamDelegate new];
-    delegate.onDelta = onDelta;
-    delegate.onDone = onDone;
-    delegate.buffer = [NSMutableData data];
-    delegate.errorData = [NSMutableData data];
-    [STAIActiveStreams() addObject:delegate];
-    NSURLSessionConfiguration *config =
-        [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 120;
-    config.timeoutIntervalForResource = 600;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config
-        delegate:delegate delegateQueue:nil];
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+    STAIStreamDelegate *state = [STAIStreamDelegate new];
+    state.onDelta = onDelta;
+    state.onDone = onDone;
+    state.buffer = [NSMutableData data];
+    state.errorData = [NSMutableData data];
+    // 共享 session：复用预热/上一轮留下的长连接，首字不再
+    // 等 DNS+TCP+TLS。状态先登记再 resume，代理按 task 分发。
+    NSURLSessionDataTask *task =
+        [STAISharedSession() dataTaskWithRequest:request];
+    STAISessionDelegate *delegate = STAISharedDelegate();
+    @synchronized (delegate) {
+        delegate.states[@(task.taskIdentifier)] = state;
+    }
     [task resume];
     return task;
 }
