@@ -309,10 +309,13 @@ void STShowSettingsFrameMaterialPreview(
 static void STStripLongPressCompetitorsInView(
     UIView *view, UIGestureRecognizer *keepGesture) {
     if (!view) return;
-    // 文本输入子树整棵跳过：长按粘贴/选字是系统文本交互，
-    // 摘掉密钥/地址就没法长按粘贴。第三方长按挂在 cell/
+    // 控件子树整棵跳过（2027-01-03 #456 真机：所有按键
+    // 开关点不了）。UISwitch 靠系统内部长按类手势驱动
+    // 按下/滑动切换，递归摘进开关子树把内部手势摘掉，
+    // 开关全死；滑杆/步进/分段/按钮同理不碰。文本输入
+    // 长按粘贴/选字同样保留。第三方长按挂在 cell/
     // contentView 等祖先上照样在上面几层被摘，不受影响。
-    if ([view isKindOfClass:UITextField.class] ||
+    if ([view isKindOfClass:UIControl.class] ||
         [view isKindOfClass:UITextView.class])
         return;
     for (id<UIInteraction> interaction in [view.interactions copy]) {

@@ -2073,24 +2073,11 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     self.title = @"按键功能";
     self.tableView.rowHeight = 54;
 }
-// 两组：动作按键 / 底部按键入口下各加一键恢复图标、
-// 一键恢复名称（2027-01-03 主人定）。图标 key 与动作/
-// 底部页 actionIconNames 同步（含固定历史/关闭）；同名
-// 功能各界面共用一张自定义图，恢复一处共用处同步恢复，
-// 确认弹窗明说。名称动作/底部各存一份，只清本组那份。
-- (NSArray<NSString *> *)iconKeysForSection:(NSInteger)section {
-    return section == 0
-        ? @[@"pin", @"copy", @"save", @"share", @"edit",
-            @"frame", @"ocr", @"qrcode", @"history", @"close",
-            @"link", @"translate", @"ai", @"aitext",
-            @"aitranslate", @"kbshot", @"record"]
-        : @[@"camera", @"frame", @"longshot", @"ocr", @"link",
-            @"close", @"edit", @"translate", @"ai", @"aitext",
-            @"aitranslate", @"kbshot", @"qrcode"];
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+// 父页只放两个入口；一键恢复图标/名称在动作按键页、
+// 底部按键页内（2027-01-03 主人纠正，不跟入口同页）。
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table
- numberOfRowsInSection:(NSInteger)section { return 3; }
+ numberOfRowsInSection:(NSInteger)section { return 2; }
 - (NSString *)tableView:(UITableView *)table
  titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table
@@ -2100,86 +2087,24 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     UITableViewCell *cell = [[UITableViewCell alloc]
         initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    if (path.row == 0) {
-        content.text = path.section == 0 ? @"动作按键" : @"底部按键";
-        content.image = STSettingIconNamedTinted(@"keys", 26.0,
-            path.section == 0 ? UIColor.systemIndigoColor
-                              : UIColor.systemTealColor);
-        cell.accessoryView = STDisclosureAccessoryView();
-    } else {
-        content.text = path.row == 1 ? @"一键恢复图标"
-                                     : @"一键恢复名称";
-        content.image = STSettingIconNamedTinted(@"reset", 26.0,
-            UIColor.systemRedColor);
-        content.textProperties.color = UIColor.systemRedColor;
-        cell.accessoryView = nil;
-    }
+    content.text = path.row == 0 ? @"动作按键" : @"底部按键";
+    content.image = STSettingIconNamedTinted(@"keys", 26.0,
+        path.row == 0 ? UIColor.systemIndigoColor
+                      : UIColor.systemTealColor);
     content.imageProperties.maximumSize = CGSizeMake(26, 26);
     content.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
     cell.contentConfiguration = content;
+    cell.accessoryView = STDisclosureAccessoryView();
     return cell;
-}
-- (void)confirmRestoreIconsForSection:(NSInteger)section {
-    NSString *bar = section == 0 ? @"动作按键" : @"底部按键";
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"一键恢复图标"
-        message:[NSString stringWithFormat:
-            @"将删除%@全部自定义图标。同名功能在各界面共用"
-             "一张图，共用处会同步恢复。", bar]
-        preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
-        style:UIAlertActionStyleDestructive
-      handler:^(__unused UIAlertAction *a) {
-        for (NSString *key in
-                 [weakSelf iconKeysForSection:section])
-            STRemoveCustomButtonIcon(key);
-        STPost(ST_CHANGED);
-        [weakSelf.tableView reloadData];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-- (void)confirmRestoreNamesForSection:(NSInteger)section {
-    NSString *bar = section == 0 ? @"动作按键" : @"底部按键";
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"一键恢复名称"
-        message:[NSString stringWithFormat:
-            @"将恢复%@全部默认名称。", bar]
-        preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
-        style:UIAlertActionStyleDestructive
-      handler:^(__unused UIAlertAction *a) {
-        CFPreferencesSetAppValue(
-            section == 0 ? ST_ACTION_BAR_CUSTOM_NAMES_KEY
-                         : ST_BOTTOM_BAR_CUSTOM_NAMES_KEY,
-            NULL, ST_DOMAIN);
-        CFPreferencesAppSynchronize(ST_DOMAIN);
-        STPost(ST_CHANGED);
-        [weakSelf.tableView reloadData];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)tableView:(UITableView *)table
  didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
-    if (path.row == 1) {
-        [self confirmRestoreIconsForSection:path.section];
-        return;
-    }
-    if (path.row == 2) {
-        [self confirmRestoreNamesForSection:path.section];
-        return;
-    }
-    UIViewController *next = path.section == 0
+    UIViewController *next = path.row == 0
         ? [[STActionBarSettingsController alloc] init]
         : [[STBottomBarSettingsController alloc] init];
     STPushSettingsChild(self, next,
-                        path.section == 0 ? @"动作按键" : @"底部按键");
+                        path.row == 0 ? @"动作按键" : @"底部按键");
 }
 @end
 
@@ -3367,7 +3292,7 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
 @end
 
 
-// 编辑工具：工具栏自定义排序（按住 ≡ 拖动）+ 涂鸦自动修正开关/时间。
+// 编辑工具：工具栏自定义排序（按住 ≡ 拖动）+ 涂鸦自动修正 + 放大镜形状。
 @implementation STEditorToolsSettingsController
 - (NSDictionary<NSNumber *, NSArray *> *)toolInfoByCode {
     // STTool 代码 -> {标题, 设置图标名, 主色}，主色与编辑器底砖同色。
@@ -3428,17 +3353,19 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     [super viewDidAppear:animated];
     [self st_stripTableLongPressCompetitors];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? (NSInteger)self.order.count : 2;
+    return section == 0 ? (NSInteger)self.order.count : (section == 1 ? 2 : 1);
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? @"工具排序" : @"涂鸦";
+    return section == 0 ? @"工具排序" : (section == 1 ? @"涂鸦" : @"放大镜");
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return section == 1
-        ? @"涂鸦时按住停顿满设定时间，近似直线/方框/椭圆的笔画自动修正成标准图形，修正后继续移动可调终点；直接松手保留原笔迹。0秒按最短停顿0.1秒。"
-        : nil;
+    if (section == 1)
+        return @"涂鸦时按住停顿满设定时间，近似直线/方框/椭圆的笔画自动修正成标准图形，修正后继续移动可调终点；直接松手保留原笔迹。0秒按最短停顿0.1秒。";
+    if (section == 2)
+        return @"圆形：A点选区域、B点放大缩小内容，A/B固定正圆不可拉椭圆，大小在编辑界面调。编辑界面长按放大镜工具键也可切换，与这里同步。放大镜不要边框，只留引线。";
+    return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc]
@@ -3495,6 +3422,21 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
         cell.accessoryView = grabber;
         return cell;
     }
+    if (path.section == 2) {
+        content.text = @"放大镜形状";
+        content.image = STSettingIconNamedTinted(@"magnifier", 26.0,
+            UIColor.systemIndigoColor);
+        cell.contentConfiguration = content;
+        UISegmentedControl *segment = [[UISegmentedControl alloc]
+            initWithItems:@[@"圆形", @"方形"]];
+        segment.selectedSegmentIndex = STMagnifierCircleEnabled() ? 0 : 1;
+        segment.accessibilityLabel = @"放大镜形状";
+        [segment addTarget:self
+                    action:@selector(magnifierShapeChanged:)
+          forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = segment;
+        return cell;
+    }
     if (path.row == 0) {
         content.text = @"涂鸦自动修正";
         content.image = STSettingIconNamedTinted(@"doodle", 26.0,
@@ -3546,6 +3488,10 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     STPost(ST_CHANGED);
     [self.tableView reloadData]; // 停顿时间滑杆随开关亮/灰
+}
+- (void)magnifierShapeChanged:(UISegmentedControl *)segment {
+    STSetMagnifierCircleEnabled(segment.selectedSegmentIndex == 0);
+    STPost(ST_CHANGED);
 }
 - (void)autoCorrectSliderChanged:(UISlider *)slider {
     // 档位 0.05s，范围 0–1s，拖动即存。
@@ -3849,14 +3795,27 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
     // 出现完再扫一次，确保用户长按前表格层只剩滚动。
     [self st_stripTableLongPressCompetitors];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return [self buttonCount];
+    // 第一组按键开关/排序，第二组一键恢复图标/名称
+    // （在本页内，动作/底部各清本组，2027-01-03 主人定）。
+    return section == 0 ? [self buttonCount] : 2;
 }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return nil; }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (path.section == 1) {
+        UIListContentConfiguration *restore = [cell defaultContentConfiguration];
+        restore.text = path.row == 0 ? @"一键恢复图标" : @"一键恢复名称";
+        restore.image = STSettingIconNamedTinted(@"reset", 26.0,
+            UIColor.systemRedColor);
+        restore.imageProperties.maximumSize = CGSizeMake(26, 26);
+        restore.imageProperties.reservedLayoutSize = CGSizeMake(26, 26);
+        restore.textProperties.color = UIColor.systemRedColor;
+        cell.contentConfiguration = restore;
+        return cell;
+    }
     // 行数按 buttonCount 报、order 由偏好拼：两边万一脱节
     // （旧偏好/拖动中途 reload），索引先校验，宁可空行不越界。
     NSArray<NSString *> *titles = [self actionTitles];
@@ -4202,8 +4161,59 @@ static NSString *STFrameChoiceNameForID(NSString *uid) {
         });
     }];
 }
+// 一键恢复图标：清本页全部按键自定义图（含固定历史/
+// 关闭占位 key，去重后清）；同名功能各界面共用一张图，
+// 共用处同步恢复，确认弹窗明说。
+- (void)confirmRestoreIcons {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"一键恢复图标"
+        message:[NSString stringWithFormat:
+            @"将删除%@全部自定义图标。同名功能在各界面共用"
+             "一张图，共用处会同步恢复。", [self barTitle]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+        style:UIAlertActionStyleDestructive
+      handler:^(__unused UIAlertAction *a) {
+        for (NSString *key in
+                 [NSSet setWithArray:[weakSelf actionIconNames]])
+            STRemoveCustomButtonIcon(key);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+// 一键恢复名称：只清本页那份自定义名（动作/底部各存
+// 一份，customNameKey 区分），互不影响。
+- (void)confirmRestoreNames {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"一键恢复名称"
+        message:[NSString stringWithFormat:
+            @"将恢复%@全部默认名称。", [self barTitle]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+        style:UIAlertActionStyleDestructive
+      handler:^(__unused UIAlertAction *a) {
+        CFPreferencesSetAppValue([weakSelf customNameKey],
+                                 NULL, ST_DOMAIN);
+        CFPreferencesAppSynchronize(ST_DOMAIN);
+        STPost(ST_CHANGED);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (path.section == 1) {
+        if (path.row == 0) [self confirmRestoreIcons];
+        else [self confirmRestoreNames];
+        return;
+    }
     if (path.row < 0 || (NSUInteger)path.row >= self.order.count) return;
     NSInteger action = self.order[(NSUInteger)path.row].integerValue;
     // 点动作列表里的 URL 行直接进编辑（点按/长按链接一次填）。

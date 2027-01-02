@@ -1384,6 +1384,22 @@ static inline BOOL STFlag(CFStringRef key, BOOL defaultValue) {
 static inline BOOL STRawEnabled(CFStringRef key) {
     return STFlag(key, YES);
 }
+// 放大镜形状（编辑功能设置里切圆形/方形，编辑界面长按放大镜
+// 工具键切换并同步写回这里）：默认方形。圆形 A/B 固定正圆、
+// 不可拉椭圆，大小靠 A 区滑杆/拖角调。读偏好域为准不走共享
+// 镜像（编辑器内长按切换后镜像未刷新会读回旧形状）。
+#define ST_MAGNIFIER_CIRCLE_KEY CFSTR("STMagnifierCircle")
+static inline BOOL STMagnifierCircleEnabled(void) {
+    STSyncPreferences();
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(
+        ST_MAGNIFIER_CIRCLE_KEY, ST_DOMAIN));
+    return [value isKindOfClass:NSNumber.class] && [value boolValue];
+}
+static inline void STSetMagnifierCircleEnabled(BOOL circle) {
+    CFPreferencesSetAppValue(ST_MAGNIFIER_CIRCLE_KEY,
+        (__bridge CFPropertyListRef)@(circle), ST_DOMAIN);
+    CFPreferencesAppSynchronize(ST_DOMAIN);
+}
 // OCR 自动过滤空格（默认关）：开时结果去掉全部空格（含英文词间空格、
 // 全角空格、制表符），保留换行。过滤在 STOCRRecognize 出口统一做，
 // 面板显示/复制/翻译/识别测试拿到的都是过滤后文本。
@@ -2470,5 +2486,15 @@ FOUNDATION_EXPORT BOOL STHideStatusBarForCaptureBegin(STHideStatusBarKind kind);
 FOUNDATION_EXPORT void STHideStatusBarForCaptureEnd(void);
 FOUNDATION_EXPORT void STHideStatusBarLongSessionEnd(void);
 FOUNDATION_EXPORT void STShowOverlayToast(NSString *text, BOOL ok);
+// 区域录屏（系统录屏版）：先锁定选区再拉起控制中心，用户点系统
+// 录屏开始、系统方式停止；录完走录屏套壳同一管线（BGM 选择/
+// 混音/原声保留），最终只保留选区内容，framed 时套区域已选
+// 套壳（未选区域回退全屏选定）aspect-fit 居中不拉伸，成功后
+// 全屏原录屏删除只留成品。已在系统录屏中则锁定当前这段。
+// 返回 NO 时 message 说明原因；YES 时 message 为下一步提示。
+// 实现见 STRecord.m，仅 SpringBoard 主线程调用。
+FOUNDATION_EXPORT BOOL STArmRegionSystemRecording(CGRect rect,
+    CGSize boundsSize, CGFloat rotation, BOOL framed,
+    NSString **message);
 FOUNDATION_EXPORT void STExcludeFromSnapshotRecursive(UIView *view);
 FOUNDATION_EXPORT void STIncludeInSnapshotRecursive(UIView *view);

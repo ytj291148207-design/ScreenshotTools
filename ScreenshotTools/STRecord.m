@@ -10,6 +10,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 // ---------------------------------------------------------------- alert window
 static UIWindow *gAlertWindow;
@@ -149,6 +151,16 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 @property (nonatomic) NSUInteger bgmPromptToken;
 @property (nonatomic) BOOL recUIShown;
 @property (nonatomic) BOOL noFrameBGMOnly;   // 仅“询问 BGM”模式：录屏套壳关闭时不套壳，只处理 BGM
+// 区域录屏（系统录屏版）：pending=已锁定选区等用户在控制中心点
+// 系统录屏；active=这段系统录屏已认领，结束只保留选区内容。
+@property (nonatomic) BOOL regionPending;
+@property (nonatomic) BOOL regionActive;
+@property (nonatomic) BOOL regionFramed;
+@property (nonatomic) CGRect regionRectNorm; // 选区/会话 bounds 归一化
+@property (nonatomic) CGSize regionBoundsSize;
+@property (nonatomic) CGFloat regionRotation;
+@property (nonatomic, strong) NSDate *regionArmedDate;
+@property (nonatomic) NSUInteger regionGeneration;
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -164,6 +176,7 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 - (void)ensureRecordUI;
 - (void)abortSilentNoRecording;
 - (void)finishBGMOnlyCancelled;
+- (void)clearRegionState;
 @end
 // ---------------------------------------------------------------- progress HUD
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
@@ -498,7 +511,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:asset];
     for (PHAssetResource *resource in resources) {
         NSString *name = resource.originalFilename ?: @"";
-        if ([name hasPrefix:@"lptk-"]) return YES;
+        if ([name hasPrefix:@"lptk-"] || [name hasPrefix:@"qylp-"]) return YES;
     }
     return NO;
 }
@@ -526,7 +539,28 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     (void)text;
 }
 
+- (void)clearRegionState {
+    self.regionPending = NO;
+    self.regionActive = NO;
+    self.regionFramed = NO;
+    self.regionRectNorm = CGRectZero;
+    self.regionBoundsSize = CGSizeZero;
+    self.regionRotation = 0;
+    self.regionArmedDate = nil;
+    self.regionGeneration++;
+}
+
 - (void)resetRecordingSessionState {
+    // 系统录屏真开始：认领预先锁定的区域选区；没预锁的普通录屏
+    // 清掉任何残留区域状态，绝不把上一段的选区套到这一段。
+    if (self.regionPending) {
+        self.regionPending = NO;
+        self.regionActive = YES;
+    } else if (!self.regionActive) {
+        [self clearRegionState];
+    }
+    // regionActive 已认领时是录屏中途 isCaptured 闪断后恢复，
+    // 选区状态原样保留，绝不能清掉把成品变回全屏。
     self.recordStartDate = [NSDate date];
     self.originalVideoStartDate = nil;
     self.originalVideoAssetID = nil;
@@ -572,15 +606,17 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
             [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
         }
     }
-    if (liveFramed) {
+    // 区域录屏不吃 live 套壳标记：画面已套壳也还要裁选区。
+    if (liveFramed && !self.regionActive) {
         self.waitingVideo = NO;
         return;
     }
     CFPreferencesAppSynchronize(ST_DOMAIN);
     // 录屏套壳关闭时，只要「询问 BGM」还开着且有 BGM 素材，录屏结束后仍然弹出 BGM 选择（只处理 BGM，不套壳）。
+    // 区域录屏强制处理：两个开关都关也要裁选区（BGM 询问仍按开关）。
     BOOL recFramed = STEnabled(ST_REC_KEY);
     BOOL askBGM = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
-    if ((recFramed || askBGM) && !self.processing) {
+    if ((self.regionActive || recFramed || askBGM) && !self.processing) {
         [self beginFastPostProcess];
     }
 }
@@ -621,6 +657,8 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)cancelProcessing {
+    BOOL wasRegion = self.regionActive || self.regionPending;
+    [self clearRegionState];
     self.cancelled = YES;
     self.bgmPromptToken++;
     self.recUIShown = NO;
@@ -647,15 +685,21 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     if (self.tempFinalURL) { [fm removeItemAtURL:self.tempFinalURL error:nil]; self.tempFinalURL = nil; }
     STDismissSystemAlert();
     STHideHUD();
-    STShowOverlayToast(@"已取消套壳", YES);
+    STShowOverlayToast(wasRegion ? @"已取消区域录屏处理" : @"已取消套壳", YES);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!self.processing && !self.waitingVideo) [self releaseFastHoleBuffer];
     });
 }
 
 - (BOOL)hasUsableFrame:(NSString **)message {
-    STActiveFrame *active = [STActiveFrame openWithError:NULL];
-    if (!active) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); active = [STActiveFrame openWithError:NULL]; }
+    // 区域录屏不套壳不查素材；套壳查区域已选（未选回退全屏选定）。
+    if (self.regionActive && !self.regionFramed) return YES;
+    STActiveFrame *active = self.regionActive
+        ? [STActiveFrame openRegionWithError:NULL]
+        : [STActiveFrame openWithError:NULL];
+    if (!active) { STSetSelectedFrame(ST_BUILTIN_ID, NULL);
+        active = self.regionActive ? [STActiveFrame openRegionWithError:NULL]
+                                   : [STActiveFrame openWithError:NULL]; }
     UIImage *shell = nil;
     STQuad quad;
     if (active && [active readOverlayImage:&shell quad:&quad]) return YES;
@@ -697,19 +741,26 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     CFPreferencesAppSynchronize(ST_DOMAIN);
     BOOL recFramed = STEnabled(ST_REC_KEY);
     BOOL askBGM = STEnabled(ST_REC_ASK_KEY) && STBGMURLs().count > 0;
-    if (!recFramed && !askBGM) return;
-    self.noFrameBGMOnly = !recFramed;
-    if (recFramed) {
+    BOOL region = self.regionActive;
+    if (!region && !recFramed && !askBGM) return;
+    // 区域录屏永远要裁选区，绝不走仅 BGM 的保留原声直通。
+    self.noFrameBGMOnly = !region && !recFramed;
+    if (region ? self.regionFramed : recFramed) {
         NSString *problem = nil;
-        if (![self hasUsableFrame:&problem]) { STShowResultAlert(@"录屏套壳", problem); return; }
+        if (![self hasUsableFrame:&problem]) {
+            if (region) [self clearRegionState];
+            STShowResultAlert(region ? @"区域录屏" : @"录屏套壳", problem);
+            return;
+        }
     }
     self.waitingVideo = YES;
     self.processing = NO;
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
     self.recUIShown = NO;
-    // 套了壳：按「询问 BGM」开关决定是否询问；没套壳（仅 BGM 模式）：必然询问
-    BOOL needAsk = recFramed ? askBGM : YES;
+    // 套了壳/区域录屏：按「询问 BGM」开关决定是否询问；
+    // 没套壳（仅 BGM 模式）：必然询问。
+    BOOL needAsk = region ? askBGM : (recFramed ? askBGM : YES);
     self.bgmChoiceDone = !needAsk;
     if (!needAsk) self.chosenBGMURL = nil;
     // Scan quietly first. A normal screen recording leaves a video in DCIM as
@@ -726,12 +777,14 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     [self setRecordStatus:@"准备处理录屏"];
     STShowHUD();
     STUpdateHUD(0.02f);
-    if (self.noFrameBGMOnly) STSetHUDTitle(@"处理 BGM 中 · 点按取消");
+    if (self.regionActive) STSetHUDTitle(@"处理区域录屏中 · 点按取消");
+    else if (self.noFrameBGMOnly) STSetHUDTitle(@"处理 BGM 中 · 点按取消");
     if (!self.bgmChoiceDone) [self promptAudioBeforeScan];
 }
 
 - (void)abortSilentNoRecording {
     if (!self.waitingVideo || self.processing) return;
+    BOOL wasRegion = self.regionActive;
     self.waitingVideo = NO;
     self.pendingDCIMURL = nil;
     self.pendingPhotoAsset = nil;
@@ -741,6 +794,13 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     STHideHUD();
     [self setRecordStatus:@""];
     NSLog(@"[ScreenshotTools] no recording file found after capture ended; skip framing (app broadcast?)");
+    // 区域录屏是用户明确发起的：没等到系统录屏文件必须明说，
+    // 不能像直播/广播那样静默收尾装没事。
+    if (wasRegion) {
+        [self clearRegionState];
+        STShowResultAlert(@"区域录屏",
+            @"没有等到系统录屏文件，区域录屏未保存。请确认是从控制中心开始的系统录屏，再重试。");
+    }
 }
 
 - (void)promptAudioBeforeScan {
@@ -903,6 +963,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     self.pendingPhotoAsset = nil;
     self.recUIShown = NO;
     self.noFrameBGMOnly = NO;
+    [self clearRegionState];
     self.bgmChoiceDone = NO;
     self.chosenBGMURL = nil;
     self.bgmPromptToken++;
@@ -1053,6 +1114,26 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 
 - (void)failWithMessage:(NSString *)message {
     if (self.cancelled) return;
+    if (self.regionActive) {
+        // 区域录屏失败明说且不删全屏原录屏（成品没保存成功，
+        // 原视频是唯一一份，留给用户自己裁）。
+        NSString *text = message ?: @"区域录屏处理失败，请重试。";
+        text = [text stringByReplacingOccurrencesOfString:@"录屏套壳"
+                                               withString:@"区域录屏"];
+        text = [text stringByReplacingOccurrencesOfString:@"套壳素材"
+                                               withString:@"区域套壳素材"];
+        [self clearRegionState];
+        self.rasterizedTemplate = nil;
+        [self releaseFastHoleBuffer];
+        self.processing = NO;
+        self.exportSession = nil;
+        STHideHUD();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try { STShowResultAlert(@"区域录屏", text); }
+            @catch (__unused NSException *e) {}
+        });
+        return;
+    }
     self.rasterizedTemplate = nil;
     [self releaseFastHoleBuffer];
     self.processing = NO;
@@ -1103,8 +1184,9 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)writeVideoAtURL:(NSURL *)url {
-    // 录屏套壳视频保存到「截屏工具」相簿，命名为 lptk-n.mp4。
-    STSaveVideoToAlbum(url, @"lptk", ^(BOOL success, NSError *error) {
+    // 录屏套壳 lptk-n.mp4、区域录屏 qylp-n.mp4，都进「截屏工具」相簿。
+    BOOL wasRegion = self.regionActive;
+    STSaveVideoToAlbum(url, wasRegion ? @"qylp" : @"lptk", ^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
             STHideHUD();
@@ -1114,15 +1196,21 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
             [self releaseFastHoleBuffer];
             NSLog(@"[ScreenshotTools][Perf] photoSave completion success=%@", success ? @"YES" : @"NO");
             if (success) {
-                STShowOverlayToast(@"录屏套壳完成，已保存到照片", YES);
-                [self deleteOriginalRecordingIfNeeded];
+                STShowOverlayToast(wasRegion
+                    ? @"区域录屏已保存到照片（只保留选区）"
+                    : @"录屏套壳完成，已保存到照片", YES);
+                // 区域录屏只保留选区：成品保存成功后全屏原录屏
+                // 必删，不看「不保留原视频」开关；失败上面 fail
+                // 路径不清原视频。
+                [self deleteOriginalRecordingForce:wasRegion];
+                if (wasRegion) [self clearRegionState];
             } else [self failWithMessage:@"保存视频失败，请重试。"];
         });
     });
 }
 
-- (void)deleteOriginalRecordingIfNeeded {
-    if (!STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO)) return;
+- (void)deleteOriginalRecordingForce:(BOOL)force {
+    if (!force && !STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO)) return;
     NSString *savedID = [self.originalVideoAssetID copy];
     NSDate *start = [self.originalVideoStartDate copy] ?: [NSDate dateWithTimeIntervalSinceNow:-600];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1133,7 +1221,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                 for (PHAsset *asset in res) if (asset.mediaType == PHAssetMediaTypeVideo) [targets addObject:asset];
             }
             if (!targets.count) {
-                // DCIM 路径没有拿到 PHAsset：按录制开始时间找最新的一段视频（排除我们的 lptk- 输出）。
+                // DCIM 路径没有拿到 PHAsset：按录制开始时间找最新的一段视频（排除我们的 lptk-/qylp- 输出）。
                 NSSet<NSString *> *outputIDs = STLocalOutputAlbumAssetIDs();
                 PHFetchOptions *options = [PHFetchOptions new];
                 options.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
@@ -1187,14 +1275,11 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     self.exportStartTime = CACurrentMediaTime();
     self.readerStartTime = CACurrentMediaTime(); self.videoDoneTime = 0; self.audioDoneTime = 0;
     self.failDetail = nil;
-    STActiveFrame *active = [STActiveFrame openWithError:NULL];
-    if (!active) { STSetSelectedFrame(ST_BUILTIN_ID, NULL); active = [STActiveFrame openWithError:NULL]; }
-    UIImage *shell = nil;
-    STQuad quad;
-    if (!active || ![active readOverlayImage:&shell quad:&quad]) {
-        [self failWithMessage:@"套壳素材不可用，无法处理录屏。"];
-        return;
-    }
+    // 区域录屏与录屏套壳共用本管线：系统录屏全屏原片逐帧先裁
+    // 选区，套壳时裁后内容 aspect-fit 进区域素材屏幕区（不拉伸），
+    // 不套壳时成品就是选区本身。音频/BGM/原声口径完全一致。
+    BOOL regionMode = self.regionActive;
+    BOOL framedMode = !regionMode || self.regionFramed;
     AVAssetTrack *sourceVideo = [[sourceAsset tracksWithMediaType:AVMediaTypeVideo] firstObject];
     if (!sourceVideo) {
         [self failWithMessage:@"录屏中没有视频轨道。"];
@@ -1213,6 +1298,10 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
         CGRectMake(0, 0, sourceVideo.naturalSize.width,
                    sourceVideo.naturalSize.height), preferred).size;
     displaySize = CGSizeMake(fabs(displaySize.width), fabs(displaySize.height));
+    if (displaySize.width < 16 || displaySize.height < 16) {
+        [self failWithMessage:@"录屏视频尺寸无效。"];
+        return;
+    }
     int sourceOrientation = 1;
     if (preferred.a == 0 && preferred.b == 1 &&
         preferred.c == -1 && preferred.d == 0) sourceOrientation = 6;
@@ -1220,23 +1309,81 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
              preferred.c == 1 && preferred.d == 0) sourceOrientation = 8;
     else if (preferred.a == -1 && preferred.b == 0 &&
              preferred.c == 0 && preferred.d == -1) sourceOrientation = 3;
-    if (displaySize.width > 0 && displaySize.height > 0) {
-        BOOL clockwise = sourceOrientation == 6 ||
-            (sourceOrientation == 1 &&
-             UIDevice.currentDevice.orientation ==
-                 UIDeviceOrientationLandscapeRight);
-        STRotateShellForAspect(displaySize.width / displaySize.height,
-                               &shell, &quad, clockwise);
+    // 选区映射到显示像素（左上原点）：归一化选区按显示尺寸等比
+    // 落位，录屏分辨率与会话 bounds 不同也不偏。会话横竖与视频
+    // 横竖不一致（选完转屏再录）时把归一化矩形旋 90° 对齐内容。
+    CGRect cropDisplay = CGRectMake(0, 0, displaySize.width, displaySize.height);
+    if (regionMode) {
+        CGRect norm = CGRectStandardize(self.regionRectNorm);
+        BOOL sessionLandscape = self.regionBoundsSize.width >
+            self.regionBoundsSize.height;
+        BOOL displayLandscape = displaySize.width > displaySize.height;
+        if (sessionLandscape != displayLandscape &&
+            self.regionBoundsSize.width > 0) {
+            // 顺时针会话（rotation>0）内容相对视频转 -90°，逆时针反之。
+            norm = self.regionRotation > 0
+                ? CGRectMake(norm.origin.y, 1.0 - CGRectGetMaxX(norm),
+                             norm.size.height, norm.size.width)
+                : CGRectMake(1.0 - CGRectGetMaxY(norm), norm.origin.x,
+                             norm.size.height, norm.size.width);
+        }
+        cropDisplay = CGRectMake(norm.origin.x * displaySize.width,
+                                 norm.origin.y * displaySize.height,
+                                 norm.size.width * displaySize.width,
+                                 norm.size.height * displaySize.height);
+        cropDisplay = CGRectIntersection(cropDisplay,
+            CGRectMake(0, 0, displaySize.width, displaySize.height));
+        if (cropDisplay.size.width < 16 || cropDisplay.size.height < 16) {
+            [self failWithMessage:@"选区太小，无法生成区域录屏。"];
+            return;
+        }
     }
-    CGFloat shellW = shell.size.width, shellH = shell.size.height;
-    if (shellW <= 0 || shellH <= 0) {
-        [self failWithMessage:@"套壳素材尺寸无效。"];
-        return;
+    UIImage *shell = nil;
+    STQuad quad;
+    memset(&quad, 0, sizeof(quad));
+    CGFloat shellW = 0, shellH = 0;
+    CGFloat scale = 1.0;
+    size_t outW = 0, outH = 0;
+    if (framedMode) {
+        STActiveFrame *active = regionMode
+            ? [STActiveFrame openRegionWithError:NULL]
+            : [STActiveFrame openWithError:NULL];
+        if (!active) { STSetSelectedFrame(ST_BUILTIN_ID, NULL);
+            active = regionMode ? [STActiveFrame openRegionWithError:NULL]
+                                : [STActiveFrame openWithError:NULL]; }
+        if (!active || ![active readOverlayImage:&shell quad:&quad]) {
+            [self failWithMessage:@"套壳素材不可用，无法处理录屏。"];
+            return;
+        }
+        // 全屏套壳壳随整屏横竖转；区域套壳壳随选区内容横竖转
+        // （同区域图片套壳 STCompositeInternal 口径）。
+        CGFloat contentAspect = regionMode
+            ? cropDisplay.size.width / cropDisplay.size.height
+            : displaySize.width / displaySize.height;
+        BOOL clockwise = regionMode
+            ? self.regionRotation > 0
+            : (sourceOrientation == 6 ||
+               (sourceOrientation == 1 &&
+                UIDevice.currentDevice.orientation ==
+                    UIDeviceOrientationLandscapeRight));
+        STRotateShellForAspect(contentAspect, &shell, &quad, clockwise);
+        shellW = shell.size.width; shellH = shell.size.height;
+        if (shellW <= 0 || shellH <= 0) {
+            [self failWithMessage:@"套壳素材尺寸无效。"];
+            return;
+        }
+        // Same canvas as screenshot framing: template PNG dimensions,
+        // uniformly scaled down only if too large for H.264.
+        scale = MIN(1.0, 1920.0 / MAX(shellW, shellH));
+        outW = (size_t)lround(shellW * scale);
+        outH = (size_t)lround(shellH * scale);
+    } else {
+        // 不套壳：成品就是选区原生像素（长边超 1920 等比缩）。
+        scale = MIN(1.0, 1920.0 / MAX(cropDisplay.size.width,
+                                      cropDisplay.size.height));
+        outW = (size_t)lround(cropDisplay.size.width * scale);
+        outH = (size_t)lround(cropDisplay.size.height * scale);
     }
-    // Same canvas as screenshot framing: template PNG dimensions, uniformly
-    // scaled down only if too large for H.264.
-    CGFloat scale = MIN(1.0, 1920.0 / MAX(shellW, shellH));
-    size_t outW = (size_t)lround(shellW * scale), outH = (size_t)lround(shellH * scale);
     if (outW & 1) outW--;
     if (outH & 1) outH--;
     if (outW < 16 || outH < 16) { [self failWithMessage:@"套壳素材尺寸无效。"]; return; }
@@ -1467,7 +1614,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     // UIGraphicsImageRenderer). Wrapping a huge shell PNG in a per-frame CIImage scale
     // transform forces Core Image to re-evaluate the large source every frame.
     UIImage *templateImage = nil;
-    {
+    if (framedMode) {
         UIGraphicsImageRendererFormat *templateFormat = [UIGraphicsImageRendererFormat defaultFormat];
         templateFormat.scale = 1;
         templateFormat.opaque = NO;
@@ -1480,7 +1627,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     }
     self.rasterizedTemplate = templateImage;
     CIImage *shellImage = templateImage ? [CIImage imageWithCGImage:templateImage.CGImage] : nil;
-    if (!shellImage) { [self failWithMessage:@"套壳素材不可用，无法处理录屏。"]; return; }
+    if (framedMode && !shellImage) { [self failWithMessage:@"套壳素材不可用，无法处理录屏。"]; return; }
     // 擦除蒙版与截图套壳同一张（STFrameEraseMask，自适应半透壳）：
     // 视频方框贴满屏幕区后先盖蒙版再盖壳，圆角外/壳外的原图方角
     // 被压黑，半透明长截图素材录屏不再漏四角。视频无 alpha 通道，
@@ -1489,7 +1636,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     // 按输出尺寸栅格化一次，逐帧只多一层全画布合成。
     // 无开口/壳外判不出（不透明方壳）蒙版为 nil，保持原合成。
     CIImage *eraseMaskImage = nil;
-    UIImage *eraseMask = STFrameEraseMask(shell, quad);
+    UIImage *eraseMask = framedMode ? STFrameEraseMask(shell, quad) : nil;
     if (eraseMask.CGImage) {
         UIGraphicsImageRendererFormat *maskFormat = [UIGraphicsImageRendererFormat defaultFormat];
         maskFormat.scale = 1;
@@ -1521,13 +1668,34 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     CGFloat holeX = (CGFloat)(qminX * scale), holeW = (CGFloat)((qmaxX - qminX) * scale);
     CGFloat holeH = (CGFloat)((qmaxY - qminY) * scale);
     CGFloat holeCIY = (CGFloat)outH - (CGFloat)(qmaxY * scale);
-    if (holeW < 8 || holeH < 8) rectangular = NO;
+    if (framedMode && (holeW < 8 || holeH < 8)) rectangular = NO;
+    if (regionMode) {
+        // 内容落位：套壳时选区 aspect-fit 居中进屏幕区（空白黑底、
+        // 不拉伸，同区域图片套壳）；不套壳内容铺满成品画布。
+        // 区域套壳一律矩形落位（透视 quad 取包围盒，同区域合成
+        // 先 aspect-fit 再贴合的近似，选区外内容绝不进成品）。
+        rectangular = YES;
+        if (framedMode) {
+            CGFloat fit = MIN(holeW / cropDisplay.size.width,
+                              holeH / cropDisplay.size.height);
+            CGFloat contentW = cropDisplay.size.width * fit;
+            CGFloat contentH = cropDisplay.size.height * fit;
+            holeX += (holeW - contentW) / 2.0;
+            holeCIY += (holeH - contentH) / 2.0;
+            holeW = contentW;
+            holeH = contentH;
+        } else {
+            holeX = 0; holeCIY = 0;
+            holeW = (CGFloat)outW; holeH = (CGFloat)outH;
+        }
+    }
     STQuad quadCopy = quad;
     CGColorSpaceRef colorSpace = srgbSpace;
     double duration = CMTimeGetSeconds(sourceAsset.duration);
     if (duration <= 0.01) duration = 1;
 
     STShowHUD();
+    if (regionMode) STSetHUDTitle(@"处理区域录屏中 · 点按取消");
     STUpdateHUD(0);
     dispatch_queue_t finishQueue = dispatch_queue_create("com.netskao.screenshottools.recfinish", DISPATCH_QUEUE_SERIAL);
     __block NSUInteger processedFrameCount = 0;
@@ -1810,11 +1978,29 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                         source = [source imageByApplyingOrientation:sourceOrientation];
                     CGRect extent = source.extent;
                     if (extent.size.width > 0 && extent.size.height > 0) {
-                        CGFloat sw = extent.size.width, sh = extent.size.height;
+                        // 区域录屏先裁选区：cropDisplay 是显示像素
+                        // 左上原点，CI 是左下原点，y 翻一次；按帧
+                        // 实际 extent 等比换算（解码尺寸与显示尺寸
+                        // 不一致也不偏）。全屏套壳裁整帧行为不变。
+                        CGRect cropCI = extent;
+                        if (regionMode) {
+                            CGFloat kx = extent.size.width / displaySize.width;
+                            CGFloat ky = extent.size.height / displaySize.height;
+                            cropCI = CGRectMake(
+                                extent.origin.x + cropDisplay.origin.x * kx,
+                                extent.origin.y + (displaySize.height -
+                                    CGRectGetMaxY(cropDisplay)) * ky,
+                                cropDisplay.size.width * kx,
+                                cropDisplay.size.height * ky);
+                            cropCI = CGRectIntersection(cropCI, extent);
+                        }
+                        CGFloat sw = cropCI.size.width, sh = cropCI.size.height;
                         CGFloat scaleX = holeW / sw, scaleY = holeH / sh;
-                        CIImage *normalized = (extent.origin.x == 0 && extent.origin.y == 0)
-                            ? source
-                            : [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+                        CIImage *cropped = [source imageByCroppingToRect:cropCI];
+                        CIImage *normalized = [cropped
+                            imageByApplyingTransform:
+                                CGAffineTransformMakeTranslation(
+                                    -cropCI.origin.x, -cropCI.origin.y)];
                         if (watermarkImage && !watermarkAfterFrame) {
                             CIImage *combined = STWatermarkCompositeCIImage(normalized, watermarkImage);
                             if (combined) normalized = combined;
@@ -1842,10 +2028,13 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                         if (background) {
                             // 先蒙版压掉开口外/壳外的视频方角，再盖壳；
                             // 壳后水印（watermarkAfterFrame）在下面另叠，
-                            // 不受蒙版影响。
+                            // 不受蒙版影响。不套壳区域录屏 background
+                            // 本身就是成品（只有选区）。
                             if (eraseMaskImage)
                                 background = [eraseMaskImage imageByCompositingOverImage:background];
-                            render = [shellImage imageByCompositingOverImage:background];
+                            render = shellImage
+                                ? [shellImage imageByCompositingOverImage:background]
+                                : background;
                         }
                         if (render && watermarkImage && watermarkAfterFrame) {
                             CIImage *combined = STWatermarkCompositeCIImage(render, watermarkImage);
@@ -2037,6 +2226,83 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     }];
 }
 @end
+
+// 拉起系统控制中心（SpringBoard 私有类，防御式调用：类/方法
+// 不在就返回 NO，调用方提示用户自己下拉，选区保持锁定不丢）。
+static BOOL STPresentControlCenter(void) {
+    @try {
+        Class cls = NSClassFromString(@"SBControlCenterController");
+        if (!cls || ![cls respondsToSelector:@selector(sharedInstance)])
+            return NO;
+        id controller = ((id (*)(id, SEL))objc_msgSend)(
+            cls, @selector(sharedInstance));
+        SEL present = NSSelectorFromString(@"presentAnimated:completion:");
+        if (!controller || ![controller respondsToSelector:present])
+            return NO;
+        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+            controller, present, YES, nil);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+BOOL STArmRegionSystemRecording(CGRect rect, CGSize boundsSize,
+                                CGFloat rotation, BOOL framed,
+                                NSString **message) {
+    STRecordManager *manager = STRecordManager.shared;
+    if (manager.processing || manager.waitingVideo) {
+        if (message) *message = @"正在处理上一段录屏，稍后再试";
+        return NO;
+    }
+    if (manager.regionPending || manager.regionActive) {
+        if (message) *message = @"已有一段区域录屏在等待/进行中";
+        return NO;
+    }
+    CGRect clamped = CGRectIntersection(CGRectStandardize(rect),
+        CGRectMake(0, 0, boundsSize.width, boundsSize.height));
+    if (boundsSize.width <= 0 || boundsSize.height <= 0 ||
+        clamped.size.width < 16 || clamped.size.height < 16) {
+        if (message) *message = @"选区太小，无法区域录屏";
+        return NO;
+    }
+    manager.regionRectNorm = CGRectMake(
+        clamped.origin.x / boundsSize.width,
+        clamped.origin.y / boundsSize.height,
+        clamped.size.width / boundsSize.width,
+        clamped.size.height / boundsSize.height);
+    manager.regionBoundsSize = boundsSize;
+    manager.regionRotation = rotation;
+    manager.regionFramed = framed;
+    manager.regionArmedDate = [NSDate date];
+    NSUInteger generation = ++manager.regionGeneration;
+    if (UIScreen.mainScreen.isCaptured) {
+        // 已在系统录屏中：认领当前这段，停止后只保留选区。
+        manager.regionActive = YES;
+        if (message) *message = framed
+            ? @"已锁定选区（套壳），停止系统录屏后只保留选区"
+            : @"已锁定选区，停止系统录屏后只保留选区";
+        return YES;
+    }
+    manager.regionPending = YES;
+    // 2 分钟没开始系统录屏自动取消锁定并明说，不让选区悬着
+    // 把后面无关的录屏误裁了。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(120.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (manager.regionPending &&
+            manager.regionGeneration == generation) {
+            [manager clearRegionState];
+            STShowOverlayToast(@"区域录屏已取消：未开始系统录屏", NO);
+        }
+    });
+    BOOL presented = STPresentControlCenter();
+    if (message) *message = presented
+        ? (framed ? @"已锁定选区（套壳），点控制中心录屏开始，结束只保留选区"
+                  : @"已锁定选区，点控制中心录屏开始，结束只保留选区")
+        : @"已锁定选区，请下拉控制中心点系统录屏开始，结束只保留选区";
+    return YES;
+}
 
 void STStartRecordingFrameMonitor(void) {
     static BOOL started;

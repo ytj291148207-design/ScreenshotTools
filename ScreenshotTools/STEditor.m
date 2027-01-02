@@ -694,7 +694,7 @@ static inline CGFloat STNormalizedWidthForTool(STTool tool, CGFloat thicknessSca
 @property(nonatomic) NSInteger sequenceNumber;
 @property(nonatomic,copy) NSString *text;
 @property(nonatomic) CGFloat strength; // highlight darkness alpha / magnifier zoom (B 相对 A 的放大倍数)
-@property(nonatomic) BOOL magnifierCircle; // magnifier 圆形样式（A/B 椭圆），默认方形
+@property(nonatomic) BOOL magnifierCircle; // magnifier 圆形样式（A/B 固定正圆不可拉椭圆），默认方形
 @property(nonatomic) CGFloat radius; // magnifier: A 区宽度 pt（创建时）；rect=A 区，end=B 区中心（均归一化）
 @property(nonatomic) CGFloat cornerRadius; // highlight corner radius, normalized
 @property(nonatomic) CGFloat creationZoom; // 旧字段（#435 屏幕恒定口径）：新标注恒 1，尺寸不再随落笔缩放折算
@@ -1149,13 +1149,21 @@ static void STDrawArrowNumber(CGContextRef ctx, STEditorAnnotation *annotation, 
 
 // 放大镜标注式：rect = A 区（归一化），end = B 区中心（归一化），
 // strength = 放大倍数，B 尺寸 = A 尺寸 × 倍数（超画布时等比封顶）。
-static CGSize STMagnifierBSize(CGRect aCanvas, CGFloat zoom, CGSize size, CGFloat floorScale) {
+static CGSize STMagnifierBSize(CGRect aCanvas, CGFloat zoom, CGSize size, CGFloat floorScale, BOOL circle) {
     CGFloat z = MAX(1.2, MIN(4.0, zoom > 0 ? zoom : 2.0));
-    CGSize b = CGSizeMake(aCanvas.size.width * z, aCanvas.size.height * z);
+    // 圆形 B 区固定正圆：边长取 A 区长边×倍数，永不椭圆。
+    CGSize b = circle
+        ? CGSizeMake(MAX(aCanvas.size.width, aCanvas.size.height) * z,
+                     MAX(aCanvas.size.width, aCanvas.size.height) * z)
+        : CGSizeMake(aCanvas.size.width * z, aCanvas.size.height * z);
     CGFloat cap = MIN(1.0, MIN(size.width * 0.92 / MAX(1.0, b.width),
                                size.height * 0.92 / MAX(1.0, b.height)));
     // B 区最小尺寸是图像 pt（floorScale 只折渲染/画布比）：与 A 区
     // 同口径，放大看 B 区跟着变大，不做屏幕恒定。
+    if (circle) {
+        CGFloat side = MAX(24.0 * floorScale, b.width * cap);
+        return CGSizeMake(side, side);
+    }
     return CGSizeMake(MAX(24.0 * floorScale, b.width * cap),
                       MAX(18.0 * floorScale, b.height * cap));
 }
@@ -1177,7 +1185,7 @@ static CGPoint STMagnifierDefaultBCenter(CGRect aCanvas, CGSize bSize, CGSize si
 static CGRect STMagnifierBRect(STEditorAnnotation *annotation, CGSize size) {
     CGRect a = STRectToCanvas(annotation.rect, size);
     CGFloat fs = STAnnotationFloorScale(annotation, size);
-    CGSize bSize = STMagnifierBSize(a, annotation.strength, size, fs);
+    CGSize bSize = STMagnifierBSize(a, annotation.strength, size, fs, annotation.magnifierCircle);
     CGPoint center = (annotation.end.x == 0 && annotation.end.y == 0)
         ? STMagnifierDefaultBCenter(a, bSize, size, fs)
         : STMagnifierClampedBCenter(STPointToCanvas(annotation.end, size), bSize, size);
@@ -1395,7 +1403,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         CGContextSaveGState(ctx);
         CGContextSetStrokeColorWithColor(ctx, [accent colorWithAlphaComponent:0.85].CGColor);
         CGContextSetLineWidth(ctx, 1.2 * fs);
-        // 圆形样式引线连椭圆对角切点，方形连四角。
+        // 圆形样式引线连正圆对角切点，方形连四角。A/B 都不要边框，只留引线（夕熙定）。
         BOOL circle = annotation.magnifierCircle;
         CGFloat diag = 0.70710678;
         CGPoint aCorners[4], bCorners[4];
@@ -1464,19 +1472,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         // 放大镜不受高亮影响：B 区放大图保持亮，不补盖面纱
         // （边框/引线本来就在面纱之上）。打码仍补盖，见上。
 
-        CGContextSaveGState(ctx);
-        CGContextSetStrokeColorWithColor(ctx, accent.CGColor);
-        CGContextSetLineWidth(ctx, 1.6 * fs);
-        if (circle) {
-            CGContextStrokeEllipseInRect(ctx, CGRectInset(bRect, 0.8 * fs, 0.8 * fs));
-            CGContextSetLineWidth(ctx, 1.4 * fs);
-            CGContextStrokeEllipseInRect(ctx, CGRectInset(aRect, 0.7 * fs, 0.7 * fs));
-        } else {
-            CGContextStrokeRect(ctx, CGRectInset(bRect, 0.8 * fs, 0.8 * fs));
-            CGContextSetLineWidth(ctx, 1.4 * fs);
-            CGContextStrokeRect(ctx, CGRectInset(aRect, 0.7 * fs, 0.7 * fs));
-        }
-        CGContextRestoreGState(ctx);
+        // A/B 无边框（圆形方形都不要红线框），只留上面的引线。
 
         CGContextRestoreGState(ctx);
         return;
@@ -1888,9 +1884,25 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                  [NSValue valueWithCGPoint:STPointToCanvas(annotation.end, size)]];
     }
     if (annotation.kind == STAnnotationKindMagnifier) {
-        // 0-3 = A 区四角（TL/TR/BR/BL），4-7 = B 区四角（同序，拖动调倍数）
+        // 0-3 = A 区四角（TL/TR/BR/BL，拖动调 A 大小），
+        // 4-7 = B 区四角（同序，拖动调倍数放大缩小 B 内容）。
+        // 圆形把手落在正圆 45° 对角点上，不悬在圆外空白角。
         CGRect a = STRectToCanvas(CGRectStandardize(annotation.rect), size);
         CGRect b = STMagnifierBRect(annotation, size);
+        if (annotation.magnifierCircle) {
+            CGFloat d = 0.70710678;
+            CGPoint ac = CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a));
+            CGPoint bc = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+            CGFloat ar = a.size.width / 2.0 * d, br = b.size.width / 2.0 * d;
+            return @[[NSValue valueWithCGPoint:CGPointMake(ac.x - ar, ac.y - ar)],
+                     [NSValue valueWithCGPoint:CGPointMake(ac.x + ar, ac.y - ar)],
+                     [NSValue valueWithCGPoint:CGPointMake(ac.x + ar, ac.y + ar)],
+                     [NSValue valueWithCGPoint:CGPointMake(ac.x - ar, ac.y + ar)],
+                     [NSValue valueWithCGPoint:CGPointMake(bc.x - br, bc.y - br)],
+                     [NSValue valueWithCGPoint:CGPointMake(bc.x + br, bc.y - br)],
+                     [NSValue valueWithCGPoint:CGPointMake(bc.x + br, bc.y + br)],
+                     [NSValue valueWithCGPoint:CGPointMake(bc.x - br, bc.y + br)]];
+        }
         return @[[NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(a), CGRectGetMinY(a))],
                  [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(a), CGRectGetMinY(a))],
                  [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(a), CGRectGetMaxY(a))],
@@ -1980,6 +1992,21 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     CGSize size = self.bounds.size;
     if (annotation.kind != STAnnotationKindMagnifier || size.width <= 0 || size.height <= 0) return;
     CGRect a = CGRectStandardize(annotation.rect);
+    if (annotation.magnifierCircle) {
+        // 圆形 A 区固定正圆：任何路径（拖角/滑杆/切换/旧椭圆）
+        // 进来都钳成正方形，中心不变、超界平移回画布。
+        CGRect ac = STRectToCanvas(a, size);
+        CGFloat side = MIN(MAX(ac.size.width, ac.size.height),
+                           MIN(size.width, size.height));
+        CGPoint c = CGPointMake(CGRectGetMidX(ac), CGRectGetMidY(ac));
+        ac = CGRectMake(MIN(MAX(0.0, c.x - side / 2.0),
+                            MAX(0.0, size.width - side)),
+                        MIN(MAX(0.0, c.y - side / 2.0),
+                            MAX(0.0, size.height - side)),
+                        side, side);
+        a = STRectToNormalized(ac, size);
+        annotation.radius = side;
+    }
     a.origin.x = MIN(MAX(0.0, a.origin.x), MAX(0.0, 1.0 - a.size.width));
     a.origin.y = MIN(MAX(0.0, a.origin.y), MAX(0.0, 1.0 - a.size.height));
     annotation.rect = a;
@@ -2298,12 +2325,26 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         annotation.end = normalized;
     } else if (annotation.kind == STAnnotationKindMagnifier) {
         // 拖选 A 区；B 区默认落在 A 上方（不够则下方），松手后可再拖 B 移位。
-        annotation.rect = CGRectStandardize(CGRectMake(
-            MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
-            fabs(normalized.x - annotation.start.x), fabs(normalized.y - annotation.start.y)));
+        // 圆形 A 区固定正圆：边长取拖动长边、起点为角，不拉椭圆。
+        if (annotation.magnifierCircle) {
+            CGSize size = self.bounds.size;
+            CGPoint startC = STPointToCanvas(annotation.start, size);
+            CGFloat side = MAX(fabs(p.x - startC.x), fabs(p.y - startC.y));
+            side = MIN(side, MIN(size.width, size.height));
+            CGFloat x0 = p.x >= startC.x ? startC.x : startC.x - side;
+            CGFloat y0 = p.y >= startC.y ? startC.y : startC.y - side;
+            x0 = MIN(MAX(0.0, x0), MAX(0.0, size.width - side));
+            y0 = MIN(MAX(0.0, y0), MAX(0.0, size.height - side));
+            annotation.rect = STRectToNormalized(
+                CGRectMake(x0, y0, side, side), size);
+        } else {
+            annotation.rect = CGRectStandardize(CGRectMake(
+                MIN(annotation.start.x, normalized.x), MIN(annotation.start.y, normalized.y),
+                fabs(normalized.x - annotation.start.x), fabs(normalized.y - annotation.start.y)));
+        }
         CGRect aCanvas = STRectToCanvas(annotation.rect, self.bounds.size);
         CGFloat fs = STAnnotationFloorScale(annotation, self.bounds.size);
-        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, self.bounds.size, fs);
+        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, self.bounds.size, fs, annotation.magnifierCircle);
         CGPoint bCenter = STMagnifierDefaultBCenter(aCanvas, bSize, self.bounds.size, fs);
         annotation.end = STPointToNormalized(bCenter, self.bounds.size);
     } else if (annotation.kind == STAnnotationKindRectangle || annotation.kind == STAnnotationKindHighlight || annotation.kind == STAnnotationKindMosaic) {
@@ -2356,7 +2397,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             // 倍数只写标注 strength，不碰共享 thicknessScale/lineWidth。
             CGFloat fs = STAnnotationFloorScale(annotation, size);
             CGSize originalBSize = STMagnifierBSize(STRectToCanvas(original, size),
-                                                    _editOriginalStrength, size, fs);
+                                                    _editOriginalStrength, size, fs, annotation.magnifierCircle);
             CGPoint bCenter = (_editOriginalEnd.x == 0 && _editOriginalEnd.y == 0)
                 ? STMagnifierDefaultBCenter(STRectToCanvas(original, size), originalBSize, size, fs)
                 : STPointToCanvas(_editOriginalEnd, size);
@@ -2388,6 +2429,33 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             CGPoint target = CGPointMake(MIN(MAX(0.0, corner.x + dx), 1.0),
                                          MIN(MAX(0.0, corner.y + dy), 1.0));
             CGFloat u = 1.0 / STEditorClampedZoom(self.displayZoomScale);
+            if (annotation.magnifierCircle) {
+                // 拖 A 角只调正圆直径：对角固定、边长取长边，
+                // 不超画布、最小 24 屏幕 pt。
+                CGPoint fixedC = STPointToCanvas(fixed, size);
+                CGPoint targetC = STPointToCanvas(target, size);
+                CGFloat side = MAX(fabs(targetC.x - fixedC.x),
+                                   fabs(targetC.y - fixedC.y));
+                CGFloat maxSideX = targetC.x >= fixedC.x
+                    ? size.width - fixedC.x : fixedC.x;
+                CGFloat maxSideY = targetC.y >= fixedC.y
+                    ? size.height - fixedC.y : fixedC.y;
+                side = MIN(MAX(24.0 * u, side),
+                           MIN(maxSideX, maxSideY));
+                if (side < 1.0) side = MIN(24.0 * u,
+                                            MIN(size.width, size.height));
+                CGFloat x0 = targetC.x >= fixedC.x ? fixedC.x
+                                                   : fixedC.x - side;
+                CGFloat y0 = targetC.y >= fixedC.y ? fixedC.y
+                                                   : fixedC.y - side;
+                x0 = MIN(MAX(0.0, x0), MAX(0.0, size.width - side));
+                y0 = MIN(MAX(0.0, y0), MAX(0.0, size.height - side));
+                annotation.rect = STRectToNormalized(
+                    CGRectMake(x0, y0, side, side), size);
+                annotation.radius = side;
+                [self clampMagnifierDisplayForAnnotation:annotation];
+                return;
+            }
             CGFloat minW = 24.0 * u / MAX(1.0, size.width), minH = 18.0 * u / MAX(1.0, size.height);
             CGFloat x0 = MIN(fixed.x, target.x), x1 = MAX(fixed.x, target.x);
             CGFloat y0 = MIN(fixed.y, target.y), y1 = MAX(fixed.y, target.y);
@@ -2569,7 +2637,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             // 点按/拖太小：生成默认 A 区（宽=滑杆图像大小）居中于落点。
             // 判拖太小的阈值仍是屏幕 pt（手势 UI），默认尺寸不除缩放。
             CGFloat aw = MAX(40.0, MIN(size.width * 0.8, self.magnifierRadius));
-            CGFloat ah = aw * 0.72;
+            if (annotation.magnifierCircle)
+                aw = MIN(aw, MIN(size.width, size.height) * 0.8);
+            CGFloat ah = annotation.magnifierCircle ? aw : aw * 0.72;
             CGPoint c = STPointToCanvas(annotation.start, size);
             CGRect r = CGRectMake(MIN(MAX(0.0, c.x - aw / 2.0), MAX(0.0, size.width - aw)),
                                   MIN(MAX(0.0, c.y - ah / 2.0), MAX(0.0, size.height - ah)),
@@ -2579,7 +2649,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         }
         annotation.radius = aCanvas.size.width;
         CGFloat fs = STAnnotationFloorScale(annotation, size);
-        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, size, fs);
+        CGSize bSize = STMagnifierBSize(aCanvas, annotation.strength, size, fs, annotation.magnifierCircle);
         CGPoint bCenter = (defaultedA || (annotation.end.x == 0 && annotation.end.y == 0))
             ? STMagnifierDefaultBCenter(aCanvas, bSize, size, fs)
             : STMagnifierClampedBCenter(STPointToCanvas(annotation.end, size), bSize, size);
@@ -4470,7 +4540,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
 @property(nonatomic,strong) UIView *stylePanel;
 @property(nonatomic) BOOL didAnimateIn;
 @property(nonatomic,strong) UIButton *sequenceButton;
-@property(nonatomic,strong) UIButton *magnifierShapeButton;
+@property(nonatomic,strong) NSTimer *magnifierLongPressTimer; // 长按放大镜工具键切换圆形/方形
+@property(nonatomic) BOOL magnifierLongPressFired;
+@property(nonatomic) CFAbsoluteTime magnifierLongPressFiredAt;
 @property(nonatomic) CGFloat stylePanelWidth;
 @property(nonatomic) STTool currentTool;
 @property(nonatomic) BOOL arrowNumberingEnabled;
@@ -4555,8 +4627,9 @@ static UIImage *STEditorNormalize(UIImage *image) {
         _highlightCornerRadius = 12.0;
         _rectCornerRadius = 10.0;
         _mosaicStrength = 16.0;
-        _magnifierSize = 90.0; // A 区宽度 pt
+        _magnifierSize = 90.0; // A 区宽度 pt（圆形=直径）
         _magnifierZoom = 2.0;
+        _magnifierCircle = STMagnifierCircleEnabled(); // 编辑功能设置口径
         _pickingTool = -1;
         _toolButtons = [NSMutableArray array];
     }
@@ -4897,6 +4970,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
         button.tag = [items[i][2] integerValue];
         button.accessibilityLabel = items[i][0];
         [button addTarget:self action:@selector(toolButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
+        if (button.tag == STToolMagnifier) {
+            // 长按放大镜切换圆形/方形（同套壳键自计时，挂手势
+            // 与按钮触摸跟踪冲突真机没效果）；单点只切工具。
+            [button addTarget:self action:@selector(magnifierButtonTouchDown)
+             forControlEvents:UIControlEventTouchDown];
+            [button addTarget:self action:@selector(magnifierButtonTouchEnded)
+             forControlEvents:UIControlEventTouchUpOutside |
+                              UIControlEventTouchCancel |
+                              UIControlEventTouchDragExit];
+        }
         [self.toolScroll addSubview:button];
         [self.toolButtons addObject:button];
     }
@@ -5598,7 +5681,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
     [self.styleSliders removeAllObjects];
     [self.styleValueLabels removeAllObjects];
     self.sequenceButton = nil;
-    self.magnifierShapeButton = nil;
     self.colorButton = nil;
     if (!STToolIsStyleTool(self.currentTool)) {
         self.stylePanel.hidden = YES;
@@ -5650,7 +5732,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
     CGFloat avail = dockW - 24.0;
     if (usesColor) avail -= 32.0;
     if (self.currentTool == STToolArrow) avail -= 34.0;
-    if (self.currentTool == STToolMagnifier) avail -= 34.0;
     UIFont *measureFont = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
     CGFloat overhead = 0.0;
     for (NSString *title in titles) {
@@ -5697,19 +5778,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
         [sequence addTarget:self action:@selector(sequenceButtonPressed:) forControlEvents:UIControlEventTouchUpInside];
         [self.stylePanel addSubview:sequence];
         self.sequenceButton = sequence;
-        x += 28.0;
-    }
-    if (self.currentTool == STToolMagnifier) {
-        x += 4.0;
-        UIButton *shape = [UIButton buttonWithType:UIButtonTypeCustom];
-        shape.frame = CGRectMake(x, centerY - 14.0, 28.0, 28.0);
-        shape.layer.cornerRadius = 8.0;
-        shape.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-        shape.accessibilityLabel = @"放大镜形状";
-        [shape addTarget:self action:@selector(magnifierShapeButtonPressed:)
-            forControlEvents:UIControlEventTouchUpInside];
-        [self.stylePanel addSubview:shape];
-        self.magnifierShapeButton = shape;
         x += 28.0;
     }
     self.stylePanelWidth = x + 12.0;
@@ -5776,15 +5844,6 @@ static UIImage *STEditorNormalize(UIImage *image) {
         BOOL on = self.arrowNumberingEnabled;
         self.sequenceButton.backgroundColor = on ? UIColor.systemBlueColor : UIColor.secondarySystemFillColor;
         [self.sequenceButton setTitleColor:(on ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
-    }
-    if (self.magnifierShapeButton) {
-        BOOL circle = self.magnifierCircle;
-        [self.magnifierShapeButton setTitle:(circle ? @"○" : @"□")
-                                  forState:UIControlStateNormal];
-        self.magnifierShapeButton.backgroundColor = circle
-            ? UIColor.systemBlueColor : UIColor.secondarySystemFillColor;
-        [self.magnifierShapeButton setTitleColor:(circle ? UIColor.whiteColor
-            : UIColor.labelColor) forState:UIControlStateNormal];
     }
     [self syncStyleSliderValues];
 }
@@ -5901,7 +5960,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
             if (a.size.width > 0.01) {
                 CGFloat targetWidth = self.magnifierSize;
                 CGFloat ratio = targetWidth / a.size.width;
-                CGSize ns = CGSizeMake(targetWidth, a.size.height * ratio);
+                // 圆形滑杆调直径：A 区保持正方形（正圆）。
+                CGSize ns = selected.magnifierCircle
+                    ? CGSizeMake(targetWidth, targetWidth)
+                    : CGSizeMake(targetWidth, a.size.height * ratio);
                 CGPoint c = CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a));
                 CGRect nr = CGRectMake(MIN(MAX(0.0, c.x - ns.width / 2.0),
                                            MAX(0.0, canvasSize.width - ns.width)),
@@ -6009,13 +6071,20 @@ static UIImage *STEditorNormalize(UIImage *image) {
         selected = self.canvas.annotations[(NSUInteger)sel];
     BOOL annotationChanges = selected &&
         selected.kind == STAnnotationKindMagnifier &&
-        selected.magnifierCircle != circle;
+        (selected.magnifierCircle != circle || circle);
     CGRect oldRect = annotationChanges
         ? [self.canvas dirtyRectForAnnotation:selected] : CGRectZero;
     if (annotationChanges) [self pushUndoState];
     self.magnifierCircle = circle;
+    STSetMagnifierCircleEnabled(circle); // 与编辑功能设置同步
     if (annotationChanges) {
         selected.magnifierCircle = circle;
+        if (circle) {
+            // 切圆形立刻钳正圆（中心不变），不留椭圆。
+            [self.canvas clampMagnifierDisplayForAnnotation:selected];
+            self.magnifierSize = MAX(40.0, MIN(220.0,
+                selected.rect.size.width * self.canvas.bounds.size.width));
+        }
         [self.canvas invalidateRect:CGRectUnion(oldRect,
             [self.canvas dirtyRectForAnnotation:selected])];
         [self noteStateChanged];
@@ -6049,43 +6118,48 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (deselectedByTool) [self.canvas invalidateAnnotation:deselectedByTool];
 }
 
-// 放大镜形状只分圆形/方形：单点工具键或样式面板形状键都弹系统窗选，
-// 不再点一下直接翻转。选定才切换/应用；取消什么都不动（从别的工具
-// 点放大镜时取消也不切工具，停在原工具）。
-- (void)presentMagnifierShapePickerFromSender:(UIButton *)sender
-                         selectToolAfterChoice:(BOOL)selectToolAfterChoice {
-    if ([self editorBusy] || self.finished || self.presentedViewController)
-        return;
-    [self haptic:UIImpactFeedbackStyleLight];
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"放大镜形状"
-                         message:nil
-                  preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    void (^choose)(BOOL) = ^(BOOL circle) {
-        STEditorViewController *strong = weakSelf;
-        if (!strong || [strong editorBusy] || strong.finished) return;
-        if (selectToolAfterChoice && strong.currentTool != STToolMagnifier)
-            [strong selectEditorTool:STToolMagnifier sender:sender];
-        [strong applyMagnifierCircle:circle];
-    };
-    [alert addAction:[UIAlertAction
-        actionWithTitle:(self.magnifierCircle ? @"✓ 圆形" : @"圆形")
-                  style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) { choose(YES); }]];
-    [alert addAction:[UIAlertAction
-        actionWithTitle:(self.magnifierCircle ? @"方形" : @"✓ 方形")
-                  style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) { choose(NO); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+// 放大镜形状切换：编辑功能设置里选，或编辑界面长按放大镜
+// 工具键切换（单点只切工具，不弹窗）。切换同步写回设置偏好；
+// 选中放大镜标注时一并改它（入撤销栈），切圆形钳正圆。
+- (void)magnifierButtonTouchDown {
+    [self.magnifierLongPressTimer invalidate];
+    self.magnifierLongPressTimer = nil;
+    if ([self editorBusy] || self.finished || self.cropping) return;
+    self.magnifierLongPressTimer = [NSTimer
+        scheduledTimerWithTimeInterval:0.45 target:self
+        selector:@selector(magnifierLongPressTimerFired)
+        userInfo:nil repeats:NO];
 }
 
-- (void)magnifierShapeButtonPressed:(UIButton *)sender {
-    [self presentMagnifierShapePickerFromSender:sender
-                           selectToolAfterChoice:NO];
+- (void)magnifierButtonTouchEnded {
+    [self.magnifierLongPressTimer invalidate];
+    self.magnifierLongPressTimer = nil;
+    if (!self.magnifierLongPressFired) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        weakSelf.magnifierLongPressFired = NO;
+    });
+}
+
+- (void)magnifierLongPressTimerFired {
+    self.magnifierLongPressTimer = nil;
+    if ([self editorBusy] || self.finished || self.cropping) return;
+    self.magnifierLongPressFired = YES;
+    self.magnifierLongPressFiredAt = CFAbsoluteTimeGetCurrent();
+    [self haptic:UIImpactFeedbackStyleMedium];
+    if (self.currentTool != STToolMagnifier) {
+        for (UIButton *button in self.toolButtons) {
+            if (button.tag == STToolMagnifier) {
+                [self selectEditorTool:STToolMagnifier sender:button];
+                break;
+            }
+        }
+    }
+    [self applyMagnifierCircle:!self.magnifierCircle];
+    [self showSuccessToast:self.magnifierCircle
+        ? @"放大镜：圆形（正圆）" : @"放大镜：方形"];
 }
 
 - (void)toolButtonPressed:(UIButton *)sender {
@@ -6096,12 +6170,16 @@ static UIImage *STEditorNormalize(UIImage *image) {
     if (tag == STToolCopy) { [self copyPressed]; return; }
     if (tag == STToolCrop) { [self cropPressed]; return; }
     if (!STToolIsSelectableTool((STTool)tag)) return;
-    // 单点放大镜先弹系统窗选圆形/方形（已在放大镜工具时再点也弹，
-    // 选中标注时选定直接改该标注）；取消不切工具、不改形状。
     if (tag == STToolMagnifier) {
-        [self presentMagnifierShapePickerFromSender:sender
-                               selectToolAfterChoice:YES];
-        return;
+        [self.magnifierLongPressTimer invalidate];
+        self.magnifierLongPressTimer = nil;
+        if (self.magnifierLongPressFired) {
+            // 长按已切换形状：松手点按吞掉，不重复切工具/形状。
+            BOOL suppress = CFAbsoluteTimeGetCurrent() -
+                self.magnifierLongPressFiredAt < 1.0;
+            self.magnifierLongPressFired = NO;
+            if (suppress) return;
+        }
     }
     [self selectEditorTool:(STTool)tag sender:sender];
 }
