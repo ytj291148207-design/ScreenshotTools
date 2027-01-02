@@ -802,6 +802,87 @@ static CGFloat STHighlightAlphaForAnnotations(NSArray<STEditorAnnotation *> *ann
     return alpha > 0.01 ? alpha : 0.55;
 }
 
+static BOOL STEditorHomography(const CGPoint src[4], const CGPoint dst[4],
+                               double coeff[8]) {
+    double a[8][9] = {{0}};
+    for (int i = 0; i < 4; i++) {
+        double x = src[i].x, y = src[i].y, X = dst[i].x, Y = dst[i].y;
+        double *r0 = a[2 * i], *r1 = a[2 * i + 1];
+        r0[0] = x; r0[1] = y; r0[2] = 1; r0[6] = -X * x; r0[7] = -X * y; r0[8] = X;
+        r1[3] = x; r1[4] = y; r1[5] = 1; r1[6] = -Y * x; r1[7] = -Y * y; r1[8] = Y;
+    }
+    for (int col = 0; col < 8; col++) {
+        int pivot = col;
+        for (int row = col + 1; row < 8; row++)
+            if (fabs(a[row][col]) > fabs(a[pivot][col])) pivot = row;
+        if (fabs(a[pivot][col]) < 1e-12) return NO;
+        if (pivot != col)
+            for (int k = col; k < 9; k++) {
+                double t = a[col][k]; a[col][k] = a[pivot][k]; a[pivot][k] = t;
+            }
+        for (int row = 0; row < 8; row++) {
+            if (row == col) continue;
+            double f = a[row][col] / a[col][col];
+            if (f == 0) continue;
+            for (int k = col; k < 9; k++) a[row][k] -= f * a[col][k];
+        }
+    }
+    for (int i = 0; i < 8; i++) coeff[i] = a[i][8] / a[i][i];
+    return YES;
+}
+
+// 高亮面纱跟套壳几何走：cfg 素材按 quad 透视四边形、长截图素材
+// 按 manifest screen（自适应后为自适应 quad）裁剪，灰层只落在
+// 原图内容区内、跟着斜壳斜，绝不整幅矩形压到壳/背景上。
+// contentRect 是原图在 aspect-fit 单位方画布中的占比，内容区 =
+// 单位方->quad 透视变换作用在 contentRect 四角上的四边形；
+// 整屏套壳 contentRect 为单位方，内容区即 quad 本身。
+static UIBezierPath *STHighlightVeilGeometryPath(
+        NSArray<NSNumber *> *quadNormalized, CGRect contentRect,
+        CGSize size) {
+    if (quadNormalized.count < 8 || size.width <= 0 || size.height <= 0)
+        return nil;
+    CGRect content = CGRectStandardize(contentRect);
+    if (content.size.width <= 0.001 || content.size.height <= 0.001)
+        content = CGRectMake(0, 0, 1, 1);
+    CGPoint src[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}}, dst[4];
+    for (int i = 0; i < 4; i++) {
+        double x = quadNormalized[2 * i].doubleValue;
+        double y = quadNormalized[2 * i + 1].doubleValue;
+        if (!isfinite(x) || !isfinite(y)) return nil;
+        dst[i] = CGPointMake(x, y);
+    }
+    double coeff[8];
+    if (!STEditorHomography(src, dst, coeff)) return nil;
+    CGPoint corners[4] = {
+        content.origin,
+        CGPointMake(CGRectGetMaxX(content), CGRectGetMinY(content)),
+        CGPointMake(CGRectGetMaxX(content), CGRectGetMaxY(content)),
+        CGPointMake(CGRectGetMinX(content), CGRectGetMaxY(content))};
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    for (int i = 0; i < 4; i++) {
+        double fx = corners[i].x, fy = corners[i].y;
+        double d = coeff[6] * fx + coeff[7] * fy + 1.0;
+        if (fabs(d) < 1e-12) return nil;
+        CGPoint pt = CGPointMake(
+            (coeff[0] * fx + coeff[1] * fy + coeff[2]) / d * size.width,
+            (coeff[3] * fx + coeff[4] * fy + coeff[5]) / d * size.height);
+        if (i == 0) [path moveToPoint:pt]; else [path addLineToPoint:pt];
+    }
+    [path closePath];
+    return path;
+}
+// 有套壳几何时把当前裁剪收进内容区四边形；无几何（没套壳）不动。
+static void STClipToHighlightVeilGeometry(
+        CGContextRef ctx, NSArray<NSNumber *> *quadNormalized,
+        CGRect contentRect, CGSize size) {
+    UIBezierPath *path = STHighlightVeilGeometryPath(
+        quadNormalized, contentRect, size);
+    if (!path) return;
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextClip(ctx);
+}
+
 // 打码是图像内容层（叠图特效），跟底图一样受高亮面纱压暗：洞外
 // 盖同浓度黑、洞内不盖。画布在面纱叠图层之上画标注，这里在打码
 // 画完后补盖一层等效面纱（逐洞 EOClip 排除，多洞重叠取并集仍
@@ -811,13 +892,16 @@ static CGFloat STHighlightAlphaForAnnotations(NSArray<STEditorAnnotation *> *ann
 // 一致。
 static void STDrawHighlightVeilOverImageRect(CGContextRef ctx, CGRect rect,
                                              NSArray<STEditorAnnotation *> *highlights,
-                                             CGSize size, CGRect clipRect) {
+                                             CGSize size, CGRect clipRect,
+                                             NSArray<NSNumber *> *quadNormalized,
+                                             CGRect contentRect) {
     if (!ctx || !highlights.count || CGRectIsEmpty(rect)) return;
     CGRect target = CGRectIntersection(rect, clipRect);
     if (CGRectIsEmpty(target)) return;
     CGFloat minSide = MIN(size.width, size.height);
     CGContextSaveGState(ctx);
     CGContextClipToRect(ctx, target);
+    STClipToHighlightVeilGeometry(ctx, quadNormalized, contentRect, size);
     for (STEditorAnnotation *highlight in highlights) {
         CGRect hole = CGRectIntersection(STRectToCanvas(highlight.rect, size),
                                          CGRectMake(0, 0, size.width, size.height));
@@ -1084,7 +1168,7 @@ static CGRect STMagnifierBRect(STEditorAnnotation *annotation, CGSize size) {
                       bSize.width, bSize.height);
 }
 
-static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler, UIImage *baseImage, CGRect clipRect, NSArray<STEditorAnnotation *> *highlights) {
+static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, CGSize size, STEditorImageSampler *sampler, UIImage *baseImage, CGRect clipRect, NSArray<STEditorAnnotation *> *highlights, NSArray<NSNumber *> *quadNormalized, CGRect contentRect) {
     if (!ctx || !annotation || size.width <= 0 || size.height <= 0) return;
     if (annotation.kind == STAnnotationKindHighlight) return; // veil handled by caller
     CGContextSaveGState(ctx);
@@ -1235,7 +1319,7 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         STDrawHighlightVeilOverImageRect(ctx,
             CGRectIntersection(CGRectIntegral(rectCanvas),
                                CGRectMake(0, 0, size.width, size.height)),
-            highlights, size, clipRect);
+            highlights, size, clipRect, quadNormalized, contentRect);
         CGContextRestoreGState(ctx);
         return;
     }
@@ -1390,6 +1474,11 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 // 整层重绘、旧洞也不会留在 backing 里。无壳且底图带 alpha
 // 时仍接管底图 atop（半透明原图逐像素保真），藏起 imageView。
 @property(nonatomic,strong) UIImage *baseImage;
+// 套壳屏幕区几何（quad 归一化四角 + aspect-fit 内容矩形）：
+// cfg 跟 cfg quad 透视走、长截图素材跟 manifest screen/自适应
+// quad 走，面纱只压内容区内原图。nil = 没套壳，整幅面纱不变。
+@property(nonatomic,copy) NSArray<NSNumber *> *quadNormalized;
+@property(nonatomic) CGRect contentRect;
 @property(nonatomic,weak) UIView *imageViewToHide; // 面纱接管底图时藏起，防半透明区双重合成
 @property(nonatomic) CGFloat baseShadowOpacity;    // 接管底图时同步 imageView 阴影（冻结为 0）
 // 标注增删/底图/壳图变化后同步接管状态；接管开关翻转时整层
@@ -1418,6 +1507,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 @property(nonatomic) BOOL arrowNumberingEnabled;
 @property(nonatomic,strong) STEditorImageSampler *sampler;
 @property(nonatomic,strong) UIImage *baseImage;
+@property(nonatomic,copy) NSArray<NSNumber *> *frameQuadNormalized; // 打码补盖面纱跟套壳几何走（与面纱层同口径）
+@property(nonatomic) CGRect frameContentRect;
 @property(nonatomic) CGFloat highlightAlpha;
 @property(nonatomic) CGFloat highlightCornerRadius;
 @property(nonatomic) CGFloat rectCornerRadius;
@@ -2618,12 +2709,12 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
             if ((annotation.kind == STAnnotationKindMagnifier) != (pass == 1))
                 continue;
             if (!CGRectIntersectsRect([self dirtyRectForAnnotation:annotation], rect)) continue;
-            STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect, highlights);
+            STDrawAnnotation(ctx, annotation, size, self.sampler, self.baseImage, rect, highlights, self.frameQuadNormalized, self.frameContentRect);
         }
         if (_hasActive && _active.kind != STAnnotationKindHighlight &&
             ((_active.kind == STAnnotationKindMagnifier) == (pass == 1)) &&
             CGRectIntersectsRect([self dirtyRectForAnnotation:_active], rect)) {
-            STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect, highlights);
+            STDrawAnnotation(ctx, _active, size, self.sampler, self.baseImage, rect, highlights, self.frameQuadNormalized, self.frameContentRect);
         }
     }
 
@@ -2910,6 +3001,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         [self.baseImage drawInRect:self.bounds];
         CGContextSaveGState(ctx);
         CGContextClipToRect(ctx, rect); // 只动脏区，区外不叠画
+        STClipToHighlightVeilGeometry(ctx, self.quadNormalized,
+                                      self.contentRect, size);
         [self clipOutsideHoles:highlights size:size];
         UIImage *tint = [self shellTintImageForBoundsSize:size];
         if (tint) {
@@ -2931,6 +3024,8 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
     if (overlayTint) {
         CGContextSaveGState(ctx);
         CGContextClipToRect(ctx, rect);
+        STClipToHighlightVeilGeometry(ctx, self.quadNormalized,
+                                      self.contentRect, size);
         [self clipOutsideHoles:highlights size:size];
         [overlayTint drawInRect:self.bounds
                       blendMode:kCGBlendModeNormal alpha:veil];
@@ -2938,6 +3033,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
         return;
     }
     CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx, rect);
+    STClipToHighlightVeilGeometry(ctx, self.quadNormalized,
+                                  self.contentRect, size);
     CGContextSetFillColorWithColor(ctx,
         [UIColor colorWithWhite:0 alpha:veil].CGColor);
     CGContextFillRect(ctx, rect);
@@ -2970,7 +3068,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
 // 同画布对齐：高亮面纱改画壳色调图，只压壳内原图、壳本体不灰，
 // 与呈现层 STHighlightVeilView 同口径。nil 走普通黑面纱。
 static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *> *annotations,
-                                    UIImage *shellImage) {
+                                    UIImage *shellImage,
+                                    NSArray<NSNumber *> *quadNormalized,
+                                    CGRect contentRect) {
     if (!image || !image.CGImage || image.size.width <= 0 || image.size.height <= 0) return nil;
     if (annotations.count == 0) return image;
     CGSize size = image.size;
@@ -2994,6 +3094,8 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
         if (highlights.count) {
             CGFloat minSide = MIN(size.width, size.height);
             CGContextSaveGState(ctx);
+            STClipToHighlightVeilGeometry(ctx, quadNormalized,
+                                          contentRect, size);
             // 洞外裁剪后 SourceAtop 压面纱，与呈现层接管模式同
             // 公式：套壳画壳色调图（壳不灰、只压壳内原图），无壳
             // 或色调图生成失败画黑 atop；atop 保底图 alpha，壳外
@@ -3027,7 +3129,7 @@ static UIImage *STEditorRenderImage(UIImage *image, NSArray<STEditorAnnotation *
                     continue;
                 // 打码补盖面纱与画布呈现一致，不双重压暗底图；
                 // 放大镜不受高亮影响，B 区不补盖、保持亮。
-                STDrawAnnotation(ctx, annotation, size, renderSampler, image, full, highlights);
+                STDrawAnnotation(ctx, annotation, size, renderSampler, image, full, highlights, quadNormalized, contentRect);
             }
         }
     }];
@@ -3103,34 +3205,6 @@ typedef UIImage *(^STEditorFrameComputeBlock)(STEditorFrameFullJob *job);
 // 逆变换。矩形类标注取四角逆映射的包围盒（透视下矩形变四边形，
 // 包围盒是轴对齐标注模型能表达的最接近形）；点集逐点映射。
 // 线宽/字号/圆角按屏幕区缩放比折算回原图归一化口径。
-static BOOL STEditorHomography(const CGPoint src[4], const CGPoint dst[4],
-                               double coeff[8]) {
-    double a[8][9] = {{0}};
-    for (int i = 0; i < 4; i++) {
-        double x = src[i].x, y = src[i].y, X = dst[i].x, Y = dst[i].y;
-        double *r0 = a[2 * i], *r1 = a[2 * i + 1];
-        r0[0] = x; r0[1] = y; r0[2] = 1; r0[6] = -X * x; r0[7] = -X * y; r0[8] = X;
-        r1[3] = x; r1[4] = y; r1[5] = 1; r1[6] = -Y * x; r1[7] = -Y * y; r1[8] = Y;
-    }
-    for (int col = 0; col < 8; col++) {
-        int pivot = col;
-        for (int row = col + 1; row < 8; row++)
-            if (fabs(a[row][col]) > fabs(a[pivot][col])) pivot = row;
-        if (fabs(a[pivot][col]) < 1e-12) return NO;
-        if (pivot != col)
-            for (int k = col; k < 9; k++) {
-                double t = a[col][k]; a[col][k] = a[pivot][k]; a[pivot][k] = t;
-            }
-        for (int row = 0; row < 8; row++) {
-            if (row == col) continue;
-            double f = a[row][col] / a[col][col];
-            if (f == 0) continue;
-            for (int k = col; k < 9; k++) a[row][k] -= f * a[col][k];
-        }
-    }
-    for (int i = 0; i < 8; i++) coeff[i] = a[i][8] / a[i][i];
-    return YES;
-}
 
 // 记录一次套壳的屏幕区几何：quad 四角归一化到套壳输出图（与合成
 // 内部一致，先按横竖屏不一致旋转壳图+quad），contentRect 是原图
@@ -4653,6 +4727,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.veilView.imageViewToHide = self.imageView;
     self.veilView.baseImage = self.baseImage;
     self.veilView.shellImage = self.framedShellImage; // 恢复快照先于建视图时也不丢
+    self.veilView.quadNormalized = self.frameQuadNormalized;
+    self.veilView.contentRect = self.frameContentRect;
+    self.canvas.frameQuadNormalized = self.frameQuadNormalized;
+    self.canvas.frameContentRect = self.frameContentRect;
     [self.veilView setNeedsDisplay]; // 首帧面纱（setter 不再整层失效）
     [self.stageView addSubview:self.canvas];
     self.zoomBadge = [[UILabel alloc] init];
@@ -5949,6 +6027,10 @@ static UIImage *STEditorNormalize(UIImage *image) {
     self.framedIdentifier = snapshot.framedIdentifier;
     self.framedShellImage = snapshot.framedShellImage;
     self.veilView.shellImage = snapshot.framedShellImage; // 面纱口径跟底图走
+    self.veilView.quadNormalized = snapshot.frameQuadNormalized;
+    self.veilView.contentRect = snapshot.frameContentRect;
+    self.canvas.frameQuadNormalized = snapshot.frameQuadNormalized;
+    self.canvas.frameContentRect = snapshot.frameContentRect;
     if (snapshot.toolColors.count) self.toolColors = [snapshot.toolColors mutableCopy];
     for (NSInteger i = 0; i < 7 && i < (NSInteger)snapshot.thicknessValues.count; i++)
         _thicknessValues[i] = i == STToolMagnifier
@@ -6356,7 +6438,9 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                                          BOOL sourcePreview, BOOL framed,
                                          UIImage *baseImage, UIImage *origImage,
                                          NSArray<STEditorAnnotation *> *annotations,
-                                         UIImage *shellImage) {
+                                         UIImage *shellImage,
+                                         NSArray<NSNumber *> *quadNormalized,
+                                         CGRect contentRect) {
     UIImage *fullBase = fullPath.length
         ? STEditorLoadFullImage(fullPath, baseImage)
         : ((sourcePreview && !framed)
@@ -6365,7 +6449,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     if (!fullBase.CGImage) fullBase = baseImage;
     // 未套壳、未裁切时保留输入截图原始像素；套壳预览则从磁盘临时 PNG 读回原分辨率再合成。
     // shellImage 与底图同画布对齐（套壳合成图/其裁切图），高亮只压壳内原图。
-    return STEditorRenderImage(fullBase, annotations, shellImage) ?: fullBase;
+    return STEditorRenderImage(fullBase, annotations, shellImage, quadNormalized, contentRect) ?: fullBase;
 }
 
 - (UIImage *)renderedImage {
@@ -6377,7 +6461,9 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                                               (self.framed && self.framedFullImage) ? self.framedFullImage : self.baseImage,
                                               self.originalSourceImage,
                                               [self.canvas.annotations copy],
-                                              self.framedShellImage);
+                                              self.framedShellImage,
+                                              self.frameQuadNormalized,
+                                              self.frameContentRect);
     if (image) {
         self.renderedImageCache = image;
         self.renderedImageVersion = self.stateVersion;
@@ -6418,6 +6504,8 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     UIImage *baseIn = (self.framed && self.framedFullImage) ? self.framedFullImage : self.baseImage;
     UIImage *origIn = self.originalSourceImage;
     UIImage *shellIn = self.framedShellImage; // 高亮只压壳内原图，壳本体不灰
+    NSArray<NSNumber *> *quadIn = self.frameQuadNormalized; // 面纱跟套壳几何走
+    CGRect contentRectIn = self.frameContentRect;
     STEditorFrameFullJob *frameJob = self.framed ? self.frameJob : nil;
     NSArray<STEditorAnnotation *> *annotations = STCopyAnnotations(self.canvas.annotations);
     __weak typeof(self) weakSelf = self;
@@ -6437,7 +6525,7 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             UIImage *image = cached ?: STEditorRenderFromInputs(fullPathIn, origPathIn,
                                                                 sourcePreview, framed,
                                                                 baseForRender, origIn, annotations,
-                                                                shellIn);
+                                                                shellIn, quadIn, contentRectIn);
             dispatch_async(dispatch_get_main_queue(), ^{
                 STEditorViewController *strong = weakSelf;
                 if (!strong) return;
@@ -6695,6 +6783,8 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
     NSArray<STEditorAnnotation *> *sourceAnnotations = switching
         ? STCopyAnnotations(switchSource.annotations) : nil;
     NSArray<NSNumber *> *oldQuad = switching ? self.frameQuadNormalized : nil;
+    NSArray<NSNumber *> *strongQuadIn = self.frameQuadNormalized;
+    CGRect strongContentRectIn = self.frameContentRect;
     // 旧高亮洞（当前画布归一化坐标）：提交后定向失效旧洞区域，
     // 新面纱覆盖清掉，不整层重绘也不残留旧洞白块。
     NSMutableArray<NSValue *> *oldHoleRects = [NSMutableArray array];
@@ -6870,7 +6960,8 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
             if (selection || haveShell) {
                 UIImage *smallInput = STEditorDownscaleImage(
                     previewBaseIn, previewMaxWidth, 0);
-                UIImage *current = STEditorRenderImage(smallInput, bakeAnnotations, sourceShell)
+                UIImage *current = STEditorRenderImage(smallInput, bakeAnnotations, sourceShell,
+                        switching ? oldQuad : strongQuadIn, switching ? oldContentRect : strongContentRectIn)
                     ?: smallInput;
                 UIImage *watermarkImage = watermarkWanted
                     ? STEditorWatermarkImage() : nil;
@@ -7002,6 +7093,10 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                 strong.frameContentRect = newContentRect;
                 strong.framedShellImage = veilShell;
                 strong.veilView.shellImage = veilShell; // 面纱只压壳内原图
+                strong.veilView.quadNormalized = newQuad;
+                strong.veilView.contentRect = newContentRect;
+                strong.canvas.frameQuadNormalized = newQuad;
+                strong.canvas.frameContentRect = newContentRect;
                 strong.veilView.baseImage = preview; // 面纱接管口径跟新底图/标注走
                 strong.watermarkBaked = bakedNow;
                 [strong noteStateChanged];
@@ -7017,7 +7112,8 @@ static UIImage *STEditorRenderFromInputs(NSString *fullPath, NSString *origPath,
                                ? STEditorLoadFullImage(origPathIn, origIn)
                                : baseIn);
                         if (!fullInput.CGImage) fullInput = baseIn;
-                        UIImage *current = STEditorRenderImage(fullInput, bakeAnnotations, sourceShell)
+                        UIImage *current = STEditorRenderImage(fullInput, bakeAnnotations, sourceShell,
+                                switching ? oldQuad : strongQuadIn, switching ? oldContentRect : strongContentRectIn)
                             ?: fullInput;
                         if (job.cancelled) return nil;
                         UIImage *watermarkImage = watermarkWanted
@@ -7350,6 +7446,27 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     self.framedFullImage = nil;
     self.framedShellImage = croppedShell;
     self.veilView.shellImage = croppedShell;
+    // 裁切后 quad 同步换算到裁切图归一化坐标：再拉高亮面纱仍
+    // 跟裁后屏幕区斜边走，不退回整幅矩形。无壳裁切 quad 为 nil。
+    if (croppedShell && self.frameQuadNormalized.count >= 8 &&
+        norm.size.width > 0.001 && norm.size.height > 0.001) {
+        NSMutableArray<NSNumber *> *croppedQuad =
+            [NSMutableArray arrayWithCapacity:8];
+        for (int i = 0; i < 4; i++) {
+            [croppedQuad addObject:@((self.frameQuadNormalized[2 * i].doubleValue -
+                                      norm.origin.x) / norm.size.width)];
+            [croppedQuad addObject:@((self.frameQuadNormalized[2 * i + 1].doubleValue -
+                                      norm.origin.y) / norm.size.height)];
+        }
+        self.frameQuadNormalized = croppedQuad;
+    } else if (!croppedShell) {
+        self.frameQuadNormalized = nil;
+        self.frameContentRect = CGRectMake(0, 0, 1, 1);
+    }
+    self.veilView.quadNormalized = self.frameQuadNormalized;
+    self.veilView.contentRect = self.frameContentRect;
+    self.canvas.frameQuadNormalized = self.frameQuadNormalized;
+    self.canvas.frameContentRect = self.frameContentRect;
     [self.veilView setNeedsDisplay]; // 清旧面纱残留（标注已烘进裁切图）
     self.preFrameSnapshot = nil;
     [self noteStateChanged];
@@ -7432,6 +7549,8 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
     UIImage *baseIn = (self.framed && self.framedFullImage) ? self.framedFullImage : self.baseImage;
     UIImage *origIn = self.originalSourceImage;
     UIImage *shellIn = self.framedShellImage; // 高亮只压壳内原图，壳本体不灰
+    NSArray<NSNumber *> *quadIn = self.frameQuadNormalized; // 面纱跟套壳几何走
+    CGRect contentRectIn = self.frameContentRect;
     STEditorFrameFullJob *frameJob = self.framed ? self.frameJob : nil;
     NSArray<STEditorAnnotation *> *annotations = STCopyAnnotations(self.canvas.annotations);
     __weak typeof(self) weakSelf = self;
@@ -7460,7 +7579,7 @@ static dispatch_queue_t STEditorFrameFullQueue(void) {
                 UIImage *img = cachedImage ?: STEditorRenderFromInputs(fullPathIn, origPathIn,
                                                                        sourcePreview, framed,
                                                                        baseForRender, origIn, annotations,
-                                                                       shellIn);
+                                                                       shellIn, quadIn, contentRectIn);
                 // 编码只在交付时做一次：不透明 JPEG 最高质量、
                 // 透明 PNG（STEditorFastEncodeImage），不再等
                 // 后台主动 PNG 编码。

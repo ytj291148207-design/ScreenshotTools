@@ -1558,8 +1558,17 @@ static UIImage *STCompositeLongInternal(UIImage *shot, UIImage *overlay,
     fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
         initWithSize:CGSizeMake(outW, outH) format:fmt];
-    CGRect contentRect = CGRectMake(screen.origin.x * k, contentTop,
-                                    screen.size.width * k, contentH);
+    // 内容四边外扩 2 输出像素到壳边框底下：屏幕区落点是分数像素
+    // （如 Duo 自适应 k<1、左缘 70.5px），内容正好贴满时边缘列
+    // 只有半格覆盖、alpha 不满，壳内缘抗锯齿又是半透明，两层叠
+    // 起来不满格，编辑器白底透出左右白细线。外扩后边缘列是内容
+    // 内侧满 alpha，蒙版在边框区不擦、壳段盖住外扩部分，壳外/
+    // 圆角外仍被蒙版擦净；内容仅拉伸 4px 不可察，壳不变形。
+    const CGFloat bleed = 2.0;
+    CGRect contentRect = CGRectInset(
+        CGRectMake(screen.origin.x * k, contentTop,
+                   screen.size.width * k, contentH),
+        -bleed, -bleed);
     UIImage *out = [renderer imageWithActions:
         ^(UIGraphicsImageRendererContext *ctx) {
         CGContextRef cg = ctx.CGContext;
