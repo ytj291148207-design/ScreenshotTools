@@ -118,6 +118,40 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 }
 @end
 
+// 区域录屏自建的系统录屏模块实例（没加进控制中心时 principalClass
+// 现建）：录屏结束/状态清理前必须保活，模块死了录屏会被系统收掉。
+static id gSTRegionRecordModule;
+
+// 区域录屏悬浮层：录的时候只留选区框 + 框上暂停/继续、结束键，
+// 动作卡片/底部按键等其它 chrome 已在点录屏时退出框选消失。
+// 悬浮层整棵排除抓屏+克隆捕获（disableUpdateMask bit1 截图、
+// bit4 录屏/镜像）：主人看得见、点得到，但框和按键不进录屏
+// 画面，成品里也不会有。防御式设置，私有键不在也不崩。
+static BOOL STSetSystemScreenRecording(BOOL selected);
+static STHUDWindow *gRegionOverlayWindow;
+static UIButton *gRegionPauseButton;
+static UIButton *gRegionEndButton;
+static void STExcludeRegionOverlayLayer(CALayer *layer) {
+    if (!layer) return;
+    SEL sel = NSSelectorFromString(@"disableUpdateMask");
+    if ([layer respondsToSelector:sel]) {
+        @try {
+            NSUInteger mask = [[layer valueForKey:@"disableUpdateMask"]
+                unsignedIntegerValue];
+            [layer setValue:@(mask | (1 << 1) | (1 << 4))
+                     forKey:@"disableUpdateMask"];
+        } @catch (__unused NSException *e) {}
+    }
+    for (CALayer *sub in layer.sublayers)
+        STExcludeRegionOverlayLayer(sub);
+}
+static void STExcludeRegionOverlayFromCapture(UIView *view) {
+    if (!view) return;
+    STExcludeRegionOverlayLayer(view.layer);
+    for (UIView *sub in view.subviews)
+        STExcludeRegionOverlayFromCapture(sub);
+}
+
 @interface STRecordManager : NSObject
 @property (nonatomic) BOOL recording;
 @property (nonatomic) BOOL processing;
@@ -151,8 +185,8 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 @property (nonatomic) NSUInteger bgmPromptToken;
 @property (nonatomic) BOOL recUIShown;
 @property (nonatomic) BOOL noFrameBGMOnly;   // 仅“询问 BGM”模式：录屏套壳关闭时不套壳，只处理 BGM
-// 区域录屏（系统录屏版）：pending=已锁定选区等用户在控制中心点
-// 系统录屏；active=这段系统录屏已认领，结束只保留选区内容。
+// 区域录屏（系统录屏版）：pending=已锁定选区、已自动触发系统
+// 录屏等倒计时结束；active=这段系统录屏已认领，结束只保留选区。
 @property (nonatomic) BOOL regionPending;
 @property (nonatomic) BOOL regionActive;
 @property (nonatomic) BOOL regionFramed;
@@ -161,6 +195,15 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 @property (nonatomic) CGFloat regionRotation;
 @property (nonatomic, strong) NSDate *regionArmedDate;
 @property (nonatomic) NSUInteger regionGeneration;
+// 暂停/继续/结束：系统录屏没有真暂停，暂停=停当前段、继续=起
+// 新段，结束把各段拼成一条再走原管线（裁选区/套壳/BGM）。
+@property (nonatomic) BOOL regionPaused;       // 已暂停，等继续/结束
+@property (nonatomic) BOOL regionPauseStopping;// 暂停已点，当前段停止中
+@property (nonatomic) BOOL regionResuming;     // 继续已点，新段启动中
+@property (nonatomic) BOOL regionEnding;       // 结束已点，不再接受暂停/继续
+@property (nonatomic, strong) NSMutableArray<NSURL *> *regionSegmentURLs;
+@property (nonatomic, strong) NSDate *regionFirstStartDate;
+@property (nonatomic, strong) NSDate *regionSegmentStartDate;
 + (instancetype)shared;
 - (void)captureChanged;
 - (void)hudTapped;
@@ -177,6 +220,15 @@ static void STShowResultAlert(NSString *title, NSString *message) {
 - (void)abortSilentNoRecording;
 - (void)finishBGMOnlyCancelled;
 - (void)clearRegionState;
+- (void)regionPauseResumeTapped;
+- (void)regionEndTapped;
+- (void)showRegionOverlay;
+- (void)hideRegionOverlay;
+- (void)updateRegionOverlay;
+- (void)collectRegionSegmentWithAttempts:(NSInteger)attempts
+                           previousSize:(long long)previousSize
+                              sameCount:(NSInteger)sameCount;
+- (void)startExportRegionSegments;
 @end
 // ---------------------------------------------------------------- progress HUD
 // Compact liquid-flow progress pill (height ~ text height, dark glass + animated liquid fill).
@@ -540,9 +592,18 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)clearRegionState {
+    [self hideRegionOverlay];
+    gSTRegionRecordModule = nil;
     self.regionPending = NO;
     self.regionActive = NO;
     self.regionFramed = NO;
+    self.regionPaused = NO;
+    self.regionPauseStopping = NO;
+    self.regionResuming = NO;
+    self.regionEnding = NO;
+    self.regionSegmentURLs = nil;
+    self.regionFirstStartDate = nil;
+    self.regionSegmentStartDate = nil;
     self.regionRectNorm = CGRectZero;
     self.regionBoundsSize = CGSizeZero;
     self.regionRotation = 0;
@@ -562,6 +623,12 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     // regionActive 已认领时是录屏中途 isCaptured 闪断后恢复，
     // 选区状态原样保留，绝不能清掉把成品变回全屏。
     self.recordStartDate = [NSDate date];
+    if (self.regionActive) {
+        if (!self.regionFirstStartDate)
+            self.regionFirstStartDate = self.recordStartDate;
+        self.regionSegmentStartDate = self.recordStartDate;
+        [self updateRegionOverlay];
+    }
     self.originalVideoStartDate = nil;
     self.originalVideoAssetID = nil;
     self.baselineVideoID = nil;
@@ -599,6 +666,9 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 
 - (void)finishRecordingAndBeginProcessing {
+    // 结束就是真结束：先撤选区框/按键，之后才可能出现 BGM
+    // 选择界面——此时系统录屏已停，BGM 界面绝不进录屏。
+    if (self.regionActive) [self hideRegionOverlay];
     BOOL liveFramed = NO;
     for (NSString *marker in STLiveMarkerPaths()) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:marker]) {
@@ -621,9 +691,369 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     }
 }
 
+
+// ---------------------------------------------------------------- region overlay
+// 录的时候只留选区框：框 + 框上「暂停/继续」「结束」两键。
+// 暂停停当前段、继续起新段（系统录屏无真暂停，3 秒倒计时照旧），
+// 结束真结束：先撤框、停录屏，停稳后才拼段处理/BGM 选择。
+- (void)hideRegionOverlay {
+    gRegionPauseButton = nil;
+    gRegionEndButton = nil;
+    if (!gRegionOverlayWindow) return;
+    gRegionOverlayWindow.hitBox = nil;
+    gRegionOverlayWindow.rootViewController = nil;
+    gRegionOverlayWindow.hidden = YES;
+    gRegionOverlayWindow = nil;
+}
+
+- (void)showRegionOverlay {
+    [self hideRegionOverlay];
+    UIWindowScene *scene = STActiveScene();
+    CGRect screen = UIScreen.mainScreen.bounds;
+    gRegionOverlayWindow = scene
+        ? [[STHUDWindow alloc] initWithWindowScene:scene]
+        : [[STHUDWindow alloc] initWithFrame:screen];
+    gRegionOverlayWindow.frame = screen;
+    gRegionOverlayWindow.windowLevel = UIWindowLevelAlert + 14000;
+    gRegionOverlayWindow.backgroundColor = UIColor.clearColor;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    root.view.frame = gRegionOverlayWindow.bounds;
+
+    CGRect norm = CGRectStandardize(self.regionRectNorm);
+    CGRect frame = CGRectMake(norm.origin.x * screen.size.width,
+                              norm.origin.y * screen.size.height,
+                              norm.size.width * screen.size.width,
+                              norm.size.height * screen.size.height);
+    frame = CGRectIntersection(frame, screen);
+    UIView *box = [[UIView alloc] initWithFrame:frame];
+    box.backgroundColor = UIColor.clearColor;
+    box.userInteractionEnabled = NO;
+    box.layer.borderColor = UIColor.systemRedColor.CGColor;
+    box.layer.borderWidth = 2.0;
+    box.layer.cornerRadius = 3.0;
+    [root.view addSubview:box];
+
+    // 按键条贴选区框上边外侧居中；贴顶放不下就压进框内顶部。
+    CGFloat pillW = 168, pillH = 38;
+    CGFloat pillX = MIN(MAX(CGRectGetMidX(frame) - pillW / 2.0, 8),
+                        MAX(8, screen.size.width - pillW - 8));
+    CGFloat pillY = CGRectGetMinY(frame) - pillH - 8;
+    if (pillY < 8) pillY = CGRectGetMinY(frame) + 8;
+    UIView *pill = [[UIView alloc]
+        initWithFrame:CGRectMake(pillX, pillY, pillW, pillH)];
+    pill.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.82];
+    pill.layer.cornerRadius = pillH / 2.0;
+    pill.layer.masksToBounds = YES;
+
+    UIButton *pause = [UIButton buttonWithType:UIButtonTypeSystem];
+    pause.frame = CGRectMake(4, 3, 78, pillH - 6);
+    pause.titleLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [pause setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [pause setTitleColor:[UIColor colorWithWhite:1 alpha:0.4]
+                forState:UIControlStateDisabled];
+    [pause addTarget:self action:@selector(regionPauseResumeTapped)
+    forControlEvents:UIControlEventTouchUpInside];
+    [pill addSubview:pause];
+    gRegionPauseButton = pause;
+
+    UIView *divider = [[UIView alloc]
+        initWithFrame:CGRectMake(pillW / 2.0 - 0.5, 9, 1, pillH - 18)];
+    divider.backgroundColor = [UIColor colorWithWhite:1 alpha:0.3];
+    [pill addSubview:divider];
+
+    UIButton *end = [UIButton buttonWithType:UIButtonTypeSystem];
+    end.frame = CGRectMake(pillW / 2.0 + 2, 3, 78, pillH - 6);
+    end.titleLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [end setTitle:@"结束" forState:UIControlStateNormal];
+    [end setTitleColor:UIColor.systemRedColor
+              forState:UIControlStateNormal];
+    [end setTitleColor:[UIColor colorWithWhite:1 alpha:0.4]
+              forState:UIControlStateDisabled];
+    [end addTarget:self action:@selector(regionEndTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+    [pill addSubview:end];
+    gRegionEndButton = end;
+
+    [root.view addSubview:pill];
+    gRegionOverlayWindow.rootViewController = root;
+    gRegionOverlayWindow.hitBox = pill;
+    gRegionOverlayWindow.hidden = NO;
+    gRegionOverlayWindow.userInteractionEnabled = YES;
+    STExcludeRegionOverlayFromCapture(gRegionOverlayWindow);
+    [self updateRegionOverlay];
+}
+
+- (void)updateRegionOverlay {
+    if (!gRegionOverlayWindow) return;
+    BOOL busy = self.regionPauseStopping || self.regionResuming;
+    [gRegionPauseButton setTitle:self.regionPaused ? @"继续" : @"暂停"
+                        forState:UIControlStateNormal];
+    // 倒计时/停段/起段中暂停键不可点，免状态机打架；结束随时可点。
+    gRegionPauseButton.enabled =
+        !busy && !self.regionEnding &&
+        (self.regionActive || self.regionPaused);
+    gRegionEndButton.enabled = !self.regionEnding;
+}
+
+- (void)regionPauseResumeTapped {
+    if (self.regionEnding || self.regionPauseStopping ||
+        self.regionResuming) return;
+    if (!self.regionPaused) {
+        // 暂停 = 停当前段。先置状态再拨开关，captureChanged
+        // 停稳后只收段不处理；拨不动明说、状态回滚。
+        if (!UIScreen.mainScreen.isCaptured) return;
+        self.regionPauseStopping = YES;
+        [self updateRegionOverlay];
+        if (!STSetSystemScreenRecording(NO)) {
+            self.regionPauseStopping = NO;
+            [self updateRegionOverlay];
+            STShowOverlayToast(@"暂停失败，录屏还在继续", NO);
+            return;
+        }
+        NSUInteger generation = self.regionGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (self.regionPauseStopping &&
+                self.regionGeneration == generation &&
+                UIScreen.mainScreen.isCaptured) {
+                self.regionPauseStopping = NO;
+                self.recording = YES;
+                [self updateRegionOverlay];
+                STShowOverlayToast(@"暂停失败，录屏还在继续", NO);
+            }
+        });
+        return;
+    }
+    // 继续 = 起新段（3 秒倒计时），框和按键全程排除录制画面。
+    self.regionResuming = YES;
+    [self updateRegionOverlay];
+    if (!STSetSystemScreenRecording(YES)) {
+        self.regionResuming = NO;
+        [self updateRegionOverlay];
+        STShowOverlayToast(@"继续录屏失败，请重试", NO);
+        return;
+    }
+    NSUInteger generation = self.regionGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(12.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.regionResuming &&
+            self.regionGeneration == generation &&
+            !UIScreen.mainScreen.isCaptured) {
+            self.regionResuming = NO;
+            [self updateRegionOverlay];
+            STShowOverlayToast(@"继续录屏失败，已保持暂停", NO);
+        }
+    });
+}
+
+- (void)regionEndTapped {
+    if (self.regionEnding) return;
+    if (!self.regionActive && !self.regionPending &&
+        !self.regionPaused) return;
+    self.regionEnding = YES;
+    // 结束真结束：先撤选区框/按键，再停系统录屏；BGM 选择只在
+    // 录屏停稳后的处理阶段出现，绝不录到选 BGM 界面。
+    [self hideRegionOverlay];
+    if (self.regionPending && !UIScreen.mainScreen.isCaptured) {
+        // 还在倒计时就结束：拨掉开关取消本次录屏，不处理。
+        STSetSystemScreenRecording(NO);
+        [self clearRegionState];
+        STShowOverlayToast(@"已取消区域录屏", YES);
+        return;
+    }
+    if (self.regionResuming && !UIScreen.mainScreen.isCaptured) {
+        // 继续倒计时中结束：先拨掉开关取消新段，免它 3 秒后
+        // 自己开始把 BGM 选择界面录进去。
+        STSetSystemScreenRecording(NO);
+        self.regionResuming = NO;
+    }
+    if (self.regionPaused && !self.regionPauseStopping &&
+        !UIScreen.mainScreen.isCaptured) {
+        // 暂停中结束：各段已收齐，直接拼段处理。
+        if (self.regionSegmentURLs.count) {
+            [self finishRecordingAndBeginProcessing];
+        } else {
+            [self clearRegionState];
+            STShowResultAlert(@"区域录屏",
+                @"没有录到可用片段，区域录屏未保存，请重试。");
+        }
+        return;
+    }
+    if (UIScreen.mainScreen.isCaptured) {
+        if (!STSetSystemScreenRecording(NO)) {
+            // 拨不动不假装结束：框回来、明说，让主人系统方式停。
+            self.regionEnding = NO;
+            [self showRegionOverlay];
+            STShowOverlayToast(@"结束失败，请用系统方式停止录屏", NO);
+        }
+        // 停稳后 captureChanged 走 finishRecordingAndBeginProcessing；
+        // 暂停停段中点的结束则收完最后一段再拼（见 collect）。
+        return;
+    }
+    // 没在录也没暂停（异常态）：有段就处理，没段明说。
+    if (self.regionSegmentURLs.count)
+        [self finishRecordingAndBeginProcessing];
+    else {
+        [self clearRegionState];
+        STShowResultAlert(@"区域录屏",
+            @"没有录到可用片段，区域录屏未保存，请重试。");
+    }
+}
+
+// 暂停停段后收文件：等 DCIM 文件大小稳定，追加进段列表。
+// 不出 HUD、不弹 BGM，选区框留着；结束中途点的则收完直接处理。
+- (void)collectRegionSegmentWithAttempts:(NSInteger)attempts
+                           previousSize:(long long)previousSize
+                              sameCount:(NSInteger)sameCount {
+    if (!self.regionPauseStopping) return;
+    long long size = 0;
+    NSURL *url = [self newestDCIMRecordingWithSize:&size];
+    if (url && size > 20000) {
+        NSInteger streak = (size == previousSize) ? sameCount + 1 : 0;
+        if (streak >= 2) {
+            if (!self.regionSegmentURLs)
+                self.regionSegmentURLs = [NSMutableArray array];
+            [self.regionSegmentURLs addObject:url];
+            self.regionPauseStopping = NO;
+            if (self.regionEnding) {
+                [self hideRegionOverlay];
+                [self finishRecordingAndBeginProcessing];
+            } else {
+                self.regionPaused = YES;
+                [self updateRegionOverlay];
+            }
+            return;
+        }
+        if (attempts > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.18 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [self collectRegionSegmentWithAttempts:attempts - 1
+                                          previousSize:size
+                                             sameCount:streak];
+            });
+            return;
+        }
+    } else if (attempts > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.18 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self collectRegionSegmentWithAttempts:attempts - 1
+                                      previousSize:-1 sameCount:0];
+        });
+        return;
+    }
+    // 没等到这一段文件：明说，保持暂停可继续/结束（已有段不丢）。
+    self.regionPauseStopping = NO;
+    if (self.regionEnding) {
+        [self hideRegionOverlay];
+        if (self.regionSegmentURLs.count)
+            [self finishRecordingAndBeginProcessing];
+        else {
+            [self clearRegionState];
+            STShowResultAlert(@"区域录屏",
+                @"没有等到系统录屏文件，区域录屏未保存，请重试。");
+        }
+    } else {
+        self.regionPaused = YES;
+        [self updateRegionOverlay];
+        STShowOverlayToast(@"这一段没等到文件，已保持暂停", NO);
+    }
+}
+
+// 各段拼成一条资产再走原管线：裁选区/套壳/BGM/原声口径不变，
+// 暂停期间的时间不进成品。
+- (void)startExportRegionSegments {
+    if (self.cancelled || self.processing) return;
+    if (!self.regionSegmentURLs.count) {
+        [self failWithMessage:@"没有录到可用片段，区域录屏未保存，请重试。"];
+        return;
+    }
+    self.waitingVideo = NO;
+    if (!self.originalVideoStartDate)
+        self.originalVideoStartDate = self.regionFirstStartDate
+            ?: self.recordStartDate
+            ?: [NSDate dateWithTimeIntervalSinceNow:-120];
+    AVAsset *source = nil;
+    if (self.regionSegmentURLs.count == 1) {
+        source = [AVURLAsset URLAssetWithURL:self.regionSegmentURLs.firstObject
+                                     options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    } else {
+        AVMutableComposition *composition = [AVMutableComposition composition];
+        AVMutableCompositionTrack *vTrack = [composition
+            addMutableTrackWithMediaType:AVMediaTypeVideo
+                        preferredTrackID:kCMPersistentTrackID_Invalid];
+        AVMutableCompositionTrack *aTrack = [composition
+            addMutableTrackWithMediaType:AVMediaTypeAudio
+                        preferredTrackID:kCMPersistentTrackID_Invalid];
+        CMTime cursor = kCMTimeZero;
+        for (NSURL *url in self.regionSegmentURLs) {
+            AVURLAsset *segment = [AVURLAsset URLAssetWithURL:url
+                options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+            AVAssetTrack *video =
+                [[segment tracksWithMediaType:AVMediaTypeVideo] firstObject];
+            if (!video || CMTimeGetSeconds(segment.duration) <= 0.05)
+                continue;
+            NSError *error = nil;
+            CMTimeRange range = CMTimeRangeMake(kCMTimeZero,
+                                                segment.duration);
+            if (![vTrack insertTimeRange:range ofTrack:video
+                                  atTime:cursor error:&error])
+                continue;
+            AVAssetTrack *audio =
+                [[segment tracksWithMediaType:AVMediaTypeAudio] firstObject];
+            if (audio) {
+                // 原声跟视频段同起点拼；没原声的段留静音空档，
+                // 不让后面的声音提前错位。
+                [aTrack insertTimeRange:range ofTrack:audio
+                                 atTime:cursor error:nil];
+            }
+            if (cursor.value == 0)
+                vTrack.preferredTransform = video.preferredTransform;
+            cursor = CMTimeAdd(cursor, segment.duration);
+        }
+        if (CMTimeGetSeconds(cursor) <= 0.05) {
+            [self failWithMessage:@"没有录到可用片段，区域录屏未保存，请重试。"];
+            return;
+        }
+        source = composition;
+    }
+    self.processing = YES;
+    BOOL useBGM = self.chosenBGMURL != nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.10 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!self.processing || self.cancelled) return;
+        @try { [self exportAsset:source useBGM:useBGM]; }
+        @catch (__unused NSException *e) {
+            [self failWithMessage:@"区域录屏处理失败，请重试。"];
+        }
+    });
+}
+
 - (void)captureChanged {
     BOOL captured = UIScreen.mainScreen.isCaptured;
     if (captured) {
+        if (self.regionResuming) {
+            // 继续的新段真开始了：不走整段重置（会清 BGM 决定/
+            // 段列表语义），只记本段开始时间、按键变回「暂停」。
+            [self abortPendingCaptureProcessing];
+            self.regionResuming = NO;
+            self.regionPaused = NO;
+            self.recording = YES;
+            self.recordStartDate = [NSDate date];
+            self.regionSegmentStartDate = self.recordStartDate;
+            if (!self.regionFirstStartDate)
+                self.regionFirstStartDate = self.recordStartDate;
+            [self updateRegionOverlay];
+            self.captureGeneration++;
+            return;
+        }
         // Capture came back: a provisional "recording ended" was a transient blip
         // during an app-picker hand-off. Abort its pending UI first.
         if (!self.recording) {
@@ -645,6 +1075,22 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
             if (generation != self.captureGeneration) return;
             if (UIScreen.mainScreen.isCaptured) {
                 self.recording = YES;
+                return;
+            }
+            if (self.regionPauseStopping ||
+                (self.regionActive &&
+                 (self.regionEnding || self.regionSegmentURLs.count))) {
+                // 暂停停段：只收这一段文件，不进处理、不弹 BGM，
+                // 选区框留着等继续/结束。结束停段（含暂停中途点
+                // 结束、系统方式停且已有暂停段）：收完最后一段
+                // 再拼段处理，绝不漏最后一段。
+                if (!self.regionPauseStopping) {
+                    self.regionEnding = YES;
+                    self.regionPauseStopping = YES;
+                    [self hideRegionOverlay];
+                }
+                [self collectRegionSegmentWithAttempts:80
+                                          previousSize:-1 sameCount:0];
                 return;
             }
             [self finishRecordingAndBeginProcessing];
@@ -763,6 +1209,14 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     BOOL needAsk = region ? askBGM : (recFramed ? askBGM : YES);
     self.bgmChoiceDone = !needAsk;
     if (!needAsk) self.chosenBGMURL = nil;
+    if (region && self.regionSegmentURLs.count) {
+        // 暂停/继续拼段：各段文件已收齐且系统录屏已停，这时
+        // 才出 HUD/BGM 选择，BGM 界面不可能被录进去。
+        [self hideRegionOverlay];
+        [self ensureRecordUI];
+        if (self.bgmChoiceDone) [self startExportRegionSegments];
+        return;
+    }
     // Scan quietly first. A normal screen recording leaves a video in DCIM as
     // soon as it starts, so it is found within a fraction of a second after the
     // stop. A "直播屏幕"/broadcast to another app (Picsew and friends) never
@@ -799,7 +1253,7 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
     if (wasRegion) {
         [self clearRegionState];
         STShowResultAlert(@"区域录屏",
-            @"没有等到系统录屏文件，区域录屏未保存。请确认是从控制中心开始的系统录屏，再重试。");
+            @"没有等到系统录屏文件，区域录屏未保存，请重试。");
     }
 }
 
@@ -846,6 +1300,10 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
         [self startExportWithAsset:asset];
         return;
     }
+    if (self.regionActive && self.regionSegmentURLs.count) {
+        [self startExportRegionSegments];
+        return;
+    }
     // The scan is still running; it will see bgmChoiceDone when the file settles.
     [self setRecordStatus:self.chosenBGMURL ? @"已选好背景音乐，等待录屏写入" : @"保留原声，等待录屏写入"];
 }
@@ -861,7 +1319,11 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
         NSArray<NSString *> *top = [fm contentsOfDirectoryAtPath:root error:nil];
         for (NSString *name in top) {
             if (name.length == 0 || [name hasPrefix:@"."]) continue;
-            NSString *full = [root stringByAppendingPathComponent:name];
+                NSString *full = [root stringByAppendingPathComponent:name];
+                BOOL collectedTop = NO;
+                for (NSURL *u in self.regionSegmentURLs)
+                    if ([u.path isEqualToString:full]) collectedTop = YES;
+                if (collectedTop) continue;
             NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
             if (!attrs) continue;
             BOOL isDir = [attrs[NSFileType] isEqualToString:NSFileTypeDirectory];
@@ -875,6 +1337,10 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
                     NSString *ext = sub.pathExtension.lowercaseString;
                     if (![ext isEqualToString:@"mov"] && ![ext isEqualToString:@"mp4"] && ![ext isEqualToString:@"m4v"]) continue;
                     NSString *subFull = [full stringByAppendingPathComponent:sub];
+                    BOOL collected = NO;
+                    for (NSURL *u in self.regionSegmentURLs)
+                        if ([u.path isEqualToString:subFull]) collected = YES;
+                    if (collected) continue;
                     NSDictionary *a = [fm attributesOfItemAtPath:subFull error:nil];
                     if (!a) continue;
                     long long size = [a[NSFileSize] longLongValue];
@@ -1211,6 +1677,14 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 
 - (void)deleteOriginalRecordingForce:(BOOL)force {
     if (!force && !STFlag(ST_REC_NO_KEEP_VIDEO_KEY, NO)) return;
+    // 拼段区域录屏：每段全屏原片都要删，按文件名认领（同步
+    // 捕获，clearRegionState 之后延迟块里还拿得到）。
+    NSMutableSet<NSString *> *segmentNames = [NSMutableSet set];
+    if (force) {
+        for (NSURL *u in self.regionSegmentURLs)
+            if (u.lastPathComponent.length)
+                [segmentNames addObject:u.lastPathComponent];
+    }
     NSString *savedID = [self.originalVideoAssetID copy];
     NSDate *start = [self.originalVideoStartDate copy] ?: [NSDate dateWithTimeIntervalSinceNow:-600];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1219,6 +1693,22 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
             if (savedID.length) {
                 PHFetchResult<PHAsset *> *res = [PHAsset fetchAssetsWithLocalIdentifiers:@[savedID] options:nil];
                 for (PHAsset *asset in res) if (asset.mediaType == PHAssetMediaTypeVideo) [targets addObject:asset];
+            }
+            if (segmentNames.count) {
+                PHFetchOptions *segOptions = [PHFetchOptions new];
+                segOptions.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
+                segOptions.fetchLimit = 60;
+                PHFetchResult<PHAsset *> *segRes = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeVideo options:segOptions];
+                for (PHAsset *asset in segRes) {
+                    for (PHAssetResource *resource in
+                         [PHAssetResource assetResourcesForAsset:asset]) {
+                        if ([segmentNames containsObject:
+                             resource.originalFilename ?: @""]) {
+                            [targets addObject:asset];
+                            break;
+                        }
+                    }
+                }
             }
             if (!targets.count) {
                 // DCIM 路径没有拿到 PHAsset：按录制开始时间找最新的一段视频（排除我们的 lptk-/qylp- 输出）。
@@ -2227,22 +2717,133 @@ static BOOL STVideoAssetIsOurOutput(PHAsset *asset) {
 }
 @end
 
-// 拉起系统控制中心（SpringBoard 私有类，防御式调用：类/方法
-// 不在就返回 NO，调用方提示用户自己下拉，选区保持锁定不丢）。
-static BOOL STPresentControlCenter(void) {
-    @try {
-        Class cls = NSClassFromString(@"SBControlCenterController");
-        if (!cls || ![cls respondsToSelector:@selector(sharedInstance)])
-            return NO;
-        id controller = ((id (*)(id, SEL))objc_msgSend)(
-            cls, @selector(sharedInstance));
-        SEL present = NSSelectorFromString(@"presentAnimated:completion:");
-        if (!controller || ![controller respondsToSelector:present])
-            return NO;
-        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
-            controller, present, YES, nil);
+// 自动开始系统录屏（不拉控制中心、不用用户再点）：直接触发系统
+// 录屏 CC 模块（com.apple.replaykit.controlcenter.screencapture）
+// 的开关，跟在控制中心点它同一条路（3 秒倒计时、状态栏红点、
+// 停止方式、落相册全是系统的）。优先用控制中心已有的模块实例；
+// 用户没把录屏加进控制中心时现加载 ReplayKitModule.bundle 的
+// principalClass 建一个并保活到录屏结束。防御式调用：类/方法不在
+// 返回 NO，调用方明说失败，绝不退回拉控制中心让用户自己点。
+static id STCallObject(id target, SEL sel) {
+    if (!target || ![target respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(target, sel);
+}
+static id STCallObjectArg(id target, SEL sel, id arg) {
+    if (!target || ![target respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL, id))objc_msgSend)(target, sel, arg);
+}
+// 对一个候选对象拨开关到指定态：已是目标态（倒计时中开/已停
+// 关）也算已触发。暂停/继续/结束都走这条，跟控制中心点录屏
+// 同一开关。
+static BOOL STSetRecordCandidate(id candidate, BOOL selected) {
+    if (!candidate) return NO;
+    SEL setSel = NSSelectorFromString(@"setSelected:");
+    if (![candidate respondsToSelector:setSel])
+        setSel = NSSelectorFromString(@"_setSelected:");
+    SEL isSel = NSSelectorFromString(@"isSelected");
+    BOOL hasState = [candidate respondsToSelector:isSel];
+    if ([candidate respondsToSelector:setSel]) {
+        if (hasState &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isSel) == selected)
+            return YES;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(candidate, setSel, selected);
         return YES;
+    }
+    for (NSString *name in @[@"toggleSelected", @"toggle"]) {
+        SEL sel = NSSelectorFromString(name);
+        if ([candidate respondsToSelector:sel]) {
+            if (hasState &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isSel) == selected)
+                return YES;
+            ((void (*)(id, SEL))objc_msgSend)(candidate, sel);
+            return YES;
+        }
+    }
+    return NO;
+}
+// 实例 -> 候选链：内容模块优先，视图控制器垫底（它可能只改 UI）。
+static BOOL STSetRecordInstance(id instance, BOOL selected) {
+    if (!instance) return NO;
+    NSMutableArray *candidates = [NSMutableArray array];
+    for (NSString *name in @[@"contentModule", @"module",
+                             @"contentViewController", @"viewController"]) {
+        id obj = STCallObject(instance, NSSelectorFromString(name));
+        if (obj && ![candidates containsObject:obj])
+            [candidates addObject:obj];
+    }
+    if (![candidates containsObject:instance])
+        [candidates addObject:instance];
+    // 非 VC 的先拨：模块本体 setSelected: 才是真触发录屏的那下。
+    for (id candidate in candidates) {
+        if ([candidate isKindOfClass:UIViewController.class]) continue;
+        if (STSetRecordCandidate(candidate, selected)) return YES;
+    }
+    for (id candidate in candidates) {
+        if (![candidate isKindOfClass:UIViewController.class]) continue;
+        if (STSetRecordCandidate(candidate, selected)) return YES;
+    }
+    return NO;
+}
+static id STExistingRecordModuleInstance(void) {
+    NSString *identifier =
+        @"com.apple.replaykit.controlcenter.screencapture";
+    NSMutableArray *managers = [NSMutableArray array];
+    Class managerCls = NSClassFromString(@"CCUIModuleInstanceManager");
+    for (NSString *name in @[@"sharedInstance", @"sharedManager",
+                             @"defaultManager"]) {
+        id manager = STCallObject(managerCls,
+                                  NSSelectorFromString(name));
+        if (manager && ![managers containsObject:manager])
+            [managers addObject:manager];
+    }
+    Class ccCls = NSClassFromString(@"SBControlCenterController");
+    id controller = STCallObject(ccCls, @selector(sharedInstance));
+    for (NSString *name in @[@"moduleInstanceManager",
+                             @"_moduleInstanceManager"]) {
+        id manager = STCallObject(controller,
+                                  NSSelectorFromString(name));
+        if (!manager) {
+            @try { manager = [controller valueForKey:name]; }
+            @catch (__unused NSException *e) {}
+        }
+        if (manager && ![managers containsObject:manager])
+            [managers addObject:manager];
+    }
+    for (id manager in managers) {
+        for (NSString *name in @[@"instanceForModuleIdentifier:",
+                                 @"moduleInstanceForModuleIdentifier:",
+                                 @"instanceForIdentifier:"]) {
+            id instance = STCallObjectArg(manager,
+                                          NSSelectorFromString(name),
+                                          identifier);
+            if (instance) return instance;
+        }
+    }
+    return nil;
+}
+static BOOL STSetSystemScreenRecording(BOOL selected) {
+    @try {
+        // 自建模块优先：暂停/继续/结束拨的必须是启动那一个。
+        if (gSTRegionRecordModule &&
+            STSetRecordInstance(gSTRegionRecordModule, selected))
+            return YES;
+        if (STSetRecordInstance(STExistingRecordModuleInstance(), selected))
+            return YES;
+        if (!selected) return NO;
+        // 没加进控制中心：现建模块实例并保活（clearRegionState 释放）。
+        NSBundle *bundle = [NSBundle bundleWithPath:
+            @"/System/Library/ControlCenter/Bundles/ReplayKitModule.bundle"];
+        if (!bundle || ![bundle load]) return NO;
+        Class cls = bundle.principalClass;
+        if (!cls) return NO;
+        id module = [[cls alloc] init];
+        if (!module) return NO;
+        gSTRegionRecordModule = module;
+        if (STSetRecordInstance(module, selected)) return YES;
+        gSTRegionRecordModule = nil;
+        return NO;
     } @catch (__unused NSException *e) {
+        if (selected) gSTRegionRecordModule = nil;
         return NO;
     }
 }
@@ -2274,33 +2875,49 @@ BOOL STArmRegionSystemRecording(CGRect rect, CGSize boundsSize,
     manager.regionBoundsSize = boundsSize;
     manager.regionRotation = rotation;
     manager.regionFramed = framed;
+    manager.regionPaused = NO;
+    manager.regionPauseStopping = NO;
+    manager.regionResuming = NO;
+    manager.regionEnding = NO;
+    manager.regionSegmentURLs = [NSMutableArray array];
+    manager.regionFirstStartDate = nil;
+    manager.regionSegmentStartDate = nil;
     manager.regionArmedDate = [NSDate date];
+    // 只留选区框：框选层/动作卡片/底部按键已退出消失，这里
+    // 只上选区框 + 暂停/结束键（排除录制画面，不进成品）。
+    [manager showRegionOverlay];
     NSUInteger generation = ++manager.regionGeneration;
     if (UIScreen.mainScreen.isCaptured) {
         // 已在系统录屏中：认领当前这段，停止后只保留选区。
         manager.regionActive = YES;
+        manager.regionFirstStartDate = [NSDate date];
+        manager.regionSegmentStartDate = manager.regionFirstStartDate;
+        [manager updateRegionOverlay];
         if (message) *message = framed
             ? @"已锁定选区（套壳），停止系统录屏后只保留选区"
             : @"已锁定选区，停止系统录屏后只保留选区";
         return YES;
     }
     manager.regionPending = YES;
-    // 2 分钟没开始系统录屏自动取消锁定并明说，不让选区悬着
-    // 把后面无关的录屏误裁了。
+    // 自动触发后系统有 3 秒倒计时才真开始；12 秒还没开始就是
+    // 触发没生效，取消锁定并明说，不让选区悬着误裁后面的录屏。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(120.0 * NSEC_PER_SEC)),
+                                 (int64_t)(12.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (manager.regionPending &&
             manager.regionGeneration == generation) {
             [manager clearRegionState];
-            STShowOverlayToast(@"区域录屏已取消：未开始系统录屏", NO);
+            STShowOverlayToast(@"区域录屏自动开始失败，已取消", NO);
         }
     });
-    BOOL presented = STPresentControlCenter();
-    if (message) *message = presented
-        ? (framed ? @"已锁定选区（套壳），点控制中心录屏开始，结束只保留选区"
-                  : @"已锁定选区，点控制中心录屏开始，结束只保留选区")
-        : @"已锁定选区，请下拉控制中心点系统录屏开始，结束只保留选区";
+    if (!STSetSystemScreenRecording(YES)) {
+        [manager clearRegionState];
+        if (message) *message = @"系统录屏自动开始失败，请重试";
+        return NO;
+    }
+    if (message) *message = framed
+        ? @"区域录屏启动中（套壳），停止系统录屏后只保留选区"
+        : @"区域录屏启动中，停止系统录屏后只保留选区";
     return YES;
 }
 

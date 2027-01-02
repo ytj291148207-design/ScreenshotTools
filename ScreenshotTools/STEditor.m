@@ -1898,24 +1898,18 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                  [NSValue valueWithCGPoint:STPointToCanvas(annotation.end, size)]];
     }
     if (annotation.kind == STAnnotationKindMagnifier) {
-        // 0-3 = A 区四角（TL/TR/BR/BL，拖动调 A 大小），
+        // 方形：0-3 = A 区四角（TL/TR/BR/BL，拖动调 A 大小），
         // 4-7 = B 区四角（同序，拖动调倍数放大缩小 B 内容）。
-        // 圆形把手落在正圆 45° 对角点上，不悬在圆外空白角。
+        // 圆形只要一个点：B 区正圆右下 45° 对角点，拖动调倍数；
+        // A 区直径走 A 区滑杆，A/B 主体照常拖动移位，不再围四个点。
+        // 单点在数组里是第 0 个，handleAtPoint 映射回 B 区把手号 4。
         CGRect a = STRectToCanvas(CGRectStandardize(annotation.rect), size);
         CGRect b = STMagnifierBRect(annotation, size);
         if (annotation.magnifierCircle) {
             CGFloat d = 0.70710678;
-            CGPoint ac = CGPointMake(CGRectGetMidX(a), CGRectGetMidY(a));
             CGPoint bc = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
-            CGFloat ar = a.size.width / 2.0 * d, br = b.size.width / 2.0 * d;
-            return @[[NSValue valueWithCGPoint:CGPointMake(ac.x - ar, ac.y - ar)],
-                     [NSValue valueWithCGPoint:CGPointMake(ac.x + ar, ac.y - ar)],
-                     [NSValue valueWithCGPoint:CGPointMake(ac.x + ar, ac.y + ar)],
-                     [NSValue valueWithCGPoint:CGPointMake(ac.x - ar, ac.y + ar)],
-                     [NSValue valueWithCGPoint:CGPointMake(bc.x - br, bc.y - br)],
-                     [NSValue valueWithCGPoint:CGPointMake(bc.x + br, bc.y - br)],
-                     [NSValue valueWithCGPoint:CGPointMake(bc.x + br, bc.y + br)],
-                     [NSValue valueWithCGPoint:CGPointMake(bc.x - br, bc.y + br)]];
+            CGFloat br = b.size.width / 2.0 * d;
+            return @[[NSValue valueWithCGPoint:CGPointMake(bc.x + br, bc.y + br)]];
         }
         return @[[NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(a), CGRectGetMinY(a))],
                  [NSValue valueWithCGPoint:CGPointMake(CGRectGetMaxX(a), CGRectGetMinY(a))],
@@ -1991,6 +1985,9 @@ static void STDrawAnnotation(CGContextRef ctx, STEditorAnnotation *annotation, C
                 CGRectContainsPoint(CGRectInset(b, coreInset, coreInset), point);
             if (inCoreA || inCoreB) return -1; // 主体优先，交给 body 拖动
         }
+        // 圆形只有一个点（数组第 0 个），映射回 B 区把手号，
+        // applyHandleDrag 按拖 B 角调倍数、主体归属记 B 区。
+        if (annotation.magnifierCircle) return 4;
         return nearest;
     }
     // 把手热区屏幕 20pt 恒定（与放大镜同口径）：放大后不吞主体拖动。

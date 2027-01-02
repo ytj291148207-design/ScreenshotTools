@@ -1092,8 +1092,8 @@ static UIImage *STCropScreenImage(UIImage *shot, CGRect rect,
 static NSLock *STAssetLoadLock(void);
 // ------------------------------------------------ 区域录屏
 // 系统录屏版（夕熙定，替代自抓帧版：自抓 30fps 卡且无声）：
-// 拉选区点动作「录屏」先锁定选区并拉起控制中心，用户点系统
-// 录屏开始、系统方式停止；结束走录屏套壳同一管线（BGM 选择/
+// 拉选区点动作「录屏」锁定选区后直接触发系统录屏模块开关自动
+// 开始（不拉控制中心），系统方式停止；结束走录屏套壳同一管线（BGM 选择/
 // 混音/原声保留同口径），逐帧只裁选区，套壳时裁后内容
 // aspect-fit 进区域已选套壳（未选区域回退全屏选定，同区域
 // 套壳口径），成品保存成功后全屏原录屏删除只留选区。
@@ -4715,7 +4715,7 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
     if (action == STActionRecord || action == STActionRecordFramed) {
         // 区域录屏（系统录屏）：点按跟随「启用录屏套壳」开关
         // 决定套不套壳，长按强制套区域已选套壳。先退出框选等
-        // chrome 下屏，再锁定选区拉控制中心，框选层/动作卡片
+        // chrome 下屏，再锁定选区自动触发系统录屏，框选层/动作卡片
         // 不进系统录屏；结束只保留选区，可套壳/BGM 同录屏套壳。
         BOOL framed = action == STActionRecordFramed ||
             STEnabled(ST_REC_KEY);
@@ -4732,8 +4732,10 @@ static CGFloat STNormalizedAngle(CGFloat angle) {
             NSString *message = nil;
             BOOL armed = STArmRegionSystemRecording(recordRect,
                 boundsSize, rotation, framed, &message);
-            if (armed) [strong showSuccessToast:message];
-            else [strong showToast:message ?: @"区域录屏启动失败，请重试"];
+            // 成功只留选区框+暂停/结束键，不再弹提示胶囊
+            // （其他 chrome 全部消失，提示也不进录屏画面）。
+            if (!armed)
+                [strong showToast:message ?: @"区域录屏启动失败，请重试"];
         });
         return;
     }

@@ -2486,8 +2486,11 @@ FOUNDATION_EXPORT BOOL STHideStatusBarForCaptureBegin(STHideStatusBarKind kind);
 FOUNDATION_EXPORT void STHideStatusBarForCaptureEnd(void);
 FOUNDATION_EXPORT void STHideStatusBarLongSessionEnd(void);
 FOUNDATION_EXPORT void STShowOverlayToast(NSString *text, BOOL ok);
-// 区域录屏（系统录屏版）：先锁定选区再拉起控制中心，用户点系统
-// 录屏开始、系统方式停止；录完走录屏套壳同一管线（BGM 选择/
+// 区域录屏（系统录屏版）：锁定选区后直接触发系统录屏模块开关
+// 自动开始（不拉控制中心）；录的时候只留选区框，框上暂停/继续
+// （停段/起新段，结束拼段）、结束键（真结束，先撤框停录屏，
+// BGM 选择只在停稳后出现不进录屏），框和按键排除录制画面。
+// 录完走录屏套壳同一管线（BGM 选择/
 // 混音/原声保留），最终只保留选区内容，framed 时套区域已选
 // 套壳（未选区域回退全屏选定）aspect-fit 居中不拉伸，成功后
 // 全屏原录屏删除只留成品。已在系统录屏中则锁定当前这段。
